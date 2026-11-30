@@ -287,19 +287,25 @@ func TestClaimAndSettleDraft(t *testing.T) {
 	if _, prior, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", t1.Add(time.Second)); err != nil || prior == nil || prior.State != DraftCreating {
 		t.Fatalf("replay: %+v %v", prior, err)
 	}
-	// Someone else's settle (another claim time) changes nothing.
-	_ = SettleDraft(ctx, store, "o", "github:o/r#1", "a", t1.Add(time.Second), nil)
+	// Someone else's settle (another claim time) changes nothing, and says so.
+	if ok, err := SettleDraft(ctx, store, "o", "github:o/r#1", "a", t1.Add(time.Second), nil); ok || err != nil {
+		t.Fatalf("another claim's settle: %v %v", ok, err)
+	}
 	// Release, then claim again.
-	if err := SettleDraft(ctx, store, "o", "github:o/r#1", "a", t1, nil); err != nil {
-		t.Fatal(err)
+	if ok, err := SettleDraft(ctx, store, "o", "github:o/r#1", "a", t1, nil); !ok || err != nil {
+		t.Fatalf("release: %v %v", ok, err)
 	}
 	t2 := t1.Add(time.Minute)
 	if _, prior, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", t2); err != nil || prior != nil {
 		t.Fatalf("reclaim after release: %+v %v", prior, err)
 	}
 	created := &DraftReceipt{State: DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-1", At: t2}
-	if err := SettleDraft(ctx, store, "o", "github:o/r#1", "a", t2, created); err != nil {
-		t.Fatal(err)
+	if ok, err := SettleDraft(ctx, store, "o", "github:o/r#1", "a", t2, created); !ok || err != nil {
+		t.Fatalf("settle: %v %v", ok, err)
+	}
+	// Settled once: settling the same claim again finds nothing to write.
+	if ok, err := SettleDraft(ctx, store, "o", "github:o/r#1", "a", t2, created); ok || err != nil {
+		t.Fatalf("a second settle: %v %v", ok, err)
 	}
 	// Replayed after the review was submitted or discarded on GitHub: still the receipt.
 	if _, prior, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", t2.Add(time.Hour)); err != nil || prior == nil || prior.State != DraftCreated || prior.URL != created.URL {

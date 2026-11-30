@@ -64,11 +64,11 @@
         {{with .DraftResult}}
         <h1>{{if .Created}}Pending review created{{else if .Unknown}}Pending review: unknown{{else}}No pending review created{{end}}</h1>
         {{if .Repeat}}<p class="zz-meta">This draft was already confirmed, so gofer sent nothing to GitHub now. This is what the earlier confirmation did.</p>{{end}}
-        <p class="zz-meta"><a href="{{.Item.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.Item.GitHub.Repo}} #{{.Item.GitHub.Number}}</a> {{.Item.GitHub.Title}}</p>
+        <p class="zz-meta"><a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{.Repo}} #{{.Number}}</a> {{.Title}}</p>
         {{if .Created}}
         <p>{{if .Sent}}gofer created a pending review with {{.Parts}}.{{else}}gofer created a pending review from this draft.{{end}} It is a draft only you can see until you submit it: open it on GitHub to edit, submit or discard it.</p>
         {{template "reviewBody" .Body}}
-        <div class="zz-actions"><a class="btn btn-primary" href="{{with .URL}}{{.}}{{else}}{{$.Item.GitHub.URL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a></div>
+        <div class="zz-actions"><a class="btn btn-primary" href="{{with .URL}}{{.}}{{else}}{{$.DraftResult.PRURL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a></div>
         {{else}}
         <p class="zz-stalled" role="alert">{{.Error}}</p>
         {{if .Unknown}}{{template "reviewBody" .Body}}{{end}}
@@ -81,7 +81,7 @@
           <div class="zz-actions"><button class="btn btn-primary" type="submit" title="Drafts review comments again, against the pull request as it stands now">Draft Review Comments again</button></div>
         </form>
         {{else}}
-        <div class="zz-actions"><a class="btn btn-primary" href="{{.Item.GitHub.URL}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a></div>
+        <div class="zz-actions"><a class="btn btn-primary" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a></div>
         {{end}}
         {{end}}
         {{end}}
@@ -113,6 +113,7 @@
         </div>
         {{template "ci" ciSummary .Item}}
       </div>
+      {{with .ReceiptNote}}<p class="zz-stalled" role="alert">{{.}}</p>{{end}}
       <div class="zz-chat">
         {{range $i, $m := .Item.Thread}}
           {{if isSynthesisRequest $m}}{{else if isSecondOpinionRequest $m}}

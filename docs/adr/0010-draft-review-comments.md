@@ -165,15 +165,23 @@ review's text is written by a model, so this feature needs that rule amended.
    redirect back to the thread, scrolled to that receipt (`#pending-review`), which
    links to the review on GitHub (the pull request's files when GitHub gave no link),
    or, for an unknown outcome, to the pull request's files to check; there is no
-   separate "created" page. The redirect names the confirmed turn (`receipt=<key>`,
-   and `replay=1` for a replay, whose receipt then says nothing was sent this time,
-   so of two tabs the user knows which selection took effect): the GET shows that
-   turn's receipt, never whichever draft the thread offers by then, and renders the
+   separate "created" page. The redirect names one confirmation attempt: the turn
+   (`receipt=<key>`) and the claim's time (`at`, `DraftReceipt.At`, which settling
+   keeps), with `replay=1` for a replay, whose receipt then says nothing was sent this
+   time, so of two tabs the user knows which selection took effect. The GET shows that
+   attempt's receipt, never whichever draft the thread offers by then, and renders the
    result page for it when the thread no longer offers that draft (commenting
-   disconnected, a newer draft from another tab, the item hidden). A result page is
-   otherwise rendered only for a refusal, with its reason (and, when out of date, the
-   offer to draft again), or an outcome gofer could not record, so the link is never
-   lost. A POST answered with any server error (5xx) is `unknown`, never
+   disconnected, a newer draft from another tab, the item hidden), naming and linking
+   the pull request the draft was pinned to, not the one the item names by then. When
+   the turn no longer carries that attempt's receipt, the thread says what became of
+   it and never shows another attempt's receipt as its result: a replay's attempt that
+   was released (only GitHub's certain refusal releases a claim) created nothing; a
+   cleared conversation leaves gofer unable to say. The POST redirects only when
+   settling wrote the outcome (`SettleDraft` reports it): if the conversation was reset
+   while GitHub worked, the claim is gone and the result page shows what GitHub
+   answered, writing nothing back. A result page is otherwise rendered only for a
+   refusal, with its reason (and, when out of date, the offer to draft again), or an
+   outcome gofer could not record, so the link is never lost. A POST answered with any server error (5xx) is `unknown`, never
    released: a 500 does not say the write was rolled back.
 8. **Create.** `comment.Service.PendingReview` creates the review with the write grant
    through `internal/ghcomment` (four new calls, public repositories only, no

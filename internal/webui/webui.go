@@ -331,6 +331,7 @@ type pageData struct {
 	CommentChecked           map[string]comment.Target // worklist: rows to show checked again, by item, with the destination each was checked for
 	Draft                    *draftThread              // thread: the draft review's button and newest draft (draftreview.go); nil shows neither
 	DraftResult              *draftResult              // draft-review-result view
+	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
 }
 
 // Index handles GET /. It renders the sign-in view for anonymous visitors, the
@@ -435,7 +436,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			// After a confirmation, show the receipt it recorded: on this thread when the
 			// thread still offers that draft, else on the result page (an item hidden
 			// since included), never whatever draft the thread offers now.
-			if h.threadReceipt(w, r, user, it, data.Draft, now) {
+			if h.threadReceipt(w, r, user, &data, now) {
 				return
 			}
 			// Delivering the thread is the read receipt (the UI has no script to send

@@ -364,16 +364,38 @@ func postCreate(h *Handler, form url.Values, header ...string) *httptest.Respons
 	return rec
 }
 
-// followReceipt checks that a confirmation answered with a redirect to the thread,
-// scrolled to the receipt of the confirmed draft (turn "a"), marked a replay or not,
-// and follows it.
+// receiptLocation checks that a confirmation answered with a redirect to the thread,
+// scrolled to the receipt of one confirmation attempt of the draft on turn "a",
+// marked a replay or not, and returns the URL a browser then requests (no fragment)
+// and the attempt it names.
+func receiptLocation(t *testing.T, rec *httptest.ResponseRecorder, replay bool) (string, time.Time) {
+	t.Helper()
+	loc := rec.Header().Get("Location")
+	target, frag, _ := strings.Cut(loc, "#") // a browser never sends the fragment
+	u, err := url.Parse(target)
+	if rec.Code != http.StatusSeeOther || err != nil || u.Path != "/items/thread" || frag != "pending-review" {
+		t.Fatalf("status %d, Location %q: not the thread's receipt\n%s", rec.Code, loc, rec.Body.String())
+	}
+	q := u.Query()
+	at, err := strconv.ParseInt(q.Get("at"), 10, 64)
+	if q.Get("id") != draftItemID || q.Get("receipt") != "a" || err != nil || (q.Get("replay") == "1") != replay {
+		t.Fatalf("Location %q: want item %q, turn a, an attempt, replay %v", loc, draftItemID, replay)
+	}
+	if want := draftReceiptURL(draftItemID, "a", time.Unix(0, at), replay); loc != want {
+		t.Errorf("Location %q, want %q", loc, want)
+	}
+	return target, time.Unix(0, at)
+}
+
+// followReceipt checks a confirmation's redirect (receiptLocation) and follows it.
 func followReceipt(t *testing.T, h *Handler, rec *httptest.ResponseRecorder, replay bool) *httptest.ResponseRecorder {
 	t.Helper()
-	want := draftReceiptURL(draftItemID, "a", replay)
-	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != want {
-		t.Fatalf("status %d, Location %q, want %q\n%s", rec.Code, rec.Header().Get("Location"), want, rec.Body.String())
-	}
-	target, _, _ := strings.Cut(want, "#") // a browser never sends the fragment
+	target, _ := receiptLocation(t, rec, replay)
+	return getThread(h, target)
+}
+
+// getThread requests the thread page at target.
+func getThread(h *Handler, target string) *httptest.ResponseRecorder {
 	got := httptest.NewRecorder()
 	h.Thread(got, httptest.NewRequest(http.MethodGet, target, nil))
 	return got
@@ -403,14 +425,15 @@ func toThread(t *testing.T, h *Handler, rec *httptest.ResponseRecorder, replay b
 func TestCreateDraftReviewSendsTheStoredSelection(t *testing.T) {
 	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true, URL: "https://github.com/o/r/pull/1#pullrequestreview-9"}}
 	th := draftedThread(time.Now().Add(-time.Hour))
-	h, _, _ := draftFixture(t, c, th)
+	h, _, store := draftFixture(t, c, th)
 	rec := postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "c": {"1", "1", "7", "x"}, "body": {"injected"}, "path": {"evil"}},
 		"Sec-Fetch-Site", "same-origin")
 	if len(c.reviews) != 1 {
 		t.Fatalf("status %d, reviews %+v\n%s", rec.Code, c.reviews, rec.Body.String())
 	}
-	if got, want := rec.Header().Get("Location"), "/items/thread?id="+url.QueryEscape(draftItemID)+"&receipt=a#pending-review"; got != want {
-		t.Errorf("Location %q, want %q", got, want)
+	stored, _, _ := store.Get(context.Background(), "github:42", draftItemID)
+	if _, at := receiptLocation(t, rec, false); stored.Thread[3].DraftReceipt == nil || !at.Equal(stored.Thread[3].DraftReceipt.At) {
+		t.Errorf("the redirect names attempt %v, not the one recorded (%+v)", at, stored.Thread[3].DraftReceipt)
 	}
 	page := toThread(t, h, rec, false)
 	rv := c.reviews[0]
@@ -810,6 +833,124 @@ func TestReceiptRedirectShowsTheConfirmedReceipt(t *testing.T) {
 	// The plain thread offers the newer draft, as it should.
 	if page, _ := threadPage(t, h); !strings.Contains(page, `action="/items/draft-review/create"`) {
 		t.Error("the plain thread does not offer the newer draft")
+	}
+}
+
+// The result page for a confirmed draft names and links the pull request the draft
+// was pinned to, not the one the item names by then: a write-back that points the
+// item at another pull request after the confirmation must not send the owner there.
+func TestReceiptResultPageNamesThePinnedPullRequest(t *testing.T) {
+	th := draftedThread(time.Now().Add(-time.Hour))
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true}} // no review URL from GitHub
+	h, _, store := draftFixture(t, c, th)
+	post := postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")
+	_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		cur[0].GitHub.Repo, cur[0].GitHub.Number, cur[0].GitHub.URL, cur[0].GitHub.Title = "o/other", 7, "https://github.com/o/other/pull/7", "something else"
+		return cur, nil
+	})
+	rec := followReceipt(t, h, post, false)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, "Pending review created") {
+		t.Fatalf("status %d, want the result page:\n%s", rec.Code, body)
+	}
+	for _, want := range []string{`href="https://github.com/o/r/pull/1/files"`, `href="https://github.com/o/r/pull/1"`, "o/r #1"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("result page lacks %q", want)
+		}
+	}
+	if strings.Contains(body, "o/other") || strings.Contains(body, "something else") {
+		t.Errorf("the result page names the item's new pull request:\n%s", body)
+	}
+}
+
+// When the conversation is reset while GitHub creates the review, settling finds no
+// claim and writes nothing: the confirmation shows what GitHub answered on the result
+// page, with the link, rather than redirecting to a thread with no record of it, and
+// the cleared thread stays cleared.
+func TestCreateDraftReviewResetMeanwhileShowsTheResult(t *testing.T) {
+	th := draftedThread(time.Now().Add(-time.Hour))
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true, URL: "https://github.com/o/r/pull/1#pullrequestreview-9"}}
+	h, _, store := draftFixture(t, c, th)
+	c.during = func() {
+		_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+			cur[0].Thread = nil
+			return cur, nil
+		})
+	}
+	rec := postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, "Pending review created") || !strings.Contains(body, `href="https://github.com/o/r/pull/1#pullrequestreview-9"`) {
+		t.Fatalf("status %d, Location %q, want the result page with the link:\n%s", rec.Code, rec.Header().Get("Location"), body)
+	}
+	if it, _, _ := store.Get(context.Background(), "github:42", draftItemID); len(it.Thread) != 0 {
+		t.Errorf("the cleared thread was restored: %+v", it.Thread)
+	}
+}
+
+// A replay's redirect names the attempt it found, never just the turn: if that
+// attempt is released (GitHub refused it), the thread says it created nothing and
+// shows the draft as it stands, without the replay notice; if a later attempt then
+// succeeds, its receipt is shown as itself, not as the earlier attempt's result; if
+// the conversation was cleared, the thread says gofer cannot tell. A confirmation's
+// own redirect whose receipt was cleared says so too, and a link naming no attempt
+// is ignored.
+func TestReplayRedirectIsBoundToItsAttempt(t *testing.T) {
+	th := draftedThread(time.Now().Add(-time.Hour))
+	first := time.Now().Add(-time.Second).UTC()
+	th[3].DraftReceipt = &worklist.DraftReceipt{State: worklist.DraftCreating, At: first} // a confirmation in progress in another tab
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	h, _, store := draftFixture(t, c, th)
+	target, at := receiptLocation(t, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"), true)
+	if !at.Equal(first) || len(c.reviews) != 0 {
+		t.Fatalf("replay named attempt %v (want %v), %d reviews", at, first, len(c.reviews))
+	}
+	setReceipt := func(r *worklist.DraftReceipt) {
+		_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+			cur[0].Thread[3].DraftReceipt = r
+			return cur, nil
+		})
+	}
+	check := func(t *testing.T, name, note string, wants ...string) {
+		t.Helper()
+		rec := getThread(h, target)
+		page := rec.Body.String()
+		if rec.Code != http.StatusOK || !strings.Contains(page, note) || strings.Contains(page, replayNotice) {
+			t.Errorf("%s: status %d, want note %q and no replay notice:\n%s", name, rec.Code, note, page)
+		}
+		for _, w := range wants {
+			if !strings.Contains(page, w) {
+				t.Errorf("%s: page lacks %q", name, w)
+			}
+		}
+	}
+
+	// The confirmation in progress is released: the draft is offered again.
+	setReceipt(nil)
+	check(t, "released", replayEnded, `action="/items/draft-review/create"`)
+	// A later confirmation succeeds: shown as itself, never as the earlier one's.
+	setReceipt(&worklist.DraftReceipt{State: worklist.DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-2", At: first.Add(time.Minute)})
+	check(t, "later attempt", replayEnded, "pullrequestreview-2", "Pending review created on GitHub")
+	// The conversation is cleared.
+	_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		cur[0].Thread = nil
+		return cur, nil
+	})
+	check(t, "cleared", replayCleared)
+
+	// A confirmation's own receipt cleared before the redirect is followed.
+	th = draftedThread(time.Now().Add(-time.Hour))
+	c = &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true}}
+	h, _, store = draftFixture(t, c, th)
+	target, _ = receiptLocation(t, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"), false)
+	_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		cur[0].Thread = nil
+		return cur, nil
+	})
+	check(t, "own receipt cleared", receiptCleared)
+
+	// No attempt named (an older link): the thread as it is, no note.
+	if page := getThread(h, "/items/thread?id="+url.QueryEscape(draftItemID)+"&receipt=a").Body.String(); strings.Contains(page, `class="zz-stalled" role="alert"`) {
+		t.Errorf("a link naming no attempt got a note:\n%s", page)
 	}
 }
 
