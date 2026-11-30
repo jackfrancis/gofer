@@ -364,17 +364,35 @@ func postCreate(h *Handler, form url.Values, header ...string) *httptest.Respons
 	return rec
 }
 
-// toThread checks that a confirmation answered with a redirect back to the thread,
-// scrolled to the draft's receipt, and returns the thread page it lands on.
-func toThread(t *testing.T, h *Handler, rec *httptest.ResponseRecorder) string {
+// followReceipt checks that a confirmation answered with a redirect to the thread,
+// scrolled to the receipt of the confirmed draft (turn "a"), marked a replay or not,
+// and follows it.
+func followReceipt(t *testing.T, h *Handler, rec *httptest.ResponseRecorder, replay bool) *httptest.ResponseRecorder {
 	t.Helper()
-	want := "/items/thread?id=" + url.QueryEscape(draftItemID) + "#pending-review"
+	want := draftReceiptURL(draftItemID, "a", replay)
 	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != want {
 		t.Fatalf("status %d, Location %q, want %q\n%s", rec.Code, rec.Header().Get("Location"), want, rec.Body.String())
 	}
-	page, _ := threadPage(t, h)
-	if !strings.Contains(page, `id="pending-review"`) {
-		t.Errorf("the thread shows no receipt to land on:\n%s", page)
+	target, _, _ := strings.Cut(want, "#") // a browser never sends the fragment
+	got := httptest.NewRecorder()
+	h.Thread(got, httptest.NewRequest(http.MethodGet, target, nil))
+	return got
+}
+
+// replayNotice is the receipt's note that a confirmation sent nothing this time.
+const replayNotice = "already confirmed, so gofer sent nothing to GitHub now"
+
+// toThread follows a confirmation's redirect and returns the thread page it lands
+// on, which must show the receipt, with the replay notice exactly when replay is set.
+func toThread(t *testing.T, h *Handler, rec *httptest.ResponseRecorder, replay bool) string {
+	t.Helper()
+	got := followReceipt(t, h, rec, replay)
+	page := got.Body.String()
+	if got.Code != http.StatusOK || !strings.Contains(page, `id="pending-review"`) {
+		t.Fatalf("status %d: the thread shows no receipt to land on:\n%s", got.Code, page)
+	}
+	if strings.Contains(page, replayNotice) != replay {
+		t.Errorf("replay %v, but the replay notice shown is %v", replay, !replay)
 	}
 	return page
 }
@@ -391,7 +409,10 @@ func TestCreateDraftReviewSendsTheStoredSelection(t *testing.T) {
 	if len(c.reviews) != 1 {
 		t.Fatalf("status %d, reviews %+v\n%s", rec.Code, c.reviews, rec.Body.String())
 	}
-	page := toThread(t, h, rec)
+	if got, want := rec.Header().Get("Location"), "/items/thread?id="+url.QueryEscape(draftItemID)+"&receipt=a#pending-review"; got != want {
+		t.Errorf("Location %q, want %q", got, want)
+	}
+	page := toThread(t, h, rec, false)
 	rv := c.reviews[0]
 	if rv.Repo != "o/r" || rv.Number != 1 || rv.Commit != draftCommit || rv.BaseRef != "main" || rv.Body != "" || len(rv.Comments) != 1 {
 		t.Fatalf("review = %+v", rv)
@@ -492,9 +513,9 @@ func TestCreateDraftReviewReplayIsSafe(t *testing.T) {
 			t.Errorf("GitHub was asked before the confirmation was claimed: %+v", r)
 		}
 	}
-	toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"))
+	toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"), false)
 	c.during = nil
-	page := toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"))
+	page := toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"), true)
 	if len(c.reviews) != 1 || !strings.Contains(page, "pullrequestreview-9") {
 		t.Fatalf("replay: %d reviews\n%s", len(c.reviews), page)
 	}
@@ -504,9 +525,9 @@ func TestCreateDraftReviewReplayIsSafe(t *testing.T) {
 	// Where the thread cannot show the receipt (commenting disconnected since), the
 	// replay still says what the earlier confirmation did, on the result page.
 	c.connected = false
-	rec := postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")
-	if rec.Code != http.StatusOK || len(c.reviews) != 1 || !strings.Contains(rec.Body.String(), "already confirmed") || !strings.Contains(rec.Body.String(), "pullrequestreview-9") {
-		t.Fatalf("disconnected replay: %d, %d reviews\n%s", rec.Code, len(c.reviews), rec.Body.String())
+	rec := followReceipt(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"), true)
+	if body := rec.Body.String(); rec.Code != http.StatusOK || len(c.reviews) != 1 || !strings.Contains(body, "already confirmed") || !strings.Contains(body, "pullrequestreview-9") || strings.Contains(body, `id="pending-review"`) {
+		t.Fatalf("disconnected replay: %d, %d reviews\n%s", rec.Code, len(c.reviews), body)
 	}
 }
 
@@ -516,10 +537,11 @@ func TestCreateDraftReviewUnknownAndFailure(t *testing.T) {
 	th := draftedThread(time.Now().Add(-time.Hour))
 	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Unknown: true, Error: "lost"}}
 	h, _, _ := draftFixture(t, c, th)
-	if page := toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")); !strings.Contains(page, "gofer may have created this pending review") {
-		t.Error("the thread does not say the outcome is unknown")
+	if page := toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"), false); !strings.Contains(page, "gofer may have created this pending review") ||
+		!strings.Contains(page, `href="https://github.com/o/r/pull/1/files"`) || !strings.Contains(page, "Check pull request on GitHub") || strings.Contains(page, "Open pending review") {
+		t.Errorf("the thread does not say the outcome is unknown, or offers no neutral GitHub link:\n%s", page)
 	}
-	toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"))
+	toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"), true)
 	if len(c.reviews) != 1 {
 		t.Fatalf("replay after unknown: %d reviews", len(c.reviews))
 	}
@@ -621,7 +643,7 @@ func TestCreateDraftReviewApproval(t *testing.T) {
 		form.Set("id", draftItemID)
 		form.Set("msg", "a")
 		form.Set("digest", th[3].Draft.Digest())
-		page := toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"))
+		page := toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"), false)
 		if len(c.reviews) != 1 {
 			t.Fatalf("reviews %+v", c.reviews)
 		}
@@ -673,7 +695,7 @@ func TestCreateDraftReviewApprovalOnly(t *testing.T) {
 	if !strings.Contains(page, `name="approve" value="1" checked`) || strings.Contains(page, `name="summary"`) {
 		t.Fatalf("approval-only draft not offered as such")
 	}
-	toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "approve": {"1"}}, "Sec-Fetch-Site", "same-origin"))
+	toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "approve": {"1"}}, "Sec-Fetch-Site", "same-origin"), false)
 	if len(c.reviews) != 1 || c.reviews[0].Body != "/lgtm\n/approve" || len(c.reviews[0].Comments) != 0 {
 		t.Fatalf("reviews %+v", c.reviews)
 	}
@@ -702,7 +724,7 @@ func TestCreateDraftReviewShowsTheBodyToPaste(t *testing.T) {
 			}
 		}
 	}
-	page := toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"))
+	page := toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"), false)
 	shows(t, "thread", page)
 	if !strings.Contains(page, `<script src="/static/copy.js" defer></script>`) {
 		t.Error("the thread does not load copy.js")
@@ -711,12 +733,12 @@ func TestCreateDraftReviewShowsTheBodyToPaste(t *testing.T) {
 	if r := it.Thread[3].DraftReceipt; r == nil || r.State != worklist.DraftCreated || r.Body != want {
 		t.Fatalf("receipt = %+v", r)
 	}
-	shows(t, "replay", toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin")))
+	shows(t, "replay", toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"), true))
 
 	th = draftedThread(time.Now().Add(-time.Hour))
 	c = &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Unknown: true, Error: "lost"}}
 	h, _, _ = draftFixture(t, c, th)
-	out := toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "summary": {"1"}}, "Sec-Fetch-Site", "same-origin"))
+	out := toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "summary": {"1"}}, "Sec-Fetch-Site", "same-origin"), false)
 	if !strings.Contains(out, "<pre class=\"zz-draft-text\">- Add a test.</pre>") || strings.Contains(out, "approval commands would never") {
 		t.Errorf("unknown outcome thread:\n%s", out)
 	}
@@ -724,7 +746,7 @@ func TestCreateDraftReviewShowsTheBodyToPaste(t *testing.T) {
 	th = draftedThread(time.Now().Add(-time.Hour))
 	c = &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true}}
 	h, _, _ = draftFixture(t, c, th)
-	out = toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "c": {"0"}}, "Sec-Fetch-Site", "same-origin"))
+	out = toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "c": {"0"}}, "Sec-Fetch-Site", "same-origin"), false)
 	if strings.Contains(out, "zz-review-body") {
 		t.Error("a review with no body shows one to paste")
 	}
@@ -750,6 +772,56 @@ func TestCreateDraftReviewUnrecordedOutcomeShowsTheResultPage(t *testing.T) {
 	for _, want := range []string{"Pending review created", "a summary and the approval commands", "pullrequestreview-9", "Finish your review"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("result page lacks %q", want)
+		}
+	}
+}
+
+// The redirect after a confirmation names the confirmed turn, so the page it lands on
+// shows that turn's receipt, whatever changed between the POST and the GET: with
+// commenting disconnected, or a newer draft offered (from another tab), the thread no
+// longer shows the receipt, and the result page shows it instead, with the link.
+func TestReceiptRedirectShowsTheConfirmedReceipt(t *testing.T) {
+	th := draftedThread(time.Now().Add(-time.Hour))
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true, URL: "https://github.com/o/r/pull/1#pullrequestreview-9"}}
+	resultPage := func(t *testing.T, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		body := rec.Body.String()
+		if rec.Code != http.StatusOK || !strings.Contains(body, "Pending review created") || !strings.Contains(body, `href="https://github.com/o/r/pull/1#pullrequestreview-9"`) ||
+			strings.Contains(body, replayNotice) || strings.Contains(body, "already confirmed") || strings.Contains(body, "nothing selected") {
+			t.Errorf("status %d, want the confirmed receipt's result page:\n%s", rec.Code, body)
+		}
+	}
+
+	h, _, _ := draftFixture(t, c, th)
+	post := postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")
+	c.connected = false
+	resultPage(t, followReceipt(t, h, post, false))
+
+	c.connected = true
+	h, _, store := draftFixture(t, c, th)
+	post = postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")
+	_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		cur[0].Thread = append(cur[0].Thread,
+			worklist.Message{ID: "d2", Role: worklist.RoleUser, Content: draftReviewPrompt, Kind: worklist.KindDraftReviewRequest},
+			worklist.Message{ID: "a2", ReplyTo: "d2", Role: worklist.RoleAgent, Content: "Drafted 1.", Draft: &worklist.DraftReview{Repo: "o/r", Number: 1, Commit: draftCommit, BaseRef: "main", Body: "- x"}})
+		return cur, nil
+	})
+	resultPage(t, followReceipt(t, h, post, false))
+	// The plain thread offers the newer draft, as it should.
+	if page, _ := threadPage(t, h); !strings.Contains(page, `action="/items/draft-review/create"`) {
+		t.Error("the plain thread does not offer the newer draft")
+	}
+}
+
+// A receipt button's label stays visible: the link rules inside a reply and the
+// receipt would otherwise paint .btn-primary's text its own background color.
+func TestReceiptButtonKeepsItsLabel(t *testing.T) {
+	rec := httptest.NewRecorder()
+	(&Handler{}).Static().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/app.css", nil))
+	css := rec.Body.String()
+	for _, want := range []string{".zz-draft-receipt .btn { color: var(--fg); }", ".zz-draft-receipt .btn-primary { color: #fff; }"} {
+		if !strings.Contains(css, want) {
+			t.Errorf("app.css lacks %q", want)
 		}
 	}
 }

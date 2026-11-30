@@ -63,6 +63,10 @@ type draftThread struct {
 	// than draftReviewTimeout, whose request gofer never settled.
 	Receipt     *worklist.DraftReceipt
 	Interrupted bool
+	// Replay marks a thread reached from a confirmation that found the offered draft
+	// already confirmed (query replay=1, for the turn named by query receipt): the
+	// receipt then says nothing was sent this time.
+	Replay bool
 	// Outdated marks a newest draft stored under older rules (DraftReview.Current):
 	// it is not offered, and the thread says to draft again.
 	Outdated bool
@@ -436,6 +440,7 @@ type draftResult struct {
 	Created  bool
 	Unknown  bool
 	Repeat   bool   // an earlier confirmation of this draft: nothing was sent now
+	Sent     bool   // this request sent the review, so Comments, Summary and Approve are known
 	URL      string // the pending review on GitHub, when GitHub gave a link
 	Comments int    // inline comments sent
 	Summary  bool   // the summary was sent
@@ -503,8 +508,9 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if j := it.LatestDraft(); j >= 0 && it.TurnKey(j) == key && it.Thread[j].Draft.Digest() == digest && it.Thread[j].Draft.For(it) {
-		if prior := it.Thread[j].DraftReceipt; prior != nil {
-			h.showReceipt(w, r, user, it, key, prior) // confirmed before, under whatever rules: nothing is sent
+		if it.Thread[j].DraftReceipt != nil {
+			// Confirmed before, under whatever rules: nothing is sent.
+			http.Redirect(w, r, draftReceiptURL(id, key, true), http.StatusSeeOther)
 			return
 		}
 		if !it.Thread[j].Draft.Current() {
@@ -562,7 +568,7 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadGateway, "gofer could not record this confirmation, so it created nothing. Try again in a moment.")
 		return
 	case prior != nil:
-		h.showReceipt(w, r, user, it, key, prior)
+		http.Redirect(w, r, draftReceiptURL(id, key, true), http.StatusSeeOther)
 		return
 	}
 	settle := func(receipt *worklist.DraftReceipt) bool {
@@ -600,14 +606,15 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.InfoContext(ctx, "pending review", "user", user.ID, "created", res.Created, "unknown", res.Unknown, "comments", len(rv.Comments), "approve", approve)
 	// A recorded outcome is shown where the owner confirmed it: the thread, whose
-	// receipt carries the link to the review (or says the outcome is unknown) and the
-	// body to paste. The result page is left for what the thread cannot show: a
-	// refusal, with its reason and any offer to draft again, or an outcome gofer
-	// could not record, whose link would otherwise be lost.
-	if settled && h.receiptOnThread(w, r, user, id, key) {
+	// receipt for this turn carries the link to the review (or says the outcome is
+	// unknown) and the body to paste. The result page is left for a refusal, with its
+	// reason and any offer to draft again, and for an outcome gofer could not record,
+	// whose link would otherwise be lost.
+	if settled {
+		http.Redirect(w, r, draftReceiptURL(id, key, false), http.StatusSeeOther)
 		return
 	}
-	view := draftResult{Item: it, Created: res.Created, Unknown: res.Unknown, URL: res.URL, Comments: len(rv.Comments), Summary: summary != "", Approve: approve, Body: rv.Body, Redraft: res.Stale, Key: key, Digest: digest, Error: res.Error}
+	view := draftResult{Item: it, Sent: true, Created: res.Created, Unknown: res.Unknown, URL: res.URL, Comments: len(rv.Comments), Summary: summary != "", Approve: approve, Body: rv.Body, Redraft: res.Stale, Key: key, Digest: digest, Error: res.Error}
 	status := http.StatusOK
 	if !res.Created && !res.Unknown {
 		status = http.StatusConflict
@@ -644,42 +651,60 @@ func (v draftResult) Parts() string {
 // receiptAnchor is the thread page's element holding the offered draft's receipt.
 const receiptAnchor = "pending-review"
 
-// receiptOnThread redirects to the thread, scrolled to the draft's receipt, when the
-// thread as stored now shows a receipt for the draft on turn key (draftThreadView:
-// the offered draft, so commenting is still on and connected and the item still
-// points at the draft's pull request). It reports whether it did; otherwise the
-// caller renders the result page, so the outcome is never left unshown.
-func (h *Handler) receiptOnThread(w http.ResponseWriter, r *http.Request, user *session.User, id, key string) bool {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), settleTimeout)
-	defer cancel()
-	it, ok, err := h.store.Get(ctx, user.ID, id)
-	if err != nil || !ok {
+// draftReceiptURL is the thread, scrolled to the receipt of the draft on turn key. The
+// thread shows that turn's receipt, not whichever draft it offers by the time the
+// page loads, or the result page for it when the thread no longer offers that draft
+// (threadReceipt). replay marks a confirmation that found the draft already
+// confirmed, so nothing was sent this time.
+func draftReceiptURL(id, key string, replay bool) string {
+	q := url.Values{"id": {id}, "receipt": {key}}
+	if replay {
+		q.Set("replay", "1")
+	}
+	return "/items/thread?" + q.Encode() + "#" + receiptAnchor
+}
+
+// threadReceipt handles a thread GET reached from a confirmation (query receipt,
+// draftReceiptURL). When the thread view offers that turn's draft with its receipt, it
+// marks the view (Replay) and returns false, so the thread renders. When the turn
+// has a receipt the thread does not show (commenting disconnected since, a newer
+// draft offered, the item hidden), it renders the result page for that receipt and
+// returns true, so the review's link is never lost to whatever the thread offers
+// now. A turn that is gone or has no receipt (the conversation was cleared) renders
+// the thread as it is.
+func (h *Handler) threadReceipt(w http.ResponseWriter, r *http.Request, user *session.User, it worklist.WorkItem, view *draftThread, now time.Time) bool {
+	q := r.URL.Query()
+	key := q.Get("receipt")
+	if key == "" {
 		return false
 	}
-	v := h.draftThreadView(ctx, user, it, h.now().UTC())
-	if v == nil || v.Index < 0 || v.Receipt == nil || it.TurnKey(v.Index) != key {
+	j, ok := it.TurnIndex(key)
+	if !ok || it.Thread[j].DraftReceipt == nil {
 		return false
 	}
-	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+"#"+receiptAnchor, http.StatusSeeOther)
+	replay := q.Get("replay") == "1"
+	if view != nil && view.Index == j && view.Receipt != nil {
+		view.Replay = replay
+		return false
+	}
+	h.renderReceipt(w, user, it, it.Thread[j].DraftReceipt, replay, now)
 	return true
 }
 
-// showReceipt answers a confirmation of a draft already confirmed, with nothing sent
-// to GitHub now: the thread's receipt where it shows one, else the result page.
-func (h *Handler) showReceipt(w http.ResponseWriter, r *http.Request, user *session.User, it worklist.WorkItem, key string, rec *worklist.DraftReceipt) {
-	if h.receiptOnThread(w, r, user, it.ID, key) {
-		return
-	}
-	h.renderReceipt(w, user, it, rec)
-}
-
-// renderReceipt renders the result page for a draft already confirmed: what the
-// earlier confirmation did.
-func (h *Handler) renderReceipt(w http.ResponseWriter, user *session.User, it worklist.WorkItem, rec *worklist.DraftReceipt) {
-	view := draftResult{Item: it, Repeat: true, Created: rec.State == worklist.DraftCreated, URL: rec.URL, Body: rec.Body}
+// renderReceipt renders the result page for a draft's recorded confirmation. replay
+// marks a confirmation that sent nothing now and found this one.
+func (h *Handler) renderReceipt(w http.ResponseWriter, user *session.User, it worklist.WorkItem, rec *worklist.DraftReceipt, replay bool, now time.Time) {
+	view := draftResult{Item: it, Repeat: replay, Created: rec.State == worklist.DraftCreated, URL: rec.URL, Body: rec.Body}
 	if !view.Created {
 		view.Unknown = true
-		view.Error = "An earlier confirmation of this draft may have created a pending review: its answer was lost, or it was interrupted. Check the pull request on GitHub. gofer will not create another review from this draft; draft the comments again to start over."
+		switch {
+		case rec.State == worklist.DraftCreating && now.Sub(rec.At) <= draftReviewTimeout:
+			view.Error = "gofer is creating this pending review; reload in a moment."
+		case replay:
+			view.Error = "An earlier confirmation of this draft may have created a pending review: its answer was lost, or it was interrupted. Check the pull request on GitHub. gofer will not create another review from this draft; draft the comments again to start over."
+		default:
+			view.Error = "gofer may have created this pending review: GitHub's answer was lost, or the request was interrupted. Check the pull request on GitHub. gofer will not create another review from this draft; draft the comments again to start over."
+		}
 	}
 	h.render(w, http.StatusOK, pageData{View: "draft-review-result", User: user, Item: it, DraftResult: &view})
 }

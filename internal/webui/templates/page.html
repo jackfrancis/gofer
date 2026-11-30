@@ -66,7 +66,7 @@
         {{if .Repeat}}<p class="zz-meta">This draft was already confirmed, so gofer sent nothing to GitHub now. This is what the earlier confirmation did.</p>{{end}}
         <p class="zz-meta"><a href="{{.Item.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.Item.GitHub.Repo}} #{{.Item.GitHub.Number}}</a> {{.Item.GitHub.Title}}</p>
         {{if .Created}}
-        <p>{{if .Repeat}}gofer created a pending review from this draft.{{else}}gofer created a pending review with {{.Parts}}.{{end}} It is a draft only you can see until you submit it: open it on GitHub to edit, submit or discard it.</p>
+        <p>{{if .Sent}}gofer created a pending review with {{.Parts}}.{{else}}gofer created a pending review from this draft.{{end}} It is a draft only you can see until you submit it: open it on GitHub to edit, submit or discard it.</p>
         {{template "reviewBody" .Body}}
         <div class="zz-actions"><a class="btn btn-primary" href="{{with .URL}}{{.}}{{else}}{{$.Item.GitHub.URL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a></div>
         {{else}}
@@ -142,11 +142,14 @@
             {{with $.Draft.Receipt}}
             {{/* Already confirmed: say what happened; never offer to create it again. */}}
             <div class="zz-draft-receipt" id="pending-review">
+              {{if $.Draft.Replay}}<p class="zz-meta" role="status">This draft was already confirmed, so gofer sent nothing to GitHub now: the selection you just submitted was not used. This is what the earlier confirmation did.</p>{{end}}
               {{if eq .State "created"}}
               <p role="status">Pending review created on GitHub. It is a draft only you can see until you submit it: open it on GitHub to edit, submit or discard it. To start over, draft the comments again.</p>
               <div class="zz-actions"><a class="btn btn-sm btn-primary" href="{{with .URL}}{{.}}{{else}}{{$.Item.GitHub.URL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open pending review on GitHub</a></div>
               {{else}}
               <p role="alert">{{if and (eq .State "creating") (not $.Draft.Interrupted)}}gofer is creating this pending review; reload in a moment.{{else}}gofer may have created this pending review (its answer was lost, or the request was interrupted). Check the pull request on GitHub; gofer will not create another from this draft. To start over, draft the comments again.{{end}}</p>
+              {{/* Not "Open pending review": gofer does not know one exists. */}}
+              <div class="zz-actions"><a class="btn btn-sm" href="{{$.Item.GitHub.URL}}/files" target="_blank" rel="noopener noreferrer">Check pull request on GitHub</a></div>
               {{end}}
               {{template "reviewBody" .Body}}
             </div>

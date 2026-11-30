@@ -432,6 +432,12 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("Referrer-Policy", "same-origin")
 				}
 			}
+			// After a confirmation, show the receipt it recorded: on this thread when the
+			// thread still offers that draft, else on the result page (an item hidden
+			// since included), never whatever draft the thread offers now.
+			if h.threadReceipt(w, r, user, it, data.Draft, now) {
+				return
+			}
 			// Delivering the thread is the read receipt (the UI has no script to send
 			// one). The key is the newest reply on this page, taken from the snapshot
 			// it was built from, so a reply that lands meanwhile stays unread.

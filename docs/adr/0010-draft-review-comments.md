@@ -163,11 +163,17 @@ review's text is written by a model, so this feature needs that rule amended.
    nothing to GitHub and shows what the earlier one did; the thread shows the receipt
    instead of the form. A recorded outcome (`created` or `unknown`) and a replay
    redirect back to the thread, scrolled to that receipt (`#pending-review`), which
-   links to the review on GitHub (the pull request's files when GitHub gave no link);
-   there is no separate "created" page. A result page is rendered only for what the
-   thread cannot show: a refusal, with its reason (and, when out of date, the offer to
-   draft again), or an outcome gofer could not record, or a receipt the thread no
-   longer offers (commenting disconnected since), so the link is never lost. A POST answered with any server error (5xx) is `unknown`, never
+   links to the review on GitHub (the pull request's files when GitHub gave no link),
+   or, for an unknown outcome, to the pull request's files to check; there is no
+   separate "created" page. The redirect names the confirmed turn (`receipt=<key>`,
+   and `replay=1` for a replay, whose receipt then says nothing was sent this time,
+   so of two tabs the user knows which selection took effect): the GET shows that
+   turn's receipt, never whichever draft the thread offers by then, and renders the
+   result page for it when the thread no longer offers that draft (commenting
+   disconnected, a newer draft from another tab, the item hidden). A result page is
+   otherwise rendered only for a refusal, with its reason (and, when out of date, the
+   offer to draft again), or an outcome gofer could not record, so the link is never
+   lost. A POST answered with any server error (5xx) is `unknown`, never
    released: a 500 does not say the write was rolled back.
 8. **Create.** `comment.Service.PendingReview` creates the review with the write grant
    through `internal/ghcomment` (four new calls, public repositories only, no
