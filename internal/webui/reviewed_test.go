@@ -31,7 +31,7 @@ func TestReviewedButton(t *testing.T) {
 		!strings.Contains(r, `M3 8.5l3.25 3.25L13 5`) || !strings.Contains(r, ">Reviewed</a>") {
 		t.Errorf("a review at the head draws the green Reviewed button with a check, right of the title:\n%s", r)
 	}
-	if r := row("2"); !strings.Contains(r, `zz-reviewed zz-reviewed--stale`) || !strings.Contains(r, `href="https://github.com/o/r/pull/2/files/`+a+`..`+b+`"`) ||
+	if r := row("2"); !strings.Contains(r, `zz-reviewed zz-reviewed--stale`) || !strings.Contains(r, `href="https://github.com/o/r/compare/`+a+`..`+b+`"`) ||
 		!strings.Contains(r, `<rect`) || strings.Contains(r, `M3 8.5l3.25`) || !strings.Contains(r, ">Stale review</a>") {
 		t.Errorf("a review of an older commit draws the yellow button with an empty box, linking the changes since:\n%s", r)
 	}
@@ -50,20 +50,31 @@ func TestReviewedButton(t *testing.T) {
 	}
 }
 
-// The link is built from the stored URL only when it is a GitHub pull request page.
+// The link is built from GitHub's origin, the item's repository and number, and the
+// mark's commits, never from the stored URL a run writes back. A stale review links
+// the repository's comparison, which still works after an amend or rebase.
 func TestReviewedButtonLink(t *testing.T) {
-	a := strings.Repeat("a", 40)
-	for raw, want := range map[string]string{
-		"https://github.com/o/r/pull/7":         "https://github.com/o/r/pull/7/files",
-		"https://github.com/o/r/pull/7/?x=1#y":  "https://github.com/o/r/pull/7/files",
-		"javascript:alert(1)//github.com/pull/": "",
-		"http://github.com/o/r/pull/7":          "",
-		"https://github.com/o/r/issues/7":       "",
+	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	for _, tc := range []struct {
+		repo   string
+		number int
+		url    string
+		head   string
+		want   string
+	}{
+		{"o/r", 7, "https://github.com/o/r/pull/7", a, "https://github.com/o/r/pull/7/files"},
+		{"o/r", 7, "https://evil.example/pull/7", a, "https://github.com/o/r/pull/7/files"},
+		{"o/r", 7, "https://github.com/x/y/pull/9", b, "https://github.com/o/r/compare/" + a + ".." + b},
+		{"o/r/../../evil", 7, "", a, ""},
+		{"evil.example/r", 7, "", b, ""},
+		{"o/..", 7, "", a, ""},
+		{"o/r", 0, "", a, ""},
 	} {
-		it := worklist.WorkItem{Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{URL: raw, MyReview: worklist.NewReviewMark(a, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), a)}}
+		it := worklist.WorkItem{Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: tc.repo, Number: tc.number, URL: tc.url,
+			MyReview: worklist.NewReviewMark(a, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), tc.head)}}
 		v := reviewBadge(it)
-		if v == nil || v.URL != want {
-			t.Errorf("%q: link %+v, want %q", raw, v, want)
+		if v == nil || v.URL != tc.want {
+			t.Errorf("%s #%d (url %q): link %+v, want %q", tc.repo, tc.number, tc.url, v, tc.want)
 		}
 	}
 }

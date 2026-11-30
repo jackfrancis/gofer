@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,101 +20,150 @@ var (
 	shaC = strings.Repeat("c", 40)
 )
 
-func pullWithHead(sha string) string { return fmt.Sprintf(`{"head":{"sha":%q}}`, sha) }
-
-// The mark is the user's latest SUBMITTED review: a later pending review (gofer
-// creates them) and other reviewers' reviews do not move it.
-func TestItemActivityMyReviewIsLatestSubmitted(t *testing.T) {
-	timeline := `[
-		{"event":"reviewed","id":1,"state":"commented","commit_id":"` + shaA + `","submitted_at":"2026-01-01T00:00:00Z","user":{"login":"me"}},
-		{"event":"reviewed","id":2,"state":"approved","commit_id":"` + shaB + `","submitted_at":"2026-01-02T00:00:00Z","user":{"login":"me"}},
-		{"event":"reviewed","id":3,"state":"pending","commit_id":"` + shaC + `","user":{"login":"me"}},
-		{"event":"reviewed","id":4,"state":"approved","commit_id":"` + shaC + `","submitted_at":"2026-01-04T00:00:00Z","user":{"login":"bob"}}
-	]`
-	pr := ActivityOptions{Author: "owner", PullRequest: true}
-
-	a := activityRoutes(t, timeline, map[string]string{"/repos/o/r/pulls/1": pullWithHead(shaB)}, pr)
-	if !a.MyReviewKnown || a.MyReview == nil || a.MyReview.Commit != shaB || a.MyReview.Head != shaB {
-		t.Fatalf("MyReview = %+v (known %v), want review of %s at head %s", a.MyReview, a.MyReviewKnown, shaB, shaB)
-	}
-	if want := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC); !a.MyReview.At.Equal(want) {
-		t.Fatalf("At = %v, want %v", a.MyReview.At, want)
-	}
-
-	a = activityRoutes(t, timeline, map[string]string{"/repos/o/r/pulls/1": pullWithHead(shaC)}, pr)
-	if !a.MyReviewKnown || a.MyReview == nil || a.MyReview.Commit != shaB || a.MyReview.Head != shaC {
-		t.Fatalf("after a push: MyReview = %+v (known %v), want review of %s at head %s", a.MyReview, a.MyReviewKnown, shaB, shaC)
+// pathRecorder serves timeline as routesServer does and records every path asked.
+func pathRecorder(timeline string, next bool) (*httptest.Server, func() []string) {
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		if strings.Contains(r.URL.Path, "/timeline") {
+			if next {
+				w.Header().Set("Link", fmt.Sprintf(`<%s?page=99>; rel="next"`, r.URL.Path))
+			}
+			_, _ = w.Write([]byte(timeline))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), paths...)
 	}
 }
 
-func TestItemActivityMyReviewUnknownOrNone(t *testing.T) {
-	mine := `[{"event":"reviewed","id":1,"state":"commented","commit_id":"` + shaA + `","submitted_at":"2026-01-01T00:00:00Z","user":{"login":"me"}}]`
-	head := map[string]string{"/repos/o/r/pulls/1": pullWithHead(shaA)}
+// The timeline pass keeps what the timeline showed of the user's latest SUBMITTED
+// review (a later pending review, which gofer creates, and other reviewers' reviews
+// do not move it), and makes no request for the review button: the head and any
+// review list are read by enrich's display pass.
+func TestItemActivityMyReviewEvidence(t *testing.T) {
+	timeline := `[
+		{"event":"reviewed","id":1,"state":"commented","commit_id":"` + shaA + `","submitted_at":"2026-01-01T00:00:00Z","user":{"login":"me"}},
+		{"event":"reviewed","id":2,"state":"commented","commit_id":"` + shaB + `","submitted_at":"2026-01-02T00:00:00Z","user":{"login":"me"}},
+		{"event":"reviewed","id":3,"state":"pending","commit_id":"` + shaC + `","user":{"login":"me"}},
+		{"event":"reviewed","id":4,"state":"commented","commit_id":"` + shaC + `","submitted_at":"2026-01-03T00:00:00Z","user":{"login":"bob"}},
+		{"event":"commented","created_at":"2026-01-04T00:00:00Z","actor":{"login":"carol"}}
+	]`
 	for _, tc := range []struct {
-		name     string
-		timeline string
-		routes   map[string]string
-		opts     ActivityOptions
-		known    bool
+		name string
+		next bool
+		opts ActivityOptions
+		want ReviewEvidence
 	}{
-		// A whole timeline with no review by the user: known, none.
-		{"no review", `[{"event":"commented","created_at":"2026-01-01T00:00:00Z","actor":{"login":"me"}}]`, head, ActivityOptions{Author: "owner", PullRequest: true}, true},
+		{"whole timeline", false, ActivityOptions{Author: "owner", PullRequest: true},
+			ReviewEvidence{Applies: true, Complete: true, Commit: shaB, At: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}},
+		// The latest may be unread: the display pass reads the review list.
+		{"timeline cut short", true, ActivityOptions{Author: "owner", PullRequest: true},
+			ReviewEvidence{Applies: true, Commit: shaB, At: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}},
 		// Replying inline on one's own pull request makes a review; it is not one.
-		{"own pull request", mine, head, ActivityOptions{Author: "me", PullRequest: true}, false},
-		{"issue", mine, head, ActivityOptions{Author: "owner"}, false},
-		// Which revision the review covers cannot be told without the head.
-		{"head unreadable", mine, nil, ActivityOptions{Author: "owner", PullRequest: true}, false},
+		{"own pull request", false, ActivityOptions{Author: "me", PullRequest: true}, ReviewEvidence{}},
+		{"issue", false, ActivityOptions{Author: "owner"}, ReviewEvidence{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := activityRoutes(t, tc.timeline, tc.routes, tc.opts)
-			if a.MyReview != nil || a.MyReviewKnown != tc.known {
-				t.Fatalf("MyReview = %+v, known %v; want none, known %v", a.MyReview, a.MyReviewKnown, tc.known)
+			srv, paths := pathRecorder(timeline, tc.next)
+			defer srv.Close()
+			a, err := NewClient(srv.Client(), srv.URL).ItemActivityFor(context.Background(), "tok", "o/r", 1, "me", tc.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.MyReview != tc.want {
+				t.Fatalf("MyReview = %+v, want %+v", a.MyReview, tc.want)
+			}
+			for _, p := range paths() {
+				if strings.Contains(p, "/pulls/") {
+					t.Errorf("the timeline pass asked %s for the review button", p)
+				}
 			}
 		})
 	}
 }
 
-// Past the timeline's pages the latest review may be unread, so the pull request's
-// reviews are read instead.
-func TestItemActivityMyReviewPastTheTimeline(t *testing.T) {
-	reviews := func(body string) *httptest.Server {
-		return httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case strings.Contains(r.URL.Path, "/timeline"):
-				// Always another page: the timeline is never read whole.
-				w.Header().Set("Link", fmt.Sprintf(`<%s?page=99>; rel="next"`, r.URL.Path))
-				_, _ = w.Write([]byte(`[{"event":"reviewed","id":1,"state":"commented","commit_id":"` + shaA + `","submitted_at":"2026-01-01T00:00:00Z","user":{"login":"me"}}]`))
-			case r.URL.Path == "/repos/o/r/pulls/1/reviews":
-				_, _ = w.Write([]byte(body))
-			case r.URL.Path == "/repos/o/r/pulls/1":
-				_, _ = w.Write([]byte(pullWithHead(shaC)))
-			default:
-				_, _ = w.Write([]byte(`[]`))
+// reviewPages serves n pages of reviews by bob, with the user's reviews (by page)
+// added, and counts the review-list requests. GitHub's Link header names the next
+// and last pages.
+func reviewPages(t *testing.T, n int, mine map[int]string, withLast bool, calls *[]int) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/pulls/1/reviews" {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		*calls = append(*calls, page)
+		if page < n {
+			link := fmt.Sprintf(`<%s?per_page=100&page=%d>; rel="next"`, r.URL.Path, page+1)
+			if withLast {
+				link += fmt.Sprintf(`, <%s?per_page=100&page=%d>; rel="last"`, r.URL.Path, n)
 			}
-		}))
-	}
-	pr := ActivityOptions{Author: "owner", PullRequest: true}
-	srv := reviews(`[
-		{"user":{"login":"me"},"state":"COMMENTED","commit_id":"` + shaA + `","submitted_at":"2026-01-01T00:00:00Z"},
-		{"user":{"login":"me"},"state":"APPROVED","commit_id":"` + shaC + `","submitted_at":"2026-03-01T00:00:00Z"},
-		{"user":{"login":"me"},"state":"PENDING","commit_id":"` + shaB + `"}
-	]`)
-	defer srv.Close()
-	a, err := NewClient(srv.Client(), srv.URL).ItemActivityFor(context.Background(), "tok", "o/r", 1, "me", pr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a.TimelineComplete || !a.MyReviewKnown || a.MyReview == nil || a.MyReview.Commit != shaC || a.MyReview.Head != shaC {
-		t.Fatalf("MyReview = %+v (known %v, complete %v), want the reviews endpoint's latest at %s", a.MyReview, a.MyReviewKnown, a.TimelineComplete, shaC)
-	}
+			w.Header().Set("Link", link)
+		}
+		day := time.Date(2026, 1, page, 0, 0, 0, 0, time.UTC)
+		body := `[{"user":{"login":"bob"},"state":"APPROVED","commit_id":"` + shaC + `","submitted_at":"` + day.Format(time.RFC3339) + `"}`
+		if sha, ok := mine[page]; ok {
+			body += `,{"user":{"login":"me"},"state":"COMMENTED","commit_id":"` + sha + `","submitted_at":"` + day.Add(time.Hour).Format(time.RFC3339) + `"}` +
+				`,{"user":{"login":"me"},"state":"PENDING","commit_id":"` + shaC + `"}`
+		}
+		_, _ = w.Write([]byte(body + "]"))
+	}))
+}
 
-	bad := reviews(`{`)
-	defer bad.Close()
-	a, err = NewClient(bad.Client(), bad.URL).ItemActivityFor(context.Background(), "tok", "o/r", 1, "me", pr)
-	if err != nil {
-		t.Fatal(err)
+// The review list is oldest first, so the newest review is looked for from the last
+// page backwards, within the same request budget as the timeline.
+func TestLatestReviewReadsNewestPagesFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		pages    int
+		mine     map[int]string
+		noLast   bool
+		commit   string
+		ok       bool
+		requests []int
+	}{
+		{"one page", 1, map[int]string{1: shaA}, false, shaA, true, []int{1}},
+		{"none at all", 1, nil, false, "", true, []int{1}},
+		// Far past the oldest 500 reviews: found on the last page but one.
+		{"newest pages", 20, map[int]string{1: shaA, 19: shaB}, false, shaB, true, []int{1, 20, 19}},
+		{"only the first page", 3, map[int]string{1: shaA}, false, shaA, true, []int{1, 3, 2}},
+		{"none within budget", 20, map[int]string{1: shaA}, false, "", false, []int{1, 20, 19, 18, 17}},
+		{"no last page named", 3, map[int]string{1: shaA}, true, "", false, []int{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []int
+			srv := reviewPages(t, tc.pages, tc.mine, !tc.noLast, &calls)
+			defer srv.Close()
+			commit, _, ok := NewClient(srv.Client(), srv.URL).LatestReview(context.Background(), "tok", "o/r", 1, "me")
+			if commit != tc.commit || ok != tc.ok {
+				t.Fatalf("LatestReview = %q, %v; want %q, %v", commit, ok, tc.commit, tc.ok)
+			}
+			if fmt.Sprint(calls) != fmt.Sprint(tc.requests) {
+				t.Fatalf("read pages %v, want %v", calls, tc.requests)
+			}
+		})
 	}
-	if a.MyReviewKnown || a.MyReview != nil {
-		t.Fatalf("unreadable reviews: MyReview = %+v, known %v; want unknown", a.MyReview, a.MyReviewKnown)
+}
+
+// CIStatusForPR reports the head it read even when the checks then cannot be read,
+// so enrich judges the review button against that one observation.
+func TestCIStatusForPRReportsHead(t *testing.T) {
+	srv := routesServer(`[]`, map[string]string{"/repos/o/r/pulls/1": `{"head":{"ref":"b","sha":"` + shaB + `"}}`})
+	defer srv.Close()
+	st, err := NewClient(srv.Client(), srv.URL).CIStatusForPR(context.Background(), "tok", "o/r", 1)
+	if err == nil {
+		t.Fatal("fixture: the checks must be unreadable")
+	}
+	if st.Head != shaB {
+		t.Fatalf("Head = %q, want %q", st.Head, shaB)
 	}
 }

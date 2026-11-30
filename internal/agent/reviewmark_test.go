@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,6 +55,118 @@ func TestRunEnrichRecordsReviewMark(t *testing.T) {
 	}
 	if got := sink.items[1].GitHub.MyReview; got != nil {
 		t.Errorf("the user's own pull request carries no review mark, got %+v", got)
+	}
+}
+
+// The review button and CI are judged against one head read: if the author pushes
+// between the timeline pass (whose last-word check reads the head too) and the
+// display pass, the mark names the head the stored CI ran on, never the earlier one.
+func TestRunEnrichJudgesReviewAgainstTheCIHead(t *testing.T) {
+	var mu sync.Mutex
+	heads := 0
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case strings.HasSuffix(r.URL.Path, "/timeline"):
+			// The user's review is the last word, so the timeline pass reads the head.
+			_, _ = w.Write([]byte(`[{"event":"reviewed","id":1,"state":"commented","body":"looks fine","commit_id":"` + markA + `","submitted_at":"2026-01-02T00:00:00Z","user":{"login":"me"}}]`))
+		case r.URL.Path == "/repos/o/r/pulls/1":
+			mu.Lock()
+			heads++
+			head := markA
+			if heads > 1 {
+				head = markB // the author pushed between the passes
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"head":{"ref":"b","sha":"` + head + `"}}`))
+		case r.URL.Path == "/repos/o/r/commits/"+markB+"/status":
+			_, _ = w.Write([]byte(`{"sha":"` + markB + `","total_count":1,"statuses":[{"context":"unit","state":"success"}]}`))
+		case r.URL.Path == "/repos/o/r/commits/"+markB+"/check-runs":
+			_, _ = w.Write([]byte(`{"total_count":0,"check_runs":[]}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	sink := &memSink{items: []worklist.WorkItem{{ID: "pr", Source: "github", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Author: "owner"}}}}
+	if err := Run(context.Background(),
+		Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()},
+		fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if heads != 2 {
+		t.Fatalf("fixture: want one head read per pass, got %d", heads)
+	}
+	it := sink.items[0]
+	if it.GitHub.CI == nil || it.GitHub.CI.SHA != markB {
+		t.Fatalf("CI = %+v, want the summary for %s", it.GitHub.CI, markB)
+	}
+	if it.GitHub.MyReview == nil || it.GitHub.MyReview.Head != it.GitHub.CI.SHA || it.ReviewState() != worklist.ReviewStale {
+		t.Fatalf("mark = %+v (%q), want it judged against the CI head %s: stale", it.GitHub.MyReview, it.ReviewState(), markB)
+	}
+}
+
+// The timeline pass gathers ranking signals, so the button's reads (the review list
+// when a timeline is cut short, the head) wait for the display pass: none is made
+// before every timeline has been read.
+func TestRunEnrichDefersReviewReads(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		order = append(order, r.URL.Path)
+		mu.Unlock()
+		switch {
+		case r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case strings.HasSuffix(r.URL.Path, "/timeline"):
+			// Always another page: every timeline is cut short.
+			w.Header().Set("Link", `<`+r.URL.Path+`?page=99>; rel="next"`)
+			_, _ = w.Write([]byte(`[{"event":"commented","created_at":"2026-01-02T00:00:00Z","actor":{"login":"bob"}}]`))
+		case strings.HasSuffix(r.URL.Path, "/reviews"):
+			_, _ = w.Write([]byte(`[{"user":{"login":"me"},"state":"COMMENTED","commit_id":"` + markA + `","submitted_at":"2026-01-01T00:00:00Z"}]`))
+		case strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/"):
+			_, _ = w.Write([]byte(`{"head":{"ref":"b","sha":"` + markA + `"}}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	var items []worklist.WorkItem
+	for n := 1; n <= 9; n++ {
+		items = append(items, worklist.WorkItem{ID: "pr" + strconv.Itoa(n), Source: "github", Type: worklist.TypePullRequest,
+			GitHub: worklist.GitHubRef{Repo: "o/r", Number: n, Author: "owner"}})
+	}
+	items = append(items, worklist.WorkItem{ID: "issue", Source: "github", Type: worklist.TypeIssue, GitHub: worklist.GitHubRef{Repo: "o/r", Number: 10}})
+	sink := &memSink{items: items}
+	if err := Run(context.Background(),
+		Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()},
+		fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	lastTimeline, firstButton := -1, len(order)
+	for i, p := range order {
+		switch {
+		case strings.HasSuffix(p, "/timeline"):
+			lastTimeline = i
+		case strings.Contains(p, "/pulls/") && firstButton == len(order):
+			firstButton = i
+		}
+	}
+	if firstButton < lastTimeline {
+		t.Fatalf("a button read (%s) came before the last timeline read:\n%s", order[firstButton], strings.Join(order, "\n"))
+	}
+	for _, it := range sink.items {
+		if it.Type == worklist.TypePullRequest && it.ReviewState() != worklist.ReviewCurrent {
+			t.Errorf("%s: state %q, want reviewed (from the review list)", it.ID, it.ReviewState())
+		}
+		if it.Signals.Participants != 1 {
+			t.Errorf("%s: participants %d, want the timeline's 1", it.ID, it.Signals.Participants)
+		}
 	}
 }
 

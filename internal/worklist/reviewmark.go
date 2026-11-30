@@ -7,9 +7,9 @@ import (
 
 // ReviewMark records the user's latest submitted review of a pull request (the head
 // commit GitHub says it was made on, and when) beside the pull request's head commit
-// when enrich read it, so the radar can say whether that review still covers the
-// pull request as it is (WorkItem.ReviewState). It is display-only: nothing scores
-// on it.
+// as enrich's CI read observed it, so the radar can say whether that review still
+// covers the pull request as it is (WorkItem.ReviewState), judged against the same
+// head as the CI summary. It is display-only: nothing scores on it.
 //
 // Only enrich reads it, so it is kept like the CI summary: a write-back that
 // carries none keeps the stored one (KeepReviewMark), and every pass but enrich's

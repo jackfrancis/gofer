@@ -111,14 +111,10 @@ type Activity struct {
 	// for the next refresh's Confirmed; nil otherwise. Unset, like RequestedByLogin,
 	// when the timeline is incomplete.
 	TeamConfirmed *worklist.TeamConfirmation
-	// MyReview is login's latest submitted review of a pull request they did not
-	// author, with the head commit read beside it (worklist.ReviewMark); nil when
-	// they submitted none, or when it is unknown (MyReviewKnown false).
-	MyReview *worklist.ReviewMark
-	// MyReviewKnown reports that MyReview is the answer: the reviews were read
-	// whole (the timeline, or, past its pages, the pull request's reviews) and, if
-	// there is one, the head too. When false nothing is known, not "no review".
-	MyReviewKnown bool
+	// MyReview is what the timeline showed of login's own latest submitted review,
+	// for the review button (worklist.ReviewMark). It costs no request: the head it
+	// is judged against is read later, by the display pass (see ReviewEvidence).
+	MyReview ReviewEvidence
 }
 
 // The timeline is read oldest first, a page at a time, so the latest events, which
@@ -305,19 +301,11 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	}
 	a := Activity{Participants: len(participants), InboundRefs: inbound, OtherReviewers: len(otherReviewers)}
 	a.Commented = !myLastActivityAt.IsZero()
-	// The head is read at most once, by whichever question needs it first.
-	var head string
-	var headErr error
-	headRead := false
-	readHead := func() (string, error) {
-		if !headRead {
-			head, headErr = c.pullHead(ctx, token, repo, number)
-			headRead = true
-		}
-		return head, headErr
-	}
 	if opts.PullRequest && !isAuthor {
-		a.MyReview, a.MyReviewKnown = c.myReviewMark(ctx, token, repo, number, login, myReview, myReviewAt, complete, readHead)
+		a.MyReview = ReviewEvidence{Applies: true, Complete: complete}
+		if myReview != nil {
+			a.MyReview.Commit, a.MyReview.At = myReview.CommitID, myReviewAt
+		}
 	}
 	if !complete {
 		return a, nil // the latest events are unread: who is waiting is unknown
@@ -400,7 +388,7 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 			lastWord.Head, lastWord.Answered = prior.Head, true
 			othersSince = time.Time{}
 		} else {
-			head, headErr := readHead()
+			head, headErr := c.pullHead(ctx, token, repo, number)
 			switch {
 			case lastEvent != nil && lastEvent.Event == "reviewed" && lastEvent.CommitID != "":
 				// A review names the commit it was made on; it stands while that is the
@@ -442,71 +430,6 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	// review request that outranks it for a while.
 	a.LastWord = lastWord
 	return a, nil
-}
-
-// myReviewMark returns login's latest submitted review of the pull request as a
-// worklist.ReviewMark, with the head read beside it, and whether that answer is
-// known. latest is the latest one the timeline showed (at, its submission); when the
-// timeline was not read whole, the pull request's reviews are read instead, since
-// the latest review may be among the unread events. A head that cannot be read
-// leaves the answer unknown rather than guess which revision the review covers.
-func (c *Client) myReviewMark(ctx context.Context, token, repo string, number int, login string, latest *timelineEvent, at time.Time, complete bool, readHead func() (string, error)) (*worklist.ReviewMark, bool) {
-	commit := ""
-	if latest != nil {
-		commit = latest.CommitID
-	}
-	if !complete {
-		var ok bool
-		if commit, at, ok = c.latestReview(ctx, token, repo, number, login); !ok {
-			return nil, false
-		}
-	}
-	if commit == "" {
-		return nil, true // login has submitted no review
-	}
-	head, err := readHead()
-	if err != nil {
-		return nil, false
-	}
-	m := worklist.NewReviewMark(commit, at, head)
-	return m, m != nil
-}
-
-// latestReview reads the pull request's reviews, up to timelineMaxPages pages,
-// and returns the commit and submission time of login's latest submitted one that
-// names a commit; commit is "" when there is none. ok is false when the reviews
-// could not be read whole.
-func (c *Client) latestReview(ctx context.Context, token, repo string, number int, login string) (commit string, at time.Time, ok bool) {
-	for page := 1; page <= timelineMaxPages; page++ {
-		path := fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=%d&page=%d", repo, number, timelinePerPage, page)
-		body, header, err := c.getHeader(ctx, token, path)
-		if err != nil {
-			return "", time.Time{}, false
-		}
-		var reviews []struct {
-			User *struct {
-				Login string `json:"login"`
-			} `json:"user"`
-			State       string    `json:"state"`
-			CommitID    string    `json:"commit_id"`
-			SubmittedAt time.Time `json:"submitted_at"`
-		}
-		if err := json.Unmarshal(body, &reviews); err != nil {
-			return "", time.Time{}, false
-		}
-		for _, r := range reviews {
-			if r.User == nil || r.User.Login != login || r.CommitID == "" || strings.EqualFold(r.State, "pending") {
-				continue
-			}
-			if !r.SubmittedAt.Before(at) {
-				commit, at = r.CommitID, r.SubmittedAt
-			}
-		}
-		if len(reviews) == 0 || !hasNextPage(header) {
-			return commit, at, true
-		}
-	}
-	return "", time.Time{}, false // more reviews than read: the latest is unknown
 }
 
 // pullHead returns the SHA of the pull request's head commit.
