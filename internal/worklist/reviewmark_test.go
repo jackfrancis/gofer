@@ -90,3 +90,31 @@ func TestUnhideClearsReviewMark(t *testing.T) {
 		t.Fatalf("unhide must clear the mark, got %+v", it.GitHub.MyReview)
 	}
 }
+
+// A head read that cannot confirm the latest review leaves the last known review in
+// place, unconfirmed, so it never shows as current against a head it was not judged
+// with; a head the mark already names changes nothing.
+func TestReviewMarkObserve(t *testing.T) {
+	m := NewReviewMark(reviewA, time.Time{}, reviewA)
+	if m.Observe(reviewA) != nil || m.Observe(strings.ToUpper(reviewA)) != nil {
+		t.Fatal("the head the mark names changes nothing")
+	}
+	if (*ReviewMark)(nil).Observe(reviewB) != nil || m.Observe("main") != nil {
+		t.Fatal("no mark, or no commit observed, changes nothing")
+	}
+	o := m.Observe(reviewB)
+	if o == nil || !o.Unconfirmed || o.Commit != reviewA || o.Head != reviewB || o.Equal(m) {
+		t.Fatalf("Observe = %+v, want the last known review against the new head, unconfirmed", o)
+	}
+	if st := reviewedPR(o).ReviewState(); st != ReviewNone {
+		t.Fatalf("an unconfirmed mark shows %q, want nothing", st)
+	}
+	items := []WorkItem{reviewedPR(o)}
+	NewRunPolicy(nil).Apply(items)
+	if !items[0].GitHub.MyReview.Equal(o) {
+		t.Fatalf("the policy must keep the unconfirmed mark as sent, got %+v", items[0].GitHub.MyReview)
+	}
+	if fresh := NewReviewMark(reviewB, time.Time{}, reviewB); fresh.Equal(o) {
+		t.Fatal("a confirmed reading must replace an unconfirmed one")
+	}
+}

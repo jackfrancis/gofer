@@ -614,9 +614,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   timeline's page budget), then judges the review against the head its CI read
   returned (`CIStatus.Head`), so the button and the CI always describe one head.
   The review is read before the head, so a race can only say stale, never current.
+  The review list is optional: it gets at most `reviewLookupMax` and half the time
+  left (`reviewLookupBudget`), so a stalled list never costs the CI read its time.
+  When the head was read but the latest review could not be confirmed (the list
+  unreadable, or the timeline itself), a stored mark whose head differs is kept
+  as the last known review, `Unconfirmed`, against the new head
+  (`ReviewMark.Observe`), and the button shows nothing until a read confirms it.
   A pending review (gofer creates them) is not submitted, and the user's own pull
-  request carries none (replying inline makes a review). An unreadable head or
-  review list leaves the stored mark standing. It is kept like CI: a write-back that
+  request carries none (replying inline makes a review). An unreadable head leaves
+  the stored mark standing. It is kept like CI: a write-back that
   carries none keeps the stored one (`worklist.KeepReviewMark`), and every pass but
   enrich's sends none, never the copy it read. `RunPolicy.Apply` keeps a mark only
   when it names two commit SHAs. Unhiding clears it until enrich reads it again.

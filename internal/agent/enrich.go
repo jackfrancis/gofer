@@ -141,7 +141,12 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	ciSkipped := fanOut(ctx, items, func(it worklist.WorkItem) bool {
 		return open(it) && it.Type == worklist.TypePullRequest
 	}, func(i int) {
-		ci, mark := readDisplay(ctx, gh, token, login, items[i].GitHub, evidence[i])
+		ci, mark, head := readDisplay(ctx, gh, token, login, items[i].GitHub, evidence[i])
+		if mark == nil && head != "" {
+			// The latest review could not be confirmed, but the head was read: a
+			// stored mark judged against another head must not stay current.
+			mark = items[i].GitHub.MyReview.Observe(head)
+		}
 		// A submitted review cannot be withdrawn, so only a newer reading replaces
 		// the stored mark; none read leaves it standing.
 		if mark != nil && !mark.Equal(items[i].GitHub.MyReview) {
@@ -272,19 +277,24 @@ func applyActivity(s *worklist.Signals, act github.Activity, carried bool) bool 
 // the user's review mark (ev, from the timeline pass) judged against that same head
 // read. ci is nil when the CI could not be read, and the stored summary then stands:
 // a failed read is not "no CI". mark is nil when there is none to record (no review
-// by the user, an item that wants none) or it could not be read, and the stored
-// mark then stands.
+// by the user, an item that wants none) or the latest review could not be
+// confirmed; head is the head read, or "" when the pull request could not be read,
+// so the caller can tell a stored mark the head has moved past (ReviewMark.Observe).
 //
 // The review is always read before the head, so a review the user submits between
 // the two reads can only make the button say stale until the next refresh, never
-// call a review current that a push already superseded.
-func readDisplay(ctx context.Context, gh *github.Client, token, login string, ref worklist.GitHubRef, ev github.ReviewEvidence) (ci *worklist.CISummary, mark *worklist.ReviewMark) {
+// call a review current that a push already superseded. The review list, read only
+// when the timeline was cut short, is optional: it gets its own shorter deadline
+// (reviewLookupBudget), so a stalled list never costs the CI read its time.
+func readDisplay(ctx context.Context, gh *github.Client, token, login string, ref worklist.GitHubRef, ev github.ReviewEvidence) (ci *worklist.CISummary, mark *worklist.ReviewMark, head string) {
 	cctx, cancel := reserveContext(ctx, enrichReserve)
 	defer cancel()
 	commit, at, known := ev.Commit, ev.At, ev.Applies && ev.Complete
 	if ev.Applies && !ev.Complete {
 		// The latest review may be among the timeline events left unread.
-		commit, at, known = gh.LatestReview(cctx, token, ref.Repo, ref.Number, login)
+		rctx, rcancel := context.WithTimeout(cctx, reviewLookupBudget(cctx))
+		commit, at, known = gh.LatestReview(rctx, token, ref.Repo, ref.Number, login)
+		rcancel()
 	}
 	st, err := gh.CIStatusForPR(cctx, token, ref.Repo, ref.Number)
 	if known && commit != "" && st.Head != "" {
@@ -294,7 +304,21 @@ func readDisplay(ctx context.Context, gh *github.Client, token, login string, re
 		sum := st.Summary()
 		ci = &sum
 	}
-	return ci, mark
+	return ci, mark, st.Head
+}
+
+// reviewLookupMax bounds the optional review-list read before an item's CI read.
+const reviewLookupMax = 10 * time.Second
+
+// reviewLookupBudget is how long the review-list read may take: reviewLookupMax,
+// and never more than half of what remains before ctx's deadline, so the CI read
+// that follows keeps the other half.
+func reviewLookupBudget(ctx context.Context) time.Duration {
+	budget := reviewLookupMax
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)/2)
+	}
+	return budget
 }
 
 // upgradeInvolved replaces the generic ReasonInvolved with ReasonCommented, returning

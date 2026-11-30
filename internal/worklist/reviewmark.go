@@ -20,6 +20,12 @@ type ReviewMark struct {
 	Commit string    `json:"commit"`       // the commit the user's latest review was made on
 	At     time.Time `json:"at,omitempty"` // when that review was submitted
 	Head   string    `json:"head"`         // the pull request's head commit when read
+	// Unconfirmed says Head was observed after Commit was last confirmed as the
+	// user's latest review, and has moved since: the review list could not be read
+	// with it. The user may have reviewed the new head meanwhile, so the button shows
+	// nothing (neither current nor stale) until a read confirms the latest review;
+	// Commit and At are kept as the last known review.
+	Unconfirmed bool `json:"unconfirmed,omitempty"`
 }
 
 // ReviewState is how the user's own review stands against a pull request's head.
@@ -47,6 +53,18 @@ func NewReviewMark(commit string, at time.Time, head string) *ReviewMark {
 	return m
 }
 
+// Observe returns the mark to store when a read saw the pull request at head but
+// could not confirm the user's latest review, or nil when m needs no change: a head
+// that contradicts m's leaves the last known review in place, Unconfirmed, so it is
+// never shown as current against a head it was not judged with. A head m already
+// names changes nothing.
+func (m *ReviewMark) Observe(head string) *ReviewMark {
+	if !m.Valid() || !validSHA(head) || strings.EqualFold(m.Head, head) {
+		return nil
+	}
+	return &ReviewMark{Commit: m.Commit, At: m.At, Head: strings.ToLower(head), Unconfirmed: true}
+}
+
 // Valid reports whether m names two commit SHAs. A mark that does not is
 // treated as none.
 func (m *ReviewMark) Valid() bool {
@@ -59,15 +77,17 @@ func (m *ReviewMark) Equal(o *ReviewMark) bool {
 	if m == nil || o == nil {
 		return m == o
 	}
-	return strings.EqualFold(m.Commit, o.Commit) && strings.EqualFold(m.Head, o.Head) && m.At.Equal(o.At)
+	return strings.EqualFold(m.Commit, o.Commit) && strings.EqualFold(m.Head, o.Head) && m.At.Equal(o.At) &&
+		m.Unconfirmed == o.Unconfirmed
 }
 
 // ReviewState says whether the user's latest review covers the pull request's
 // current head. Only a pull request on the radar has one: a hidden item is not
-// enriched, and a retired one's head is no longer read.
+// enriched, and a retired one's head is no longer read. An unconfirmed mark has
+// none either: which review is the latest is unknown.
 func (w WorkItem) ReviewState() ReviewState {
 	m := w.GitHub.MyReview
-	if w.Type != TypePullRequest || !w.OnRadar() || !m.Valid() {
+	if w.Type != TypePullRequest || !w.OnRadar() || !m.Valid() || m.Unconfirmed {
 		return ReviewNone
 	}
 	if strings.EqualFold(m.Commit, m.Head) {
@@ -92,5 +112,9 @@ func boundReviewMark(m *ReviewMark) *ReviewMark {
 	if m == nil {
 		return nil
 	}
-	return NewReviewMark(m.Commit, m.At, m.Head)
+	b := NewReviewMark(m.Commit, m.At, m.Head)
+	if b != nil {
+		b.Unconfirmed = m.Unconfirmed
+	}
+	return b
 }

@@ -170,6 +170,94 @@ func TestRunEnrichDefersReviewReads(t *testing.T) {
 	}
 }
 
+// displayServer serves one pull request (#1) whose timeline is always cut short, so
+// the review list is needed; reviews answers that list. Its head is head and its CI
+// one passing status.
+func displayServer(head string, reviews http.HandlerFunc) *httptest.Server {
+	return httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case strings.HasSuffix(r.URL.Path, "/timeline"):
+			w.Header().Set("Link", `<`+r.URL.Path+`?page=99>; rel="next"`)
+			_, _ = w.Write([]byte(`[{"event":"commented","created_at":"2026-01-02T00:00:00Z","actor":{"login":"bob"}}]`))
+		case r.URL.Path == "/repos/o/r/pulls/1/reviews":
+			reviews(w, r)
+		case r.URL.Path == "/repos/o/r/pulls/1":
+			_, _ = w.Write([]byte(`{"head":{"ref":"b","sha":"` + head + `"}}`))
+		case r.URL.Path == "/repos/o/r/commits/"+head+"/status":
+			_, _ = w.Write([]byte(`{"sha":"` + head + `","total_count":1,"statuses":[{"context":"unit","state":"success"}]}`))
+		case r.URL.Path == "/repos/o/r/commits/"+head+"/check-runs":
+			_, _ = w.Write([]byte(`{"total_count":0,"check_runs":[]}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+}
+
+// A stored review of A must not stay green once a refresh sees the head at B, even
+// when the review list cannot be read to say whether the user reviewed B: the button
+// shows nothing until a read confirms the latest review.
+func TestRunEnrichUnconfirmedReviewAgainstANewHead(t *testing.T) {
+	enrich := func(srv *httptest.Server, sink *memSink) {
+		t.Helper()
+		if err := Run(context.Background(),
+			Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()},
+			fakeVendor{token: "t"}, sink); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	sink := &memSink{items: []worklist.WorkItem{{ID: "pr", Source: "github", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Author: "owner", MyReview: worklist.NewReviewMark(markA, at, markA)}}}}
+	if sink.items[0].ReviewState() != worklist.ReviewCurrent {
+		t.Fatal("fixture: the stored review is current")
+	}
+
+	down := displayServer(markB, func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "gone", http.StatusNotFound) })
+	defer down.Close()
+	enrich(down, sink)
+	it := sink.items[0]
+	if it.GitHub.CI == nil || it.GitHub.CI.SHA != markB {
+		t.Fatalf("fixture: CI = %+v, want it read at %s", it.GitHub.CI, markB)
+	}
+	if m := it.GitHub.MyReview; m == nil || !m.Unconfirmed || m.Commit != markA || m.Head != markB || it.ReviewState() != worklist.ReviewNone {
+		t.Fatalf("mark = %+v (%q), want the review of %s kept, unconfirmed against %s, showing nothing", m, it.ReviewState(), markA, markB)
+	}
+
+	up := displayServer(markB, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"user":{"login":"me"},"state":"APPROVED","commit_id":"` + markB + `","submitted_at":"2026-01-03T00:00:00Z"}]`))
+	})
+	defer up.Close()
+	enrich(up, sink)
+	if it := sink.items[0]; it.ReviewState() != worklist.ReviewCurrent || it.GitHub.MyReview.Unconfirmed {
+		t.Fatalf("once the list is read, the review of the head is current: %+v (%q)", it.GitHub.MyReview, it.ReviewState())
+	}
+}
+
+// The review list is optional, the CI is not: a list that stalls gets only part of
+// the time left, and the healthy CI read after it still lands.
+func TestRunEnrichStalledReviewListLeavesTimeForCI(t *testing.T) {
+	srv := displayServer(markB, func(_ http.ResponseWriter, r *http.Request) {
+		select { // hang until the client gives up
+		case <-r.Context().Done():
+		case <-time.After(20 * time.Second):
+		}
+	})
+	defer srv.Close()
+	sink := &memSink{items: []worklist.WorkItem{{ID: "pr", Source: "github", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Author: "owner", CI: &worklist.CISummary{SHA: markA, Pending: 1}}}}}
+	ctx, cancel := context.WithTimeout(context.Background(), enrichReserve+2*time.Second)
+	defer cancel()
+	if err := Run(ctx, Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()},
+		fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if ci := sink.items[0].GitHub.CI; ci == nil || ci.SHA != markB || ci.Passed != 1 {
+		t.Fatalf("CI = %+v, want the fresh summary for %s despite the stalled review list", ci, markB)
+	}
+}
+
 // An enrich that cannot read the head writes its other changes without the mark it
 // read, so a newer one stored meanwhile stands; so does rank's write-back.
 func TestReviewMarkSurvivesOtherWriteBacks(t *testing.T) {
