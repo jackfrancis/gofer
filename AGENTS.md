@@ -426,6 +426,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`viewScope`, read by `formScope`). Only an absent `labels` means every label; a
   present one that is not exactly one strict encoding (`parseLabels`), empty included,
   acts on nothing.
+- The radar's title search (`static/search.js`) is client-side only: a case-insensitive
+  substring match on each row's `data-search-title` (ranked, waiting and hidden rows),
+  applied per keystroke, with the query kept in `sessionStorage` for the tab. It is a
+  view, never a scope: no bulk form posts it, so Review all PRs, Get 2nd Opinion and
+  Reset Conversations still cover what the project and label filters select, and a row
+  checked for a bulk comment stays visible whatever the search says. Without script the
+  box stays hidden.
 - A user turn keeps one answer: `worklist.AppendReply` drops any reply to a turn that
   already has a substantive one (a notice such as `NoticeReconnect` is not an answer),
   so the first answer stored wins. That store rule is what makes retrying a turn safe,
