@@ -258,6 +258,12 @@ func (h *Handler) secondOpinionMenu(firstModels map[string]struct{}) (mode strin
 	return "menu", opts
 }
 
+// threadEnd ends every redirect back to a Discuss thread after an action on it: the
+// page's bottom anchor, where the newest turn and the composer are. It is the
+// fallback; static/thread.js puts the page back where the user was when it can, and
+// drops the fragment.
+const threadEnd = "#end"
+
 // Static serves the embedded assets at /static/.
 func (h *Handler) Static() http.Handler {
 	return http.FileServer(http.FS(staticFS))
@@ -510,7 +516,7 @@ func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if id == "" || content == "" {
-		http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id), http.StatusSeeOther)
+		http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 		return
 	}
 	// The thread's model picker selects which configured connection+model answers this
@@ -523,7 +529,7 @@ func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 	if h.appendTurn(r.Context(), user.ID, id, msg) {
 		_ = h.pipeline.Converse(r.Context(), user.ID, worklist.TurnRef{Item: id, Turn: msg.ID}, opt.Endpoint, opt.Model)
 	}
-	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id), http.StatusSeeOther)
+	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 }
 
 // ThreadRetry handles POST /items/thread/retry, the thread view's Retry. It
@@ -550,7 +556,7 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 	want := r.FormValue("turn")
 	back := "/items/thread?id=" + url.QueryEscape(id)
 	if id == "" || want == "" {
-		http.Redirect(w, r, back, http.StatusSeeOther)
+		http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 		return
 	}
 	at := h.now().UTC()
@@ -596,7 +602,7 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 		return nil, nil
 	})
 	if err != nil || turn == "" {
-		http.Redirect(w, r, back, http.StatusSeeOther)
+		http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 		return
 	}
 	ref := worklist.TurnRef{Item: id, Turn: turn, Attempt: stamp.Attempt}
@@ -621,7 +627,7 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 			back += "&retry=refused"
 		}
 	}
-	http.Redirect(w, r, back, http.StatusSeeOther)
+	http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 }
 
 // markRefused records on each turn in refs that the backend certainly refused the
@@ -787,7 +793,7 @@ func (h *Handler) HideMessage(w http.ResponseWriter, r *http.Request) {
 	key := r.FormValue("msg")
 	hidden := r.FormValue("hidden") == "true"
 	if id == "" || key == "" {
-		http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id), http.StatusSeeOther)
+		http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 		return
 	}
 	// The turn is named by its key, not its index, so a page rendered before newer
@@ -810,7 +816,7 @@ func (h *Handler) HideMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil, nil
 	})
-	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id), http.StatusSeeOther)
+	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 }
 
 // HideItem handles POST /items/hide. It hides one whole item ("hidden", default
@@ -834,7 +840,7 @@ func (h *Handler) HideItem(w http.ResponseWriter, r *http.Request) {
 	hidden := r.FormValue("hidden") != "false"
 	back := "/"
 	if r.FormValue("back") == "thread" && id != "" {
-		back = "/items/thread?id=" + url.QueryEscape(id)
+		back = "/items/thread?id=" + url.QueryEscape(id) + threadEnd
 	}
 	if id == "" {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -1059,7 +1065,7 @@ func (h *Handler) SecondOpinion(w http.ResponseWriter, r *http.Request) {
 			h.markRefused(r.Context(), user.ID, []worklist.TurnRef{ref})
 		}
 	}
-	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id), http.StatusSeeOther)
+	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 }
 
 // SecondOpinionAllPRs handles POST /items/second-opinion-all. For every pull request

@@ -292,7 +292,7 @@ func (h *Handler) DraftReview(w http.ResponseWriter, r *http.Request) {
 	}
 	back := "/items/thread?id=" + url.QueryEscape(id)
 	if id == "" || !connected {
-		http.Redirect(w, r, back, http.StatusSeeOther)
+		http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 		return
 	}
 	now := h.now().UTC()
@@ -319,7 +319,7 @@ func (h *Handler) DraftReview(w http.ResponseWriter, r *http.Request) {
 		opt, _ := h.defaultOption()
 		_ = h.pipeline.Converse(r.Context(), user.ID, worklist.TurnRef{Item: id, Turn: msg.ID}, opt.Endpoint, opt.Model)
 	}
-	http.Redirect(w, r, back, http.StatusSeeOther)
+	http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 }
 
 // ReviewAgain handles POST /items/review-again, the thread's "Review the current
@@ -345,7 +345,7 @@ func (h *Handler) ReviewAgain(w http.ResponseWriter, r *http.Request) {
 	}
 	turn := r.FormValue("turn")
 	if id == "" || (action != reviewFirst && action != reviewRetry && action != reviewAgain) || (action == reviewRetry && turn == "") {
-		http.Redirect(w, r, back, http.StatusSeeOther)
+		http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 		return
 	}
 	now := h.now().UTC()
@@ -399,7 +399,7 @@ func (h *Handler) ReviewAgain(w http.ResponseWriter, r *http.Request) {
 		return nil, nil
 	})
 	if err != nil || ref.Turn == "" {
-		http.Redirect(w, r, back, http.StatusSeeOther)
+		http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 		return
 	}
 	if independent {
@@ -427,7 +427,7 @@ func (h *Handler) ReviewAgain(w http.ResponseWriter, r *http.Request) {
 		}
 		back += "&review_refused=1"
 	}
-	http.Redirect(w, r, back, http.StatusSeeOther)
+	http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 }
 
 // draftResult is the result view's data.

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>gofer</title>
-  {{if .RefreshSecs}}<meta http-equiv="refresh" content="{{.RefreshSecs}}">{{end}}
+  {{if .RefreshSecs}}{{if eq .View "thread"}}<noscript><meta http-equiv="refresh" content="{{.RefreshSecs}}"></noscript>{{else}}<meta http-equiv="refresh" content="{{.RefreshSecs}}">{{end}}{{end}}
   <link rel="stylesheet" href="/static/app.css">
   {{with .LabelCSS}}<link rel="stylesheet" href="{{.}}">{{end}}
   {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script>{{end}}
@@ -12,6 +12,7 @@
   {{if .WatchRefresh}}{{if .Refreshing}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}" defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
+  {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
 </head>
 <body>
   <div class="zz-container">
@@ -306,6 +307,7 @@
       {{else}}
       <p class="zz-meta">The assistant is not configured.</p>
       {{end}}
+      <div id="end"></div>
 
     {{else}}
       <div class="zz-toolbar">

@@ -92,7 +92,7 @@ func TestThreadRetryFinishesTheOriginalTurnOnce(t *testing.T) {
 
 	// Retry dispatches the original turn, with the chosen model, and adds no turn.
 	rec := postRetry(h, url.Values{"id": {"pr1"}, "turn": {"t1"}, "choice": {"c1|alt"}})
-	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/items/thread?id=pr1" {
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/items/thread?id=pr1"+threadEnd {
 		t.Fatalf("retry must redirect back to the thread, got %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 	if len(pipe.turns) != 1 || pipe.turns[0].Item != "pr1" || pipe.turns[0].Turn != "t1" || pipe.turns[0].Attempt != storedItem(t, store, "pr1").Thread[0].Attempt || pipe.turns[0].Attempt == "" {
@@ -318,14 +318,14 @@ func TestThreadRetryRefusedDispatch(t *testing.T) {
 
 	rec := postRetry(h, url.Values{"id": {"pr1"}, "turn": {"t1"}})
 	loc := rec.Header().Get("Location")
-	if len(pipe.turns) != 1 || loc != "/items/thread?id=pr1&retry=refused" {
+	if len(pipe.turns) != 1 || loc != "/items/thread?id=pr1&retry=refused"+threadEnd {
 		t.Fatalf("a refused retry must be dispatched once and reported, got %+v, Location %q", pipe.turns, loc)
 	}
 	if got := storedItem(t, store, "pr1"); !got.Thread[0].At.Equal(stalledAt) {
 		t.Fatalf("a refused retry must restore the turn's time, got %v", got.Thread[0].At)
 	}
 	rr := httptest.NewRecorder()
-	h.Thread(rr, httptest.NewRequest(http.MethodGet, loc, nil))
+	h.Thread(rr, httptest.NewRequest(http.MethodGet, strings.Split(loc, "#")[0], nil))
 	if page := rr.Body.String(); !strings.Contains(page, retryForm) || !strings.Contains(page, "could not be started") {
 		t.Fatalf("after a refusal the page must say so and offer Retry, got:\n%s", page)
 	}
@@ -333,7 +333,7 @@ func TestThreadRetryRefusedDispatch(t *testing.T) {
 	// Unknown acceptance: a run may exist, so the turn stays pending.
 	pipe.err = errors.New("aei: dispatch: context deadline exceeded")
 	rec = postRetry(h, url.Values{"id": {"pr1"}, "turn": {"t1"}})
-	if len(pipe.turns) != 2 || rec.Header().Get("Location") != "/items/thread?id=pr1" {
+	if len(pipe.turns) != 2 || rec.Header().Get("Location") != "/items/thread?id=pr1"+threadEnd {
 		t.Fatalf("want a second dispatch with no refusal, got %+v, Location %q", pipe.turns, rec.Header().Get("Location"))
 	}
 	if got := storedItem(t, store, "pr1"); !got.Thread[0].At.Equal(now) {

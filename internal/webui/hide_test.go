@@ -83,7 +83,7 @@ func TestHideItemTogglesWholeItem(t *testing.T) {
 	}
 
 	rec = post(h, "id=pr1&hidden=false&back=thread")
-	if rec.Header().Get("Location") != "/items/thread?id=pr1" {
+	if rec.Header().Get("Location") != "/items/thread?id=pr1"+threadEnd {
 		t.Fatalf("unhide from the thread returns to it, got %q", rec.Header().Get("Location"))
 	}
 	if got := get("pr1"); got.IsHidden() || !got.Meta.AwaitingRefresh || len(got.Thread) != 1 {
@@ -95,7 +95,7 @@ func TestHideItemTogglesWholeItem(t *testing.T) {
 	if rec := post(h, "id=pr1&hidden=false"); rec.Header().Get("Location") != "/" || pipe.followUps != 1 {
 		t.Fatalf("unhiding a visible item changes nothing and refreshes nothing, got %q, %d", rec.Header().Get("Location"), pipe.followUps)
 	}
-	if rec := post(h, "id=pr2&back=thread"); rec.Header().Get("Location") != "/items/thread?id=pr2" || !get("pr2").IsHidden() {
+	if rec := post(h, "id=pr2&back=thread"); rec.Header().Get("Location") != "/items/thread?id=pr2"+threadEnd || !get("pr2").IsHidden() {
 		t.Fatalf("hide from the thread returns to it, got %q", rec.Header().Get("Location"))
 	}
 
@@ -376,7 +376,7 @@ func TestHideItemReportsFailedWrite(t *testing.T) {
 	for _, tc := range []struct{ body, verb, retry string }{
 		{"id=pr1", "hide", `href="/"`},                                               // the radar row still offers Hide
 		{"id=pr1&hidden=false", "unhide", `href="/"`},                                // the radar's hidden section
-		{"id=pr1&hidden=false&back=thread", "unhide", `href="/items/thread?id=pr1"`}, // the thread's Unhide
+		{"id=pr1&hidden=false&back=thread", "unhide", `href="/items/thread?id=pr1#end"`}, // the thread's Unhide
 	} {
 		body, verb := tc.body, tc.verb
 		req := httptest.NewRequest(http.MethodPost, "/items/hide", strings.NewReader(body))

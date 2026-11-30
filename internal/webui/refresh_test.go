@@ -470,3 +470,28 @@ func TestNoScriptFallbackStopsWhenTheRunEnds(t *testing.T) {
 		t.Fatalf("the fallback's check render must see the run ended and stop, got:\n%s", out)
 	}
 }
+
+// The Discuss thread keeps its scroll position across its own reloads: thread.js
+// polls for a pending reply in place of the meta refresh (kept for no script, inside
+// <noscript>) and restores the position after an action; the bottom anchor is the
+// fallback every redirect back to the thread names. Other views keep their plain
+// meta refresh and get no thread.js.
+func TestThreadPageKeepsScrollPosition(t *testing.T) {
+	item := worklist.WorkItem{ID: "pr1", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Title: "PR"}}
+	pending := renderPage(t, pageData{View: "thread", Item: item, ConvEnabled: true, RefreshSecs: 3})
+	if !strings.Contains(pending, `<noscript><meta http-equiv="refresh" content="3"></noscript>`) ||
+		!strings.Contains(pending, `<script src="/static/thread.js" data-refresh-secs="3" defer></script>`) ||
+		!strings.Contains(pending, `<div id="end"></div>`) || "#end" != threadEnd {
+		t.Fatalf("a pending thread must poll through thread.js, meta refresh only without script, and carry the bottom anchor:\n%s", pending)
+	}
+	idle := renderPage(t, pageData{View: "thread", Item: item, ConvEnabled: true})
+	if strings.Contains(idle, "http-equiv") || !strings.Contains(idle, `<script src="/static/thread.js" defer></script>`) {
+		t.Fatalf("an idle thread must load thread.js without a poll:\n%s", idle)
+	}
+	if out := renderPage(t, pageData{View: "processing", RefreshSecs: 3}); strings.Contains(out, "thread.js") || strings.Contains(out, "<noscript><meta") {
+		t.Fatalf("only the thread view uses thread.js:\n%s", out)
+	}
+	if _, err := staticFS.ReadFile("static/thread.js"); err != nil {
+		t.Fatalf("thread.js is not embedded: %v", err)
+	}
+}

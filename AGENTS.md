@@ -365,6 +365,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   `http.ResponseWriter` must implement `Unwrap` (as `statusRecorder` does), or the
   flush fails and no thread is ever marked read. The
   cursor only moves forward; a re-render of an already-read thread skips the store.
+- The Discuss thread keeps its scroll position across its own reloads
+  (`static/thread.js`): before a form on the page submits, and before its poll for a
+  pending reply reloads, it saves the offset per item in `sessionStorage` (briefly)
+  and restores it once on the next load. With script it is the poll (its meta refresh
+  is only in `<noscript>`), and it waits while the composer holds unsent text or a
+  control has focus. Every redirect back to a thread ends in `threadEnd` (`#end`, the
+  page's bottom anchor), the fallback without script or a saved offset.
 - Hiding an item (`internal/worklist/hide.go`) is permanent until the owner unhides
   it: no run clears `Meta.HiddenAt`, whatever changes on GitHub. A hidden item
   carries no gofer judgment: `worklist.HideItem` deletes its signals (all but the
