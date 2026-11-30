@@ -597,6 +597,23 @@ Wired on the web-tier side; they define what a runtime must respect:
   does not match. A retired or hidden item's CI (enrich reads neither) is labeled as
   the last known result; hiding keeps it, since it is a GitHub field, and unhiding
   marks it `Stale` (labeled as from before the hide) until enrich reads the head. It is display-only: nothing scores on it.
+- A pull request the user reviewed shows a button right of its title, on the radar
+  (ranked and waiting rows; not the hidden section) and on its Discuss page: green
+  with a check, "Reviewed", while the user's latest submitted review was made on the
+  current head; yellow with an empty box, "Stale review", once the author pushed
+  since; nothing otherwise (`WorkItem.ReviewState`, `webui.reviewBadge`). It links to
+  the pull request's files on GitHub, or for a stale review to the changes since the
+  reviewed commit (`/files/<commit>..<head>`). Enrich records it
+  (`GitHubRef.MyReview`, a `worklist.ReviewMark`: the review's `commit_id`, its
+  submission time, and the head read beside it) from the timeline, or from the
+  pull request's reviews when the timeline was not read whole
+  (`github.Activity.MyReview`); a pending review (gofer creates them) is not
+  submitted, and the user's own pull request carries none (replying inline makes a
+  review). An unreadable head or review list leaves the stored mark standing. It is
+  kept like CI: a write-back that carries none keeps the stored one
+  (`worklist.KeepReviewMark`), and every pass but enrich's sends none, never the copy
+  it read. `RunPolicy.Apply` keeps a mark only when it names two commit SHAs.
+  Unhiding clears it until enrich reads it again. Display-only: nothing scores on it.
 - The bulk comment (ADR 0009) is on only with `GITHUB_WRITE_CLIENT_ID`/`_SECRET`,
   which config requires to name a different OAuth app from sign-in (a classic grant
   accumulates scopes per user and app, which would put `public_repo` on the token runs

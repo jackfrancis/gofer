@@ -1431,6 +1431,7 @@ var funcs = template.FuncMap{
 	"stateIcon":              stateIcon,
 	"ghLabels":               ghLabels,
 	"ciSummary":              ciSummary,
+	"reviewBadge":            reviewBadge,
 	"pctBucket":              pctBucket,
 	"axis2":                  axis2,
 	"markdown":               markdown.ToSafeHTML,

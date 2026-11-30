@@ -22,7 +22,8 @@ const (
 // runEnrich reads the user's persisted work and augments each item with per-item
 // timeline signals (AwaitingMeSince, AwaitingOthersSince and the user's last word,
 // participants, inbound refs, other reviewers, review-requested-by), and each pull
-// request with a summary of its head commit's CI (GitHubRef.CI), fetched directly
+// request with a summary of its head commit's CI (GitHubRef.CI) and whether the
+// user's latest review covers that head (GitHubRef.MyReview), fetched directly
 // from GitHub with the vended credential.
 // It writes back only the items it changed, so a read-time rescore reflects the
 // fresher signals. Per-item enrichment is best-effort and bounded in concurrency
@@ -85,8 +86,11 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	// read and found changed. Only those carry CI in the write-back: any other
 	// carries the summary this run read, which an overlapping enrich may have
 	// replaced since, so it sends none and worklist.KeepCI keeps the stored one.
+	// reviewChanged marks the same for the user's review mark (GitHubRef.MyReview),
+	// kept by worklist.KeepReviewMark.
 	changed := make([]bool, len(items))
 	ciChanged := make([]bool, len(items))
+	reviewChanged := make([]bool, len(items))
 	open := func(it worklist.WorkItem) bool {
 		// Retired items (closed, merged, no longer involving the user) are off the radar:
 		// spending a call on each would grow with every item ever seen. Hidden items
@@ -120,6 +124,12 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 		if err == nil && applyActivity(&items[i].Signals, act, carried[items[i].ID]) {
 			changed[i] = true
 		}
+		// A submitted review cannot be withdrawn, so only a newer reading replaces
+		// the stored mark; an unknown one leaves it standing.
+		if err == nil && act.MyReviewKnown && act.MyReview != nil && !act.MyReview.Equal(items[i].GitHub.MyReview) {
+			items[i].GitHub.MyReview = act.MyReview
+			changed[i], reviewChanged[i] = true, true
+		}
 	})
 	// A worker that found the user's access gone stops the pass: its results are
 	// partial, and the run should say why rather than write them.
@@ -150,6 +160,9 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 			clearModelSignals(&items[i].Signals)
 			if !ciChanged[i] {
 				items[i].GitHub.CI = nil
+			}
+			if !reviewChanged[i] {
+				items[i].GitHub.MyReview = nil
 			}
 			out = append(out, items[i])
 		}

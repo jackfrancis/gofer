@@ -51,6 +51,9 @@ func UnhideItem(w *WorkItem) bool {
 	w.Meta.HiddenAt = time.Time{}
 	StripScoring(w)
 	w.Meta.AwaitingRefresh = w.Meta.CompletedAt.IsZero()
+	// Enrich skipped the item while it was hidden, so its review mark may name an
+	// old head: show none until enrich reads it again.
+	w.GitHub.MyReview = nil
 	if w.GitHub.CI != nil {
 		c := cloneCI(w.GitHub.CI)
 		c.Stale = true

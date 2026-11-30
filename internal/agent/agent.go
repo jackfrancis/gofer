@@ -490,6 +490,7 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 			// draft): only the recorded state changes, CompletedAt stands.
 			clearModelSignals(&it.Signals)
 			it.GitHub.CI = nil
+			it.GitHub.MyReview = nil
 		}
 		it.GitHub.Draft = true
 		if seen.After(it.GitHub.UpdatedAt) {
@@ -559,6 +560,7 @@ func withReviewMembership(old, hit worklist.WorkItem) worklist.WorkItem {
 	it.Signals.ReviewRequestedBy = ""
 	it.Signals.ReviewRequestedByBot = false
 	it.GitHub.CI = nil
+	it.GitHub.MyReview = nil
 	return it
 }
 
@@ -628,6 +630,7 @@ func retire(it worklist.WorkItem, now time.Time) worklist.WorkItem {
 	// (see reconcileFetched and worklist.KeepCI).
 	clearModelSignals(&it.Signals)
 	it.GitHub.CI = nil
+	it.GitHub.MyReview = nil
 	return it
 }
 
@@ -760,6 +763,7 @@ func runRank(ctx context.Context, p Params, sink Sink) error {
 			// enrich that landed while the model worked (worklist.KeepCI keeps the
 			// stored one).
 			items[i].GitHub.CI = nil
+			items[i].GitHub.MyReview = nil
 			mu.Lock()
 			changed = append(changed, items[i])
 			mu.Unlock()

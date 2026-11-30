@@ -100,6 +100,12 @@ type GitHubRef struct {
 	// nil when unknown (an issue, a pull request enrich has not read yet, or one
 	// whose CI could not be read). Enrich sets it; a refresh keeps the stored one.
 	CI *CISummary `json:"ci,omitempty"`
+
+	// MyReview records the user's latest submitted review of a pull request and the
+	// head commit when it was read, for display only (WorkItem.ReviewState); nil
+	// when the user has submitted none or enrich has not read it. Enrich sets it; a
+	// refresh keeps the stored one (KeepReviewMark).
+	MyReview *ReviewMark `json:"my_review,omitempty"`
 }
 
 // CISummary is the CI picture of one pull request's head commit: how many jobs
