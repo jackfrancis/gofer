@@ -751,6 +751,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`worklist.ClaimDraft`) before calling GitHub, and settles or releases it
   (`SettleDraft`, under its own deadline, never the request's): a draft creates at
   most one review, and a replayed confirmation shows the receipt and sends nothing.
+  A recorded outcome and a replay redirect to the thread's receipt
+  (`#pending-review`, `receiptOnThread`), which links to the review; the result page
+  is only for a refusal, an outcome gofer could not record, or a receipt the thread
+  no longer offers.
   `comment.Service.PendingReview` creates it with the write grant only while the user
   has no pending review there, every commented file's patch still has its digest (a
   related merge into the base can move the merge base without moving head or base

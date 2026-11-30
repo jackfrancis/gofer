@@ -364,17 +364,34 @@ func postCreate(h *Handler, form url.Values, header ...string) *httptest.Respons
 	return rec
 }
 
+// toThread checks that a confirmation answered with a redirect back to the thread,
+// scrolled to the draft's receipt, and returns the thread page it lands on.
+func toThread(t *testing.T, h *Handler, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	want := "/items/thread?id=" + url.QueryEscape(draftItemID) + "#pending-review"
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != want {
+		t.Fatalf("status %d, Location %q, want %q\n%s", rec.Code, rec.Header().Get("Location"), want, rec.Body.String())
+	}
+	page, _ := threadPage(t, h)
+	if !strings.Contains(page, `id="pending-review"`) {
+		t.Errorf("the thread shows no receipt to land on:\n%s", page)
+	}
+	return page
+}
+
 // Creating the pending review sends the stored draft's selected comments, anchored
-// to its commit, never anything from the form but the selection.
+// to its commit, never anything from the form but the selection, and lands back on
+// the thread, whose receipt links to the review.
 func TestCreateDraftReviewSendsTheStoredSelection(t *testing.T) {
 	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true, URL: "https://github.com/o/r/pull/1#pullrequestreview-9"}}
 	th := draftedThread(time.Now().Add(-time.Hour))
 	h, _, _ := draftFixture(t, c, th)
 	rec := postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "c": {"1", "1", "7", "x"}, "body": {"injected"}, "path": {"evil"}},
 		"Sec-Fetch-Site", "same-origin")
-	if rec.Code != http.StatusOK || len(c.reviews) != 1 {
+	if len(c.reviews) != 1 {
 		t.Fatalf("status %d, reviews %+v\n%s", rec.Code, c.reviews, rec.Body.String())
 	}
+	page := toThread(t, h, rec)
 	rv := c.reviews[0]
 	if rv.Repo != "o/r" || rv.Number != 1 || rv.Commit != draftCommit || rv.BaseRef != "main" || rv.Body != "" || len(rv.Comments) != 1 {
 		t.Fatalf("review = %+v", rv)
@@ -385,8 +402,8 @@ func TestCreateDraftReviewSendsTheStoredSelection(t *testing.T) {
 	if len(rv.Patches) != 1 || rv.Patches["b.go"] != worklist.PatchDigest("pb") {
 		t.Errorf("patches sent = %v, want b.go's only", rv.Patches)
 	}
-	if !strings.Contains(rec.Body.String(), "Pending review created") || !strings.Contains(rec.Body.String(), "pullrequestreview-9") {
-		t.Errorf("result page:\n%s", rec.Body.String())
+	if !strings.Contains(page, "Pending review created on GitHub") || !strings.Contains(page, `href="https://github.com/o/r/pull/1#pullrequestreview-9"`) || strings.Contains(page, `action="/items/draft-review/create"`) {
+		t.Errorf("thread after creating:\n%s", page)
 	}
 }
 
@@ -475,17 +492,21 @@ func TestCreateDraftReviewReplayIsSafe(t *testing.T) {
 			t.Errorf("GitHub was asked before the confirmation was claimed: %+v", r)
 		}
 	}
-	if rec := postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"); rec.Code != http.StatusOK {
-		t.Fatalf("first: %d", rec.Code)
-	}
+	toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"))
 	c.during = nil
-	rec := postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")
-	if rec.Code != http.StatusOK || len(c.reviews) != 1 || !strings.Contains(rec.Body.String(), "already confirmed") || !strings.Contains(rec.Body.String(), "pullrequestreview-9") {
-		t.Fatalf("replay: %d, %d reviews\n%s", rec.Code, len(c.reviews), rec.Body.String())
+	page := toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"))
+	if len(c.reviews) != 1 || !strings.Contains(page, "pullrequestreview-9") {
+		t.Fatalf("replay: %d reviews\n%s", len(c.reviews), page)
 	}
-	page, _ := threadPage(t, h)
 	if strings.Contains(page, `action="/items/draft-review/create"`) || !strings.Contains(page, "Pending review created on GitHub") {
 		t.Error("the thread still offers a confirmed draft")
+	}
+	// Where the thread cannot show the receipt (commenting disconnected since), the
+	// replay still says what the earlier confirmation did, on the result page.
+	c.connected = false
+	rec := postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")
+	if rec.Code != http.StatusOK || len(c.reviews) != 1 || !strings.Contains(rec.Body.String(), "already confirmed") || !strings.Contains(rec.Body.String(), "pullrequestreview-9") {
+		t.Fatalf("disconnected replay: %d, %d reviews\n%s", rec.Code, len(c.reviews), rec.Body.String())
 	}
 }
 
@@ -495,13 +516,12 @@ func TestCreateDraftReviewUnknownAndFailure(t *testing.T) {
 	th := draftedThread(time.Now().Add(-time.Hour))
 	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Unknown: true, Error: "lost"}}
 	h, _, _ := draftFixture(t, c, th)
-	postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")
-	rec := postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")
-	if len(c.reviews) != 1 || !strings.Contains(rec.Body.String(), "may have created a pending review") {
-		t.Fatalf("replay after unknown: %d reviews\n%s", len(c.reviews), rec.Body.String())
-	}
-	if page, _ := threadPage(t, h); !strings.Contains(page, "gofer may have created this pending review") {
+	if page := toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")); !strings.Contains(page, "gofer may have created this pending review") {
 		t.Error("the thread does not say the outcome is unknown")
+	}
+	toThread(t, h, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"))
+	if len(c.reviews) != 1 {
+		t.Fatalf("replay after unknown: %d reviews", len(c.reviews))
 	}
 
 	c = &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Error: "The pull request has new commits"}}
@@ -601,11 +621,11 @@ func TestCreateDraftReviewApproval(t *testing.T) {
 		form.Set("id", draftItemID)
 		form.Set("msg", "a")
 		form.Set("digest", th[3].Draft.Digest())
-		rec := postCreate(h, form, "Sec-Fetch-Site", "same-origin")
-		if rec.Code != http.StatusOK || len(c.reviews) != 1 {
-			t.Fatalf("status %d, reviews %+v\n%s", rec.Code, c.reviews, rec.Body.String())
+		page := toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"))
+		if len(c.reviews) != 1 {
+			t.Fatalf("reviews %+v", c.reviews)
 		}
-		return c.reviews[0], rec.Body.String()
+		return c.reviews[0], page
 	}
 
 	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
@@ -628,8 +648,8 @@ func TestCreateDraftReviewApproval(t *testing.T) {
 	if rv.Diff != draftDiff {
 		t.Errorf("approval sent without its diff to check: %q", rv.Diff)
 	}
-	if !strings.Contains(body, "a summary and the approval commands") {
-		t.Errorf("result page:\n%s", body)
+	if !strings.Contains(body, "Pending review created on GitHub") || !strings.Contains(body, "<pre class=\"zz-draft-text\">- Add a test.\n\n/lgtm\n/approve</pre>") {
+		t.Errorf("thread after creating:\n%s", body)
 	}
 	if rv, _ := create(t, approving(), url.Values{"approve": {"1"}}); rv.Body != worklist.ApprovalCommands {
 		t.Errorf("approval only: body %q", rv.Body)
@@ -653,12 +673,9 @@ func TestCreateDraftReviewApprovalOnly(t *testing.T) {
 	if !strings.Contains(page, `name="approve" value="1" checked`) || strings.Contains(page, `name="summary"`) {
 		t.Fatalf("approval-only draft not offered as such")
 	}
-	rec := postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "approve": {"1"}}, "Sec-Fetch-Site", "same-origin")
-	if rec.Code != http.StatusOK || len(c.reviews) != 1 || c.reviews[0].Body != "/lgtm\n/approve" || len(c.reviews[0].Comments) != 0 {
-		t.Fatalf("status %d, reviews %+v", rec.Code, c.reviews)
-	}
-	if !strings.Contains(rec.Body.String(), "created a pending review with the approval commands.") {
-		t.Errorf("result page:\n%s", rec.Body.String())
+	toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "approve": {"1"}}, "Sec-Fetch-Site", "same-origin"))
+	if len(c.reviews) != 1 || c.reviews[0].Body != "/lgtm\n/approve" || len(c.reviews[0].Comments) != 0 {
+		t.Fatalf("reviews %+v", c.reviews)
 	}
 }
 
@@ -685,33 +702,69 @@ func TestCreateDraftReviewShowsTheBodyToPaste(t *testing.T) {
 			}
 		}
 	}
-	rec := postCreate(h, form, "Sec-Fetch-Site", "same-origin")
-	shows(t, "result page", rec.Body.String())
-	if !strings.Contains(rec.Body.String(), `<script src="/static/copy.js" defer></script>`) {
-		t.Error("the result page does not load copy.js")
+	page := toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"))
+	shows(t, "thread", page)
+	if !strings.Contains(page, `<script src="/static/copy.js" defer></script>`) {
+		t.Error("the thread does not load copy.js")
 	}
 	it, _, _ := store.Get(context.Background(), "github:42", draftItemID)
 	if r := it.Thread[3].DraftReceipt; r == nil || r.State != worklist.DraftCreated || r.Body != want {
 		t.Fatalf("receipt = %+v", r)
 	}
-	page, _ := threadPage(t, h)
-	shows(t, "thread", page)
-	shows(t, "replay", postCreate(h, form, "Sec-Fetch-Site", "same-origin").Body.String())
+	shows(t, "replay", toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin")))
 
 	th = draftedThread(time.Now().Add(-time.Hour))
 	c = &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Unknown: true, Error: "lost"}}
 	h, _, _ = draftFixture(t, c, th)
-	out := postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "summary": {"1"}}, "Sec-Fetch-Site", "same-origin").Body.String()
+	out := toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "summary": {"1"}}, "Sec-Fetch-Site", "same-origin"))
 	if !strings.Contains(out, "<pre class=\"zz-draft-text\">- Add a test.</pre>") || strings.Contains(out, "approval commands would never") {
-		t.Errorf("unknown outcome page:\n%s", out)
+		t.Errorf("unknown outcome thread:\n%s", out)
 	}
 
 	th = draftedThread(time.Now().Add(-time.Hour))
 	c = &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true}}
 	h, _, _ = draftFixture(t, c, th)
-	if out := postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "c": {"0"}}, "Sec-Fetch-Site", "same-origin").Body.String(); strings.Contains(out, "zz-review-body") {
+	out = toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "c": {"0"}}, "Sec-Fetch-Site", "same-origin"))
+	if strings.Contains(out, "zz-review-body") {
 		t.Error("a review with no body shows one to paste")
 	}
+	// No link from GitHub: the thread's button opens the pull request's files.
+	if !strings.Contains(out, `href="https://github.com/o/r/pull/1/files"`) {
+		t.Errorf("no fallback link to the pull request:\n%s", out)
+	}
+}
+
+// When gofer cannot record what GitHub did, the thread could not show the link, so
+// the outcome is shown on the result page instead, with what was sent and the body.
+func TestCreateDraftReviewUnrecordedOutcomeShowsTheResultPage(t *testing.T) {
+	th := draftedThread(time.Now().Add(-time.Hour))
+	th[3].Draft.Approve, th[3].Draft.Diff = true, draftDiff
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true, URL: "https://github.com/o/r/pull/1#pullrequestreview-9"}}
+	h, _, mem := draftFixture(t, c, th)
+	h.store = &failingUpdates{Store: mem, after: 1} // the claim lands; the settle does not
+	rec := postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "summary": {"1"}, "approve": {"1"}}, "Sec-Fetch-Site", "same-origin")
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || len(c.reviews) != 1 {
+		t.Fatalf("status %d, %d reviews\n%s", rec.Code, len(c.reviews), body)
+	}
+	for _, want := range []string{"Pending review created", "a summary and the approval commands", "pullrequestreview-9", "Finish your review"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("result page lacks %q", want)
+		}
+	}
+}
+
+// failingUpdates is a store whose writes fail after the first `after` of them.
+type failingUpdates struct {
+	worklist.Store
+	after, n int
+}
+
+func (s *failingUpdates) Update(ctx context.Context, ownerID string, fn func([]worklist.WorkItem) ([]worklist.WorkItem, error)) error {
+	if s.n++; s.n > s.after {
+		return errors.New("store unavailable")
+	}
+	return s.Store.Update(ctx, ownerID, fn)
 }
 
 // When the newest draft read a revision the latest review did not (a push or a

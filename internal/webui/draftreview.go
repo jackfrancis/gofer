@@ -466,6 +466,10 @@ type draftResult struct {
 // submitted or discarded on GitHub, or after a restart, gets the recorded receipt
 // back and writes nothing; the claim is released only when GitHub certainly created
 // nothing.
+//
+// A recorded outcome (created, or unknown) and a replay redirect back to the thread,
+// whose receipt links to the review; the result page is only for a refusal or an
+// outcome gofer could not record.
 func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 	user := h.sessions.CurrentUser(r)
 	rc, creates := h.reviewCreator()
@@ -500,7 +504,7 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 	}
 	if j := it.LatestDraft(); j >= 0 && it.TurnKey(j) == key && it.Thread[j].Draft.Digest() == digest && it.Thread[j].Draft.For(it) {
 		if prior := it.Thread[j].DraftReceipt; prior != nil {
-			h.renderReceipt(w, user, it, prior) // confirmed before, under whatever rules: nothing is sent
+			h.showReceipt(w, r, user, it, key, prior) // confirmed before, under whatever rules: nothing is sent
 			return
 		}
 		if !it.Thread[j].Draft.Current() {
@@ -558,10 +562,10 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadGateway, "gofer could not record this confirmation, so it created nothing. Try again in a moment.")
 		return
 	case prior != nil:
-		h.renderReceipt(w, user, it, prior)
+		h.showReceipt(w, r, user, it, key, prior)
 		return
 	}
-	settle := func(receipt *worklist.DraftReceipt) {
+	settle := func(receipt *worklist.DraftReceipt) bool {
 		// Its own deadline: the request's may have run out reading GitHub, and a
 		// release that never lands would leave a draft nothing was sent for
 		// unconfirmable.
@@ -571,9 +575,12 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 			// The claim stands: the thread shows the draft as possibly created, and no
 			// replay writes again. Safe, if less precise.
 			slog.WarnContext(ctx, "pending review: could not record the outcome", "user", user.ID, "err", err)
+			return false
 		}
+		return true
 	}
 	res, err := rc.PendingReview(ctx, user.ID, rv)
+	settled := false // the receipt was recorded, so the thread shows it
 	switch {
 	case errors.Is(err, comment.ErrNotConnected):
 		settle(nil)
@@ -585,13 +592,21 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadGateway, "gofer could not create the pending review right now; nothing was created. Try again in a moment.")
 		return
 	case res.Created:
-		settle(&worklist.DraftReceipt{State: worklist.DraftCreated, URL: res.URL, Body: rv.Body, At: claimedAt})
+		settled = settle(&worklist.DraftReceipt{State: worklist.DraftCreated, URL: res.URL, Body: rv.Body, At: claimedAt})
 	case res.Unknown:
-		settle(&worklist.DraftReceipt{State: worklist.DraftUnknown, Body: rv.Body, At: claimedAt})
+		settled = settle(&worklist.DraftReceipt{State: worklist.DraftUnknown, Body: rv.Body, At: claimedAt})
 	default:
 		settle(nil) // GitHub certainly created nothing: the owner may try again
 	}
 	slog.InfoContext(ctx, "pending review", "user", user.ID, "created", res.Created, "unknown", res.Unknown, "comments", len(rv.Comments), "approve", approve)
+	// A recorded outcome is shown where the owner confirmed it: the thread, whose
+	// receipt carries the link to the review (or says the outcome is unknown) and the
+	// body to paste. The result page is left for what the thread cannot show: a
+	// refusal, with its reason and any offer to draft again, or an outcome gofer
+	// could not record, whose link would otherwise be lost.
+	if settled && h.receiptOnThread(w, r, user, id, key) {
+		return
+	}
 	view := draftResult{Item: it, Created: res.Created, Unknown: res.Unknown, URL: res.URL, Comments: len(rv.Comments), Summary: summary != "", Approve: approve, Body: rv.Body, Redraft: res.Stale, Key: key, Digest: digest, Error: res.Error}
 	status := http.StatusOK
 	if !res.Created && !res.Unknown {
@@ -626,8 +641,40 @@ func (v draftResult) Parts() string {
 	return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
 }
 
-// renderReceipt answers a confirmation of a draft already confirmed: what the
-// earlier one did, with nothing sent to GitHub now.
+// receiptAnchor is the thread page's element holding the offered draft's receipt.
+const receiptAnchor = "pending-review"
+
+// receiptOnThread redirects to the thread, scrolled to the draft's receipt, when the
+// thread as stored now shows a receipt for the draft on turn key (draftThreadView:
+// the offered draft, so commenting is still on and connected and the item still
+// points at the draft's pull request). It reports whether it did; otherwise the
+// caller renders the result page, so the outcome is never left unshown.
+func (h *Handler) receiptOnThread(w http.ResponseWriter, r *http.Request, user *session.User, id, key string) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), settleTimeout)
+	defer cancel()
+	it, ok, err := h.store.Get(ctx, user.ID, id)
+	if err != nil || !ok {
+		return false
+	}
+	v := h.draftThreadView(ctx, user, it, h.now().UTC())
+	if v == nil || v.Index < 0 || v.Receipt == nil || it.TurnKey(v.Index) != key {
+		return false
+	}
+	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+"#"+receiptAnchor, http.StatusSeeOther)
+	return true
+}
+
+// showReceipt answers a confirmation of a draft already confirmed, with nothing sent
+// to GitHub now: the thread's receipt where it shows one, else the result page.
+func (h *Handler) showReceipt(w http.ResponseWriter, r *http.Request, user *session.User, it worklist.WorkItem, key string, rec *worklist.DraftReceipt) {
+	if h.receiptOnThread(w, r, user, it.ID, key) {
+		return
+	}
+	h.renderReceipt(w, user, it, rec)
+}
+
+// renderReceipt renders the result page for a draft already confirmed: what the
+// earlier confirmation did.
 func (h *Handler) renderReceipt(w http.ResponseWriter, user *session.User, it worklist.WorkItem, rec *worklist.DraftReceipt) {
 	view := draftResult{Item: it, Repeat: true, Created: rec.State == worklist.DraftCreated, URL: rec.URL, Body: rec.Body}
 	if !view.Created {

@@ -161,7 +161,13 @@ review's text is written by a model, so this feature needs that rule amended.
    GitHub calls may have used up: a release must land even when nothing was sent
    because time ran out. A confirmation of a draft that already has a receipt sends
    nothing to GitHub and shows what the earlier one did; the thread shows the receipt
-   instead of the form. A POST answered with any server error (5xx) is `unknown`, never
+   instead of the form. A recorded outcome (`created` or `unknown`) and a replay
+   redirect back to the thread, scrolled to that receipt (`#pending-review`), which
+   links to the review on GitHub (the pull request's files when GitHub gave no link);
+   there is no separate "created" page. A result page is rendered only for what the
+   thread cannot show: a refusal, with its reason (and, when out of date, the offer to
+   draft again), or an outcome gofer could not record, or a receipt the thread no
+   longer offers (commenting disconnected since), so the link is never lost. A POST answered with any server error (5xx) is `unknown`, never
    released: a 500 does not say the write was rolled back.
 8. **Create.** `comment.Service.PendingReview` creates the review with the write grant
    through `internal/ghcomment` (four new calls, public repositories only, no
@@ -307,8 +313,8 @@ open with an empty summary, and submitting it replaces the body gofer created, w
 inline comments survive: the review looks submitted, and the approval commands never
 reach Prow. gofer keeps the review pending, records the body it is about to send on
 the receipt (`DraftReceipt.Body`) in the claim itself, before it contacts GitHub, and
-shows it, with a copy button and that warning, on the result page, on a replay, and in
-the thread's receipt, to paste into the dialog's summary before submitting. Saving it
+shows it, with a copy button and that warning, in the thread's receipt (where a
+confirmation and a replay land) and on the result page when one is rendered, to paste into the dialog's summary before submitting. Saving it
 in the claim means a confirmation cut off after GitHub created the review (still
 `creating`) shows it too. The same applies to any summary.
 
