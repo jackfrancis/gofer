@@ -349,11 +349,11 @@
           {{end}}
           {{if or .Items .Waiting .HiddenItems}}
           {{/* Filters the rows already on the page by title as you type (search.js, which reveals it); a view only, so bulk actions keep the project and label filters' scope. */}}
-          <form class="zz-search" role="search" data-search hidden>
+          {{/* data-account binds the query kept for the tab to this account, as the filter cookies are bound. */}}<form class="zz-search" role="search" data-search{{with .User}} data-account="{{.ID}}"{{end}} hidden>
             <input class="zz-search-input" type="search" placeholder="Search titles" aria-label="Search item titles" autocomplete="off" spellcheck="false" data-search-input title="Show only items whose title contains this text (press / to jump here). Bulk actions still cover every item the project and label filters select.">
           </form>
           {{end}}
-          <p class="zz-count">{{if .Filtered}}{{len .Items}} of {{.TotalItems}} items{{else}}{{len .Items}} item{{if ne (len .Items) 1}}s{{end}}{{end}} on your radar<span data-search-count hidden></span>{{if .WatchRefresh}}<span data-refreshing role="status"{{if not .Refreshing}} hidden{{end}}> · refreshing from GitHub…</span>{{end}}</p>
+          <p class="zz-count"><span data-search-total>{{if .Filtered}}{{len .Items}} of {{.TotalItems}} items{{else}}{{len .Items}} item{{if ne (len .Items) 1}}s{{end}}{{end}} on your radar</span><span data-search-count hidden></span>{{if .WatchRefresh}}<span data-refreshing role="status"{{if not .Refreshing}} hidden{{end}}> · refreshing from GitHub…</span>{{end}}</p>
         </div>
         <div class="zz-toolbar-actions">
           <form method="post" action="/items/refresh">
@@ -406,6 +406,10 @@
             {{template "projectScope" $}}
             <button class="btn btn-sm btn-danger" type="submit" title="Clear every Discuss thread{{template "filterScope" .}}, including on hidden and completed items, so the review workflows can be run again from scratch. This cannot be undone; the work itself is untouched.">Reset Conversations ({{.ResetCount}})</button>
           </form>
+          {{end}}
+          {{if or (and .ConvEnabled .ReviewCount) (eq .SecondOpinionMode "menu" "auto") .ResetCount}}
+          {{/* Shown by search.js while a title search is active: the search never narrows a bulk action. */}}
+          <p class="zz-search-scope" role="status" data-search-scope hidden>The title search only hides rows. Bulk actions still cover every item{{template "filterScope" .}}, including the ones it hides{{if .ResetCount}}: Reset Conversations clears all {{.ResetCount}} conversations{{end}}.</p>
           {{end}}
         </div>
       </div>

@@ -392,7 +392,7 @@ body {
 /* Radar title search (search.js): hidden until the script reveals it; it hides
    non-matching rows and emptied sections with the hidden attribute, which .zz-item's
    own display rules must not override. */
-.zz-search[hidden], .zz-item[hidden], .zz-waiting[hidden], .zz-hidden-list[hidden], .zz-search-empty[hidden] { display: none; }
+.zz-search[hidden], .zz-item[hidden], .zz-waiting[hidden], .zz-hidden-list[hidden], .zz-search-empty[hidden], .zz-search-scope[hidden] { display: none; }
 .zz-search { margin: 0; flex: 1 1 200px; max-width: 280px; }
 .zz-search-input {
   width: 100%; padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px;
@@ -400,3 +400,5 @@ body {
 }
 .zz-search-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
 .zz-search-empty { margin: 0 0 16px; }
+/* Beside the bulk actions while a title search is active: they ignore it. */
+.zz-search-scope { flex-basis: 100%; margin: 0; font-size: 12px; color: var(--attention); text-align: right; }

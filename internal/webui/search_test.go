@@ -31,9 +31,9 @@ func TestRadarSearchTagsEveryRow(t *testing.T) {
 
 	for _, want := range []string{
 		`<script src="/static/search.js" defer></script>`,
-		`<form class="zz-search" role="search" data-search hidden>`,
+		`<form class="zz-search" role="search" data-search data-account="u1" hidden>`,
 		`data-search-input`,
-		`<span data-search-count hidden></span>`,
+		`<span data-search-total>1 item on your radar</span><span data-search-count hidden></span>`,
 		`data-search-empty hidden`,
 		// The title is attribute-escaped, never raw markup.
 		`<div class="zz-item" data-search-title="Fix &#34;quotes&#34; &amp; &lt;tags&gt;">`,
@@ -48,6 +48,28 @@ func TestRadarSearchTagsEveryRow(t *testing.T) {
 	}
 	if n := strings.Count(out, "data-search-section>"); n != 2 {
 		t.Errorf("%d searchable sections, want 2 (waiting, hidden)", n)
+	}
+}
+
+// While a title search is active, a note beside the bulk actions says they ignore it,
+// and names what Reset Conversations would clear, so narrowing the list to one row never
+// reads as narrowing an irreversible reset. It is rendered hidden (search.js shows it)
+// and only when there is a bulk action to warn about.
+func TestRadarSearchWarnsBesideBulkActions(t *testing.T) {
+	thread := []worklist.Message{{Role: "user", Content: "hi"}}
+	out := renderPage(t, pageData{View: "worklist", User: &session.User{ID: "u1"}, ConvEnabled: true, ResetCount: 2, ProjectsFiltered: true,
+		Items: []worklist.WorkItem{{ID: "a", GitHub: worklist.GitHubRef{Title: "A"}, Thread: thread}}})
+	want := `<p class="zz-search-scope" role="status" data-search-scope hidden>The title search only hides rows. Bulk actions still cover every item in the selected projects, including the ones it hides: Reset Conversations clears all 2 conversations.</p>`
+	if !strings.Contains(out, want) {
+		t.Fatalf("radar lacks the bulk-scope note %q:\n%s", want, out)
+	}
+	if reset, note := strings.Index(out, "Reset Conversations (2)"), strings.Index(out, "data-search-scope"); reset < 0 || note < reset {
+		t.Fatal("the note belongs beside the bulk actions, after Reset")
+	}
+
+	none := renderPage(t, pageData{View: "worklist", User: &session.User{ID: "u1"}, Items: []worklist.WorkItem{{ID: "a", GitHub: worklist.GitHubRef{Title: "A"}}}})
+	if strings.Contains(none, "data-search-scope") {
+		t.Fatal("no bulk action, so no note")
 	}
 }
 
@@ -85,7 +107,11 @@ func TestSearchScriptServed(t *testing.T) {
 		t.Fatalf("GET /static/search.js = %d", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"data-search-title", "[data-comment-item]", "r.box && r.box.checked", "form.hidden = false"} {
+	for _, want := range []string{
+		"data-search-title", "[data-comment-item]", "r.box && r.box.checked", "form.hidden = false",
+		// The saved query is bound to the account; a checkbox change re-applies the search.
+		`v.u === account`, `document.addEventListener("change"`,
+	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("search.js lacks %q", want)
 		}
