@@ -863,6 +863,38 @@ func TestReceiptResultPageNamesThePinnedPullRequest(t *testing.T) {
 	}
 }
 
+// The fallback link (no review URL from GitHub) is built from the draft's pin even
+// when the item still names the same repository and number: DraftReview.For never
+// compares the stored URL, so a write-back that changed only the URL must not send
+// the owner elsewhere, on the thread's receipt (created or unknown) or the result
+// page. The item's title is still shown, since the item names that pull request.
+func TestReceiptLinksFollowThePinNotTheStoredURL(t *testing.T) {
+	retarget := func(store worklist.Store) {
+		_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+			cur[0].GitHub.URL = "https://github.com/o/other/pull/7"
+			return cur, nil
+		})
+	}
+	for _, res := range []comment.ReviewResult{{Created: true}, {Unknown: true, Error: "lost"}} {
+		th := draftedThread(time.Now().Add(-time.Hour))
+		c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: res}
+		h, _, store := draftFixture(t, c, th)
+		post := postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin")
+		retarget(store)
+		page := toThread(t, h, post, false)
+		receipt := page[strings.Index(page, `id="pending-review"`):]
+		if !strings.Contains(receipt, `href="https://github.com/o/r/pull/1/files"`) || strings.Contains(receipt, "o/other") {
+			t.Errorf("created %v: the thread's receipt does not link the pinned pull request:\n%s", res.Created, receipt)
+		}
+		c.connected = false
+		rec := followReceipt(t, h, post, false)
+		body := rec.Body.String()
+		if !strings.Contains(body, `href="https://github.com/o/r/pull/1`) || strings.Contains(body, "o/other") || !strings.Contains(body, "o/r #1</a> fix</p>") {
+			t.Errorf("created %v: the result page does not link the pinned pull request, or lost the title:\n%s", res.Created, body)
+		}
+	}
+}
+
 // When the conversation is reset while GitHub creates the review, settling finds no
 // claim and writes nothing: the confirmation shows what GitHub answered on the result
 // page, with the link, rather than redirecting to a thread with no record of it, and
@@ -887,13 +919,15 @@ func TestCreateDraftReviewResetMeanwhileShowsTheResult(t *testing.T) {
 	}
 }
 
-// A replay's redirect names the attempt it found, never just the turn: if that
-// attempt is released (GitHub refused it), the thread says it created nothing and
-// shows the draft as it stands, without the replay notice; if a later attempt then
-// succeeds, its receipt is shown as itself, not as the earlier attempt's result; if
-// the conversation was cleared, the thread says gofer cannot tell. A confirmation's
-// own redirect whose receipt was cleared says so too, and a link naming no attempt
-// is ignored.
+// A replay's redirect names the attempt it found, never just the turn. Once the turn
+// no longer carries that attempt's receipt (released, a later attempt's in its place,
+// the conversation cleared, or a store restored from before the claim), the thread
+// says the outcome is not known here and to check GitHub, never that the attempt
+// created nothing, since gofer records no refusal; it shows the draft as it stands
+// without the replay notice, and a later attempt's receipt as itself. The note holds
+// the redirect's anchor, so the browser lands on it, not on that later receipt. A
+// confirmation's own redirect whose receipt is gone says so too, and a link naming no
+// attempt is ignored.
 func TestReplayRedirectIsBoundToItsAttempt(t *testing.T) {
 	th := draftedThread(time.Now().Add(-time.Hour))
 	first := time.Now().Add(-time.Second).UTC()
@@ -917,6 +951,10 @@ func TestReplayRedirectIsBoundToItsAttempt(t *testing.T) {
 		if rec.Code != http.StatusOK || !strings.Contains(page, note) || strings.Contains(page, replayNotice) {
 			t.Errorf("%s: status %d, want note %q and no replay notice:\n%s", name, rec.Code, note, page)
 		}
+		const anchor = `id="pending-review"`
+		if strings.Count(page, anchor) != 1 || !strings.Contains(page, `<div class="zz-stalled" `+anchor+` role="alert">`) {
+			t.Errorf("%s: the redirect's anchor is not on the note alone:\n%s", name, page)
+		}
 		for _, w := range wants {
 			if !strings.Contains(page, w) {
 				t.Errorf("%s: page lacks %q", name, w)
@@ -926,16 +964,16 @@ func TestReplayRedirectIsBoundToItsAttempt(t *testing.T) {
 
 	// The confirmation in progress is released: the draft is offered again.
 	setReceipt(nil)
-	check(t, "released", replayEnded, `action="/items/draft-review/create"`)
+	check(t, "released", replayUnavailable, `action="/items/draft-review/create"`, `href="https://github.com/o/r/pull/1/files"`)
 	// A later confirmation succeeds: shown as itself, never as the earlier one's.
 	setReceipt(&worklist.DraftReceipt{State: worklist.DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-2", At: first.Add(time.Minute)})
-	check(t, "later attempt", replayEnded, "pullrequestreview-2", "Pending review created on GitHub")
+	check(t, "later attempt", replayUnavailable, "pullrequestreview-2", "Pending review created on GitHub", `<div class="zz-draft-receipt">`)
 	// The conversation is cleared.
 	_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
 		cur[0].Thread = nil
 		return cur, nil
 	})
-	check(t, "cleared", replayCleared)
+	check(t, "cleared", replayUnavailable)
 
 	// A confirmation's own receipt cleared before the redirect is followed.
 	th = draftedThread(time.Now().Add(-time.Hour))
@@ -946,7 +984,7 @@ func TestReplayRedirectIsBoundToItsAttempt(t *testing.T) {
 		cur[0].Thread = nil
 		return cur, nil
 	})
-	check(t, "own receipt cleared", receiptCleared)
+	check(t, "own receipt cleared", receiptUnavailable)
 
 	// No attempt named (an older link): the thread as it is, no note.
 	if page := getThread(h, "/items/thread?id="+url.QueryEscape(draftItemID)+"&receipt=a").Body.String(); strings.Contains(page, `class="zz-stalled" role="alert"`) {

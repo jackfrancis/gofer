@@ -757,8 +757,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   to the review; the GET shows that attempt's receipt, or the result page for it
   (naming the draft's pinned pull request, `draftResult.pin`) when the thread no
   longer offers that draft (`threadReceipt`), never whichever draft or attempt is
-  current, and says what became of an attempt no longer on the turn
-  (`ReceiptNote`). The POST redirects only when `SettleDraft` reports it wrote; a
+  current, and when the turn no longer carries that attempt's receipt says its
+  outcome is unavailable and to check GitHub (`ReceiptNote`, which then holds the
+  anchor), never that it created nothing: no refusal is recorded. Every fallback link
+  is built from the draft's repository and number (`draftPRURL`), never the item's
+  stored URL. The POST redirects only when `SettleDraft` reports it wrote; a
   claim gone meanwhile (a reset) gets the result page, writing nothing back. The
   result page is otherwise only for a refusal or an outcome gofer could not record.
   `comment.Service.PendingReview` creates it with the write grant only while the user

@@ -63,6 +63,9 @@ type draftThread struct {
 	// than draftReviewTimeout, whose request gofer never settled.
 	Receipt     *worklist.DraftReceipt
 	Interrupted bool
+	// PRURL is the pull request the offered draft is pinned to (draftPRURL), which the
+	// receipt links when GitHub gave no link to the review.
+	PRURL string
 	// Replay marks a thread reached from a confirmation that found the offered draft
 	// already confirmed (query replay=1, for the turn named by query receipt): the
 	// receipt then says nothing was sent this time.
@@ -245,6 +248,7 @@ func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it wo
 		}
 		v.Index = i
 		v.Digest = it.Thread[i].Draft.Digest()
+		v.PRURL = draftPRURL(it.Thread[i].Draft, it)
 		v.Receipt = it.Thread[i].DraftReceipt
 		v.Interrupted = v.Receipt != nil && v.Receipt.State == worklist.DraftCreating && now.Sub(v.Receipt.At) > draftReviewTimeout
 	}
@@ -467,11 +471,24 @@ type draftResult struct {
 func (v *draftResult) pin(d *worklist.DraftReview) {
 	g := v.Item.GitHub
 	v.Repo, v.Number, v.PRURL, v.Title = g.Repo, g.Number, g.URL, g.Title
-	if d != nil && !d.For(v.Item) {
-		// BoundDraft admitted only an owner/name repository and a positive number.
-		v.Repo, v.Number, v.Title = d.Repo, d.Number, ""
-		v.PRURL = "https://github.com/" + d.Repo + "/pull/" + strconv.Itoa(d.Number)
+	if d != nil {
+		v.Repo, v.Number, v.PRURL = d.Repo, d.Number, draftPRURL(d, v.Item)
+		if !d.For(v.Item) {
+			v.Title = ""
+		}
 	}
+}
+
+// draftPRURL is the pull request draft d is pinned to, on GitHub, built from the pin
+// alone: DraftReview.For compares the repository and number, never the item's stored
+// URL, so a URL a write-back changed must not stand in for the pin's. A nil draft
+// gives the item's URL.
+func draftPRURL(d *worklist.DraftReview, it worklist.WorkItem) string {
+	if d == nil {
+		return it.GitHub.URL
+	}
+	// BoundDraft admitted only an owner/name repository and a positive number.
+	return "https://github.com/" + d.Repo + "/pull/" + strconv.Itoa(d.Number)
 }
 
 // CreateDraftReview handles POST /items/draft-review/create (same-origin only). It
@@ -693,17 +710,16 @@ func draftReceiptURL(id, key string, at time.Time, replay bool) string {
 	return "/items/thread?" + q.Encode() + "#" + receiptAnchor
 }
 
-// Notes a thread reached from a confirmation shows when the receipt it names
-// (draftReceiptURL) is not on the turn.
+// Notes a thread reached from a confirmation shows when the turn no longer carries
+// the receipt of the attempt it names (draftReceiptURL). gofer records no refusal: a
+// release (GitHub certainly created nothing), a cleared conversation and a store
+// restored from before the claim all leave the same absence, so a note never says the
+// attempt created nothing, only that its outcome is not known here.
 const (
-	// replayEnded: a replay found a claim in progress, and the turn now carries no
-	// receipt or another attempt's. A claim leaves its turn only when released, which
-	// GitHub's certain refusal alone does, so that attempt created nothing.
-	replayEnded = "This submission sent nothing to GitHub, and the confirmation it found in progress ended without creating a review. The thread below shows the draft as it stands now."
-	// replayCleared: a replay's turn is gone (the conversation was cleared).
-	replayCleared = "This submission sent nothing to GitHub. The confirmation it found in progress is no longer recorded in this conversation (it was cleared since), so gofer cannot say what it did: check the pull request on GitHub."
-	// receiptCleared: a confirmation's recorded receipt is gone from the conversation.
-	receiptCleared = "gofer recorded what this confirmation did, but that record is no longer in this conversation (it was cleared since). Check the pull request on GitHub for the pending review."
+	// replayUnavailable: a replay found a claim in progress whose outcome is gone.
+	replayUnavailable = "This submission sent nothing to GitHub. gofer no longer has a record of what the confirmation it found in progress did, so it may or may not have created a pending review: check the pull request on GitHub before confirming again."
+	// receiptUnavailable: a confirmation's recorded receipt is gone.
+	receiptUnavailable = "gofer recorded what this confirmation did, but that record is no longer in this conversation. Check the pull request on GitHub for the pending review before confirming again."
 )
 
 // threadReceipt handles a thread GET reached from a confirmation (draftReceiptURL).
@@ -737,14 +753,19 @@ func (h *Handler) threadReceipt(w http.ResponseWriter, r *http.Request, user *se
 		}
 		h.renderReceipt(w, user, it, j, replay, now)
 		return true
-	case !replay:
-		// Recorded when the POST redirected, and settled receipts are never replaced.
-		data.ReceiptNote = receiptCleared
-	case ok:
-		data.ReceiptNote = replayEnded
+	case replay:
+		data.ReceiptNote = replayUnavailable
 	default:
-		data.ReceiptNote = replayCleared
+		// Recorded when the POST redirected, and settled receipts are never replaced.
+		data.ReceiptNote = receiptUnavailable
 	}
+	// The pull request to check: the turn's draft's pin while the turn is there, else
+	// the item's, the best gofer has once the conversation was cleared.
+	var d *worklist.DraftReview
+	if ok {
+		d = it.Thread[j].Draft
+	}
+	data.ReceiptNoteURL = draftPRURL(d, it)
 	return false
 }
 

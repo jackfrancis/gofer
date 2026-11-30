@@ -113,7 +113,11 @@
         </div>
         {{template "ci" ciSummary .Item}}
       </div>
-      {{with .ReceiptNote}}<p class="zz-stalled" role="alert">{{.}}</p>{{end}}
+      {{/* What became of the confirmation this page was reached from. It holds the redirect's anchor then, so the browser lands here, not on whatever receipt the thread shows now. */}}
+      {{with .ReceiptNote}}<div class="zz-stalled" id="pending-review" role="alert">
+        <p>{{.}}</p>
+        <div class="zz-actions"><a class="btn btn-sm" href="{{$.ReceiptNoteURL}}/files" target="_blank" rel="noopener noreferrer">Check pull request on GitHub</a></div>
+      </div>{{end}}
       <div class="zz-chat">
         {{range $i, $m := .Item.Thread}}
           {{if isSynthesisRequest $m}}{{else if isSecondOpinionRequest $m}}
@@ -142,15 +146,15 @@
             {{if and $.Draft $m.Draft (eq $i $.Draft.Index)}}
             {{with $.Draft.Receipt}}
             {{/* Already confirmed: say what happened; never offer to create it again. */}}
-            <div class="zz-draft-receipt" id="pending-review">
+            <div class="zz-draft-receipt"{{if not $.ReceiptNote}} id="pending-review"{{end}}>
               {{if $.Draft.Replay}}<p class="zz-meta" role="status">This draft was already confirmed, so gofer sent nothing to GitHub now: the selection you just submitted was not used. This is what the earlier confirmation did.</p>{{end}}
               {{if eq .State "created"}}
               <p role="status">Pending review created on GitHub. It is a draft only you can see until you submit it: open it on GitHub to edit, submit or discard it. To start over, draft the comments again.</p>
-              <div class="zz-actions"><a class="btn btn-sm btn-primary" href="{{with .URL}}{{.}}{{else}}{{$.Item.GitHub.URL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open pending review on GitHub</a></div>
+              <div class="zz-actions"><a class="btn btn-sm btn-primary" href="{{with .URL}}{{.}}{{else}}{{$.Draft.PRURL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open pending review on GitHub</a></div>
               {{else}}
               <p role="alert">{{if and (eq .State "creating") (not $.Draft.Interrupted)}}gofer is creating this pending review; reload in a moment.{{else}}gofer may have created this pending review (its answer was lost, or the request was interrupted). Check the pull request on GitHub; gofer will not create another from this draft. To start over, draft the comments again.{{end}}</p>
               {{/* Not "Open pending review": gofer does not know one exists. */}}
-              <div class="zz-actions"><a class="btn btn-sm" href="{{$.Item.GitHub.URL}}/files" target="_blank" rel="noopener noreferrer">Check pull request on GitHub</a></div>
+              <div class="zz-actions"><a class="btn btn-sm" href="{{$.Draft.PRURL}}/files" target="_blank" rel="noopener noreferrer">Check pull request on GitHub</a></div>
               {{end}}
               {{template "reviewBody" .Body}}
             </div>

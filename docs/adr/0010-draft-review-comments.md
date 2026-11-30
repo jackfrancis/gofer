@@ -171,12 +171,16 @@ review's text is written by a model, so this feature needs that rule amended.
    time, so of two tabs the user knows which selection took effect. The GET shows that
    attempt's receipt, never whichever draft the thread offers by then, and renders the
    result page for it when the thread no longer offers that draft (commenting
-   disconnected, a newer draft from another tab, the item hidden), naming and linking
-   the pull request the draft was pinned to, not the one the item names by then. When
-   the turn no longer carries that attempt's receipt, the thread says what became of
-   it and never shows another attempt's receipt as its result: a replay's attempt that
-   was released (only GitHub's certain refusal releases a claim) created nothing; a
-   cleared conversation leaves gofer unable to say. The POST redirects only when
+   disconnected, a newer draft from another tab, the item hidden). Both name and link
+   the pull request the draft was pinned to, built from its repository and number,
+   never the item's stored URL (`DraftReview.For` does not compare it). When the turn
+   no longer carries that attempt's receipt, the thread says the outcome is not known
+   here, with a link to check the pull request on GitHub before confirming again, and
+   never shows another attempt's receipt as its result. It never says the attempt
+   created nothing: gofer records no refusal, and a release, a cleared conversation and
+   a store restored from before the claim all leave the same absence. That note holds
+   the redirect's anchor, so the browser lands on it, not on a later attempt's receipt
+   further down. The POST redirects only when
    settling wrote the outcome (`SettleDraft` reports it): if the conversation was reset
    while GitHub worked, the claim is gone and the result page shows what GitHub
    answered, writing nothing back. A result page is otherwise rendered only for a
