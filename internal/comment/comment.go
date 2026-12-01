@@ -198,14 +198,17 @@ func (s *Service) Post(ctx context.Context, userID string, targets []Target, bod
 	return s.run(ctx, userID, cred, targets, body, nil), nil
 }
 
-// approvable is Approve PR's check of one target right before its comment posts.
-type approvable func(Target) error
+// approvable is Approve PR's check of one target (ghcomment.Client.Approvable): it
+// returns the node ID of the pull request it verified is the one the row was checked
+// for, which the approval is addressed to.
+type approvable func(Target) (string, error)
 
 // run is the batch's writes under cred: for each target in order, the comment and,
 // when check is set (Approve PR), first that check, then, once the comment certainly
 // posted and after the pause, that check again (a push or retarget during the pause
-// would otherwise reach the approval, whose commit_id pins the head but not the
-// base), and an APPROVE review pinned to the target's Head. Every write waits out the
+// would otherwise reach the approval, whose commit pins the head but not the base),
+// and an APPROVE review pinned to the target's Head, addressed to the pull request
+// node that last check verified is the item the row was checked for (Target.Key). Every write waits out the
 // spacing after the first (pause) and, right before it is sent, reads the grant
 // again (granted): after the target's check, which pages through GitHub, and for the
 // first write of an Approve PR batch too, since its checks ran after the grant was
@@ -270,7 +273,7 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 		if approve {
 			// The comment is a Prow command with no commit: check the head (and the
 			// rest) again right before it, not only before the batch.
-			if err := check(t); err != nil {
+			if _, err := check(t); err != nil {
 				if msg := refusal(err); msg != "" {
 					out[i].Error = "Not posted: " + msg
 				} else {
@@ -320,7 +323,8 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 			out[i].ApproveError = "Not approved: " + halt
 			continue
 		}
-		if err := check(t); err != nil {
+		node, err := check(t)
+		if err != nil {
 			// The comment stands; only the approval is skipped.
 			if msg := refusal(err); msg != "" {
 				out[i].ApproveError = "Not approved: " + msg
@@ -334,7 +338,9 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 			continue
 		}
 		writes++
-		link, err = ap.Approve(ctx, cred.AccessToken, t.Repo, t.Number, t.Head)
+		// Addressed to the pull request the check just verified, never by repository
+		// and number, which another pull request with the same revision could take.
+		link, err = ap.Approve(ctx, cred.AccessToken, t.Repo, node, t.Head)
 		switch {
 		case err == nil:
 			out[i].Approved, out[i].ReviewURL = true, link

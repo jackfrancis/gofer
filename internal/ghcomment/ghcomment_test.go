@@ -501,7 +501,7 @@ func TestGraphQLOutcome(t *testing.T) {
 				return errors.Is(err, ErrOutcomeUnknown) && errors.As(err, &rl) && rl.RetryAfter == 75*time.Second
 			}},
 	} {
-		link, err := graphQLOutcome([]byte(tc.body), tc.hdr, time.Now())
+		link, err := graphQLOutcome([]byte(tc.body), tc.hdr, time.Now(), "addComment", createdComment)
 		if !tc.check(link, err) {
 			t.Errorf("%s: link %q, err %v", tc.name, link, err)
 		}

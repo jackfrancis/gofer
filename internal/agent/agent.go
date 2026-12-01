@@ -284,6 +284,10 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// the item in one second, or when the search lags: only a direct read can tell,
 	// and what it reads is what is written (resolveTies).
 	now := time.Now().UTC()
+	// Which items the review search itself returned, read before any direct read
+	// (resolveTies, confirmReturns) or reconciliation adds a request to an item's
+	// reasons: only these are evidence of a fresh request (freshRequests).
+	searched := reviewHits(fetch.Items, fetch.OthersDrafts)
 	items, reopened, tiedRetired := resolveTies(ctx, gh, holder.Token(), items, existing, now)
 	// An observation of an item archived from its ID, while another item holds it, is
 	// settled by a direct read of the path, whatever its timestamp says (a lagging
@@ -293,14 +297,10 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	items, othersDrafts, occupantRetired := rr.items, rr.drafts, rr.retired
 	items, pinned := keepNewerState(items, existing, reopened)
 	items, carried := reconcileFetched(items, existing, fetch.ReviewRequestsComplete)
-	// A returned item's request kept from its archive is carried like any other, and
-	// only one the review search returned is evidence of a fresh request
+	// A returned item's request kept from its archive is carried like any other
 	// (confirmReturns).
 	maps.Copy(carried, rr.carried)
-	reviews := reviewSearch{hits: freshRequests(items, carried), complete: fetch.ReviewRequestsComplete} // before retired items join the write
-	for id := range rr.notSearched {
-		delete(reviews.hits, id)
-	}
+	reviews := reviewSearch{hits: freshRequests(items, carried, searched), complete: fetch.ReviewRequestsComplete} // before retired items join the write
 	// settlePins may leave a stale hit out of the write, after the search it showed is
 	// recorded in reviews.
 	items = settlePins(items, existing, pinned)
@@ -442,13 +442,34 @@ type reviewSearch struct {
 	complete bool
 }
 
-// freshRequests names the fetched items this refresh's review-requested search
-// returned: those carrying ReasonReviewRequested that reconcileFetched did not carry
-// over from the store.
-func freshRequests(fetched []worklist.WorkItem, carried map[string]bool) map[string]bool {
+// reviewHits names the items this refresh's review-requested search returned, hits
+// and other contributors' drafts alike, from the fetch as the searches gave it: only
+// that search sets ReasonReviewRequested on a fetched copy. A direct read that names
+// the user among the requested reviewers (resolveTies, confirmReturns) is not a hit:
+// it says nothing about a team request.
+func reviewHits(fetched []worklist.WorkItem, drafts map[string]worklist.WorkItem) map[string]bool {
+	hits := make(map[string]bool)
+	for _, it := range fetched {
+		if slices.Contains(it.Signals.Reasons, worklist.ReasonReviewRequested) {
+			hits[it.ID] = true
+		}
+	}
+	for id, d := range drafts {
+		if slices.Contains(d.Signals.Reasons, worklist.ReasonReviewRequested) {
+			hits[id] = true
+		}
+	}
+	return hits
+}
+
+// freshRequests names the items whose request is fresh evidence from this refresh's
+// review-requested search: the search returned them (searched, reviewHits), they
+// still carry ReasonReviewRequested, and reconcileFetched (or confirmReturns) did not
+// carry the request over from the store.
+func freshRequests(fetched []worklist.WorkItem, carried, searched map[string]bool) map[string]bool {
 	fresh := make(map[string]bool)
 	for _, it := range fetched {
-		if !carried[it.ID] && slices.Contains(it.Signals.Reasons, worklist.ReasonReviewRequested) {
+		if searched[it.ID] && !carried[it.ID] && slices.Contains(it.Signals.Reasons, worklist.ReasonReviewRequested) {
 			fresh[it.ID] = true
 		}
 	}
@@ -776,17 +797,16 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 // returnsResult is what confirmReturns settled: the hits and drafts to go on with,
 // the current items to retire, and, by ID: observations a direct read proved are not
 // at their path (redirected: it redirects to another repository, so they are no
-// evidence the path is in use, retireMissing); returned items whose review request
-// was kept from their archive (carried, for enrich to drop if the timeline shows it
-// ended); and returned items whose request the review search did not return
-// (notSearched: no evidence of a fresh request, github.ActivityOptions.ReviewRequested).
+// evidence the path is in use, retireMissing); and returned items whose review
+// request was kept from their archive (carried, for enrich to drop if the timeline
+// shows it ended). Whether a request is fresh evidence is decided by the review
+// search alone (reviewHits).
 type returnsResult struct {
-	items       []worklist.WorkItem
-	drafts      map[string]worklist.WorkItem
-	retired     []worklist.WorkItem
-	redirected  map[string]bool
-	carried     map[string]bool
-	notSearched map[string]bool
+	items      []worklist.WorkItem
+	drafts     map[string]worklist.WorkItem
+	retired    []worklist.WorkItem
+	redirected map[string]bool
+	carried    map[string]bool
 }
 
 // confirmReturns settles each observation, a search hit (fetched) or another
@@ -849,7 +869,7 @@ func confirmReturns(ctx context.Context, gh *github.Client, token string, fetche
 	settled := make(map[int]worklist.WorkItem) // fetched index -> its replacement
 	dropped := make(map[int]bool)              // fetched indices dropped
 	res.drafts = maps.Clone(drafts)
-	res.redirected, res.carried, res.notSearched = map[string]bool{}, map[string]bool{}, map[string]bool{}
+	res.redirected, res.carried = map[string]bool{}, map[string]bool{}
 	var returned []worklist.WorkItem // drafts confirmed by a read, written as items
 	var login string
 	rctx, cancel := reserveContext(ctx, tieReserve)
@@ -869,7 +889,10 @@ func confirmReturns(ctx context.Context, gh *github.Client, token string, fetche
 			case !strings.EqualFold(read.Item.GitHub.Repo, c.obs.GitHub.Repo):
 				if !res.redirected[c.obs.ID] {
 					res.redirected[c.obs.ID] = true
-					if cur := stored[c.obs.ID]; cur.OnRadar() {
+					// Retired whether or not it shows: a hidden row too, which keeps
+					// its hidden flag (the store's, MergeRunItems), so it can never be
+					// unhidden at the address it left.
+					if cur, ok := stored[c.obs.ID]; ok && cur.Meta.CompletedAt.IsZero() {
 						res.retired = append(res.retired, retire(cur, now))
 					}
 				}
@@ -883,9 +906,6 @@ func confirmReturns(ctx context.Context, gh *github.Client, token string, fetche
 					var why requestEvidence
 					replaced, why = returning(it, arch, c.obs, read.OthersDraft, login, reviewsComplete, now)
 					ok = true
-					if slices.Contains(replaced.Signals.Reasons, worklist.ReasonReviewRequested) && !why.searched {
-						res.notSearched[c.obs.ID] = true
-					}
 					if why.carried {
 						res.carried[c.obs.ID] = true
 					}
@@ -969,7 +989,10 @@ func returning(it, arch, obs worklist.WorkItem, othersDraft bool, login string, 
 	switch {
 	case requested:
 		reasons = append(reasons, worklist.ReasonReviewRequested)
-		if why.carried {
+		// The archive's requester and team confirmation stand while a request does,
+		// whatever supports it: enrich keeps a confirmation only while each request it
+		// covers is still outstanding, and the timeline replaces the requester.
+		if slices.Contains(arch.Signals.Reasons, worklist.ReasonReviewRequested) {
 			if it.Signals.ReviewRequestedBy == "" {
 				it.Signals.ReviewRequestedBy, it.Signals.ReviewRequestedByBot = arch.Signals.ReviewRequestedBy, arch.Signals.ReviewRequestedByBot
 			}

@@ -783,3 +783,114 @@ func TestRunIngestRedirectRetiresDuringAPartialFetch(t *testing.T) {
 		t.Fatalf("known alias is still an active item for displaced ID %d, alongside the verified canonical PR %d", old.GitHub.IssueID, newItem.GitHub.IssueID)
 	}
 }
+
+// An on-radar row and a hidden but open row are both retired by a full refresh
+// when the repository has moved. Exercise the same redirect fixture as the PR tests,
+// with a user hide before the full refresh.
+func TestRunIngestRedirectRetiresAHiddenDisplacedItem(t *testing.T) {
+	s, _ := returnFixture(t, false)
+	ctx := context.Background()
+	err := s.Update(ctx, "owner", func(current []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		for i := range current {
+			if current[i].ID == "github:o/r#1" && current[i].GitHub.IssueID == 202 {
+				worklist.HideItem(&current[i], mustTime(tieLater))
+				return current[i : i+1], nil
+			}
+		}
+		return nil, fmt.Errorf("fixture has no displaced PR")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := redirectServer(t)
+	if err := Run(ctx, Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	old := getItem(s, "github:o/r#1")
+	if !old.IsHidden() || old.InHiddenList() || old.Meta.CompletedAt.IsZero() {
+		t.Fatalf("confirmed redirect after a complete fetch left the old row: hidden=%v still in hidden list=%v retired=%v", old.IsHidden(), old.InHiddenList(), !old.Meta.CompletedAt.IsZero())
+	}
+	if worklist.UnhideItem(&old) && old.OnRadar() {
+		t.Fatal("Unhide brings back the known-displaced row")
+	}
+}
+
+// A fresh review-search hit is still known to refer to only the earlier team
+// while its exact request is outstanding; a newer team must not broaden that confirmation.
+func TestRunIngestReturnKeepsItsTeamConfirmation(t *testing.T) {
+	a := prItem(1)
+	a.GitHub.IssueID = 101
+	a.GitHub.Author = "alice"
+	a.GitHub.Title = "A"
+	a.GitHub.UpdatedAt = mustTime(tieAt)
+	a.Signals.OpenedAt = mustTime(tieOpened)
+	a.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested}
+	a.Signals.ReviewRequestedBy = "bob"
+	a.Signals.TeamConfirmed = worklist.NewTeamConfirmation([]worklist.ConfirmedRequest{{Team: "reviewers", At: mustTime(tieAt)}})
+	s := worklist.NewMemoryStore()
+	s.Seed("owner", a)
+	b := withIssueID(tieHit(1, "B", tieEarlier, tieLater, false), 202)
+	storeRefresh(t, s, b, b, withIssueID(tiePull(1, "B", tieEarlier, tieLater, false), 1202))
+	const after = "2026-03-01T10:00:00Z"
+	hit := withIssueID(tieHit(1, "A returned", tieOpened, after, false), 101)
+	issue := hit
+	pull := withIssueID(tiePull(1, "A returned", tieOpened, after, false), 1101)
+	var reads int
+	base := fullRefreshServer(t, hit, issue, pull, &reads)
+	timeline := fmt.Sprintf(`[{"event":"review_requested","created_at":%q,"requested_team":{"slug":"reviewers"},"actor":{"login":"bob"}},{"event":"review_requested","created_at":%q,"requested_team":{"slug":"other-team"},"actor":{"login":"carol"}}]`, tieAt, tieLater)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/search/issues" && strings.Contains(r.URL.Query().Get("q"), "review-requested:@me"):
+			fmt.Fprintf(w, `{"total_count":1,"items":[%s]}`, hit)
+		case r.URL.Path == "/repos/o/r/issues/1/timeline":
+			fmt.Fprint(w, timeline)
+		default:
+			base.Config.Handler.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	got := getItem(s, a.ID)
+	if got.GitHub.IssueID != 101 || !got.OnRadar() {
+		t.Fatal("A failed to return")
+	}
+	c := got.Signals.TeamConfirmed
+	if c == nil || len(c.Requests) != 1 || c.Requests[0].Team != "reviewers" || got.Signals.ReviewRequestedBy != "bob" {
+		t.Fatalf("the original team request is unchanged: confirmations=%+v requester=%q; want only reviewers and bob", c, got.Signals.ReviewRequestedBy)
+	}
+}
+
+// A direct read after an ordinary same-second closure is not itself a hit of
+// review-requested:@me. Only an observed hit proves any requested team covers the viewer.
+func TestRunIngestTiedReopenIsNoReviewSearchHit(t *testing.T) {
+	old := closedAtTie()
+	old.GitHub.IssueID = 101
+	s := worklist.NewMemoryStore()
+	s.Seed("owner", old)
+	hit := withIssueID(tieHit(1, "A tied-open hit", tieOpened, tieAt, false), 101)
+	pull := withIssueID(tiePull(1, "A now open", tieOpened, tieLater, false), 1101)
+	pull = strings.Replace(pull, `"number":1`, `"requested_reviewers":[{"login":"me"}],"number":1`, 1)
+	var reads int
+	base := fullRefreshServer(t, hit, hit, pull, &reads)
+	timeline := `[{"event":"review_requested","created_at":"2026-02-01T00:00:01Z","requested_reviewer":{"login":"me"},"actor":{"login":"bob"}},{"event":"review_request_removed","created_at":"2026-02-01T00:00:02Z","requested_reviewer":{"login":"me"},"actor":{"login":"bob"}},{"event":"review_requested","created_at":"2026-02-01T00:00:03Z","requested_team":{"slug":"other-team"},"actor":{"login":"carol"}}]`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/o/r/issues/1/timeline" {
+			fmt.Fprint(w, timeline)
+			return
+		}
+		base.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	got := getItem(s, old.ID)
+	if !got.OnRadar() {
+		t.Fatal("setup failed: direct read confirmed the reopen")
+	}
+	if got.Signals.TeamConfirmed != nil {
+		t.Fatalf("complete review search returned no matches and only the direct read named the viewer; confirmed team=%+v requester=%q", got.Signals.TeamConfirmed, got.Signals.ReviewRequestedBy)
+	}
+}

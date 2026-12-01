@@ -320,7 +320,23 @@ func (c *Client) addComment(ctx context.Context, token, node, body string) (stri
 	if err != nil {
 		return "", err
 	}
-	return graphQLOutcome(resp, hdr, time.Now())
+	return graphQLOutcome(resp, hdr, time.Now(), "addComment", createdComment)
+}
+
+// createdComment reads an addComment payload: done when it names the created
+// comment, unknown otherwise.
+func createdComment(payload json.RawMessage) (link string, done bool, err error) {
+	var p struct {
+		CommentEdge *struct {
+			Node *struct {
+				URL string `json:"url"`
+			} `json:"node"`
+		} `json:"commentEdge"`
+	}
+	if json.Unmarshal(payload, &p) != nil || p.CommentEdge == nil || p.CommentEdge.Node == nil {
+		return "", false, nil
+	}
+	return p.CommentEdge.Node.URL, true, nil
 }
 
 // graphQLError is one entry of a GraphQL answer's errors list. Whether the mutation
@@ -331,24 +347,25 @@ type graphQLError struct {
 	Path    []any  `json:"path"`
 }
 
-// graphQLOutcome reads an addComment answer:
-//   - the created comment is named (commentEdge.node): posted, with its link when it
-//     is an https URL;
-//   - an addComment payload without the comment: unknown (ErrOutcomeUnknown), since
-//     the mutation returned and the comment may exist; joined with a RateLimitError
-//     when a rate limit (below) is why the rest could not be read, so the batch
-//     still stops and waits;
+// graphQLOutcome reads the answer to a mutation whose payload is the data entry
+// field, which created reads (createdComment, approvedReview):
+//   - the payload names what was written (created says done): written, with its link
+//     when it is an https URL; created's error, for a write in an unwanted state;
+//   - a payload that does not: unknown (ErrOutcomeUnknown), since the mutation
+//     returned and the write may exist; joined with a RateLimitError when a rate
+//     limit (below) is why the rest could not be read, so the batch still stops and
+//     waits;
 //   - a rate limit (type RATE_LIMITED, or a message naming one, whatever the type, as
 //     GitHub's secondary limits arrive as FORBIDDEN), with no payload: a
 //     RateLimitError, with the wait the headers ask for, which stops a batch;
 //   - a definite refusal: a typed one (FORBIDDEN, NOT_FOUND, UNPROCESSABLE), or any
 //     error when the answer has no data entry at all, which GraphQL omits only when
-//     the request was refused before execution began: not posted, worded as the REST
-//     client's errors are;
+//     the request was refused before execution began: not written, worded as the
+//     REST client's errors are;
 //   - anything else (INTERNAL, an unknown type, an untyped execution error with data
 //     present, even null, no errors): ErrOutcomeUnknown, since the mutation may have
 //     committed.
-func graphQLOutcome(raw []byte, hdr http.Header, now time.Time) (string, error) {
+func graphQLOutcome(raw []byte, hdr http.Header, now time.Time, field string, created func(json.RawMessage) (string, bool, error)) (string, error) {
 	var out struct {
 		Data   json.RawMessage `json:"data"` // nil when the answer has no data entry; "null" when it is null
 		Errors []graphQLError  `json:"errors"`
@@ -356,29 +373,24 @@ func graphQLOutcome(raw []byte, hdr http.Header, now time.Time) (string, error) 
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return "", ErrOutcomeUnknown
 	}
-	var data struct {
-		AddComment *struct {
-			CommentEdge *struct {
-				Node *struct {
-					URL string `json:"url"`
-				} `json:"node"`
-			} `json:"commentEdge"`
-		} `json:"addComment"`
-	}
+	var data map[string]json.RawMessage
 	if len(out.Data) > 0 {
 		if err := json.Unmarshal(out.Data, &data); err != nil {
 			return "", ErrOutcomeUnknown
 		}
 	}
-	if ac := data.AddComment; ac != nil {
-		if ac.CommentEdge != nil && ac.CommentEdge.Node != nil {
-			link := ac.CommentEdge.Node.URL
+	if payload := data[field]; len(payload) > 0 && string(payload) != "null" {
+		link, done, err := created(payload)
+		if err != nil {
+			return "", err
+		}
+		if done {
 			if u, perr := url.Parse(link); perr != nil || u.Scheme != "https" {
-				link = "" // posted, but no link worth showing
+				link = "" // written, but no link worth showing
 			}
 			return link, nil
 		}
-		// The mutation returned, but not the comment: it may exist.
+		// The mutation returned, but not what it wrote: it may exist.
 		if rl := graphQLRateLimit(out.Errors, hdr, now); rl != nil {
 			return "", errors.Join(ErrOutcomeUnknown, rl)
 		}

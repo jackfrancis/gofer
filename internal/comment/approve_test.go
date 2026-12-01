@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -19,6 +20,7 @@ const me = 42
 func approveTargets(repos ...string) []Target {
 	out := targets(repos...)
 	for i := range out {
+		out[i].Key = "gh-" + strconv.Itoa(100+i)
 		out[i].Head, out[i].Base = testHead, "main"
 	}
 	return out
@@ -27,14 +29,15 @@ func approveTargets(repos ...string) []Target {
 // approveGH is fakeGH that also approves, recording every write in order.
 type approveGH struct {
 	fakeGH
-	ops         []string         // "check repo" / "comment repo" / "approve repo@head", in order
-	notApprove  map[string]error // repo -> Approvable's refusal
-	recheckFail map[string]error // repo -> Approvable's refusal from its second check on
-	postedFail  map[string]error // repo -> Approvable's refusal once its comment posted
-	approveFail map[string]error // repo -> Approve's error
-	checked     []string         // repos Approvable read
-	accounts    map[int64]bool   // accounts Approvable compared against
-	heads       map[string]bool  // head@base pairs Approvable was asked to confirm
+	ops         []string           // "check repo" / "comment repo" / "approve repo@head", in order
+	notApprove  map[string]error   // repo -> Approvable's refusal
+	recheckFail map[string]error   // repo -> Approvable's refusal from its second check on
+	postedFail  map[string]error   // repo -> Approvable's refusal once its comment posted
+	approveFail map[string]error   // repo -> Approve's error
+	checked     []string           // repos Approvable read
+	accounts    map[int64]bool     // accounts Approvable compared against
+	heads       map[string]bool    // head@base pairs Approvable was asked to confirm
+	wants       []ghcomment.Expect // identities Approvable was asked to verify, in order
 }
 
 func (g *approveGH) Comment(ctx context.Context, token, repo string, number int, want ghcomment.Expect, body string) (string, error) {
@@ -47,7 +50,8 @@ func (g *approveGH) Comment(ctx context.Context, token, repo string, number int,
 	return link, err
 }
 
-func (g *approveGH) Approvable(_ context.Context, _, repo string, _ int, account int64, head, base string) error {
+// Approvable verifies, and answers the node "node:<repo>", which Approve requires.
+func (g *approveGH) Approvable(_ context.Context, _, repo string, _ int, want ghcomment.Expect, account int64, head, base string) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	again := false
@@ -60,23 +64,27 @@ func (g *approveGH) Approvable(_ context.Context, _, repo string, _ int, account
 		g.accounts, g.heads = map[int64]bool{}, map[string]bool{}
 	}
 	g.accounts[account], g.heads[head+"@"+base] = true, true
+	g.wants = append(g.wants, want)
 	if err := g.notApprove[repo]; err != nil {
-		return err
+		return "", err
 	}
 	if err := g.recheckFail[repo]; err != nil && again {
-		return err
+		return "", err
 	}
 	for _, op := range g.ops {
 		if err := g.postedFail[repo]; err != nil && op == "comment "+repo {
-			return err
+			return "", err
 		}
 	}
-	return nil
+	return "node:" + repo, nil
 }
 
-func (g *approveGH) Approve(_ context.Context, _, repo string, _ int, commit string) (string, error) {
+func (g *approveGH) Approve(_ context.Context, _, repo, node, commit string) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if node != "node:"+repo {
+		return "", errors.New("approval addressed to a node Approvable did not verify")
+	}
 	if err := g.approveFail[repo]; err != nil {
 		return "", err
 	}
@@ -130,6 +138,17 @@ func TestPostAndApproveCommentsThenApproves(t *testing.T) {
 		"check b/two", "comment b/two", "check b/two", "approve b/two@" + testHead}
 	if !reflect.DeepEqual(gh.ops, want) {
 		t.Fatalf("ops = %v, want %v", gh.ops, want)
+	}
+	// Every check, the batch's first included, verifies the identity the row was
+	// checked for.
+	wantIDs := []int64{100, 101, 100, 100, 101, 101}
+	if len(gh.wants) != len(wantIDs) {
+		t.Fatalf("Approvable verified %v, want issue ids %v", gh.wants, wantIDs)
+	}
+	for i, w := range gh.wants {
+		if w.IssueID != wantIDs[i] {
+			t.Fatalf("Approvable verified %v, want issue ids %v", gh.wants, wantIDs)
+		}
 	}
 	if !gh.accounts[me] || len(gh.accounts) != 1 || !gh.heads[testHead+"@main"] || len(gh.heads) != 1 {
 		t.Fatalf("Approvable compared against accounts %v and heads %v, want %d at %s", gh.accounts, gh.heads, me, testHead)

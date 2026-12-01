@@ -245,12 +245,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   winning snapshot; the archived request only after a partial review search, and
   then carried: enrich may drop it on a whole timeline, and only a request the
   review search returned counts as a fresh hit, the evidence that attributes a team
-  request); naming the current item, the observation is dropped and a newer closed
+  request), and the archive's requester and team confirmation kept whenever a
+  request stands, however supported (enrich keeps a confirmation only while each
+  request it covers is outstanding); naming the current item, the observation is dropped and a newer closed
   or draft state the read shows for that item is recorded, even if it is retired
   already (its retirement time kept); a read from another repository (the path
   redirects: the item moved) restores nothing under the old name, and the item
-  stored at that path is retired, proven gone whether or not the fetch was complete
-  (and kept out of the "missing" retirement, so it is written once); tie reads
+  stored at that path is retired, hidden or not (its hidden flag kept, so it can
+  never be unhidden at the address it left), proven gone whether or not the fetch
+  was complete (and kept out of the "missing" retirement, so it is written once); tie reads
   (`resolveTies`) and a one-item refresh restore nothing under the old name either,
   and the latter writes nothing then. A confirmed item is that item back at its
   path, and takes its thread, read cursor and hidden flag back from the archive,
@@ -328,9 +331,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   awaiting the user outranks any later word: their personal request with no comment
   or review by them since, or a team request attributed to them. A team request is
   the user's only on evidence: THIS refresh's `review-requested:@me` search returned
-  the item (`ActivityOptions.ReviewRequested`, from `freshRequests`; a request carried
-  over from an earlier search is no evidence of who made a later one, and a
-  standalone enrich attributes none), and no personal request of theirs explains the
+  the item (`ActivityOptions.ReviewRequested`, from `freshRequests`, judged by the
+  search's own results, `reviewHits`, before any direct read: a read naming the user
+  among the requested reviewers says nothing about a team; a request carried over
+  from an earlier search is no evidence of who made a later one, and a standalone
+  enrich attributes none), and no personal request of theirs explains the
   hit. The confirmation is recorded (`Signals.TeamConfirmed`: each team request it
   covered, by team and request time), and unless this refresh's review search was
   walked whole without returning the item (cut short, or none ran, as in a standalone
@@ -1020,19 +1025,24 @@ Wired on the web-tier side; they define what a runtime must respect:
   was). Every target must be a pull request, checked as stored
   (`webui.approveRefusal`; the stored author's login is not judged, since a rename
   or reused handle can change whom it names) and then on GitHub (`Approvable`): no
-  pending review of the user's, and then, read last so a push or retarget during the
-  review pages is seen, open, still at that head and base, and not opened by the
-  user's numeric account id (from `github:<id>`), before anything is written; if one
-  fails, nothing posts and the box reopens. Then, per target, `Approvable` runs again
+  pending review of the user's, the item at that number still the one the row was
+  checked for (`Target.Key`, the issue read every comment makes,
+  `ghcomment.Expect`), and then, read last so a push, retarget or replacement during
+  those reads is seen, the same pull request (its node ID is the issue's), open,
+  still at that head and base, and not opened by the user's numeric account id (from
+  `github:<id>`), before anything is written, for every target; if one fails,
+  nothing posts and the box reopens. Then, per target, `Approvable` runs again
   right before the comment (a Prow command carries no commit, so a change found then
   skips that target), the grant is re-read after it, the comment posts as Post posts
   it, and only after a certain 201, the pause, and `Approvable` once more (the
-  approval's `commit_id` pins the head, not the base; a change then skips only the
+  approval's commit pins the head, not the base; a change then skips only the
   approval, and the comment's receipt stands), an APPROVE review with no body, pinned
-  to that head. Approvals are writes like posts: spaced, the grant
+  to that head and addressed to the pull request node that last check verified
+  (GraphQL `addPullRequestReview`, never by repository and number: two pull requests
+  can share a head and base, and the number can be reused between the reads). Approvals are writes like posts: spaced, the grant
   re-read right before each, stopped by a 401, rate limit or widened scopes, and a
-  lost answer, or a 200 that does not say `APPROVED`, is `ApproveUnknown`, never
-  "approved" or "not approved". The commenter offers it only through
+  lost answer, or an answer that does not say `APPROVED` (read as the comment's is,
+  `graphQLOutcome`), is `ApproveUnknown`, never "approved" or "not approved". The commenter offers it only through
   `webui.CommentApprover` (`CanApprove`; `comment` asserts `ghcomment.Client` is an
   `Approver` at compile time). Enrich must ship with the web tier: CI stored by an
   older runtime has no base, so Approve PR refuses those rows until a refresh.

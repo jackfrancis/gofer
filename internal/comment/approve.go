@@ -18,8 +18,8 @@ import (
 
 // Approver is the GitHub client's approval side (ghcomment.Client).
 type Approver interface {
-	Approvable(ctx context.Context, token, repo string, number int, account int64, head, base string) error
-	Approve(ctx context.Context, token, repo string, number int, commit string) (string, error)
+	Approvable(ctx context.Context, token, repo string, number int, want ghcomment.Expect, account int64, head, base string) (node string, err error)
+	Approve(ctx context.Context, token, repo, node, commit string) (string, error)
 }
 
 // The GitHub client must stay an Approver: CanApprove finds it by type assertion, so
@@ -105,7 +105,7 @@ func (s *Service) PostAndApprove(ctx context.Context, userID string, account int
 			out[i].Error = "Not attempted: " + stopped
 			continue
 		}
-		err := ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, account, t.Head, t.Base)
+		_, err := ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, expect(t.Key), account, t.Head, t.Base)
 		if err == nil {
 			continue
 		}
@@ -126,8 +126,8 @@ func (s *Service) PostAndApprove(ctx context.Context, userID string, account int
 		}
 		return out, nil
 	}
-	return s.run(ctx, userID, cred, targets, body, func(t Target) error {
-		return ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, account, t.Head, t.Base)
+	return s.run(ctx, userID, cred, targets, body, func(t Target) (string, error) {
+		return ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, expect(t.Key), account, t.Head, t.Base)
 	}), nil
 }
 
@@ -144,6 +144,10 @@ func refusal(err error) string {
 		return "the pull request has new commits, or a new base branch, since the radar showed it, so gofer did not approve a change you have not seen. Refresh, look at it again, and try again."
 	case errors.Is(err, ghcomment.ErrPendingExists):
 		return "you have a pending review on this pull request, and GitHub takes no other review from you until you submit or discard it there."
+	case errors.Is(err, ghcomment.ErrItemChanged):
+		return "GitHub now has a different item at this number, not the pull request you checked."
+	case errors.Is(err, ghcomment.ErrItemUnknown):
+		return "gofer cannot confirm which pull request this is. Refresh the radar and select it again."
 	}
 	return ""
 }
