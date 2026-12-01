@@ -158,7 +158,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   never leaves the web tier: `auth.Handler.Credential` and the broker each refuse it,
   independently. It posts only what the user confirmed: their own comment, with no
   model involved, or the comments they kept from a draft review, created as a
-  PENDING review that only they see until they submit it on GitHub (ADR 0010), or,
+  PENDING review that only they see until they submit it, on GitHub or with the
+  receipt's own Submit button, which resends the text they confirmed (ADR 0010), or,
   when they press Approve PR after such a comment, an approving review with no body
   (ADR 0012).
   Where the deployment allows it (`GITHUB_WRITE_TOKENS`, ADR 0011), the user may
@@ -853,8 +854,32 @@ Wired on the web-tier side; they define what a runtime must respect:
   related merge into the base can move the merge base without moving head or base
   branch), and, checked last, the pull request is open with the draft's head and base
   branch; the POST has no `event`, so GitHub keeps it pending. Any 5xx on a ghcomment
-  POST is an unknown outcome, never "not posted". gofer never submits a review, but
-  for Approve PR's approval (below).
+  POST is an unknown outcome, never "not posted". Apart from Approve PR's approval
+  (below), gofer submits a review only on the owner's click on its receipt ("Submit review", "Submit and approve" when the kept
+  body carries the approval commands; `webui.SubmitDraftReview`), since GitHub's
+  "Finish your review" dialog can open empty and replace the body: it sends the
+  receipt's `Body` again (`POST …/reviews/{id}/events`, the ID read from the receipt's
+  link, `DraftReceipt.ReviewID`), offered only for the receipt the thread shows, with
+  a summary (`DraftReceipt.Submittable`), of a current draft (an outdated draft's
+  receipt stays read-only), and everything sent comes from the store.
+  `ghcomment.Client.SubmitReview` reads the review still PENDING with exactly that
+  body (else `ErrReviewGone` / `ErrReviewEdited`: never overwrite an edit made on
+  GitHub; a 404 is `ErrReviewUnseen`, which records nothing, since it may be only the
+  access failing; only a known submitted state is gone, a missing or unknown one is
+  an error). The event is `APPROVE` when the draft approves, the commands were kept,
+  and the PR is not the owner's own (`webui.submitsApproval`; `webui.ownPR` falls back
+  to `ReasonAuthor` when no author is stored), else `COMMENT`; the form names the
+  event its button showed and the handler refuses a mismatch. Whenever the body keeps
+  the approval commands, whatever the event (Prow reads `/approve` in a COMMENT too),
+  it runs creation's revision check (`checkRevision`) and then reads the review again,
+  last; the moment between that read and the POST is unguarded (GitHub has no
+  precondition). A body without the commands skips the revision check. A submission, or a review found
+  already submitted, is recorded (`DraftReceipt.Submitted`,
+  `worklist.MarkDraftSubmitted`; a confirmed submission replaces "elsewhere", which a
+  racing tab can record first) and the receipt stops offering it, on the thread and
+  the fallback result page alike (`submittedReceipt`), keeping the saved body
+  copyable after a submission elsewhere; a lost answer records nothing, and the next
+  click reads the review again.
 - Approve PR (ADR 0012, `internal/comment/approve.go`, `ghcomment.Approvable`/
   `Approve`): the bulk comment box shows it beside Post while the comment asks for an
   approval (`comment.ApprovalWords`: "lgtm" or "approve" in any case, and no line

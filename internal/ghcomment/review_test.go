@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -30,6 +31,10 @@ type reviewAPI struct {
 	changed int                       // changed_files reported; 0 = the files listed
 	onPull  func(a *reviewAPI, n int) // called before the nth pull read (from 0) is answered
 	pulls   int
+	// pending is review 5 as GET /pulls/7/reviews/5 answers it; nil = 404 (discarded).
+	pending   map[string]string
+	submitted map[string]any // the last POST /reviews/5/events body
+	submitAns int            // that POST's status; 0 = 200
 }
 
 func (a *reviewAPI) server(t *testing.T) *httptest.Server {
@@ -83,6 +88,20 @@ func (a *reviewAPI) server(t *testing.T) *httptest.Server {
 			from, to := (page-1)*per, page*per
 			from, to = min(from, len(all)), min(to, len(all))
 			_ = json.NewEncoder(w).Encode(all[from:to])
+		case r.URL.Path == "/repos/Org/Public/pulls/7/reviews/5" && r.Method == http.MethodGet:
+			if a.pending == nil {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(a.pending)
+		case r.URL.Path == "/repos/Org/Public/pulls/7/reviews/5/events" && r.Method == http.MethodPost:
+			_ = json.NewDecoder(r.Body).Decode(&a.submitted)
+			if a.submitAns != 0 {
+				w.WriteHeader(a.submitAns)
+				_, _ = w.Write([]byte(`{"message":"Can not submit a non-pending review"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"state":"APPROVED","html_url":"https://github.com/Org/Public/pull/7#pullrequestreview-5"}`))
 		case r.URL.Path == "/repos/Org/Public/pulls/7/reviews" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode(a.reviews)
 		case r.URL.Path == "/repos/Org/Public/pulls/7/reviews" && r.Method == http.MethodPost:
@@ -331,5 +350,100 @@ func TestPendingReviewPastTheCapIsOutOfDate(t *testing.T) {
 	approval := Review{Commit: reviewHead, BaseRef: "main", Body: "/lgtm\n/approve", Diff: DiffDigest([]File{{Filename: "a.go", Patch: reviewPatch}})}
 	if _, err := New(api.server(t).URL, nil).PendingReview(context.Background(), token, "org/public", 7, approval); !errors.Is(err, ErrHeadMoved) || api.created != nil {
 		t.Errorf("err %v, created %v", err, api.created)
+	}
+}
+
+// Submitting sends the body the review was created with, after reading the review
+// still pending with exactly that body: a comment needs no revision check, an
+// approval is sent as APPROVE only after the approved diff, head and base check out.
+func TestSubmitReviewSendsTheCreatedBody(t *testing.T) {
+	body := "- Add a test.\n\n/lgtm\n/approve"
+	api := &reviewAPI{state: "open", head: reviewHead, pending: map[string]string{"state": "PENDING", "body": "- Add a test."}}
+	link, err := New(api.server(t).URL, nil).SubmitReview(context.Background(), token, "org/public", 7, Submission{ReviewID: 5, Body: "- Add a test."})
+	if err != nil || link != "https://github.com/Org/Public/pull/7#pullrequestreview-5" {
+		t.Fatalf("comment: link %q, err %v", link, err)
+	}
+	if api.submitted["event"] != "COMMENT" || api.submitted["body"] != "- Add a test." || api.pulls != 0 {
+		t.Errorf("comment: sent %v after %d pull reads", api.submitted, api.pulls)
+	}
+
+	approval := Submission{ReviewID: 5, Body: body, Approve: true, Commit: reviewHead, BaseRef: "main", Diff: DiffDigest([]File{{Filename: "a.go", Patch: reviewPatch}})}
+	// GitHub may hand the body back with CRLF line endings.
+	api = &reviewAPI{state: "open", head: reviewHead, pending: map[string]string{"state": "PENDING", "body": strings.ReplaceAll(body, "\n", "\r\n")}}
+	if _, err := New(api.server(t).URL, nil).SubmitReview(context.Background(), token, "org/public", 7, approval); err != nil {
+		t.Fatal(err)
+	}
+	if api.submitted["event"] != "APPROVE" || api.submitted["body"] != body {
+		t.Errorf("approval: sent %v", api.submitted)
+	}
+	if n := len(api.calls); api.calls[n-1] != "POST /repos/Org/Public/pulls/7/reviews/5/events" || api.calls[n-2] != "GET /repos/Org/Public/pulls/7/reviews/5" || api.calls[n-3] != "GET /repos/Org/Public/pulls/7" {
+		t.Errorf("approval: calls %v (the pull request, then the review, are read last, before the submit)", api.calls)
+	}
+}
+
+// Nothing is submitted for a review no longer pending, one GitHub does not show
+// (discarded, or unreadable with this access: not taken as gone), one whose summary was edited on GitHub, or, for an approval, on a pull request
+// that moved or closed; a lost answer is an unknown outcome.
+func TestSubmitReviewRefusals(t *testing.T) {
+	approved := DiffDigest([]File{{Filename: "a.go", Patch: reviewPatch}})
+	approval := Submission{ReviewID: 5, Body: "/lgtm\n/approve", Approve: true, Commit: reviewHead, BaseRef: "main", Diff: approved}
+	pending := map[string]string{"state": "PENDING", "body": "/lgtm\n/approve"}
+	for name, tc := range map[string]struct {
+		api  *reviewAPI
+		sub  Submission
+		want error
+	}{
+		"submitted": {&reviewAPI{state: "open", head: reviewHead, pending: map[string]string{"state": "APPROVED", "body": ""}}, approval, ErrReviewGone},
+		"unseen":    {&reviewAPI{state: "open", head: reviewHead}, approval, ErrReviewUnseen},
+		"edited":    {&reviewAPI{state: "open", head: reviewHead, pending: map[string]string{"state": "PENDING", "body": "/lgtm"}}, approval, ErrReviewEdited},
+		"pushed":    {&reviewAPI{state: "open", head: "f00", pending: pending}, approval, ErrHeadMoved},
+		"diff":      {&reviewAPI{state: "open", head: reviewHead, pending: pending, patches: map[string]string{"a.go": reviewPatch, "dep.go": "@@ -0,0 +1 @@\n+dep"}}, approval, ErrHeadMoved},
+		"closed":    {&reviewAPI{state: "closed", head: reviewHead, pending: pending}, approval, ErrNotOpen},
+		"lost":      {&reviewAPI{state: "open", head: reviewHead, pending: pending, submitAns: http.StatusBadGateway}, approval, ErrOutcomeUnknown},
+		// A comment carrying the approval commands (the owner's own pull request) is
+		// held to their revision too.
+		"comment pushed": {&reviewAPI{state: "open", head: "f00", pending: pending}, Submission{ReviewID: 5, Body: "/lgtm\n/approve", Commit: reviewHead, BaseRef: "main", Diff: approved}, ErrHeadMoved},
+	} {
+		_, err := New(tc.api.server(t).URL, nil).SubmitReview(context.Background(), token, "org/public", 7, tc.sub)
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%s: err %v, want %v", name, err, tc.want)
+		}
+		if tc.want != ErrOutcomeUnknown && tc.api.submitted != nil {
+			t.Errorf("%s: submitted %v", name, tc.api.submitted)
+		}
+	}
+	// Only a state GitHub gives a submitted review retires it; a missing or unknown
+	// one is an error that leaves the receipt retryable.
+	for _, state := range []string{"", "WEIRD"} {
+		api := &reviewAPI{state: "open", head: reviewHead, pending: map[string]string{"state": state, "body": "/lgtm\n/approve"}}
+		_, err := New(api.server(t).URL, nil).SubmitReview(context.Background(), token, "org/public", 7, approval)
+		if err == nil || errors.Is(err, ErrReviewGone) || api.submitted != nil {
+			t.Errorf("state %q: err %v, submitted %v", state, err, api.submitted)
+		}
+	}
+	for name, sub := range map[string]Submission{
+		"no id":         {Body: "x"},
+		"half revision": {ReviewID: 5, Body: "x", Diff: approved},
+		"no body":       {ReviewID: 5, Body: " "},
+		"no revision":   {ReviewID: 5, Body: "x", Approve: true},
+	} {
+		api := &reviewAPI{state: "open", head: reviewHead, pending: pending}
+		if _, err := New(api.server(t).URL, nil).SubmitReview(context.Background(), token, "org/public", 7, sub); err == nil || len(api.calls) != 0 {
+			t.Errorf("%s: err %v, calls %v", name, err, api.calls)
+		}
+	}
+}
+
+// An approval reads the review again after walking the diff, right before the
+// submit: a summary edited on GitHub during the walk is never overwritten.
+func TestSubmitReviewRechecksTheBodyAfterTheDiff(t *testing.T) {
+	body := "/lgtm\n/approve"
+	api := &reviewAPI{state: "open", head: reviewHead, pending: map[string]string{"state": "PENDING", "body": body}}
+	api.onPull = func(a *reviewAPI, _ int) {
+		a.pending = map[string]string{"state": "PENDING", "body": "Edited on GitHub."}
+	}
+	sub := Submission{ReviewID: 5, Body: body, Approve: true, Commit: reviewHead, BaseRef: "main", Diff: DiffDigest([]File{{Filename: "a.go", Patch: reviewPatch}})}
+	if _, err := New(api.server(t).URL, nil).SubmitReview(context.Background(), token, "org/public", 7, sub); !errors.Is(err, ErrReviewEdited) || api.submitted != nil {
+		t.Fatalf("err %v, submitted %v", err, api.submitted)
 	}
 }

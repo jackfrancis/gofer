@@ -1,5 +1,5 @@
 // Package ghcomment is the web tier's only GitHub client (ADR 0009, ADR 0010, ADR
-// 0012). It does exactly five things, each on a public repository only:
+// 0012). It does exactly six things, each on a public repository only:
 //
 //   - check a repository is public (GET /repos/{repo}), using the canonical name
 //     GitHub answers with for the call that follows;
@@ -8,11 +8,14 @@
 //     bulk comment box's @-mention suggestions;
 //   - create a PENDING review on a pull request from the owner's confirmed draft
 //     (review.go): read the pull request and its reviews, then POST the review with
-//     no event, so GitHub keeps it a draft until the user submits it there;
+//     no event, so GitHub keeps it a draft until the user submits it;
+//   - submit that pending review on the owner's click on its receipt (SubmitReview):
+//     read it still pending with the confirmed body, then POST its event with that
+//     body again;
 //   - approve a pull request after the user's comment on it posted, when they chose
-//     the bulk comment's Approve PR (approve.go): read the pull request and the
-//     user's reviews, then POST an APPROVE review with no body, pinned to the head
-//     read. This is the only review gofer submits.
+//     the bulk comment's Approve PR (approve.go): read the user's reviews and the
+//     pull request, then POST an APPROVE review with no body, pinned to the head
+//     the user saw. These two are the only reviews gofer submits.
 //
 // It follows no redirect at all (it calls the transport directly, so no Location
 // reaches an error) and never puts a token in an error or a log.

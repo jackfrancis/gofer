@@ -1469,7 +1469,10 @@ var funcs = template.FuncMap{
 	"isDraftReviewRequest":   isDraftReviewRequest,
 	"approvalCommands":       func() string { return worklist.ApprovalCommands },
 	"approvalIn":             func(body string) bool { return strings.HasSuffix(body, worklist.ApprovalCommands) },
-	"add1":                   func(i int) int { return i + 1 },
+	"submittedView": func(submitted, link, body, prURL string) submittedView {
+		return submittedView{submitted, link, body, prURL}
+	},
+	"add1": func(i int) int { return i + 1 },
 	"shortSHA": func(s string) string {
 		if len(s) > 7 {
 			return s[:7]

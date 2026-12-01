@@ -199,8 +199,10 @@ review's text is written by a model, so this feature needs that rule amended.
    `POST /repos/{repo}/pulls/{n}/reviews` with `commit_id`, the summary and the
    comments and **no `event`**. GitHub treats `commit_id` as an anchor, not a
    precondition (it accepts an older commit), so these checks are gofer's, made as close
-   to the write as the API allows. gofer never submits a review (ADR 0012 later
-   added one exception: the bulk comment's Approve PR, an approval with no body).
+   to the write as the API allows. gofer does not submit the review here; only the
+   owner's later click on the receipt does (see "Submitting from gofer"). ADR 0012
+   adds the one other review gofer submits: the bulk comment's Approve PR, an
+   approval with no body.
 
 ### Consensus
 
@@ -236,7 +238,7 @@ can never cut the commands, and the thread offers the approval as its own checkb
 showing exactly the text it sends, so the owner can keep the comments and leave the
 approval out, or the reverse. The flag is part of the draft, so its `Digest` covers it.
 The review is still created pending: the commands take effect only when the owner
-submits it on GitHub.
+submits it, on GitHub or from the receipt.
 
 **An approval is of the revision the reviews read.** A revision is the head commit,
 the base branch, and the digest of the whole diff GitHub shows
@@ -339,6 +341,75 @@ confirmation and a replay land) and on the result page when one is rendered, to 
 in the claim means a confirmation cut off after GitHub created the review (still
 `creating`) shows it too. The same applies to any summary.
 
+### Submitting from gofer
+
+Pasting the body back is a step the owner can miss: on kubernetes/test-infra#38372 an
+approval was submitted from GitHub's dialog with an empty summary, so the review's
+body, summary included, was lost (Prow still applied both labels there only because
+that repository counts a GitHub approval as `/lgtm` and `/approve`). So the receipt of
+a created review with a summary also offers **"Submit review"** ("Submit and approve"
+for a review carrying the approval commands): `POST /items/draft-review/submit`
+(`webui.SubmitDraftReview`, same-origin only), which submits the pending review through
+`POST /repos/{repo}/pulls/{n}/reviews/{id}/events` with the body it was created with.
+The submit call sets the body to the one it is sent, so sending it again is what keeps
+it. The owner can still open the review on GitHub, edit, submit or discard it there,
+and the paste box stays for that path.
+
+- **What is sent comes from the store.** The form names the item, the turn and the
+  confirmation attempt (`DraftReceipt.At`); the body is the receipt's (`DraftReceipt.Body`),
+  the review ID is read from the receipt's link (`DraftReceipt.ReviewID`,
+  `#pullrequestreview-<id>`, so a review created before this change can be submitted
+  too), and the pull request and approved revision are the draft's. It is offered
+  only for the receipt the thread shows (the newest draft's, pinned to the item's pull
+  request), created, with a summary (GitHub's dialog can drop only a summary, and a
+  comment review needs one) and a review ID (`DraftReceipt.Submittable`), and only
+  for a current draft (`DraftReview.Current`): a draft stored under older rules keeps
+  its receipt read-only, since submitting would publish text today's rules would
+  change. The button and the POST check the same conditions.
+- **The event follows what the owner kept.** `APPROVE` when the draft approves and the
+  body carries the approval commands (`DraftReceipt.SubmitsApproval`), `COMMENT`
+  otherwise, and `COMMENT` on the owner's own pull request (the item's author is the
+  signed-in login, or, for an item stored before gofer recorded authors, its signals
+  carry `ReasonAuthor`; `webui.ownPR`), since GitHub refuses an author's approval; the
+  thread says so. Requesting changes stays on GitHub. The form names the event its
+  button offered (`event`), and the handler refuses, asking to confirm again, when the
+  event it recomputes from the store differs (a refresh filled in the author since
+  the page was shown, say).
+- **Exactly the confirmed text, still pending.** `ghcomment.Client.SubmitReview` reads the
+  review first (`GET …/reviews/{id}`): it must still be pending (another state is
+  `ErrReviewGone`: submitted on GitHub) with exactly the body gofer created it with,
+  line endings aside (`ErrReviewEdited`: the owner changed it on GitHub, so they
+  submit it there). Only a state GitHub gives a submitted review (`APPROVED`,
+  `COMMENTED`, `CHANGES_REQUESTED`, `DISMISSED`) is gone; a missing or unrecognized
+  state is an error that leaves the receipt retryable. A 404 is `ErrReviewUnseen`, never "gone": GitHub answers 404 for a
+  discarded review and for one the current access cannot read (a pending review is
+  its author's only), so nothing is recorded and the owner can try again. Inline
+  comments are left as they stand on GitHub.
+- **Approval commands are still of the revision the reviews read.** Whenever the body
+  carries them (`DraftReceipt.SubmitsApproval`), whatever the event, since Prow acts on
+  `/approve` in a review body even when GitHub records a comment (the owner's own pull
+  request), the same check as creation runs (`checkRevision`: the whole diff's digest, then the pull
+  request open with that head and base branch, re-read if the base commit moved). A
+  push since creation refuses it; the review stays pending for the owner to handle.
+  That walk can take a while, so the review is read again after it, last, right
+  before the submit. GitHub offers no precondition on the submit, so an edit in the
+  moment between that read and the POST can still be replaced: the check is best
+  effort, as close to the write as the API allows. A comment without the approval
+  commands is submitted without the revision check, as GitHub's own dialog would.
+- **Recorded, never repeated.** A submission, or a review GitHub shows already
+  submitted, is recorded on the receipt (`DraftReceipt.Submitted`,
+  `worklist.MarkDraftSubmitted`, only on that attempt's created receipt), and the
+  receipt then says what became of it and offers nothing, on the thread and on the
+  result page a receipt link falls back to (one `submittedReceipt` template). A
+  review found already submitted keeps the saved body copyable, labeled as the text
+  gofer saved: GitHub may have published it without its summary. A lost answer (a 5xx
+  or a dropped response) records nothing; the next click reads the review again and
+  finds it submitted. GitHub submits a review once, so two tabs racing get one
+  submission and a refusal; the refused tab may record "submitted elsewhere" first,
+  and the accepted tab's confirmed submission then replaces it. There is no claim
+  before the call, unlike creation: the read-then-submit is idempotent on GitHub's
+  side.
+
 ### Once per draft
 
 ADR 0009's bulk comment form carries a one-time key held in memory. GitHub's
@@ -371,11 +442,13 @@ does not.
 
 - ADR 0009's rule becomes: **the write grant never leaves the web tier, and posts only
   what the user confirmed: their own comment, or the text of a draft review they
-  selected, created pending.** A model's text can now reach GitHub under the user's
-  name, but only as a pending review only they can see, after they saw and chose that
-  exact text, and only through the web tier. The workload still holds read-only tokens
+  selected, created pending, and submitted only on their own later click.** A model's
+  text can now reach GitHub under the user's name, but only as a pending review only
+  they can see, after they saw and chose that exact text, and only through the web
+  tier; it becomes visible to others when the user submits it, on GitHub or with the
+  receipt's button, which sends that same text. The workload still holds read-only tokens
   and never the write grant.
-- `internal/ghcomment` makes five kinds of call instead of three.
+- `internal/ghcomment` makes seven kinds of call instead of three.
 - A draft is as good as the model's reading of the conversation. The reply lists what
   was left out, so a missed disagreement is visible before anything is created.
 - Comments are anchored to the head, base branch and patches the run read. After a

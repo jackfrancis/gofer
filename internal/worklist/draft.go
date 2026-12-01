@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -157,6 +160,11 @@ type DraftReceipt struct {
 	// shows it to copy into that dialog.
 	Body string    `json:"body,omitempty"`
 	At   time.Time `json:"at"`
+	// Submitted records what became of a created review, once gofer knows it is no
+	// longer pending: gofer submitted it on the owner's click (SubmittedApproved,
+	// SubmittedCommented), or found it already submitted on GitHub
+	// (SubmittedElsewhere). Empty while it is, as far as gofer knows, pending.
+	Submitted string `json:"submitted,omitempty"`
 }
 
 // DraftReceipt states.
@@ -165,6 +173,50 @@ const (
 	DraftCreated  = "created"
 	DraftUnknown  = "unknown" // the request reached GitHub, but its answer was lost
 )
+
+// DraftReceipt.Submitted values.
+const (
+	SubmittedApproved  = "approved"  // gofer submitted it as an approval
+	SubmittedCommented = "commented" // gofer submitted it as a comment
+	SubmittedElsewhere = "elsewhere" // GitHub shows it already submitted
+)
+
+// ReviewID is the GitHub ID of the review the receipt's confirmation created, read
+// from its link (…#pullrequestreview-<id>, as GitHub's html_url names it), or 0 when
+// gofer has none.
+func (r *DraftReceipt) ReviewID() int64 {
+	if r == nil || r.State != DraftCreated {
+		return 0
+	}
+	u, err := url.Parse(r.URL)
+	if err != nil {
+		return 0
+	}
+	digits, ok := strings.CutPrefix(u.Fragment, "pullrequestreview-")
+	if !ok {
+		return 0
+	}
+	id, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != digits {
+		return 0
+	}
+	return id
+}
+
+// Submittable reports whether gofer can offer to submit the review the receipt's
+// confirmation created: created, with a known ID, a summary to send (GitHub's own
+// dialog can drop only a summary, and a comment review needs one), and not known to
+// be submitted.
+func (r *DraftReceipt) Submittable() bool {
+	return r != nil && r.State == DraftCreated && r.Submitted == "" && strings.TrimSpace(r.Body) != "" && r.ReviewID() > 0
+}
+
+// SubmitsApproval reports whether submitting the review the receipt's confirmation
+// created approves it: the draft approves, and the body sent carries its approval
+// commands (the owner kept them).
+func (r *DraftReceipt) SubmitsApproval(d *DraftReview) bool {
+	return r != nil && d != nil && d.Approve && strings.HasSuffix(r.Body, ApprovalCommands)
+}
 
 // Empty reports whether the draft has nothing to post.
 func (d *DraftReview) Empty() bool {
@@ -606,6 +658,45 @@ func SettleDraft(ctx context.Context, store Store, ownerID, itemID, key string, 
 		return nil, nil
 	})
 	return settled && err == nil, err
+}
+
+// MarkDraftSubmitted records on the receipt of the confirmation ClaimDraft made at
+// claimedAt (turn key) what became of the review it created (DraftReceipt.Submitted:
+// one of the Submitted values). It changes nothing unless the turn still carries
+// that receipt, created and not yet marked, and reports whether it wrote. A
+// confirmed submission (SubmittedApproved, SubmittedCommented) also replaces
+// SubmittedElsewhere: when two tabs race, the one GitHub refused can see the review
+// submitted and record that first, and the one GitHub accepted knows more.
+func MarkDraftSubmitted(ctx context.Context, store Store, ownerID, itemID, key string, claimedAt time.Time, submitted string) (marked bool, err error) {
+	switch submitted {
+	case SubmittedApproved, SubmittedCommented, SubmittedElsewhere:
+	default:
+		return false, fmt.Errorf("worklist: unknown submission %q", submitted)
+	}
+	err = store.Update(ctx, ownerID, func(current []WorkItem) ([]WorkItem, error) {
+		marked = false
+		for n := range current {
+			if current[n].ID != itemID {
+				continue
+			}
+			i, ok := current[n].TurnIndex(key)
+			if !ok {
+				return nil, nil
+			}
+			r := current[n].Thread[i].DraftReceipt
+			open := r != nil && (r.Submitted == "" || (r.Submitted == SubmittedElsewhere && submitted != SubmittedElsewhere))
+			if !open || r.State != DraftCreated || !r.At.Equal(claimedAt) {
+				return nil, nil
+			}
+			cp := *r
+			cp.Submitted = submitted
+			current[n].Thread[i].DraftReceipt = &cp
+			marked = true
+			return current[n : n+1], nil
+		}
+		return nil, nil
+	})
+	return marked && err == nil, err
 }
 
 // RedactDrafts returns items with every turn's draft and receipt removed, for a

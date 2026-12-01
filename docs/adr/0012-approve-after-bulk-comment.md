@@ -2,8 +2,8 @@
 
 Status: proposed — implemented; not yet run against real GitHub.
 Date: 2026-12-01
-Amends: ADR 0009 (the bulk comment can also approve), ADR 0010 ("gofer never submits
-a review" now has one exception, this one).
+Amends: ADR 0009 (the bulk comment can also approve), ADR 0010 (besides submitting
+a pending review from its receipt, gofer submits this one other review).
 
 ## Context
 
@@ -76,10 +76,10 @@ review of each pull request, as the user, with the same write grant.
 
 ## Consequences
 
-- gofer now submits one kind of review: an approval with no body, only from Approve
-  PR, only after the user's own comment posted on that pull request. It still never
-  submits a pending review it created (ADR 0010), requests changes, or writes review
-  text, and no model is involved.
+- gofer submits a review it did not create as pending only here: an approval with no
+  body, only from Approve PR, only after the user's own comment posted on that pull
+  request, and no model is involved. Otherwise it submits only a pending review it
+  created, on the owner's click on its receipt (ADR 0010); it never requests changes.
 - The grant is unchanged: `public_repo` already lets a classic OAuth token or personal
   access token review public pull requests, so no new scope or connection is needed.
 - An approval cannot be taken back from gofer (dismissing it on GitHub is the user's,
