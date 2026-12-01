@@ -234,18 +234,22 @@ Wired on the web-tier side; they define what a runtime must respect:
   reserve), matched by issue ID to the history of the item it names, with the usual
   state rules (`newerState`: a merge is final, an older answer never rolls a
   recorded state back): naming the archived item, it is written back with AtPath in
-  the newer of the read's and the archive's states (`agent.returning`), retired if
-  that version is closed, merged or another contributor's draft (judged against the
-  viewer's login), with its review request decided from current evidence alone (the
-  search's membership, the pull's requested reviewers; the archived request kept only
-  after a partial review search); naming the current item, the observation is
-  dropped and a newer closed or draft state the read shows for that item is
-  recorded, even if it is retired already (its retirement time kept); a read from
-  another repository (the path redirects: the item moved) restores nothing under the
-  old name, and that observation is no evidence the old path is in use, so the
-  "missing from a complete fetch" retirement retires the item displaced there; tie
-  reads (`resolveTies`) and a one-item refresh restore nothing under the old name
-  either, and the latter writes nothing then. A confirmed item is that item back at its
+  the newer of the read's and the archive's states (`agent.returning`), the
+  relationship its payload proves (author, assignee) from that same snapshot, retired
+  if that version is closed, merged or another contributor's draft (judged against
+  the viewer's login), with its review request decided apart from current evidence
+  (the search's membership; the pull's requested reviewers when the read is the
+  winning snapshot; the archived request only after a partial review search, and
+  then carried: enrich may drop it on a whole timeline, and only a request the
+  review search returned counts as a fresh hit, the evidence that attributes a team
+  request); naming the current item, the observation is dropped and a newer closed
+  or draft state the read shows for that item is recorded, even if it is retired
+  already (its retirement time kept); a read from another repository (the path
+  redirects: the item moved) restores nothing under the old name, and the item
+  stored at that path is retired, proven gone whether or not the fetch was complete
+  (and kept out of the "missing" retirement, so it is written once); tie reads
+  (`resolveTies`) and a one-item refresh restore nothing under the old name either,
+  and the latter writes nothing then. A confirmed item is that item back at its
   path, and takes its thread, read cursor and hidden flag back from the archive,
   which keeps none of them (one conversation is never in two places, nor overwritten
   by a later archiving). The "missing from a complete fetch" retirement takes the

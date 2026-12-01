@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -634,12 +635,151 @@ func TestReturningReviewMembership(t *testing.T) {
 		if tc.obsRequested {
 			o.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested}
 		}
-		got := returning(read, arch, o, false, "me", tc.reviewsComplete, time.Now())
+		got, _ := returning(read, arch, o, false, "me", tc.reviewsComplete, time.Now())
 		if has := slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested); has != tc.want || (!has && got.Signals.ReviewRequestedBy != "") {
 			t.Errorf("%s: reasons %v requester %q; want requested=%v", tc.name, got.Signals.Reasons, got.Signals.ReviewRequestedBy, tc.want)
 		}
 		if !got.GitHub.AtPath || !got.OnRadar() {
 			t.Errorf("%s: atPath=%v onRadar=%v; want an open item back at its path", tc.name, got.GitHub.AtPath, got.OnRadar())
 		}
+	}
+}
+
+// archivedByB stores A (issue 101, with reasons) at o/r#1, then has a full refresh
+// put B (issue 202) there, archiving A.
+func archivedByB(t *testing.T, reasons ...worklist.Reason) (*worklist.MemoryStore, worklist.WorkItem) {
+	t.Helper()
+	a := prItem(1)
+	a.GitHub.IssueID = 101
+	a.GitHub.Title = "Newer archived title"
+	a.GitHub.Author = "alice"
+	a.GitHub.UpdatedAt = mustTime(tieAt)
+	a.Signals.OpenedAt = mustTime(tieOpened)
+	a.Signals.Reasons = reasons
+	if slices.Contains(reasons, worklist.ReasonReviewRequested) {
+		a.Signals.ReviewRequestedBy = "bob"
+	}
+	s := worklist.NewMemoryStore()
+	s.Seed("owner", a)
+	hitB := withIssueID(tieHit(1, "B now at path", tieEarlier, tieLater, false), 202)
+	storeRefresh(t, s, hitB, hitB, withIssueID(tiePull(1, "B now at path", tieEarlier, tieLater, false), 1202))
+	if cur, arch := getItem(s, a.ID), getItem(s, worklist.ArchivedID(a)); cur.GitHub.IssueID != 202 || arch.GitHub.IssueID != 101 {
+		t.Fatal("bad precondition: A not archived by B")
+	}
+	return s, a
+}
+
+// A returned item's request kept from its archive after a partial review search is
+// carried, not a fresh hit: a whole timeline showing it withdrawn drops it, and no
+// team request is attributed to the user on it. (Reproduced in the PR #70 review.)
+func TestRunIngestReturnedRequestIsCarried(t *testing.T) {
+	const personal = `{"event":"review_requested","created_at":"2026-02-01T00:00:00Z","requested_reviewer":{"login":"me"},"actor":{"login":"bob"}}`
+	const removed = `{"event":"review_request_removed","created_at":"2026-02-02T00:00:00Z","requested_reviewer":{"login":"me"},"actor":{"login":"bob"}}`
+	const team = `{"event":"review_requested","created_at":"2026-02-02T01:00:00Z","requested_team":{"slug":"unconfirmed"},"actor":{"login":"carol"}}`
+	for _, tc := range []struct {
+		name, timeline string
+		wantNoRequest  bool
+	}{{"complete timeline removed personal request", "[" + personal + "," + removed + "]", true}, {"no search or stored proof of team membership", "[" + personal + "," + removed + "," + team + "]", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, a := archivedByB(t, worklist.ReasonReviewRequested)
+			const now = "2026-02-03T00:00:00Z"
+			hit := withIssueID(tieHit(1, "A returned", tieOpened, now, false), 101)
+			pull := withIssueID(tiePull(1, "A returned", tieOpened, now, false), 1101)
+			pull = strings.Replace(pull, `"number":1`, `"requested_reviewers":[],"number":1`, 1)
+			var reads int
+			base := fullRefreshServer(t, hit, hit, pull, &reads)
+			var readTimeline atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/search/issues" && strings.Contains(r.URL.Query().Get("q"), "review-requested:@me"):
+					fmt.Fprint(w, `{"total_count":0,"items":[],"incomplete_results":true}`)
+				case r.URL.Path == "/repos/o/r/issues/1/timeline":
+					readTimeline.Store(true)
+					fmt.Fprint(w, tc.timeline)
+				default:
+					base.Config.Handler.ServeHTTP(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+				t.Fatal(err)
+			}
+			got := getItem(s, a.ID)
+			if !readTimeline.Load() || got.GitHub.IssueID != 101 || !got.OnRadar() {
+				t.Fatal("return or timeline was not exercised")
+			}
+			if (tc.wantNoRequest && slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested)) || got.Signals.TeamConfirmed != nil {
+				t.Errorf("archived-only request after complete timeline: reasons=%v requester=%q team=%+v", got.Signals.Reasons, got.Signals.ReviewRequestedBy, got.Signals.TeamConfirmed)
+			}
+		})
+	}
+}
+
+// What the payload proves of the user's relationship (an assignment) comes from the
+// snapshot that wins the comparison, with its title and time. (Reproduced in the PR
+// #70 review.)
+func TestRunIngestAssignmentFollowsTheWinningSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		assignedInArchive bool
+	}{{"newer assignment", true}, {"newer unassignment", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			add := func(raw string, assignee bool) string {
+				if !assignee {
+					return raw
+				}
+				return strings.Replace(raw, `"number":1`, `"number":1,"assignees":[{"login":"me"}]`, 1)
+			}
+			reason := worklist.ReasonInvolved
+			if tc.assignedInArchive {
+				reason = worklist.ReasonAssignee
+			}
+			s, a := archivedByB(t, reason)
+			hit := withIssueID(add(tieHit(1, "Newer archived title", tieOpened, tieAt, false), tc.assignedInArchive), 101)
+			issue := withIssueID(add(tieHit(1, "Stale direct title", tieOpened, tieEarlier, false), !tc.assignedInArchive), 101)
+			pull := withIssueID(add(tiePull(1, "Stale direct title", tieOpened, tieEarlier, false), !tc.assignedInArchive), 1101)
+			storeRefresh(t, s, hit, issue, pull)
+			got := getItem(s, a.ID)
+			if got.GitHub.Title != a.GitHub.Title {
+				t.Fatal("archive did not win the timestamp comparison")
+			}
+			if slices.Contains(got.Signals.Reasons, worklist.ReasonAssignee) != tc.assignedInArchive {
+				t.Fatalf("restored title/update time from newer snapshot but reasons=%v; newer assignment to viewer=%v", got.Signals.Reasons, tc.assignedInArchive)
+			}
+		})
+	}
+}
+
+// A path a direct read proved redirects retires the item displaced there even when
+// an unrelated search was partial: that is proof, not an absence. (Reproduced in the
+// PR #70 review.)
+func TestRunIngestRedirectRetiresDuringAPartialFetch(t *testing.T) {
+	s, _ := returnFixture(t, false)
+	base := redirectServer(t)
+	var verified atomic.Bool
+	// Only the *unrelated issue search* is partial. Both PR searches, canonical repo lookup and direct PR read still succeed.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/search/issues" && strings.Contains(r.URL.Query().Get("q"), "is:issue") {
+			fmt.Fprint(w, `{"total_count":0,"items":[],"incomplete_results":true}`)
+			return
+		}
+		if r.URL.Path == "/repos/o/new/issues/1" {
+			verified.Store(true)
+		}
+		base.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	if !verified.Load() {
+		t.Fatal("redirect destination not read")
+	}
+	old, newItem := getItem(s, "github:o/r#1"), getItem(s, "github:o/new#1")
+	if !newItem.OnRadar() || newItem.GitHub.IssueID != 101 {
+		t.Fatal("actual target not materialized")
+	}
+	if old.OnRadar() {
+		t.Fatalf("known alias is still an active item for displaced ID %d, alongside the verified canonical PR %d", old.GitHub.IssueID, newItem.GitHub.IssueID)
 	}
 }

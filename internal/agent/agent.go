@@ -293,7 +293,14 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	items, othersDrafts, occupantRetired := rr.items, rr.drafts, rr.retired
 	items, pinned := keepNewerState(items, existing, reopened)
 	items, carried := reconcileFetched(items, existing, fetch.ReviewRequestsComplete)
+	// A returned item's request kept from its archive is carried like any other, and
+	// only one the review search returned is evidence of a fresh request
+	// (confirmReturns).
+	maps.Copy(carried, rr.carried)
 	reviews := reviewSearch{hits: freshRequests(items, carried), complete: fetch.ReviewRequestsComplete} // before retired items join the write
+	for id := range rr.notSearched {
+		delete(reviews.hits, id)
+	}
 	// settlePins may leave a stale hit out of the write, after the search it showed is
 	// recorded in reviews.
 	items = settlePins(items, existing, pinned)
@@ -305,8 +312,9 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// unless the store holds a newer ready state (retireDrafts).
 	if complete {
 		// An observation a direct read proved is not at its path (the path redirects)
-		// is no evidence the path is in use.
-		retired := retireMissing(withoutIDs(fetch.Items, rr.redirected), existing, withoutKeys(fetch.OthersDrafts, rr.redirected), now)
+		// is no evidence the path is in use; the item displaced there is retired by
+		// confirmReturns, complete fetch or not.
+		retired := retireMissing(withoutIDs(fetch.Items, rr.redirected), withoutIDs(existing, rr.redirected), withoutKeys(fetch.OthersDrafts, rr.redirected), now)
 		if len(retired) > 0 {
 			log.Info("ingest: retired items no longer open on GitHub", "count", len(retired))
 			items = append(items, retired...)
@@ -766,14 +774,19 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 }
 
 // returnsResult is what confirmReturns settled: the hits and drafts to go on with,
-// the current items to retire, and the IDs of observations a direct read proved are
-// not at their path (it redirects to another repository), which are no evidence the
-// path is in use (retireMissing).
+// the current items to retire, and, by ID: observations a direct read proved are not
+// at their path (redirected: it redirects to another repository, so they are no
+// evidence the path is in use, retireMissing); returned items whose review request
+// was kept from their archive (carried, for enrich to drop if the timeline shows it
+// ended); and returned items whose request the review search did not return
+// (notSearched: no evidence of a fresh request, github.ActivityOptions.ReviewRequested).
 type returnsResult struct {
-	items      []worklist.WorkItem
-	drafts     map[string]worklist.WorkItem
-	retired    []worklist.WorkItem
-	redirected map[string]bool
+	items       []worklist.WorkItem
+	drafts      map[string]worklist.WorkItem
+	retired     []worklist.WorkItem
+	redirected  map[string]bool
+	carried     map[string]bool
+	notSearched map[string]bool
 }
 
 // confirmReturns settles each observation, a search hit (fetched) or another
@@ -792,7 +805,8 @@ type returnsResult struct {
 //     is recorded, even if it is retired already (returned in retired, to write);
 //   - the read comes from another repository: the path redirects, so the item moved
 //     and nothing is restored under the old name; the observation is dropped and
-//     named in redirected;
+//     named in redirected, and the item stored at that path, displaced, is retired
+//     (proven gone, whether or not the fetch was complete);
 //   - the read names another item, cannot be made, or is past the reads' budget
 //     (tieReserve, maxTieReads): the observation is dropped, and the next refresh
 //     asks again. The merge accepts no archived item's return without AtPath anyway.
@@ -835,7 +849,7 @@ func confirmReturns(ctx context.Context, gh *github.Client, token string, fetche
 	settled := make(map[int]worklist.WorkItem) // fetched index -> its replacement
 	dropped := make(map[int]bool)              // fetched indices dropped
 	res.drafts = maps.Clone(drafts)
-	res.redirected = map[string]bool{}
+	res.redirected, res.carried, res.notSearched = map[string]bool{}, map[string]bool{}, map[string]bool{}
 	var returned []worklist.WorkItem // drafts confirmed by a read, written as items
 	var login string
 	rctx, cancel := reserveContext(ctx, tieReserve)
@@ -853,7 +867,12 @@ func confirmReturns(ctx context.Context, gh *github.Client, token string, fetche
 			switch {
 			case err != nil:
 			case !strings.EqualFold(read.Item.GitHub.Repo, c.obs.GitHub.Repo):
-				res.redirected[c.obs.ID] = true
+				if !res.redirected[c.obs.ID] {
+					res.redirected[c.obs.ID] = true
+					if cur := stored[c.obs.ID]; cur.OnRadar() {
+						res.retired = append(res.retired, retire(cur, now))
+					}
+				}
 			default:
 				it := read.Item
 				it.ID, it.GitHub.Repo = c.obs.ID, c.obs.GitHub.Repo
@@ -861,7 +880,15 @@ func confirmReturns(ctx context.Context, gh *github.Client, token string, fetche
 				arch, _ := worklist.FindArchive(existing, c.obs)
 				switch {
 				case it.GitHub.IssueID == c.obs.GitHub.IssueID && worklist.KnownSameGitHubItem(arch, it):
-					replaced, ok = returning(it, arch, c.obs, read.OthersDraft, login, reviewsComplete, now), true
+					var why requestEvidence
+					replaced, why = returning(it, arch, c.obs, read.OthersDraft, login, reviewsComplete, now)
+					ok = true
+					if slices.Contains(replaced.Signals.Reasons, worklist.ReasonReviewRequested) && !why.searched {
+						res.notSearched[c.obs.ID] = true
+					}
+					if why.carried {
+						res.carried[c.obs.ID] = true
+					}
 				case worklist.KnownSameGitHubItem(cur, it):
 					if r, rok := occupantState(it, cur, read.OthersDraft, now); rok {
 						res.retired = append(res.retired, r)
@@ -893,19 +920,28 @@ func confirmReturns(ctx context.Context, gh *github.Client, token string, fetche
 	return res
 }
 
+// requestEvidence says where a returned item's review request came from: the review
+// search returned it (searched), or it was kept from the archive after a partial
+// review search (carried). One the pull named is neither.
+type requestEvidence struct {
+	searched, carried bool
+}
+
 // returning is the write bringing archived item arch back to its path, marked AtPath.
-// Its GitHub state is the direct read's (it), or the archive's when that is the newer
-// (a merge is final: an open answer older than a recorded merge never reopens it).
-// Whether it is retired is decided from the version written: closed, merged, or
-// another contributor's draft (its author is not login; from the read, read's own
-// verdict, othersDraft). Its review-request membership is decided from current
-// evidence alone, whichever snapshot supplies the rest: the request the pull names
-// (in the read's reasons), or the search's membership on obs; the archive's old
-// request is kept only after a partial review search (reviewsComplete false), as a
-// refresh carries any (carryPendingRequest). Without one, the request's requester,
-// team confirmation and waiting time go with it.
-func returning(it, arch, obs worklist.WorkItem, othersDraft bool, login string, reviewsComplete bool, now time.Time) worklist.WorkItem {
-	reasons := slices.Clone(it.Signals.Reasons) // from the read's payload
+// Its GitHub state, and what its payload proves of the user's relationship (author,
+// assignee), come from one snapshot: the direct read's (it), or the archive's when
+// that is the newer (a merge is final: an open answer older than a recorded merge
+// never reopens it). Whether it is retired is decided from the version written:
+// closed, merged, or another contributor's draft (its author is not login; from the
+// read, read's own verdict, othersDraft). Its review request is decided apart, from
+// current evidence: the search's membership on obs, or the pull's requested
+// reviewers when the read is the winning snapshot (an older read's list is as stale
+// as the rest of it); the archive's request is kept only after a partial review
+// search (reviewsComplete false), carried as a refresh carries any
+// (carryPendingRequest), requester and team confirmation with it. Without a request,
+// its requester, team confirmation and waiting time go.
+func returning(it, arch, obs worklist.WorkItem, othersDraft bool, login string, reviewsComplete bool, now time.Time) (worklist.WorkItem, requestEvidence) {
+	readNamed := slices.Contains(it.Signals.Reasons, worklist.ReasonReviewRequested)
 	completed := now
 	if newerState(arch, it) {
 		// The archive's own state stands. Every archived row is marked retired
@@ -915,6 +951,7 @@ func returning(it, arch, obs worklist.WorkItem, othersDraft bool, login string, 
 		id := it.ID
 		it = arch
 		it.ID = id
+		readNamed = false
 		othersDraft = it.Type == worklist.TypePullRequest && it.GitHub.Draft && !strings.EqualFold(it.GitHub.Author, login)
 		if !arch.Meta.CompletedAt.IsZero() {
 			completed = arch.Meta.CompletedAt
@@ -923,15 +960,24 @@ func returning(it, arch, obs worklist.WorkItem, othersDraft bool, login string, 
 		clearModelSignals(&it.Signals)
 		it.GitHub.CI, it.GitHub.MyReview = nil, nil
 	}
-	requested := slices.Contains(reasons, worklist.ReasonReviewRequested) ||
-		slices.Contains(obs.Signals.Reasons, worklist.ReasonReviewRequested) ||
-		(!reviewsComplete && slices.Contains(arch.Signals.Reasons, worklist.ReasonReviewRequested))
-	reasons = slices.DeleteFunc(reasons, func(r worklist.Reason) bool {
+	why := requestEvidence{searched: slices.Contains(obs.Signals.Reasons, worklist.ReasonReviewRequested)}
+	why.carried = !why.searched && !readNamed && !reviewsComplete && slices.Contains(arch.Signals.Reasons, worklist.ReasonReviewRequested)
+	requested := why.searched || readNamed || why.carried
+	reasons := slices.DeleteFunc(slices.Clone(it.Signals.Reasons), func(r worklist.Reason) bool {
 		return r == worklist.ReasonReviewRequested || r == worklist.ReasonInvolved
 	})
-	if requested {
+	switch {
+	case requested:
 		reasons = append(reasons, worklist.ReasonReviewRequested)
-	} else {
+		if why.carried {
+			if it.Signals.ReviewRequestedBy == "" {
+				it.Signals.ReviewRequestedBy, it.Signals.ReviewRequestedByBot = arch.Signals.ReviewRequestedBy, arch.Signals.ReviewRequestedByBot
+			}
+			if it.Signals.TeamConfirmed == nil {
+				it.Signals.TeamConfirmed = arch.Signals.TeamConfirmed
+			}
+		}
+	default:
 		it.Signals.ReviewRequestedBy, it.Signals.ReviewRequestedByBot = "", false
 		it.Signals.TeamConfirmed = nil
 		it.Signals.AwaitingMeSince = time.Time{}
@@ -942,9 +988,9 @@ func returning(it, arch, obs worklist.WorkItem, othersDraft bool, login string, 
 	it.Signals.Reasons = reasons
 	it.GitHub.AtPath = true
 	if isClosed(it) || othersDraft {
-		return retire(it, completed)
+		return retire(it, completed), why
 	}
-	return it
+	return it, why
 }
 
 // occupantState is the write recording what a direct read found of cur, the item at
