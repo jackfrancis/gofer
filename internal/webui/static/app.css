@@ -199,8 +199,9 @@ body {
 .zz-section-head { font-size: 16px; margin: 0; display: flex; align-items: center; gap: 8px; }
 .zz-section-count { color: var(--muted); font-weight: 500; font-size: 13px; }
 .zz-waiting > .zz-meta { margin: 2px 0 12px; }
-.zz-waiting .zz-item { background: var(--bg-subtle); }
-.zz-waiting .zz-bar span { background: var(--muted); }
+/* A waiting item's row (zz-item--waiting), on the radar and atop its thread. */
+.zz-item--waiting { background: var(--bg-subtle); }
+.zz-item--waiting .zz-bar span { background: var(--muted); }
 .zz-waiting-badge { color: var(--attention); border-color: var(--attention); white-space: nowrap; }
 
 .zz-bar { height: 6px; background: var(--bg-subtle); border-radius: 3px; overflow: hidden; margin: 12px 0 8px; }
@@ -237,7 +238,6 @@ body {
   min-height: 24px; padding: 2px 8px; font-family: inherit; line-height: 1.5;
 }
 .zz-item-actions form { margin: 0; display: flex; }
-.zz-thread-head .zz-meta form { margin: 0; }
 .zz-hidden-item { font-style: italic; }
 /* The radar's hidden section: greyscale, unscored rows below the ranked list. The
    filter greys the state icon; the labels carry no color class, and the title takes
@@ -250,7 +250,9 @@ body {
 .zz-discuss { white-space: nowrap; }
 .zz-discuss--unread { border-color: var(--accent); color: var(--accent); font-weight: 600; }
 
-.zz-thread-head { border-bottom: 1px solid var(--border); padding-bottom: 12px; margin-bottom: 16px; }
+/* The Discuss page opens with the item's radar row. */
+.zz-thread-head { margin-bottom: 16px; }
+.zz-thread-head .zz-item { margin-bottom: 0; }
 
 .zz-chat { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
 .zz-msg { padding: 10px 14px; border-radius: 10px; max-width: 85%; font-size: 14px; }

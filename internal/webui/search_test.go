@@ -31,13 +31,13 @@ func TestRadarSearchTagsEveryRow(t *testing.T) {
 
 	for _, want := range []string{
 		`<script src="/static/search.js" defer></script>`,
-		`<form class="zz-search" role="search" data-search data-account="u1" hidden>`,
+		`<form class="zz-search" role="search" data-search data-reload-free data-account="u1" hidden>`,
 		`data-search-input`,
 		`<span data-search-total>1 item on your radar</span><span data-search-count hidden></span>`,
 		`data-search-empty hidden`,
 		// The title is attribute-escaped, never raw markup.
 		`<div class="zz-item" data-search-title="Fix &#34;quotes&#34; &amp; &lt;tags&gt;">`,
-		`<div class="zz-item" data-search-title="Waiting PR">`,
+		`<div class="zz-item zz-item--waiting" data-search-title="Waiting PR">`,
 		`<div class="zz-item zz-item--hidden" data-search-title="Hidden PR">`,
 		`<span class="zz-section-count" data-search-section-count>1</span>`,
 		`<h2 class="zz-hidden-head" id="zz-hidden-head" data-search-section-count>Hidden (1)</h2>`,

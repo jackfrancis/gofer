@@ -368,6 +368,24 @@ Wired on the web-tier side; they define what a runtime must respect:
   `http.ResponseWriter` must implement `Unwrap` (as `statusRecorder` does), or the
   flush fails and no thread is ever marked read. The
   cursor only moves forward; a re-render of an already-read thread skips the store.
+- The Discuss page opens with the item's radar row: the same `item` template
+  (`threadRow`), or `hiddenItem` for a hidden item, so labels, priority, waiting
+  badge, review button, CI, rank bar, axes and rationale match the radar. The
+  handler scores it as `worklist.Resolve` scores the radar (`worklist.Rescore`) and
+  links its label colors. The radar's own controls (comment checkbox, revision,
+  Discuss) are left out, and Hide/Unhide return to the thread (`back=thread`). Add a
+  row detail to that template, never to the thread page alone. A retired item's
+  thread shows no priority, waiting badge or score (`itemRow.Ranked`: the radar
+  leaves it out, though `Rescore` would score it). The waiting look is on the row
+  (`zz-item--waiting`, `itemRow.Waiting`), never on the radar's section. While the
+  item awaits its refresh (after Unhide) the thread loads `reload.js`, its version
+  read before the item; it fires `gofer:reload` first (thread.js saves the scroll).
+  Without script the header links a reload. Neither reload.js nor thread.js's poll
+  reloads while any form control differs from what the page rendered (`changed`:
+  unsent text, a draft review's unchecked Approval box), outside a form marked
+  `data-reload-free` (the title search, whose query search.js restores); both stop
+  once the page starts leaving, but not on a submit a form's script cancelled
+  (`defaultPrevented`).
 - The Discuss thread keeps its scroll position across its own reloads
   (`static/thread.js`): before a form on the page submits, and before its poll for a
   pending reply reloads, it saves the offset per item in `sessionStorage` (briefly)
