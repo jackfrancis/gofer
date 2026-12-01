@@ -1254,6 +1254,8 @@ func postReview(h *Handler, action string, turn ...string) *httptest.ResponseRec
 func pageAt(t *testing.T, h *Handler, location string) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
+	// A browser never sends the fragment (the redirects end in threadEnd).
+	location, _, _ = strings.Cut(location, "#")
 	h.Thread(rec, httptest.NewRequest(http.MethodGet, location, nil))
 	return rec.Body.String()
 }
