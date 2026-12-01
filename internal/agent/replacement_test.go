@@ -1,0 +1,193 @@
+package agent
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/jackfrancis/gofer/internal/worklist"
+)
+
+// Times for the tie cases below: the item opened, the second of its recorded close,
+// and a second either side of it.
+const (
+	tieOpened  = "2026-01-01T00:00:00Z"
+	tieAt      = "2026-02-01T00:00:00Z"
+	tieEarlier = "2026-01-31T23:59:59Z"
+	tieLater   = "2026-02-01T00:00:01Z"
+)
+
+func mustTime(s string) time.Time {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+// tieHit is a search hit (or an issues-endpoint answer) for o/r#n by alice.
+func tieHit(n int, title, opened, updated string, draft bool) string {
+	return fmt.Sprintf(`{"number":%d,"title":%q,"html_url":"https://github.com/o/r/pull/%d","repository_url":"https://api.github.com/repos/o/r","state":"open","created_at":%q,"updated_at":%q,"draft":%v,"user":{"login":"alice"},"pull_request":{"url":"x"}}`, n, title, n, opened, updated, draft)
+}
+
+// tiePull is the pulls endpoint's answer for o/r#n by alice.
+func tiePull(n int, title, opened, updated string, draft bool) string {
+	return fmt.Sprintf(`{"number":%d,"title":%q,"html_url":"https://github.com/o/r/pull/%d","state":"open","created_at":%q,"updated_at":%q,"draft":%v,"user":{"login":"alice"},"head":{"sha":"sha1"},"base":{"repo":{"full_name":"o/r"}}}`, n, title, n, opened, updated, draft)
+}
+
+// closedAtTie is o/r#1 as a one-item refresh retired it: closed, at tieAt.
+func closedAtTie() worklist.WorkItem {
+	old := prItem(1)
+	old.GitHub.State = "closed"
+	old.GitHub.UpdatedAt = mustTime(tieAt)
+	old.Meta.CompletedAt = mustTime(tieAt)
+	old.Signals.OpenedAt = mustTime(tieOpened)
+	return old
+}
+
+// A tie is settled by what the direct read says, and that is what is written: another
+// contributor's draft stays off the radar, an open answer older than the recorded
+// close changes nothing, and a genuine reopen is stored with the read's fields, not
+// the stale hit's. (Reproduced in the PR #70 review.)
+func TestRunIngestTieWritesTheDirectRead(t *testing.T) {
+	for _, tc := range []struct {
+		name, updated      string
+		draft, wantOnRadar bool
+	}{
+		{"another contributor's draft", tieLater, true, false},
+		{"open, but older than the recorded close", tieEarlier, false, false},
+		{"genuinely reopened", tieLater, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const current = "Latest from pull"
+			sink := &memSink{items: []worklist.WorkItem{closedAtTie()}}
+			var reads int
+			srv := fullRefreshServer(t, tieHit(1, "Old search result", tieOpened, tieAt, false),
+				tieHit(1, current, tieOpened, tc.updated, tc.draft), tiePull(1, current, tieOpened, tc.updated, tc.draft), &reads)
+			if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, sink); err != nil {
+				t.Fatal(err)
+			}
+			got := sink.items[0]
+			if got.OnRadar() != tc.wantOnRadar || (tc.wantOnRadar && (got.GitHub.Title != current || !got.GitHub.UpdatedAt.Equal(mustTime(tc.updated)))) {
+				t.Fatalf("direct reads=%d; stored onRadar=%v draft=%v updated=%s title=%q; want onRadar=%v", reads, got.OnRadar(), got.GitHub.Draft, got.GitHub.UpdatedAt, got.GitHub.Title, tc.wantOnRadar)
+			}
+			if tc.draft && !got.GitHub.Draft {
+				t.Fatal("the draft state read was not recorded")
+			}
+		})
+	}
+}
+
+// A new GitHub item at a reused path and number starts clean: the old merged PR's
+// conversation stays with the old item, archived under its own ID, retired.
+// (Reproduced in the PR #70 review.)
+func TestRunIngestReplacementStartsClean(t *testing.T) {
+	old := closedAtTie()
+	old.GitHub.Merged = true
+	old.Thread = []worklist.Message{{ID: "prior-turn", Role: worklist.RoleUser, Content: "Discussion of the old repository", At: mustTime(tieAt)}}
+	store := worklist.NewMemoryStore()
+	store.Seed("owner", old)
+	var reads int
+	const created = "2026-03-01T00:00:00Z"
+	srv := fullRefreshServer(t, tieHit(1, "Unrelated replacement PR", created, created, false), "", "", &reads)
+	ctx := context.Background()
+	if err := Run(ctx, Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(store, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	items, err := store.List(ctx, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replacement, archived *worklist.WorkItem
+	for i := range items {
+		switch items[i].ID {
+		case old.ID:
+			replacement = &items[i]
+		case worklist.ArchivedID(old):
+			archived = &items[i]
+		}
+	}
+	if replacement == nil || replacement.GitHub.Title != "Unrelated replacement PR" || !replacement.OnRadar() || len(replacement.Thread) != 0 {
+		t.Fatalf("the replacement is missing, off the radar, or kept the old conversation: %+v", replacement)
+	}
+	if archived == nil || archived.OnRadar() || len(archived.Thread) != 1 || archived.Thread[0].ID != "prior-turn" || !archived.GitHub.Merged {
+		t.Fatalf("the old item and its conversation were not archived: %+v", archived)
+	}
+	if len(items) != 2 {
+		t.Fatalf("%d stored items, want the replacement and the archived item", len(items))
+	}
+}
+
+// roundTrip is an http.RoundTripper from a function.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// deadlineSink refuses a write-back once the run's context has ended, as the agent
+// plane's client does.
+type deadlineSink struct{ *memSink }
+
+func (s *deadlineSink) Ingest(ctx context.Context, items []worklist.WorkItem) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.memSink.Ingest(ctx, items)
+}
+
+// The tie reads never spend the time that writes the rest of the refresh: with 40s
+// left and slow direct reads, an unrelated hit is still stored, and the tie stays
+// closed. (Reproduced in the PR #70 review.)
+func TestRunIngestTieReadsKeepTheWriteBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		var slowReads int
+		rt := roundTrip(func(r *http.Request) (*http.Response, error) {
+			q := r.URL.Query().Get("q")
+			var body string
+			switch {
+			case r.URL.Path == "/user":
+				body = `{"login":"me"}`
+			case r.URL.Path == "/search/issues" && strings.Contains(q, "is:pr") && strings.Contains(q, "involves:@me"):
+				body = fmt.Sprintf(`{"total_count":2,"items":[%s,%s]}`, tieHit(1, "Tie", tieOpened, tieAt, false), tieHit(2, "Unrelated work", tieOpened, tieLater, false))
+			case r.URL.Path == "/search/issues":
+				body = `{"total_count":0,"items":[]}`
+			case r.URL.Path == "/repos/o/r":
+				body = `{"id":1,"full_name":"o/r","private":false}`
+			case r.URL.Path == "/repos/o/r/issues/1" || r.URL.Path == "/repos/o/r/pulls/1":
+				slowReads++
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-time.After(25 * time.Second):
+				}
+				body = tieHit(1, "Tie", tieOpened, tieAt, false)
+				if strings.Contains(r.URL.Path, "/pulls/") {
+					body = tiePull(1, "Tie", tieOpened, tieAt, false)
+				}
+			default:
+				body = `[]`
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		})
+		sink := &deadlineSink{&memSink{items: []worklist.WorkItem{closedAtTie()}}}
+		err := Run(ctx, Params{JobType: JobIngest, GitHubBaseURL: "http://gh.test", Client: &http.Client{Transport: rt, Timeout: 30 * time.Second}}, fakeVendor{token: "tok"}, sink)
+		var stored bool
+		for _, it := range sink.items {
+			if it.GitHub.Number == 2 {
+				stored = true
+			}
+		}
+		if !stored {
+			t.Fatalf("slow tie reads=%d; the unrelated hit was never stored: %v", slowReads, err)
+		}
+		if sink.items[0].OnRadar() {
+			t.Fatal("an unresolved tie reopened the item")
+		}
+	})
+}

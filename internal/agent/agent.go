@@ -281,8 +281,10 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// (keepNewerState), only its review-request membership, and it still proves its
 	// item open, so retirement counts every hit.
 	// A close the store recorded ties with an open hit when GitHub closed and reopened
-	// the item in one second, or when the search lags: only a direct read can tell.
-	reopened := tiedReopens(ctx, gh, holder.Token(), items, existing)
+	// the item in one second, or when the search lags: only a direct read can tell,
+	// and what it reads is what is written (resolveTies).
+	now := time.Now().UTC()
+	items, reopened, tiedDrafts := resolveTies(ctx, gh, holder.Token(), items, existing, now)
 	items, pinned := keepNewerState(items, existing, reopened)
 	items, carried := reconcileFetched(items, existing, fetch.ReviewRequestsComplete)
 	reviews := reviewSearch{hits: freshRequests(items, carried), complete: fetch.ReviewRequestsComplete} // before retired items join the write
@@ -295,7 +297,6 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// Another contributor's draft is different: the fetch SAW it, so it is retired
 	// (and its draft state recorded, even with no stored row) by a partial fetch too,
 	// unless the store holds a newer ready state (retireDrafts).
-	now := time.Now().UTC()
 	if complete {
 		retired := retireMissing(fetch.Items, existing, fetch.OthersDrafts, now)
 		if len(retired) > 0 {
@@ -309,6 +310,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 		log.Info("ingest: retired other contributors' drafts", "count", len(drafts))
 		items = append(items, drafts...)
 	}
+	items = append(items, tiedDrafts...)
 	// An empty write-back does not mean there is nothing to enrich: a live item the
 	// search found as an older copy is left out when nothing about it changed
 	// (settlePins), yet its CI may have moved on the same commit, and a request kept
@@ -367,7 +369,9 @@ func reconcileFetched(fetched, existing []worklist.WorkItem, reviewsComplete boo
 	}
 	for i := range fetched {
 		old, ok := prior[fetched[i].ID]
-		if !ok {
+		if !ok || !sameItem(old, fetched[i]) {
+			// New work, or a different GitHub item at a reused ID: nothing of the
+			// stored item's carries over (the merge archives it, worklist.Replaces).
 			continue
 		}
 		fetched[i].Thread = old.Thread
@@ -522,8 +526,8 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 // Those IDs are returned in pinned, for settlePins. A stale hit of a retired item
 // is dropped: it must not reopen it, and a retired item carries no request. Either
 // way the hit still proves its item open, so the caller counts it for
-// retireMissing. A hit whose ID is in reopened (tiedReopens) is current whatever
-// newerState says. A new slice is returned; fetched is unchanged.
+// retireMissing. A hit whose ID is in reopened (resolveTies, which replaced it with
+// a direct read) is current whatever newerState says. A new slice is returned; fetched is unchanged.
 func keepNewerState(fetched, existing []worklist.WorkItem, reopened map[string]bool) (_ []worklist.WorkItem, pinned map[string]bool) {
 	stored := make(map[string]worklist.WorkItem, len(existing))
 	for _, it := range existing {
@@ -620,7 +624,7 @@ func sameReasons(a, b []worklist.Reason) bool {
 // closing, or the conversion, happened in that second, which an open or ready copy
 // from the same second may predate (the search index lags a direct read,
 // agent.runIngestItem). A close and a reopen can share a second too, so a full
-// refresh asks GitHub directly before a tie keeps an item closed (tiedReopens). The
+// refresh asks GitHub directly before a tie keeps an item closed (resolveTies). The
 // draft rule is the fetch's own reconciliation (github.newerState). Equal states are
 // not newer, so a refresh of the same version is written as usual.
 func newerState(a, b worklist.WorkItem) bool {
@@ -640,59 +644,93 @@ func newerState(a, b worklist.WorkItem) bool {
 }
 
 // maxTieReads bounds the direct reads one refresh spends on tied closes
-// (tiedReopens); any beyond it stay closed until a later refresh.
+// (resolveTies); any beyond it stay closed until a later refresh.
 const maxTieReads = 20
 
-// tiedReopens reads directly each stored item whose recorded close (not a merge, which
-// is final) ties with an open search hit of the same item: equal update times, so
-// newerState keeps the close. GitHub can close and reopen an item within one second,
-// and a search can lag a close by less than one, so the tie alone cannot decide. It
-// names those a direct read finds open now (really reopened), for keepNewerState to
-// take the hit. One the read finds closed, or cannot read, stays closed: a stale hit
-// must never undo a real close, and the next refresh asks again. At most maxTieReads
-// items are read.
-func tiedReopens(ctx context.Context, gh *github.Client, token string, fetched, existing []worklist.WorkItem) map[string]bool {
+// tieReserve is the slice of the run's remaining time the tie reads (resolveTies)
+// leave for the rest of the refresh: its first write, then enrich and rank. The reads
+// are optional (an unresolved tie stays closed until a later refresh), so they never
+// spend the time that writes every other hit.
+const tieReserve = enrichReserve
+
+// resolveTies settles each recorded close (not a merge, which is final) that ties with
+// an open search hit of the same item: equal update times, so newerState keeps the
+// close. GitHub can close and reopen an item within one second, and a search can lag
+// a close by less than one, so the tie alone cannot decide; a direct read
+// (github.Client.FetchItem) does, and what it reads is what is written, never the
+// hit:
+//   - open, no older than the recorded close, and not another contributor's draft: a
+//     genuine reopen. The hit is replaced by the read (its review-request membership
+//     kept, which only the search knows) and named in reopened, for keepNewerState to
+//     take whatever newerState says;
+//   - another contributor's open draft: the item stays retired, with the draft state
+//     read recorded (returned in drafts, to write);
+//   - closed, older than the recorded close, another item, or unreadable: the close
+//     stands (a stale hit must never undo a real close), and the next refresh asks
+//     again.
+//
+// The reads run inside the run's time less tieReserve, at most maxTieReads of them;
+// a tie they do not reach stays closed. fetched is not changed.
+func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, existing []worklist.WorkItem, now time.Time) (items []worklist.WorkItem, reopened map[string]bool, drafts []worklist.WorkItem) {
 	stored := make(map[string]worklist.WorkItem, len(existing))
 	for _, it := range existing {
 		stored[it.ID] = it
 	}
-	var tied []worklist.WorkItem
-	for _, it := range fetched {
+	var tied []int
+	for i, it := range fetched {
 		old, ok := stored[it.ID]
 		if !ok || old.Source != "github" || old.GitHub.Merged || !isClosed(old) || isClosed(it) ||
 			!sameItem(old, it) || !old.GitHub.UpdatedAt.Equal(it.GitHub.UpdatedAt) {
 			continue
 		}
-		tied = append(tied, old)
+		tied = append(tied, i)
 	}
-	if len(tied) == 0 {
-		return nil
+	if len(tied) == 0 || !hasBudget(ctx, tieReserve) {
+		return fetched, nil, nil
 	}
-	login, err := gh.Login(ctx, token)
+	tctx, cancel := reserveContext(ctx, tieReserve)
+	defer cancel()
+	login, err := gh.Login(tctx, token)
 	if err != nil {
-		return nil
+		return fetched, nil, nil
 	}
-	reopened := map[string]bool{}
-	for _, old := range tied[:min(len(tied), maxTieReads)] {
-		read, err := gh.FetchItem(ctx, token, old.GitHub.Repo, old.GitHub.Number, login)
-		if err == nil && !isClosed(read.Item) && sameItem(old, read.Item) {
-			reopened[old.ID] = true
+	items = slices.Clone(fetched)
+	reopened = map[string]bool{}
+	for _, i := range tied[:min(len(tied), maxTieReads)] {
+		if tctx.Err() != nil {
+			break
 		}
+		hit := fetched[i]
+		old := stored[hit.ID]
+		read, err := gh.FetchItem(tctx, token, old.GitHub.Repo, old.GitHub.Number, login)
+		if err != nil {
+			continue
+		}
+		it := read.Item
+		it.ID, it.GitHub.Repo = old.ID, old.GitHub.Repo
+		if isClosed(it) || !sameItem(old, it) || it.GitHub.UpdatedAt.Before(old.GitHub.UpdatedAt) {
+			continue
+		}
+		if read.OthersDraft {
+			// Still retired, as retireDrafts keeps one: the retirement time stands.
+			drafts = append(drafts, retire(it, old.Meta.CompletedAt))
+			continue
+		}
+		if slices.Contains(hit.Signals.Reasons, worklist.ReasonReviewRequested) {
+			it.Signals.Reasons = slices.DeleteFunc(slices.Clone(it.Signals.Reasons), func(r worklist.Reason) bool { return r == worklist.ReasonInvolved })
+			if !slices.Contains(it.Signals.Reasons, worklist.ReasonReviewRequested) {
+				it.Signals.Reasons = append(it.Signals.Reasons, worklist.ReasonReviewRequested)
+			}
+		}
+		items[i] = it
+		reopened[it.ID] = true
 	}
-	return reopened
+	return items, reopened, drafts
 }
 
 // sameItem reports whether a and b, stored under one ID, are copies of the same
-// GitHub item: the same type, created at the same time. A copy that does not record
-// its creation time (stored before it was, or stripped by a hide) is taken to be the
-// same item, as before this check.
-func sameItem(a, b worklist.WorkItem) bool {
-	if a.Type != "" && b.Type != "" && a.Type != b.Type {
-		return false
-	}
-	ao, bo := a.Signals.OpenedAt, b.Signals.OpenedAt
-	return ao.IsZero() || bo.IsZero() || ao.Equal(bo)
-}
+// GitHub item (worklist.SameGitHubItem).
+func sameItem(a, b worklist.WorkItem) bool { return worklist.SameGitHubItem(a, b) }
 
 // isClosed reports whether it records a closed (or merged) GitHub state.
 func isClosed(it worklist.WorkItem) bool {

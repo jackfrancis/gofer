@@ -43,6 +43,12 @@ import (
 // stored copy and takes everything else from the run. A new item carries no owner
 // state: a run cannot create a thread. A field the run read cut to size (Project)
 // and returned unchanged takes its stored value again.
+//
+// The owner's state belongs to one GitHub item, not to its ID (identity.go): a
+// write-back of a later item at a reused ID (Replaces) archives the stored item, its
+// conversation and hidden flag with it, under ArchivedID, retired, and stores the
+// later one as new; a write-back about an earlier item than the stored one
+// (Predates), which the run read before a replacement landed, is dropped.
 func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	stored := make(map[string]WorkItem, len(current))
 	for _, it := range current {
@@ -51,6 +57,13 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	out := make([]WorkItem, 0, len(incoming))
 	for _, it := range incoming {
 		old, ok := stored[it.ID]
+		if ok && Predates(it, old) {
+			continue
+		}
+		if ok && Replaces(it, old) {
+			out = append(out, archive(old))
+			ok = false
+		}
 		if !ok {
 			it.Thread = nil
 			it.ThreadReadAt = time.Time{}
@@ -81,6 +94,18 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		out = append(out, it)
 	}
 	return out
+}
+
+// archive returns the stored item it, replaced at its ID by a later GitHub item, as it
+// is kept: under ArchivedID, retired (no refresh finds it again), with everything
+// else, its conversation included, as stored.
+func archive(it WorkItem) WorkItem {
+	it.ID = ArchivedID(it)
+	if it.Meta.CompletedAt.IsZero() {
+		it.Meta.CompletedAt = time.Now().UTC()
+	}
+	it.Meta.AwaitingRefresh = false
+	return it
 }
 
 // KeepCI fills in a pull request's CI summary from the stored item when the
