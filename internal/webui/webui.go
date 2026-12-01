@@ -332,7 +332,7 @@ type pageData struct {
 	Draft                    *draftThread              // thread: the draft review's button and newest draft (draftreview.go); nil shows neither
 	DraftResult              *draftResult              // draft-review-result view
 	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
-	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check
+	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
 }
 
 // Index handles GET /. It renders the sign-in view for anonymous visitors, the

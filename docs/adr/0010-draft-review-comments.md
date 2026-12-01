@@ -175,8 +175,10 @@ review's text is written by a model, so this feature needs that rule amended.
    the pull request the draft was pinned to, built from its repository and number,
    never the item's stored URL (`DraftReview.For` does not compare it). When the turn
    no longer carries that attempt's receipt, the thread says the outcome is not known
-   here, with a link to check the pull request on GitHub before confirming again, and
-   never shows another attempt's receipt as its result. It never says the attempt
+   here and to check the pull request on GitHub before confirming again, linking it
+   only while the turn's draft still names it (once the draft is gone nothing verifies
+   which pull request the confirmation was for, and the item's URL may have changed),
+   and never shows another attempt's receipt as its result. It never says the attempt
    created nothing: gofer records no refusal, and a release, a cleared conversation and
    a store restored from before the claim all leave the same absence. That note holds
    the redirect's anchor, so the browser lands on it, not on a later attempt's receipt

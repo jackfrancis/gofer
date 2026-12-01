@@ -759,7 +759,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   longer offers that draft (`threadReceipt`), never whichever draft or attempt is
   current, and when the turn no longer carries that attempt's receipt says its
   outcome is unavailable and to check GitHub (`ReceiptNote`, which then holds the
-  anchor), never that it created nothing: no refusal is recorded. Every fallback link
+  anchor, and links the pull request only while the turn's draft names it), never
+  that it created nothing: no refusal is recorded. Every fallback link
   is built from the draft's repository and number (`draftPRURL`), never the item's
   stored URL. The POST redirects only when `SettleDraft` reports it wrote; a
   claim gone meanwhile (a reset) gets the result page, writing nothing back. The

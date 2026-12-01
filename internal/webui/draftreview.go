@@ -759,13 +759,13 @@ func (h *Handler) threadReceipt(w http.ResponseWriter, r *http.Request, user *se
 		// Recorded when the POST redirected, and settled receipts are never replaced.
 		data.ReceiptNote = receiptUnavailable
 	}
-	// The pull request to check: the turn's draft's pin while the turn is there, else
-	// the item's, the best gofer has once the conversation was cleared.
-	var d *worklist.DraftReview
-	if ok {
-		d = it.Thread[j].Draft
+	// The pull request to check, linked only while the turn's draft is there to name
+	// it: once the draft is gone, nothing verifies which pull request the confirmation
+	// was for (the item's URL may have changed since), and a wrong link would send the
+	// owner to check the wrong one before retrying. The note stands without it.
+	if ok && it.Thread[j].Draft != nil {
+		data.ReceiptNoteURL = draftPRURL(it.Thread[j].Draft, it)
 	}
-	data.ReceiptNoteURL = draftPRURL(d, it)
 	return false
 }
 

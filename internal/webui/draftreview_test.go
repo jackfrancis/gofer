@@ -925,9 +925,10 @@ func TestCreateDraftReviewResetMeanwhileShowsTheResult(t *testing.T) {
 // says the outcome is not known here and to check GitHub, never that the attempt
 // created nothing, since gofer records no refusal; it shows the draft as it stands
 // without the replay notice, and a later attempt's receipt as itself. The note holds
-// the redirect's anchor, so the browser lands on it, not on that later receipt. A
-// confirmation's own redirect whose receipt is gone says so too, and a link naming no
-// attempt is ignored.
+// the redirect's anchor, so the browser lands on it, not on that later receipt. Its
+// link to check the pull request comes from the turn's draft, and is left out once
+// the draft is gone, never guessed from the item's URL. A confirmation's own redirect
+// whose receipt is gone says so too, and a link naming no attempt is ignored.
 func TestReplayRedirectIsBoundToItsAttempt(t *testing.T) {
 	th := draftedThread(time.Now().Add(-time.Hour))
 	first := time.Now().Add(-time.Second).UTC()
@@ -944,7 +945,7 @@ func TestReplayRedirectIsBoundToItsAttempt(t *testing.T) {
 			return cur, nil
 		})
 	}
-	check := func(t *testing.T, name, note string, wants ...string) {
+	check := func(t *testing.T, name, note string, wants ...string) string {
 		t.Helper()
 		rec := getThread(h, target)
 		page := rec.Body.String()
@@ -960,6 +961,21 @@ func TestReplayRedirectIsBoundToItsAttempt(t *testing.T) {
 				t.Errorf("%s: page lacks %q", name, w)
 			}
 		}
+		return page
+	}
+	// clearAndRetarget clears the conversation and changes only the item's stored URL.
+	clearAndRetarget := func(store worklist.Store) {
+		_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+			cur[0].Thread = nil
+			cur[0].GitHub.URL = "https://github.com/o/other/pull/7"
+			return cur, nil
+		})
+	}
+	unlinked := func(t *testing.T, name, page string) {
+		t.Helper()
+		if strings.Contains(page, "Check pull request on GitHub") || strings.Contains(page, "o/other/pull/7/files") {
+			t.Errorf("%s: the note links a pull request nothing verifies:\n%s", name, page)
+		}
 	}
 
 	// The confirmation in progress is released: the draft is offered again.
@@ -968,26 +984,21 @@ func TestReplayRedirectIsBoundToItsAttempt(t *testing.T) {
 	// A later confirmation succeeds: shown as itself, never as the earlier one's.
 	setReceipt(&worklist.DraftReceipt{State: worklist.DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-2", At: first.Add(time.Minute)})
 	check(t, "later attempt", replayUnavailable, "pullrequestreview-2", "Pending review created on GitHub", `<div class="zz-draft-receipt">`)
-	// The conversation is cleared.
-	_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
-		cur[0].Thread = nil
-		return cur, nil
-	})
-	check(t, "cleared", replayUnavailable)
+	// The conversation is cleared and the item's URL changed: no link to check.
+	clearAndRetarget(store)
+	unlinked(t, "cleared", check(t, "cleared", replayUnavailable))
 
 	// A confirmation's own receipt cleared before the redirect is followed.
 	th = draftedThread(time.Now().Add(-time.Hour))
 	c = &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true}}
 	h, _, store = draftFixture(t, c, th)
 	target, _ = receiptLocation(t, postCreate(h, draftConfirmForm(th), "Sec-Fetch-Site", "same-origin"), false)
-	_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
-		cur[0].Thread = nil
-		return cur, nil
-	})
-	check(t, "own receipt cleared", receiptUnavailable)
+	clearAndRetarget(store)
+	unlinked(t, "own receipt cleared", check(t, "own receipt cleared", receiptUnavailable))
 
 	// No attempt named (an older link): the thread as it is, no note.
-	if page := getThread(h, "/items/thread?id="+url.QueryEscape(draftItemID)+"&receipt=a").Body.String(); strings.Contains(page, `class="zz-stalled" role="alert"`) {
+	page := getThread(h, "/items/thread?id="+url.QueryEscape(draftItemID)+"&receipt=a").Body.String()
+	if strings.Contains(page, replayUnavailable) || strings.Contains(page, receiptUnavailable) || strings.Contains(page, `id="pending-review"`) {
 		t.Errorf("a link naming no attempt got a note:\n%s", page)
 	}
 }

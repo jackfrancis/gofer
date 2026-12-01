@@ -116,7 +116,8 @@
       {{/* What became of the confirmation this page was reached from. It holds the redirect's anchor then, so the browser lands here, not on whatever receipt the thread shows now. */}}
       {{with .ReceiptNote}}<div class="zz-stalled" id="pending-review" role="alert">
         <p>{{.}}</p>
-        <div class="zz-actions"><a class="btn btn-sm" href="{{$.ReceiptNoteURL}}/files" target="_blank" rel="noopener noreferrer">Check pull request on GitHub</a></div>
+        {{/* Only while the turn's draft names the pull request: never a guess from the item. */}}
+        {{with $.ReceiptNoteURL}}<div class="zz-actions"><a class="btn btn-sm" href="{{.}}/files" target="_blank" rel="noopener noreferrer">Check pull request on GitHub</a></div>{{end}}
       </div>{{end}}
       <div class="zz-chat">
         {{range $i, $m := .Item.Thread}}
