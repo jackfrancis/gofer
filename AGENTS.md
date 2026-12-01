@@ -117,8 +117,13 @@ marked ready for review. Retiring one records the confirmed state (`Draft`, and
 `GitHub.UpdatedAt` advanced to the draft result's, `agent.retireDrafts`); a draft
 with no stored row is stored already retired, never on the radar, to remember it.
 The stored GitHub state never moves back in time: a hit older than it
-(`agent.newerState`: a merged state always newer than an unmerged one, and on a
-tie a closed state beating an open one and a draft a ready copy) does not write its GitHub fields
+(`agent.newerState`, which compares only copies of the same GitHub item,
+`agent.sameItem`: same type and creation time, so a new item at a reused number is
+never held back by the old one's state; a merged state always newer than an
+unmerged one, and on a tie a closed state beating an open one and a draft a ready
+copy; a recorded close tied with an open hit is settled by a direct read,
+`agent.tiedReopens`, at most `maxTieReads` a refresh, and stays closed if the read
+says closed or fails) does not write its GitHub fields
 (`agent.keepNewerState`), though it still counts as open for retirement, so an older
 ready copy can neither reopen a draft nor roll back the time a later draft result is
 judged against. Which searches matched is current even when a payload is not, so a
@@ -618,7 +623,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   `<noscript>` fallback then the thread with `refreshCheck` (replacing the reply
   poll's, which it covers). Neither `reload.js` nor `thread.js` reloads over a
   control the user changed without submitting it (typed text, a checkbox, such as a
-  draft review's Approval, or a choice), and both stop for good once the page starts
+  draft review's Approval, or a choice such as the model picker), one test both load
+  first (`static/changed.js`); waiting delays only the reload, never the status a
+  poll shows (`reload.js` frees and stops the buttons at once). Both stop for good
+  once the page starts
   leaving (`beforeunload`, or a `submit` nothing cancelled, judged on `window`), so
   no poller cancels a navigation in flight, and a cancelled submit (the title
   search's Enter) leaves polling on.

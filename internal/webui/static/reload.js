@@ -12,9 +12,11 @@
 // refused, which ends nothing and so reloads nothing). It never reloads while the user
 // is mid-choice: a menu (<details>, such as the project filter or a model picker) is
 // open, a form control has focus, items are checked for a bulk comment, or the user
-// changed a control without submitting it (typed text, a checkbox or a choice that
-// differs from the page as rendered, such as an Approval unchecked in a draft
-// review), since a reload would put it back. A failed poll keeps polling.
+// changed a control without submitting it (changed.js: typed text, a checkbox or a
+// choice that differs from the page as rendered, such as an Approval unchecked in a
+// draft review), since a reload would put it back. Waiting changes only the reload:
+// each answer's status (the notice, the buttons) shows at once. A failed poll keeps
+// polling.
 //
 // It stops for good once the page starts leaving (beforeunload, or a submit nothing
 // cancelled), as the Discuss thread's poll does (thread.js): a reload would cancel a
@@ -68,37 +70,8 @@
     if (a && a.form && a.matches("input, select, textarea")) {
       return true;
     }
-    return changed();
-  }
-  // changed reports a control the user changed without submitting it: a reload would
-  // put it back as rendered.
-  function changed() {
-    var i, j;
-    var boxes = document.querySelectorAll("textarea");
-    for (i = 0; i < boxes.length; i++) {
-      if (boxes[i].value !== boxes[i].defaultValue) {
-        return true;
-      }
-    }
-    var ticks = document.querySelectorAll("input[type=checkbox], input[type=radio]");
-    for (i = 0; i < ticks.length; i++) {
-      if (ticks[i].checked !== ticks[i].defaultChecked) {
-        return true;
-      }
-    }
-    var picks = document.querySelectorAll("select");
-    for (i = 0; i < picks.length; i++) {
-      var rendered = 0; // a select with no option marked selected shows its first
-      for (j = 0; j < picks[i].options.length; j++) {
-        if (picks[i].options[j].defaultSelected) {
-          rendered = j;
-        }
-      }
-      if (picks[i].options.length && picks[i].selectedIndex !== rendered) {
-        return true;
-      }
-    }
-    return false;
+    // Unsaved input (changed.js, shared with thread.js's poll).
+    return typeof window.goferUnsaved === "function" && window.goferUnsaved();
   }
   // The refresh buttons follow every poll: disabled while a run is in flight (the one
   // spinning for its own item stays as rendered), and all back to idle once none is.
@@ -149,12 +122,14 @@
     fetch(url, { credentials: "same-origin", cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (s) {
+        // The status shows at once, even when the reload must wait for the user's
+        // unsaved input: a run that ended stops spinning and frees the buttons.
+        active = !!s.active;
+        showActive();
         if (s.reload) {
           reloadWhenFree();
           return;
         }
-        active = !!s.active;
-        showActive();
         schedule();
       })
       .catch(schedule);

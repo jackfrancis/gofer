@@ -15,9 +15,9 @@
 // With data-refresh-secs, this script is the poll: it reloads that many seconds after
 // the load event (when the meta refresh would have), but not while the user is
 // mid-input (a form control has focus, a menu is open, the composer holds unsent
-// text, or a checkbox or choice differs from the page as rendered, such as an Approval
-// unchecked in a draft review); it checks again a poll later, as reload.js does on the
-// radar. It stops once the page starts navigating away (a submit nothing cancelled,
+// text, or any control differs from the page as rendered, changed.js's test shared
+// with reload.js: an Approval unchecked in a draft review, another model picked); it
+// checks again a poll later, as reload.js does on the radar. It stops once the page starts navigating away (a submit nothing cancelled,
 // beforeunload), so it never cancels a post or a followed link.
 (function () {
   "use strict";
@@ -129,13 +129,8 @@
       if (box && box.value.trim() !== "") {
         return true;
       }
-      var ticks = document.querySelectorAll("input[type=checkbox], input[type=radio]");
-      for (var i = 0; i < ticks.length; i++) {
-        if (ticks[i].checked !== ticks[i].defaultChecked) {
-          return true;
-        }
-      }
-      return false;
+      // Any other unsaved input (changed.js, shared with reload.js).
+      return typeof window.goferUnsaved === "function" && window.goferUnsaved();
     };
     var reload = function () {
       if (leaving) {

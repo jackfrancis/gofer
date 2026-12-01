@@ -9,6 +9,7 @@
   {{with .LabelCSS}}<link rel="stylesheet" href="{{.}}">{{end}}
   {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script><script src="/static/search.js" defer></script>{{end}}
   {{if and (eq .View "worklist") .CommentConnected}}<script src="/static/comment.js" defer></script>{{end}}
+  {{if or .WatchRefresh (eq .View "thread")}}<script src="/static/changed.js" defer></script>{{end}}
   {{if .WatchRefresh}}{{if .Refreshing}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}" defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
@@ -570,7 +571,7 @@
 {{define "projectScope"}}{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{end}}
 {{/* Words naming what a bulk action covers under the page's filters, for its tooltip. */}}
 {{define "filterScope"}}{{if and .ProjectsFiltered .LabelsFiltered}} in the selected projects with the selected labels{{else if .ProjectsFiltered}} in the selected projects{{else if .LabelsFiltered}} with the selected labels{{end}}{{end}}
-{{/* An item's refresh button (refreshControl): GitHub's sync icon, posting a refresh of that item alone. Disabled while any refresh runs (the page says so and reloads once it ends; reload.js also disables it when a poll finds one the render did not); spinning while that refresh is this item's. */}}
+{{/* An item's refresh button (refreshControl): GitHub's sync icon, posting a refresh of that item alone. Disabled while any refresh runs (the page says so and reloads once it ends; reload.js makes every poll decide it, disabled while a run is in flight, idle once none is); spinning while that refresh is this item's. */}}
 {{define "refreshItem"}}<form method="post" action="/items/refresh-item">
                 <input type="hidden" name="id" value="{{.ID}}">{{with .Back}}
                 <input type="hidden" name="back" value="{{.}}">{{end}}

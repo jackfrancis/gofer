@@ -280,7 +280,10 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// A hit older than the stored state does not write its GitHub fields
 	// (keepNewerState), only its review-request membership, and it still proves its
 	// item open, so retirement counts every hit.
-	items, pinned := keepNewerState(items, existing)
+	// A close the store recorded ties with an open hit when GitHub closed and reopened
+	// the item in one second, or when the search lags: only a direct read can tell.
+	reopened := tiedReopens(ctx, gh, holder.Token(), items, existing)
+	items, pinned := keepNewerState(items, existing, reopened)
 	items, carried := reconcileFetched(items, existing, fetch.ReviewRequestsComplete)
 	reviews := reviewSearch{hits: freshRequests(items, carried), complete: fetch.ReviewRequestsComplete} // before retired items join the write
 	// settlePins may leave a stale hit out of the write, after the search it showed is
@@ -519,8 +522,9 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 // Those IDs are returned in pinned, for settlePins. A stale hit of a retired item
 // is dropped: it must not reopen it, and a retired item carries no request. Either
 // way the hit still proves its item open, so the caller counts it for
-// retireMissing. A new slice is returned; fetched is unchanged.
-func keepNewerState(fetched, existing []worklist.WorkItem) (_ []worklist.WorkItem, pinned map[string]bool) {
+// retireMissing. A hit whose ID is in reopened (tiedReopens) is current whatever
+// newerState says. A new slice is returned; fetched is unchanged.
+func keepNewerState(fetched, existing []worklist.WorkItem, reopened map[string]bool) (_ []worklist.WorkItem, pinned map[string]bool) {
 	stored := make(map[string]worklist.WorkItem, len(existing))
 	for _, it := range existing {
 		stored[it.ID] = it
@@ -529,7 +533,7 @@ func keepNewerState(fetched, existing []worklist.WorkItem) (_ []worklist.WorkIte
 	kept := make([]worklist.WorkItem, 0, len(fetched))
 	for _, it := range fetched {
 		old, ok := stored[it.ID]
-		if !ok || old.Source != "github" || !newerState(old, it) {
+		if !ok || old.Source != "github" || reopened[it.ID] || !newerState(old, it) {
 			kept = append(kept, it)
 			continue
 		}
@@ -604,16 +608,25 @@ func sameReasons(a, b []worklist.Reason) bool {
 	return slices.Equal(slices.Compact(a), slices.Compact(b))
 }
 
-// newerState reports whether a holds a newer GitHub state of an item than b. A merge
-// is final (a merged pull request never reopens), so a merged copy is newer than any
-// unmerged one, whatever the times say. Otherwise the later GitHub update time wins,
-// and on a tie (GitHub reports timestamps to the second) a closed state beats an open
-// one and a draft beats a ready copy: the closing, or the conversion, happened in that
-// second, which an open or ready copy from the same second may predate (the search
-// index lags a direct read, agent.runIngestItem). The draft rule is the fetch's own
-// reconciliation (github.newerState). Equal states are not newer, so a refresh of the
-// same version is written as usual.
+// newerState reports whether a holds a newer GitHub state of an item than b. Only
+// copies of the same GitHub item are compared (sameItem): of two different items at
+// one ID (a repository recreated or renamed onto the path, its numbers reused),
+// neither is newer, so the copy the caller fetched is taken as the item now.
+//
+// For the same item, a merge is final (a merged pull request never reopens), so a
+// merged copy is newer than any unmerged one, whatever the times say. Otherwise the
+// later GitHub update time wins, and on a tie (GitHub reports timestamps to the
+// second) a closed state beats an open one and a draft beats a ready copy: the
+// closing, or the conversion, happened in that second, which an open or ready copy
+// from the same second may predate (the search index lags a direct read,
+// agent.runIngestItem). A close and a reopen can share a second too, so a full
+// refresh asks GitHub directly before a tie keeps an item closed (tiedReopens). The
+// draft rule is the fetch's own reconciliation (github.newerState). Equal states are
+// not newer, so a refresh of the same version is written as usual.
 func newerState(a, b worklist.WorkItem) bool {
+	if !sameItem(a, b) {
+		return false
+	}
 	if a.GitHub.Merged != b.GitHub.Merged {
 		return a.GitHub.Merged
 	}
@@ -624,6 +637,61 @@ func newerState(a, b worklist.WorkItem) bool {
 		return ac
 	}
 	return a.GitHub.Draft && !b.GitHub.Draft
+}
+
+// maxTieReads bounds the direct reads one refresh spends on tied closes
+// (tiedReopens); any beyond it stay closed until a later refresh.
+const maxTieReads = 20
+
+// tiedReopens reads directly each stored item whose recorded close (not a merge, which
+// is final) ties with an open search hit of the same item: equal update times, so
+// newerState keeps the close. GitHub can close and reopen an item within one second,
+// and a search can lag a close by less than one, so the tie alone cannot decide. It
+// names those a direct read finds open now (really reopened), for keepNewerState to
+// take the hit. One the read finds closed, or cannot read, stays closed: a stale hit
+// must never undo a real close, and the next refresh asks again. At most maxTieReads
+// items are read.
+func tiedReopens(ctx context.Context, gh *github.Client, token string, fetched, existing []worklist.WorkItem) map[string]bool {
+	stored := make(map[string]worklist.WorkItem, len(existing))
+	for _, it := range existing {
+		stored[it.ID] = it
+	}
+	var tied []worklist.WorkItem
+	for _, it := range fetched {
+		old, ok := stored[it.ID]
+		if !ok || old.Source != "github" || old.GitHub.Merged || !isClosed(old) || isClosed(it) ||
+			!sameItem(old, it) || !old.GitHub.UpdatedAt.Equal(it.GitHub.UpdatedAt) {
+			continue
+		}
+		tied = append(tied, old)
+	}
+	if len(tied) == 0 {
+		return nil
+	}
+	login, err := gh.Login(ctx, token)
+	if err != nil {
+		return nil
+	}
+	reopened := map[string]bool{}
+	for _, old := range tied[:min(len(tied), maxTieReads)] {
+		read, err := gh.FetchItem(ctx, token, old.GitHub.Repo, old.GitHub.Number, login)
+		if err == nil && !isClosed(read.Item) && sameItem(old, read.Item) {
+			reopened[old.ID] = true
+		}
+	}
+	return reopened
+}
+
+// sameItem reports whether a and b, stored under one ID, are copies of the same
+// GitHub item: the same type, created at the same time. A copy that does not record
+// its creation time (stored before it was, or stripped by a hide) is taken to be the
+// same item, as before this check.
+func sameItem(a, b worklist.WorkItem) bool {
+	if a.Type != "" && b.Type != "" && a.Type != b.Type {
+		return false
+	}
+	ao, bo := a.Signals.OpenedAt, b.Signals.OpenedAt
+	return ao.IsZero() || bo.IsZero() || ao.Equal(bo)
 }
 
 // isClosed reports whether it records a closed (or merged) GitHub state.

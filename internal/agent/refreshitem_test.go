@@ -323,3 +323,127 @@ func TestRunIngestItemConfirmedCloseSurvivesStaleHit(t *testing.T) {
 		})
 	}
 }
+
+// fullRefreshServer answers a full refresh whose PR search returns hit, and the direct
+// reads of o/r#1 with issue and pull (an empty body answers 404). It counts the
+// direct reads.
+func fullRefreshServer(t *testing.T, hit, issue, pull string, reads *int) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		switch {
+		case r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "involves:@me") && strings.Contains(q, "is:pr"):
+			_, _ = w.Write([]byte(`{"items":[` + hit + `]}`))
+		case r.URL.Path == "/search/issues":
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case r.URL.Path == "/repos/o/r/issues/1" || r.URL.Path == "/repos/o/r/pulls/1":
+			mu.Lock()
+			*reads++
+			mu.Unlock()
+			body := issue
+			if strings.Contains(r.URL.Path, "/pulls/") {
+				body = pull
+			}
+			if body == "" {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write([]byte(body))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A close and a reopen within one GitHub second leave the recorded close tied with the
+// open hit: the full refresh reads the item directly, and resurfaces it only if GitHub
+// says it is open now. A stale hit of a real close keeps it closed.
+func TestRunIngestTiedCloseAskedDirectly(t *testing.T) {
+	const at = "2026-02-01T00:00:00Z"
+	const hit = `{"number":1,"title":"T","html_url":"u","state":"open","created_at":"2026-01-01T00:00:00Z","updated_at":"` + at + `","repository_url":"https://api.github.com/repos/o/r","pull_request":{"url":"x"}}`
+	issue := `{"number":1,"title":"T","state":"open","created_at":"2026-01-01T00:00:00Z","updated_at":"` + at + `","pull_request":{"url":"x"}}`
+	pull := func(state string) string {
+		return `{"number":1,"title":"T","state":"` + state + `","created_at":"2026-01-01T00:00:00Z","updated_at":"` + at + `","base":{"repo":{"full_name":"o/r"}}}`
+	}
+	for _, tc := range []struct {
+		name, pull string
+		open       bool
+	}{
+		{"reopened in the same second", pull("open"), true},
+		{"stale hit of a real close", pull("closed"), false},
+		{"unreadable", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := prItem(1)
+			stored.GitHub.State, stored.GitHub.UpdatedAt = "closed", time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+			stored.Signals.OpenedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			stored.Meta.CompletedAt = time.Now().UTC()
+			sink := &memSink{items: []worklist.WorkItem{stored}}
+			var reads int
+			srv := fullRefreshServer(t, hit, issue, tc.pull, &reads)
+			if err := Run(context.Background(), Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, sink); err != nil {
+				t.Fatal(err)
+			}
+			got := sink.items[0]
+			if open := got.Meta.CompletedAt.IsZero(); open != tc.open {
+				t.Fatalf("open = %v, want %v (state %q)", open, tc.open, got.GitHub.State)
+			}
+			if reads == 0 {
+				t.Fatal("the tie was decided without a direct read")
+			}
+		})
+	}
+}
+
+// Merge finality holds only for the same GitHub item: a new item at a reused path and
+// number (another type, or created later) is not kept off the radar by an old merge,
+// and no direct read is spent on it.
+func TestRunIngestReusedNumberIsANewItem(t *testing.T) {
+	merged := prItem(1)
+	merged.GitHub.State, merged.GitHub.Merged = "closed", true
+	merged.GitHub.UpdatedAt = time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	merged.Signals.OpenedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	merged.Meta.CompletedAt = time.Now().UTC()
+	for _, tc := range []struct{ name, hit string }{
+		// An older update time than the merge, as a stale hit would have: only the
+		// identity check lets it through.
+		{"an issue", `{"number":1,"title":"New","html_url":"u","state":"open","created_at":"2026-02-01T00:00:00Z","updated_at":"2026-02-01T00:00:00Z","repository_url":"https://api.github.com/repos/o/r"}`},
+		{"a pull request created later", `{"number":1,"title":"New","html_url":"u","state":"open","created_at":"2026-02-01T00:00:00Z","updated_at":"2026-02-01T00:00:00Z","repository_url":"https://api.github.com/repos/o/r","pull_request":{"url":"x"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &memSink{items: []worklist.WorkItem{merged}}
+			var reads int
+			srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/user":
+					_, _ = w.Write([]byte(`{"login":"me"}`))
+				case r.URL.Path == "/search/issues" && strings.Contains(r.URL.Query().Get("q"), "involves:@me"):
+					_, _ = w.Write([]byte(`{"items":[` + tc.hit + `]}`))
+				case r.URL.Path == "/search/issues":
+					_, _ = w.Write([]byte(`{"items":[]}`))
+				case r.URL.Path == "/repos/o/r/issues/1": // a direct read (enrich's CI reads the pull)
+					reads++
+					http.NotFound(w, r)
+				default:
+					_, _ = w.Write([]byte(`[]`))
+				}
+			}))
+			t.Cleanup(srv.Close)
+			if err := Run(context.Background(), Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, sink); err != nil {
+				t.Fatal(err)
+			}
+			got := sink.items[0]
+			if !got.Meta.CompletedAt.IsZero() || got.GitHub.Title != "New" || got.GitHub.Merged {
+				t.Fatalf("the new item was kept off the radar: completed %v title %q merged %v", got.Meta.CompletedAt, got.GitHub.Title, got.GitHub.Merged)
+			}
+			if reads != 0 {
+				t.Fatalf("%d direct reads for a new item", reads)
+			}
+		})
+	}
+}
