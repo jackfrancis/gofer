@@ -143,7 +143,7 @@ body {
    pull request's current head, yellow with an empty box once the author pushed since.
    The icon, not only the color, tells them apart. */
 .zz-title .zz-reviewed {
-  display: inline-flex; flex: none; align-items: center; gap: 4px; align-self: center;
+  flex: none; gap: 4px; align-self: flex-start;
   margin-left: 4px; white-space: nowrap; font-weight: 600; text-decoration: none;
   background: var(--success); border-color: var(--success); color: #fff;
 }
@@ -224,7 +224,16 @@ body {
 
 /* Discuss affordance + assistive conversation thread. */
 .zz-item-actions { display: flex; gap: 8px; align-items: flex-start; }
-.zz-item-actions form { margin: 0; }
+/* The row's buttons (Discuss, a link; Hide, a button; and the review button beside
+   the title) share one box, so their tops and baselines line up: a <button> takes
+   the browser's font and line height, not the page's, and an emoji in Discuss's
+   badge would grow a line box sized by the font. Each is top-aligned in its own
+   column, whatever the title's height, and Hide's form adds no line box. */
+.zz-item-actions .btn, .zz-title .zz-reviewed {
+  display: inline-flex; align-items: center; box-sizing: border-box;
+  height: 24px; padding: 0 8px; font-family: inherit; line-height: 1;
+}
+.zz-item-actions form { margin: 0; display: flex; }
 .zz-thread-head .zz-meta form { margin: 0; }
 .zz-hidden-item { font-style: italic; }
 /* The radar's hidden section: greyscale, unscored rows below the ranked list. The
