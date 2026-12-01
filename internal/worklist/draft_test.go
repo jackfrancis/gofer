@@ -364,11 +364,22 @@ func TestDraftReceiptSubmission(t *testing.T) {
 	if ok, err := MarkDraftSubmitted(ctx, store, "o", "github:o/r#1", "a", t1.Add(time.Second), SubmittedApproved); ok || err != nil {
 		t.Errorf("another attempt's receipt was marked: %v %v", ok, err)
 	}
-	if ok, err := MarkDraftSubmitted(ctx, store, "o", "github:o/r#1", "a", t1, SubmittedApproved); !ok || err != nil {
-		t.Fatalf("mark: %v %v", ok, err)
+	// Two tabs: the one GitHub refused records "elsewhere" first; the one GitHub
+	// accepted then records what it did.
+	if ok, err := MarkDraftSubmitted(ctx, store, "o", "github:o/r#1", "a", t1, SubmittedElsewhere); !ok || err != nil {
+		t.Fatalf("mark elsewhere: %v %v", ok, err)
 	}
 	if ok, _ := MarkDraftSubmitted(ctx, store, "o", "github:o/r#1", "a", t1, SubmittedElsewhere); ok {
-		t.Error("a marked receipt was marked again")
+		t.Error("elsewhere was recorded twice")
+	}
+	if ok, err := MarkDraftSubmitted(ctx, store, "o", "github:o/r#1", "a", t1, SubmittedApproved); !ok || err != nil {
+		t.Fatalf("a confirmed submission did not replace elsewhere: %v %v", ok, err)
+	}
+	if ok, _ := MarkDraftSubmitted(ctx, store, "o", "github:o/r#1", "a", t1, SubmittedElsewhere); ok {
+		t.Error("a confirmed submission was replaced")
+	}
+	if ok, _ := MarkDraftSubmitted(ctx, store, "o", "github:o/r#1", "a", t1, SubmittedCommented); ok {
+		t.Error("a confirmed submission was replaced by another")
 	}
 	it, _, _ := store.Get(ctx, "o", "github:o/r#1")
 	if rec := it.Thread[1].DraftReceipt; rec.Submitted != SubmittedApproved || rec.Body != created.Body || rec.URL != link || rec.Submittable() {

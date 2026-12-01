@@ -800,14 +800,22 @@ Wired on the web-tier side; they define what a runtime must respect:
   "Finish your review" dialog can open empty and replace the body: it sends the
   receipt's `Body` again (`POST …/reviews/{id}/events`, the ID read from the receipt's
   link, `DraftReceipt.ReviewID`), offered only for the receipt the thread shows, with
-  a summary (`DraftReceipt.Submittable`), and everything sent comes from the store.
-  `ghcomment.Client.SubmitReview` first reads the review still PENDING with exactly
-  that body (else `ErrReviewGone` / `ErrReviewEdited`: never overwrite an edit made on
-  GitHub), and an `APPROVE` (`DraftReceipt.SubmitsApproval`) runs creation's revision
-  check (`checkRevision`) first; a `COMMENT` does not. A submission, or a review found
-  no longer pending, is recorded (`DraftReceipt.Submitted`,
-  `worklist.MarkDraftSubmitted`) and the receipt stops offering it; a lost answer
-  records nothing, and the next click reads the review again.
+  a summary (`DraftReceipt.Submittable`), of a current draft (an outdated draft's
+  receipt stays read-only), and everything sent comes from the store.
+  `ghcomment.Client.SubmitReview` reads the review still PENDING with exactly that
+  body (else `ErrReviewGone` / `ErrReviewEdited`: never overwrite an edit made on
+  GitHub; a 404 is `ErrReviewUnseen`, which records nothing, since it may be only the
+  access failing). An `APPROVE` (`webui.submitsApproval`: the draft approves, the
+  commands were kept, and the PR is not the owner's own, which GitHub refuses) runs
+  creation's revision check (`checkRevision`) and then reads the review again, last;
+  the moment between that read and the POST is unguarded (GitHub has no
+  precondition). A `COMMENT` skips the revision check. A submission, or a review found
+  already submitted, is recorded (`DraftReceipt.Submitted`,
+  `worklist.MarkDraftSubmitted`; a confirmed submission replaces "elsewhere", which a
+  racing tab can record first) and the receipt stops offering it, on the thread and
+  the fallback result page alike (`submittedReceipt`), keeping the saved body
+  copyable after a submission elsewhere; a lost answer records nothing, and the next
+  click reads the review again.
 - Commenting with a personal access token (ADR 0011, `internal/auth/token.go`) is
   opt-in (`GITHUB_WRITE_TOKENS=true`, which config refuses without the write
   client or without an https `BASE_URL`, loopback excepted; a bad value is never

@@ -376,13 +376,13 @@ func TestSubmitReviewSendsTheCreatedBody(t *testing.T) {
 	if api.submitted["event"] != "APPROVE" || api.submitted["body"] != body {
 		t.Errorf("approval: sent %v", api.submitted)
 	}
-	if n := len(api.calls); api.calls[n-1] != "POST /repos/Org/Public/pulls/7/reviews/5/events" || api.calls[n-2] != "GET /repos/Org/Public/pulls/7" {
-		t.Errorf("approval: calls %v (the pull request is read last, before the submit)", api.calls)
+	if n := len(api.calls); api.calls[n-1] != "POST /repos/Org/Public/pulls/7/reviews/5/events" || api.calls[n-2] != "GET /repos/Org/Public/pulls/7/reviews/5" || api.calls[n-3] != "GET /repos/Org/Public/pulls/7" {
+		t.Errorf("approval: calls %v (the pull request, then the review, are read last, before the submit)", api.calls)
 	}
 }
 
-// Nothing is submitted for a review no longer pending (submitted, or discarded and
-// gone), whose summary was edited on GitHub, or, for an approval, on a pull request
+// Nothing is submitted for a review no longer pending, one GitHub does not show
+// (discarded, or unreadable with this access: not taken as gone), one whose summary was edited on GitHub, or, for an approval, on a pull request
 // that moved or closed; a lost answer is an unknown outcome.
 func TestSubmitReviewRefusals(t *testing.T) {
 	approved := DiffDigest([]File{{Filename: "a.go", Patch: reviewPatch}})
@@ -394,7 +394,7 @@ func TestSubmitReviewRefusals(t *testing.T) {
 		want error
 	}{
 		"submitted": {&reviewAPI{state: "open", head: reviewHead, pending: map[string]string{"state": "APPROVED", "body": ""}}, approval, ErrReviewGone},
-		"discarded": {&reviewAPI{state: "open", head: reviewHead}, approval, ErrReviewGone},
+		"unseen":    {&reviewAPI{state: "open", head: reviewHead}, approval, ErrReviewUnseen},
 		"edited":    {&reviewAPI{state: "open", head: reviewHead, pending: map[string]string{"state": "PENDING", "body": "/lgtm"}}, approval, ErrReviewEdited},
 		"pushed":    {&reviewAPI{state: "open", head: "f00", pending: pending}, approval, ErrHeadMoved},
 		"diff":      {&reviewAPI{state: "open", head: reviewHead, pending: pending, patches: map[string]string{"a.go": reviewPatch, "dep.go": "@@ -0,0 +1 @@\n+dep"}}, approval, ErrHeadMoved},
@@ -418,5 +418,19 @@ func TestSubmitReviewRefusals(t *testing.T) {
 		if _, err := New(api.server(t).URL, nil).SubmitReview(context.Background(), token, "org/public", 7, sub); err == nil || len(api.calls) != 0 {
 			t.Errorf("%s: err %v, calls %v", name, err, api.calls)
 		}
+	}
+}
+
+// An approval reads the review again after walking the diff, right before the
+// submit: a summary edited on GitHub during the walk is never overwritten.
+func TestSubmitReviewRechecksTheBodyAfterTheDiff(t *testing.T) {
+	body := "/lgtm\n/approve"
+	api := &reviewAPI{state: "open", head: reviewHead, pending: map[string]string{"state": "PENDING", "body": body}}
+	api.onPull = func(a *reviewAPI, _ int) {
+		a.pending = map[string]string{"state": "PENDING", "body": "Edited on GitHub."}
+	}
+	sub := Submission{ReviewID: 5, Body: body, Approve: true, Commit: reviewHead, BaseRef: "main", Diff: DiffDigest([]File{{Filename: "a.go", Patch: reviewPatch}})}
+	if _, err := New(api.server(t).URL, nil).SubmitReview(context.Background(), token, "org/public", 7, sub); !errors.Is(err, ErrReviewEdited) || api.submitted != nil {
+		t.Fatalf("err %v, submitted %v", err, api.submitted)
 	}
 }

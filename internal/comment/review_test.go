@@ -169,7 +169,8 @@ func TestSubmitReviewOutcomes(t *testing.T) {
 		want          string
 	}{
 		"unknown":  {ghcomment.ErrOutcomeUnknown, true, false, "may have been submitted"},
-		"gone":     {ghcomment.ErrReviewGone, false, true, "no longer pending"},
+		"gone":     {ghcomment.ErrReviewGone, false, true, "already submitted"},
+		"unseen":   {ghcomment.ErrReviewUnseen, false, false, "did not show gofer"},
 		"edited":   {ghcomment.ErrReviewEdited, false, false, "changed on GitHub"},
 		"moved":    {ghcomment.ErrHeadMoved, false, false, "did not approve"},
 		"closed":   {ghcomment.ErrNotOpen, false, false, "no longer open"},

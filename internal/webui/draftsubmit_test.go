@@ -166,7 +166,76 @@ func TestSubmitDraftReviewRefusalsAndOutcomes(t *testing.T) {
 		th[3].DraftReceipt.Submitted = worklist.SubmittedElsewhere
 		return th
 	}())
-	if page, _ := threadPage(t, h); !strings.Contains(page, "no longer pending on GitHub") || strings.Contains(page, "/items/draft-review/submit") {
-		t.Error("a review found no longer pending still offers to submit")
+	page, _ := threadPage(t, h)
+	if !strings.Contains(page, "already submitted on GitHub") || strings.Contains(page, "/items/draft-review/submit") {
+		t.Error("a review found already submitted still offers to submit")
+	}
+	// The saved text stays, to recover a summary GitHub's dialog dropped.
+	if !strings.Contains(page, "The text gofer saved") || !strings.Contains(page, `aria-label="Copy the saved review summary"`) {
+		t.Errorf("a review submitted elsewhere lost its saved text:\n%s", page)
+	}
+}
+
+// A confirmed draft stored under older rules (DraftReview.Current) keeps a
+// read-only receipt: no submit button, and the POST refuses it.
+func TestSubmitRefusesAnOutdatedDraft(t *testing.T) {
+	at := time.Now().Add(-time.Hour)
+	c := &fakeSubmitCommenter{fakeReviewCommenter: fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}, submitResult: comment.SubmitResult{Submitted: true}}
+	th := createdThread(at)
+	th[3].Draft.Body = "- Add a test.\n/hold" // today's rules make the command line inert
+	if th[3].Draft.Current() {
+		t.Fatal("the fixture draft is current")
+	}
+	h, _, _ := draftFixture(t, c, th)
+	if page, _ := threadPage(t, h); strings.Contains(page, "/items/draft-review/submit") || !strings.Contains(page, "Open pending review on GitHub") {
+		t.Errorf("an outdated draft's receipt:\n%s", page)
+	}
+	if rec := postSubmit(h, submitForm(at), "Sec-Fetch-Site", "same-origin"); rec.Code != http.StatusConflict || len(c.submits) != 0 {
+		t.Errorf("status %d, submits %+v", rec.Code, c.submits)
+	}
+}
+
+// GitHub refuses an author's approval: on the owner's own pull request an approving
+// review is offered, and submitted, as a comment.
+func TestSubmitOwnPullRequestAsComment(t *testing.T) {
+	at := time.Now().Add(-time.Hour)
+	c := &fakeSubmitCommenter{fakeReviewCommenter: fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}, submitResult: comment.SubmitResult{Submitted: true}}
+	h, _, store := draftFixture(t, c, createdThread(at))
+	_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		cur[0].GitHub.Author = "OctoCat"
+		return cur, nil
+	})
+	page, _ := threadPage(t, h)
+	if !strings.Contains(page, ">Submit review</button>") || strings.Contains(page, "Submit and approve") || !strings.Contains(page, "does not let you approve your own pull request") {
+		t.Errorf("own pull request:\n%s", page)
+	}
+	postSubmit(h, submitForm(at), "Sec-Fetch-Site", "same-origin")
+	if len(c.submits) != 1 || c.submits[0].Approve || c.submits[0].Body != worklist.ReviewBody("- Add a test.", true) {
+		t.Fatalf("submits %+v", c.submits)
+	}
+	stored, _, _ := store.Get(context.Background(), "github:42", draftItemID)
+	if stored.Thread[3].DraftReceipt.Submitted != worklist.SubmittedCommented {
+		t.Errorf("recorded %q", stored.Thread[3].DraftReceipt.Submitted)
+	}
+}
+
+// The result page a receipt link falls back to (the thread no longer offers that
+// draft: commenting disconnected, say) says the review was submitted, never that it
+// is still a draft only the owner sees.
+func TestReceiptFallbackShowsSubmission(t *testing.T) {
+	at := time.Now().Add(-time.Hour)
+	for submitted, want := range map[string]string{
+		worklist.SubmittedApproved:  "gofer submitted this review on GitHub as an approval",
+		worklist.SubmittedElsewhere: "The text gofer saved",
+	} {
+		th := createdThread(at)
+		th[3].DraftReceipt.Submitted = submitted
+		h, _, _ := draftFixture(t, &fakeSubmitCommenter{fakeReviewCommenter: fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true}}}, th)
+		rec := httptest.NewRecorder()
+		h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?id="+url.QueryEscape(draftItemID)+"&receipt=a&at="+strconv.FormatInt(at.UnixNano(), 10), nil))
+		page := rec.Body.String()
+		if !strings.Contains(page, "<h1>Review submitted</h1>") || !strings.Contains(page, want) || strings.Contains(page, "only you can see") {
+			t.Errorf("%s: fallback page:\n%s", submitted, page)
+		}
 	}
 }

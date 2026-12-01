@@ -162,7 +162,7 @@ type DraftReceipt struct {
 	At   time.Time `json:"at"`
 	// Submitted records what became of a created review, once gofer knows it is no
 	// longer pending: gofer submitted it on the owner's click (SubmittedApproved,
-	// SubmittedCommented), or found it already submitted or discarded on GitHub
+	// SubmittedCommented), or found it already submitted on GitHub
 	// (SubmittedElsewhere). Empty while it is, as far as gofer knows, pending.
 	Submitted string `json:"submitted,omitempty"`
 }
@@ -178,7 +178,7 @@ const (
 const (
 	SubmittedApproved  = "approved"  // gofer submitted it as an approval
 	SubmittedCommented = "commented" // gofer submitted it as a comment
-	SubmittedElsewhere = "elsewhere" // no longer pending: submitted or discarded on GitHub
+	SubmittedElsewhere = "elsewhere" // GitHub shows it already submitted
 )
 
 // ReviewID is the GitHub ID of the review the receipt's confirmation created, read
@@ -206,7 +206,7 @@ func (r *DraftReceipt) ReviewID() int64 {
 // Submittable reports whether gofer can offer to submit the review the receipt's
 // confirmation created: created, with a known ID, a summary to send (GitHub's own
 // dialog can drop only a summary, and a comment review needs one), and not known to
-// be submitted or discarded.
+// be submitted.
 func (r *DraftReceipt) Submittable() bool {
 	return r != nil && r.State == DraftCreated && r.Submitted == "" && strings.TrimSpace(r.Body) != "" && r.ReviewID() > 0
 }
@@ -663,7 +663,10 @@ func SettleDraft(ctx context.Context, store Store, ownerID, itemID, key string, 
 // MarkDraftSubmitted records on the receipt of the confirmation ClaimDraft made at
 // claimedAt (turn key) what became of the review it created (DraftReceipt.Submitted:
 // one of the Submitted values). It changes nothing unless the turn still carries
-// that receipt, created and not yet marked, and reports whether it wrote.
+// that receipt, created and not yet marked, and reports whether it wrote. A
+// confirmed submission (SubmittedApproved, SubmittedCommented) also replaces
+// SubmittedElsewhere: when two tabs race, the one GitHub refused can see the review
+// submitted and record that first, and the one GitHub accepted knows more.
 func MarkDraftSubmitted(ctx context.Context, store Store, ownerID, itemID, key string, claimedAt time.Time, submitted string) (marked bool, err error) {
 	switch submitted {
 	case SubmittedApproved, SubmittedCommented, SubmittedElsewhere:
@@ -681,7 +684,8 @@ func MarkDraftSubmitted(ctx context.Context, store Store, ownerID, itemID, key s
 				return nil, nil
 			}
 			r := current[n].Thread[i].DraftReceipt
-			if r == nil || r.State != DraftCreated || r.Submitted != "" || !r.At.Equal(claimedAt) {
+			open := r != nil && (r.Submitted == "" || (r.Submitted == SubmittedElsewhere && submitted != SubmittedElsewhere))
+			if !open || r.State != DraftCreated || !r.At.Equal(claimedAt) {
 				return nil, nil
 			}
 			cp := *r

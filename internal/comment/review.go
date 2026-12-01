@@ -109,9 +109,10 @@ type Submission struct {
 }
 
 // SubmitResult is what happened: Submitted, Unknown (the request reached GitHub but
-// its answer was lost, so it may have been submitted), Gone (it was no longer
-// pending: submitted or discarded on GitHub), or none of them, with Error saying
-// why, for the user.
+// its answer was lost, so it may have been submitted), Gone (GitHub shows it
+// already submitted), or none of them, with Error saying why, for the user. A review
+// GitHub did not show at all is none of them: discarded, or unreadable with this
+// access, gofer cannot tell.
 type SubmitResult struct {
 	Submitted bool
 	Unknown   bool
@@ -145,7 +146,10 @@ func (s *Service) SubmitReview(ctx context.Context, userID string, sub Submissio
 	case errors.Is(err, ghcomment.ErrOutcomeUnknown):
 		return SubmitResult{Unknown: true, Error: "GitHub's answer was lost, so the review may have been submitted. Check the pull request on GitHub."}, nil
 	case errors.Is(err, ghcomment.ErrReviewGone):
-		return SubmitResult{Gone: true, Error: "This review is no longer pending on GitHub: it was submitted or discarded there. gofer submitted nothing."}, nil
+		return SubmitResult{Gone: true, Error: "This review was already submitted on GitHub, so gofer submitted nothing."}, nil
+	case errors.Is(err, ghcomment.ErrReviewUnseen):
+		// Not Gone: a 404 may be only this access failing to see it.
+		return SubmitResult{Error: "GitHub did not show gofer this pending review: it was discarded on GitHub, or gofer's commenting access cannot read it. Nothing was submitted; check the pull request on GitHub."}, nil
 	case errors.Is(err, ghcomment.ErrReviewEdited):
 		return SubmitResult{Error: "The pending review's summary was changed on GitHub, so gofer submitted nothing: it sends only the text you confirmed here. Submit it on GitHub instead."}, nil
 	case errors.Is(err, ghcomment.ErrUnauthorized):

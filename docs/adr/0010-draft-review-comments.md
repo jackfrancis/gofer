@@ -360,27 +360,45 @@ and the paste box stays for that path.
   too), and the pull request and approved revision are the draft's. It is offered
   only for the receipt the thread shows (the newest draft's, pinned to the item's pull
   request), created, with a summary (GitHub's dialog can drop only a summary, and a
-  comment review needs one) and a review ID (`DraftReceipt.Submittable`).
+  comment review needs one) and a review ID (`DraftReceipt.Submittable`), and only
+  for a current draft (`DraftReview.Current`): a draft stored under older rules keeps
+  its receipt read-only, since submitting would publish text today's rules would
+  change. The button and the POST check the same conditions.
 - **The event follows what the owner kept.** `APPROVE` when the draft approves and the
   body carries the approval commands (`DraftReceipt.SubmitsApproval`), `COMMENT`
-  otherwise. Requesting changes stays on GitHub.
+  otherwise, and `COMMENT` on the owner's own pull request (the item's author is the
+  signed-in login, `webui.submitsApproval`), since GitHub refuses an author's
+  approval; the thread says so. Requesting changes stays on GitHub.
 - **Exactly the confirmed text, still pending.** `ghcomment.Client.SubmitReview` reads the
-  review first (`GET …/reviews/{id}`): it must still be pending (a 404 or another state
-  is `ErrReviewGone`: discarded or submitted on GitHub) with exactly the body gofer
-  created it with, line endings aside (`ErrReviewEdited`: the owner changed it on
-  GitHub, so they submit it there). Inline comments are left as they stand on GitHub.
+  review first (`GET …/reviews/{id}`): it must still be pending (another state is
+  `ErrReviewGone`: submitted on GitHub) with exactly the body gofer created it with,
+  line endings aside (`ErrReviewEdited`: the owner changed it on GitHub, so they
+  submit it there). A 404 is `ErrReviewUnseen`, never "gone": GitHub answers 404 for a
+  discarded review and for one the current access cannot read (a pending review is
+  its author's only), so nothing is recorded and the owner can try again. Inline
+  comments are left as they stand on GitHub.
 - **An approval is still of the revision the reviews read.** Before an `APPROVE`, the
   same check as creation runs (`checkRevision`: the whole diff's digest, then the pull
   request open with that head and base branch, re-read if the base commit moved). A
   push since creation refuses it; the review stays pending for the owner to handle.
-  A comment is submitted without that check, as GitHub's own dialog would.
-- **Recorded, never repeated.** A submission, or a review found no longer pending, is
-  recorded on the receipt (`DraftReceipt.Submitted`, `worklist.MarkDraftSubmitted`, only
-  on that attempt's created receipt), and the receipt then says what became of it and
-  offers nothing. A lost answer (a 5xx or a dropped response) records nothing; the next
-  click reads the review again and finds it submitted. GitHub submits a review once,
-  so two tabs racing get one submission and a refusal. There is no claim before the
-  call, unlike creation: the read-then-submit is idempotent on GitHub's side.
+  That walk can take a while, so the review is read again after it, last, right
+  before the submit. GitHub offers no precondition on the submit, so an edit in the
+  moment between that read and the POST can still be replaced: the check is best
+  effort, as close to the write as the API allows. A comment is submitted without the
+  revision check, as GitHub's own dialog would.
+- **Recorded, never repeated.** A submission, or a review GitHub shows already
+  submitted, is recorded on the receipt (`DraftReceipt.Submitted`,
+  `worklist.MarkDraftSubmitted`, only on that attempt's created receipt), and the
+  receipt then says what became of it and offers nothing, on the thread and on the
+  result page a receipt link falls back to (one `submittedReceipt` template). A
+  review found already submitted keeps the saved body copyable, labeled as the text
+  gofer saved: GitHub may have published it without its summary. A lost answer (a 5xx
+  or a dropped response) records nothing; the next click reads the review again and
+  finds it submitted. GitHub submits a review once, so two tabs racing get one
+  submission and a refusal; the refused tab may record "submitted elsewhere" first,
+  and the accepted tab's confirmed submission then replaces it. There is no claim
+  before the call, unlike creation: the read-then-submit is idempotent on GitHub's
+  side.
 
 ### Once per draft
 

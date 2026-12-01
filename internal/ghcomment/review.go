@@ -56,9 +56,13 @@ var (
 	// ErrPendingExists means the user already has a pending review on the pull
 	// request; GitHub allows one, and its REST API cannot add to it.
 	ErrPendingExists = errors.New("a pending review already exists")
-	// ErrReviewGone means the review gofer created is no longer pending: it was
-	// submitted or discarded (on GitHub), so there is nothing to submit.
+	// ErrReviewGone means the review gofer created is no longer pending: GitHub
+	// shows it submitted, so there is nothing to submit.
 	ErrReviewGone = errors.New("the review is no longer pending")
+	// ErrReviewUnseen means GitHub did not show the review (404): it was discarded,
+	// or the access gofer holds now cannot read it (a pending review is visible to
+	// its author only). gofer cannot tell which, so it records nothing.
+	ErrReviewUnseen = errors.New("the pending review could not be seen")
 	// ErrReviewEdited means the pending review's summary is no longer the text gofer
 	// created it with: it was edited on GitHub, and gofer submits only the text the
 	// user confirmed here.
@@ -214,14 +218,18 @@ type Submission struct {
 
 // SubmitReview submits the pending review s.ReviewID on repo's pull request number,
 // with s.Body. First it checks the repository is public and the token's scopes are
-// still exactly public_repo (ErrTokenScopes). Then it reads the review: it must still
-// be pending (ErrReviewGone: submitted or discarded on GitHub, which lists a pending
-// review to its author only) with exactly s.Body as its body (ErrReviewEdited), so
-// gofer never replaces text the user changed on GitHub. For an approval it then
-// checks the revision as PendingReview does (ErrHeadMoved, ErrNotOpen). Inline
-// comments are left as they stand on GitHub. It returns the review's web URL when
-// GitHub gave one. A POST whose answer was lost, or that got a server error, is
-// ErrOutcomeUnknown.
+// still exactly public_repo (ErrTokenScopes). Then it reads the review: it must be
+// visible (ErrReviewUnseen: discarded, or unreadable with this access) and still
+// pending (ErrReviewGone: submitted) with exactly s.Body as its body
+// (ErrReviewEdited), so gofer never replaces text the user changed on GitHub. For an
+// approval it then checks the revision as PendingReview does (ErrHeadMoved,
+// ErrNotOpen), which can page through the whole diff, and reads the review again
+// after that, right before the submit, so an edit made during the walk is not
+// overwritten. GitHub offers no precondition on the submit, so an edit in the moment
+// between that last read and the POST can still be replaced: the check is as close
+// to the write as the API allows, no more. Inline comments are left as they stand on
+// GitHub. It returns the review's web URL when GitHub gave one. A POST whose answer
+// was lost, or that got a server error, is ErrOutcomeUnknown.
 func (c *Client) SubmitReview(ctx context.Context, token, repo string, number int, s Submission) (string, error) {
 	if number <= 0 || s.ReviewID <= 0 {
 		return "", errors.New("github: no pull request and review to submit")
@@ -238,30 +246,17 @@ func (c *Client) SubmitReview(ctx context.Context, token, repo string, number in
 	}
 	pull := "/repos/" + canon + "/pulls/" + strconv.Itoa(number)
 	review := pull + "/reviews/" + strconv.FormatInt(s.ReviewID, 10)
-	raw, err := c.do(ctx, token, http.MethodGet, review, nil, http.StatusOK)
-	var se *StatusError
-	if errors.As(err, &se) && se.Status == http.StatusNotFound {
-		return "", ErrReviewGone // discarded (or never this pull request's)
-	}
-	if err != nil {
+	if err := c.checkPendingBody(ctx, token, review, s.Body); err != nil {
 		return "", err
-	}
-	var cur struct {
-		State string `json:"state"`
-		Body  string `json:"body"`
-	}
-	if err := json.Unmarshal(raw, &cur); err != nil {
-		return "", errors.New("github: unreadable review")
-	}
-	if !strings.EqualFold(cur.State, "PENDING") {
-		return "", ErrReviewGone
-	}
-	if lf(cur.Body) != lf(s.Body) {
-		return "", ErrReviewEdited
 	}
 	event := "COMMENT"
 	if s.Approve {
 		if err := c.checkRevision(ctx, token, pull, Review{Commit: s.Commit, BaseRef: s.BaseRef, Diff: s.Diff}, map[string]string{}); err != nil {
+			return "", err
+		}
+		// The diff walk can take a while: read the review again, last, so an edit
+		// made meanwhile is seen.
+		if err := c.checkPendingBody(ctx, token, review, s.Body); err != nil {
 			return "", err
 		}
 		event = "APPROVE"
@@ -285,6 +280,33 @@ func (c *Client) SubmitReview(ctx context.Context, token, repo string, number in
 		out.HTMLURL = ""
 	}
 	return out.HTMLURL, nil
+}
+
+// checkPendingBody reads the review (its API path) and checks it is visible
+// (ErrReviewUnseen), pending (ErrReviewGone) and has body (ErrReviewEdited).
+func (c *Client) checkPendingBody(ctx context.Context, token, review, body string) error {
+	raw, err := c.do(ctx, token, http.MethodGet, review, nil, http.StatusOK)
+	var se *StatusError
+	if errors.As(err, &se) && se.Status == http.StatusNotFound {
+		return ErrReviewUnseen
+	}
+	if err != nil {
+		return err
+	}
+	var cur struct {
+		State string `json:"state"`
+		Body  string `json:"body"`
+	}
+	if err := json.Unmarshal(raw, &cur); err != nil {
+		return errors.New("github: unreadable review")
+	}
+	if !strings.EqualFold(cur.State, "PENDING") {
+		return ErrReviewGone
+	}
+	if lf(cur.Body) != lf(body) {
+		return ErrReviewEdited
+	}
+	return nil
 }
 
 // lf normalizes line endings, so a body GitHub returns with CRLF compares equal to
