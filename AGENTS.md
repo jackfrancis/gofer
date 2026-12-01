@@ -636,8 +636,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   overlapping runs. The button is therefore judged against the stored CI on every
   read (`WorkItem.ReviewState`): it shows nothing while the CI names another head than
   the mark's, until a refresh stores both from one read. Never pair them in the
-  merge, which sees only one write's fields. An item that is not a pull request keeps
-  no mark.
+  merge, which sees only one write's fields. A delayed run can still roll the CI
+  back to the head it read, beside its own review of that head, after a later read
+  stored CI for a newer head: every enrich CI write carries the commit of the CI it
+  read (`GitHubRef.CIRead`, write-only, never stored), and a write whose CI replaces
+  a summary for another head stored since leaves the review `Unconfirmed`
+  (`worklist.SettleDisplay`) until the next refresh. An item that is not a pull
+  request keeps no mark.
   A pending review (gofer creates them) is not submitted, and the user's own pull
   request carries none (replying inline makes a review). An unreadable head leaves
   the stored mark standing. It is kept like CI: a write-back that

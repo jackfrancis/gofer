@@ -100,6 +100,15 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	reviewChanged := make([]bool, len(items))
 	evidence := make([]github.ReviewEvidence, len(items))
 	display := make([]displayRead, len(items))
+	// ciRead records the commit of the CI summary each item had as read, sent with a
+	// CI write so the merge can tell another run stored CI for another head meanwhile
+	// (worklist.SettleDisplay).
+	ciRead := make([]string, len(items))
+	for i := range items {
+		if c := items[i].GitHub.CI; c != nil {
+			ciRead[i] = c.SHA
+		}
+	}
 	open := func(it worklist.WorkItem) bool {
 		// Retired items (closed, merged, no longer involving the user) are off the radar:
 		// spending a call on each would grow with every item ever seen. Hidden items
@@ -178,6 +187,9 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 			}
 			if !reviewChanged[i] {
 				items[i].GitHub.MyReview = nil
+			}
+			if ciChanged[i] {
+				items[i].GitHub.CIRead = &ciRead[i]
 			}
 			out = append(out, items[i])
 		}

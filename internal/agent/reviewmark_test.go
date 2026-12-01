@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -635,6 +636,107 @@ func TestMarkOnlyWriteBesideNewerCI(t *testing.T) {
 	}
 	if st := it.ReviewState(); st != worklist.ReviewNone {
 		t.Fatalf("badge %q for %+v beside CI for %s, want nothing", st, it.GitHub.MyReview, markB)
+	}
+}
+
+// Run X read the timeline before the user reviewed A, then read head B after the
+// push, and stored CI for B with no mark. Run Y read the review of A and head A
+// before the push, and its write lands last: its mark's precondition holds (no mark
+// was stored), and its CI for A rolls X's back. The badge must not say Reviewed for a
+// head GitHub has left.
+func TestDelayedWriteCannotRollBackAPush(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), enrichReserve+time.Minute)
+	defer cancel()
+	var reviewed, pushed atomic.Bool
+	var prReads atomic.Int32
+	xAtHead, xGo := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case strings.HasSuffix(r.URL.Path, "/timeline"):
+			if !reviewed.Load() {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"id":1,"event":"reviewed","user":{"login":"me"},"state":"approved","submitted_at":"2026-01-01T00:00:00Z","commit_id":"` + markA + `"}]`))
+		case r.URL.Path == "/repos/o/r/pulls/1":
+			if prReads.Add(1) == 1 { // X's display read waits for the push
+				close(xAtHead)
+				select {
+				case <-xGo:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			head := markA
+			if pushed.Load() {
+				head = markB
+			}
+			_, _ = w.Write([]byte(`{"head":{"ref":"main","sha":"` + head + `"}}`))
+		case strings.HasSuffix(r.URL.Path, "/status"):
+			parts := strings.Split(r.URL.Path, "/")
+			_, _ = w.Write([]byte(`{"sha":"` + parts[len(parts)-2] + `","total_count":1,"statuses":[{"context":"unit","state":"success"}]}`))
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			_, _ = w.Write([]byte(`{"total_count":0,"check_runs":[]}`))
+		default:
+			http.Error(w, "unexpected", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	store := worklist.NewMemoryStore()
+	store.Seed("me", worklist.WorkItem{ID: "pr", Source: "github", Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Author: "owner"}})
+	sink := NewStoreSink(store, "me")
+	launch := func(s Sink) chan error {
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(ctx, Params{JobType: JobEnrich, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "t"}, s)
+		}()
+		return done
+	}
+	x := launch(sink)
+	select {
+	case <-xAtHead:
+	case err := <-x:
+		t.Fatalf("fixture: X ended early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("fixture: X never reached its head read")
+	}
+	reviewed.Store(true)
+	h := &writeTap{Sink: sink, items: make(chan []worklist.WorkItem, 1), release: make(chan struct{})}
+	y := launch(h)
+	select {
+	case items := <-h.items:
+		if w := items[0]; w.ReviewState() != worklist.ReviewCurrent || w.GitHub.CI == nil || w.GitHub.CI.SHA != markA ||
+			w.GitHub.CIRead == nil || *w.GitHub.CIRead != "" {
+			t.Fatalf("fixture: want Y's write to carry review A, CI A and the CI it read (none): %+v", w.GitHub)
+		}
+	case err := <-y:
+		t.Fatalf("fixture: Y ended early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("fixture: Y never reached its write")
+	}
+	pushed.Store(true)
+	close(xGo)
+	if err := <-x; err != nil {
+		t.Fatal(err)
+	}
+	if it, _, _ := store.Get(ctx, "me", "pr"); it.GitHub.CI == nil || it.GitHub.CI.SHA != markB || it.GitHub.MyReview != nil {
+		t.Fatalf("fixture: want X to store CI for %s and no mark: %+v", markB, it.GitHub)
+	}
+	close(h.release)
+	if err := <-y; err != nil {
+		t.Fatal(err)
+	}
+	it, _, err := store.Get(ctx, "me", "pr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := it.ReviewState(); st != worklist.ReviewNone {
+		t.Fatalf("badge %q for %+v beside CI %+v after a push to %s was stored", st, it.GitHub.MyReview, it.GitHub.CI, markB)
+	}
+	if it.GitHub.CIRead != nil {
+		t.Fatal("CIRead stored")
 	}
 }
 

@@ -260,3 +260,56 @@ func TestReviewStatePairsWithCI(t *testing.T) {
 		}
 	}
 }
+
+// A write that carries CI for another head than the CI another run stored after it
+// read leaves no badge showing: the two runs read different heads, and which is the
+// later is unknown. CIRead itself is never stored.
+func TestSettleDisplayHidesACIRollback(t *testing.T) {
+	sha := func(s string) *string { return &s }
+	write := func(ciRead *string) WorkItem {
+		in := reviewedPR(NewReviewMark(reviewA, time.Time{}, reviewA).OverRead(nil))
+		in.GitHub.CI = &CISummary{SHA: reviewA, Passed: 1}
+		in.GitHub.CIRead = ciRead
+		return in
+	}
+	storedCI := func(s string) WorkItem {
+		it := reviewedPR(nil)
+		if s != "" {
+			it.GitHub.CI = &CISummary{SHA: s, Passed: 1}
+		}
+		return it
+	}
+	for _, tc := range []struct {
+		name   string
+		stored []WorkItem
+		in     WorkItem
+		want   ReviewState
+	}{
+		{"rolls CI back from B", []WorkItem{storedCI(reviewB)}, write(sha("")), ReviewNone},
+		{"rolls CI back from B, read uppercase", []WorkItem{storedCI(reviewB)}, write(sha(strings.ToUpper(reviewC()))), ReviewNone},
+		{"CI unchanged since read", []WorkItem{storedCI(reviewB)}, write(sha(reviewB)), ReviewCurrent},
+		{"CI stored meanwhile for the same head", []WorkItem{storedCI(reviewA)}, write(sha("")), ReviewCurrent},
+		{"nothing stored since", []WorkItem{storedCI("")}, write(sha("")), ReviewCurrent},
+		{"no CIRead sent", []WorkItem{storedCI(reviewB)}, write(nil), ReviewCurrent},
+		{"first insert", nil, write(sha("")), ReviewCurrent},
+	} {
+		in := []WorkItem{tc.in}
+		NewRunPolicy(nil).Apply(in)
+		got := MergeRunItems(tc.stored, in)[0]
+		if st := got.ReviewState(); st != tc.want {
+			t.Errorf("%s: ReviewState = %q (mark %+v), want %q", tc.name, st, got.GitHub.MyReview, tc.want)
+		}
+		if got.GitHub.CIRead != nil {
+			t.Errorf("%s: CIRead stored", tc.name)
+		}
+		if tc.want == ReviewNone && (got.GitHub.MyReview == nil || got.GitHub.MyReview.Commit != reviewA || !got.GitHub.MyReview.Unconfirmed) {
+			t.Errorf("%s: mark %+v, want the review of A kept unconfirmed", tc.name, got.GitHub.MyReview)
+		}
+	}
+	// A bad CIRead is recorded as none, never dropped (which would skip the check).
+	in := []WorkItem{write(sha("main"))}
+	NewRunPolicy(nil).Apply(in)
+	if r := in[0].GitHub.CIRead; r == nil || *r != "" {
+		t.Fatalf("CIRead = %v, want none", r)
+	}
+}

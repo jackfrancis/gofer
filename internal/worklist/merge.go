@@ -30,7 +30,8 @@ import (
 // items, so it is the last one read). The user's review mark (GitHubRef.MyReview) is kept the same way
 // (KeepReviewMark), applied only over the mark the run read; the two may still come
 // apart (each lands alone), so the badge shows only while they name one head
-// (WorkItem.ReviewState).
+// (WorkItem.ReviewState), and a write that rolls the CI back from a head another
+// run stored since its read leaves no badge showing (SettleDisplay).
 //
 // The model-derived signals are the exception to "the run owns its signals": a
 // GitHub fetch cannot produce them, so a refresh sends none, and a scoring pass that
@@ -60,7 +61,9 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.ThreadReadThrough = ""
 			it.Meta.HiddenAt = time.Time{}
 			it.Projected = nil
+			ciRead := carriedCIRead(&it)
 			KeepReviewMark(&it, WorkItem{}) // a mark made over one never stored is dropped
+			SettleDisplay(&it, WorkItem{}, ciRead)
 			out = append(out, it)
 			continue
 		}
@@ -73,8 +76,10 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.CreatedAt = old.CreatedAt
 		}
 		KeepModelSignals(&it.Signals, old.Signals)
+		ciRead := carriedCIRead(&it)
 		KeepCI(&it, old)
 		KeepReviewMark(&it, old)
+		SettleDisplay(&it, old, ciRead)
 		if it.IsHidden() {
 			StripScoring(&it) // GitHub fields, the CI summary among them, stay
 		}
@@ -333,4 +338,15 @@ func applyReply(ctx context.Context, store Store, ownerID, itemID, replyTo strin
 		return "", err
 	}
 	return synth, nil
+}
+
+// carriedCIRead takes the write-only CIRead off a write-back, so it is never stored,
+// and returns it when the write carries CI for it to describe (nil otherwise).
+func carriedCIRead(it *WorkItem) *string {
+	read := it.GitHub.CIRead
+	it.GitHub.CIRead = nil
+	if it.GitHub.CI == nil {
+		return nil
+	}
+	return read
 }

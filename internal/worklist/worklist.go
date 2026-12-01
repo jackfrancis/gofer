@@ -106,6 +106,11 @@ type GitHubRef struct {
 	// when the user has submitted none or enrich has not read it. Enrich sets it; a
 	// refresh keeps the stored one (KeepReviewMark).
 	MyReview *ReviewMark `json:"my_review,omitempty"`
+
+	// CIRead travels only in an enrich write-back that carries CI, and is never
+	// stored: the commit of the CI summary the run read ("" for none), so the merge
+	// can tell when another run stored CI for another head since (SettleDisplay).
+	CIRead *string `json:"ci_read,omitempty"`
 }
 
 // CISummary is the CI picture of one pull request's head commit: how many jobs
