@@ -7,7 +7,9 @@
 // ranked by how many of them can assign each. The count is always against every
 // selected repository: one that cannot be assigned in all of them says so, since a
 // /assign for it would fail in some, and repositories gofer could not check are
-// shown as unknown, never as assignable.
+// shown as unknown, never as assignable. Approve PR (ADR 0012), when gofer offers
+// it, shows only while the comment asks for an approval (approvalWords, mirroring
+// comment.ApprovalWords, which the server checks again).
 (function () {
   "use strict";
   var form = document.getElementById("zz-bulk-comment");
@@ -36,7 +38,44 @@
   updateCount();
 
   var post = form.querySelector("[data-comment-post]");
+  var approve = form.querySelector("[data-comment-approve]");
+  var approveHint = form.querySelector("[data-approve-hint]");
   var postNote = null;
+
+  // approvalWords mirrors comment.ApprovalWords: "lgtm" or "approve" in any case, and
+  // no line cancelling one (/lgtm or /approve with "cancel" anywhere in its
+  // arguments, as Prow's approve plugin reads it, or /remove-lgtm, /remove-approve).
+  function approvalWords(body) {
+    var low = body.toLowerCase();
+    if (low.indexOf("lgtm") < 0 && low.indexOf("approve") < 0) {
+      return false;
+    }
+    var lines = low.split("\n");
+    for (var i = 0; i < lines.length; i++) {
+      var f = lines[i].trim().split(/\s+/);
+      if ((f[0] === "/lgtm" || f[0] === "/approve") && f.slice(1).join(" ").indexOf("cancel") >= 0) {
+        return false;
+      }
+      if (f[0] === "/remove-lgtm" || f[0] === "/remove-approve") {
+        return false;
+      }
+    }
+    return true;
+  }
+  function updateApprove() {
+    if (!approve) {
+      return;
+    }
+    var show = !!box && approvalWords(box.value);
+    approve.hidden = !show;
+    if (approveHint) {
+      approveHint.hidden = !show;
+    }
+  }
+  if (box) {
+    box.addEventListener("input", updateApprove);
+  }
+  updateApprove();
   function say(text) {
     if (!post) {
       return;
@@ -55,18 +94,42 @@
       say("Check at least one item to comment on.");
       return;
     }
-    if (post) {
-      say("");
-      post.disabled = true;
-      post.textContent = "Posting…";
+    var approving = !!approve && e.submitter === approve;
+    if (approving && !approvalWords(box ? box.value : "")) {
+      e.preventDefault();
+      updateApprove();
+      return;
     }
+    say("");
+    // Disabled only after this event: a disabled submitter would drop its
+    // action=approve from the form.
+    window.setTimeout(function () {
+      if (post) {
+        post.disabled = true;
+      }
+      if (approve) {
+        approve.disabled = true;
+      }
+      var busy = approving ? approve : post;
+      if (busy) {
+        busy.textContent = approving ? "Posting and approving…" : "Posting…";
+      }
+    }, 0);
   });
-  // A page restored from the back/forward cache keeps the disabled button.
+  // A page restored from the back/forward cache keeps the disabled buttons.
   window.addEventListener("pageshow", function (e) {
-    if (e.persisted && post) {
+    if (!e.persisted) {
+      return;
+    }
+    if (post) {
       post.disabled = false;
       post.textContent = "Post";
     }
+    if (approve) {
+      approve.disabled = false;
+      approve.textContent = "Approve PR";
+    }
+    updateApprove();
   });
 
   if (!box || !window.fetch) {

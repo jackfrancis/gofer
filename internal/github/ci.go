@@ -43,7 +43,9 @@ type CIStatus struct {
 	// Head is the pull request's head commit as CIStatusForPR read it, set whenever
 	// the pull request was read, even if its checks then could not be: the one head
 	// observation enrich judges both the CI and the user's review against.
-	Head   string
+	Head string
+	// Base is the pull request's base branch, read with Head.
+	Base   string
 	Checks []CICheck
 	// Partial names a part that could not be read (check runs refused, more pages than
 	// fetched); the rest of the result still stands.
@@ -65,6 +67,9 @@ func (c *Client) CIStatusForPR(ctx context.Context, token, repo string, number i
 			Ref string `json:"ref"`
 			SHA string `json:"sha"`
 		} `json:"head"`
+		Base struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
 	}
 	if err := json.Unmarshal(body, &pr); err != nil {
 		return CIStatus{}, err
@@ -73,7 +78,7 @@ func (c *Client) CIStatusForPR(ctx context.Context, token, repo string, number i
 		return CIStatus{}, fmt.Errorf("pull request %s#%d has no head commit", repo, number)
 	}
 	st, err := c.CIStatusForRef(ctx, token, repo, pr.Head.SHA)
-	st.Ref, st.Head = pr.Head.Ref, pr.Head.SHA
+	st.Ref, st.Head, st.Base = pr.Head.Ref, pr.Head.SHA, pr.Base.Ref
 	if st.SHA == "" {
 		st.SHA = pr.Head.SHA // asked for by SHA, so the commit is known
 	}
@@ -252,6 +257,11 @@ func checkClass(status, conclusion string) string {
 // neither succeeded nor is running, so it is in no count.
 func (s CIStatus) Summary() worklist.CISummary {
 	sum := worklist.CISummary{SHA: s.SHA, Partial: len(s.Partial) > 0}
+	if s.Head != "" && s.SHA == s.Head {
+		// The base branch was read with the head, so it describes this commit's
+		// pull request only when the checks are on that head.
+		sum.Base = worklist.BoundCIBase(s.Base)
+	}
 	for _, c := range s.Checks {
 		switch ciOutcome(c.State) {
 		case CIPassing:

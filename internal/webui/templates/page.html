@@ -467,7 +467,7 @@
       <details class="zz-compose" data-compose{{if and .Comment .Comment.Retry}} open{{end}}>
         <summary>Comment on selected items <span class="zz-compose-count" data-selected-count></span></summary>
         <form id="zz-bulk-comment" class="zz-compose-form" method="post" action="/items/comment">
-          {{if and .Comment .Comment.Retry}}<p class="zz-stalled" role="alert">{{with .Comment.Error}}{{.}}{{else}}Nothing was posted.{{end}}</p>{{template "commentResults" .Comment.Results}}{{template "skipped" .Comment.Skipped}}{{end}}
+          {{if and .Comment .Comment.Retry}}<p class="zz-stalled" role="alert">{{with .Comment.Error}}{{.}}{{else}}Nothing was posted.{{end}}</p>{{template "commentResults" .Comment.Results}}{{template "skipped" .Comment.Skipped}}{{with .CommentUnchecked}}<p class="zz-stalled">Not checked again, since each has a new commit or base branch since you checked it: {{range $i, $r := .}}{{if $i}}, {{end}}{{$r}}{{end}}. Look at the changes, then check it again to approve the revision its row now shows.</p>{{end}}{{end}}
           <p class="zz-compose-hint">Check the items to comment on, then write one comment. Post puts it on GitHub as you{{with userHandle .User}} ({{.}}){{end}}, on each checked item, one at a time; gofer cannot take it back once it is posted.</p>
           {{/* The key makes this form post at most once (comment.go). */}}<input type="hidden" name="key" value="{{.CommentKey}}">
           <div class="zz-mention-wrap">
@@ -475,7 +475,9 @@
           </div>
           <div class="zz-chat-actions">
             <button class="btn btn-primary btn-sm" type="submit" data-comment-post>Post</button>
+            {{/* Approve PR (ADR 0012): shown while the comment asks for an approval (comment.ApprovalWords; comment.js mirrors it as the user types). */}}{{if .CommentApprove}}<button class="btn btn-sm" type="submit" name="action" value="approve" data-comment-approve{{if not (and .Comment .Comment.Retry (approvalWords .Comment.Body))}} hidden{{end}} title="Posts this comment on each checked pull request, then approves it as you">Approve PR</button>{{end}}
           </div>
+          {{if .CommentApprove}}<p class="zz-compose-hint" data-approve-hint{{if not (and .Comment .Comment.Retry (approvalWords .Comment.Body))}} hidden{{end}}>Approve PR posts this comment on each checked pull request, one at a time, and once it has posted, submits a review approving it as you{{with userHandle .User}} ({{.}}){{end}}, at the commit the row shows (beside its number, with the branch it merges into). Checked items that are gone, hidden or closed by then are skipped, as Post skips them; every other one must be someone else's open pull request still at that commit and branch, or nothing is posted. A pull request found pushed to or retargeted right before its comment is skipped. Neither can be taken back from gofer.</p>{{end}}
         </form>
         {{if .CommentToken}}<p class="zz-compose-hint">Commenting uses your personal access token, which expires {{.CommentTokenExpires.Format "January 2, 2006"}}. Connect again with a new one after that.</p>{{end}}
         <form class="zz-compose-disconnect" method="post" action="/auth/github-write/disconnect">
@@ -613,7 +615,8 @@
             </div>
           </div>
           <div class="zz-meta">
-            <span>{{.GitHub.Repo}} #{{.GitHub.Number}}</span>
+            <span>{{.GitHub.Repo}} #{{.GitHub.Number}}</span>{{if $.CommentConnected}}{{with revision .}}
+            <span class="zz-rev" title="The head commit gofer last read ({{.Head}}) and the branch it merges into: what Approve PR would approve">{{.Short}} &rarr; {{.Base}}</span>{{end}}{{end}}
             {{template "author" .}}
             <span class="Label zz-priority {{priorityClass .Meta.Priority}}">{{with .Meta.Priority}}{{.}}{{else}}unranked{{end}}</span>{{with waitingBadge .}}
             <span class="Label zz-waiting-badge" title="{{waitingTitle $.Item}}">{{.}}</span>{{end}}
@@ -653,7 +656,7 @@
         {{if .Running}}
         <p>gofer is still posting your comment. Reload in a moment to see the results.</p>
         {{else}}
-        {{if .Total}}<h2>{{if .Repeat}}Already posted:{{else}}Posted{{end}} {{.Posted}} of {{.Total}}{{with .Unknown}} ({{.}} unknown){{end}}</h2>{{end}}
+        {{if .Total}}<h2>{{if .Repeat}}Already posted:{{else}}Posted{{end}} {{.Posted}} of {{.Total}}{{with .Unknown}} ({{.}} unknown){{end}}{{if .Approve}}, approved {{.Approved}}{{with .ApproveUnknown}} ({{.}} unknown){{end}}{{end}}</h2>{{end}}
         {{if .Repeat}}<p class="zz-meta">This form was already used, so nothing was posted again. These are its results.</p>{{end}}
         {{with .Error}}<p class="zz-stalled" role="alert">{{.}}</p>{{end}}
         {{with .Body}}<pre class="zz-comment-body">{{.}}</pre>{{end}}
@@ -666,7 +669,7 @@
 {{/* Each target of a batch: posted (with its comment), unknown, or not posted and why. */}}
 {{define "commentResults"}}{{with .}}
         <ul class="zz-targets">
-          {{range .}}<li class="{{if .Posted}}zz-target-ok{{else if .Unknown}}zz-target-unknown{{else}}zz-target-fail{{end}}"><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Repo}} #{{.Number}}</a> <span>{{.Title}}</span> <span class="zz-target-status">{{if .Posted}}Posted{{with .CommentURL}} &middot; <a href="{{.}}" target="_blank" rel="noopener noreferrer">view comment</a>{{end}}{{else}}{{.Error}}{{end}}</span></li>{{end}}
+          {{range .}}<li class="{{if .Posted}}zz-target-ok{{else if .Unknown}}zz-target-unknown{{else}}zz-target-fail{{end}}"><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Repo}} #{{.Number}}</a> <span>{{.Title}}</span> <span class="zz-target-status">{{if .Posted}}Posted{{with .CommentURL}} &middot; <a href="{{.}}" target="_blank" rel="noopener noreferrer">view comment</a>{{end}}{{else}}{{.Error}}{{end}}</span>{{if .Approve}} <span class="zz-target-status {{if .Approved}}zz-approve-ok{{else if .ApproveUnknown}}zz-approve-unknown{{else}}zz-approve-fail{{end}}">{{if .Approved}}Approved{{with .ReviewURL}} &middot; <a href="{{.}}" target="_blank" rel="noopener noreferrer">view review</a>{{end}}{{else}}{{.ApproveError}}{{end}}</span>{{end}}</li>{{end}}
         </ul>{{end}}{{end}}
 {{define "skipped"}}{{with .}}<h2>Skipped</h2>
         <ul class="zz-targets zz-skipped">

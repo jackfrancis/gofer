@@ -178,3 +178,20 @@ func TestProjectionCutsCILinksWithNames(t *testing.T) {
 		t.Fatal("write-back must restore the stored links")
 	}
 }
+
+// A stored base branch is bounded and plain: it reaches a form value and GitHub's
+// comparison, and Equal tells a summary with a base from one without.
+func TestBoundCIBase(t *testing.T) {
+	for in, want := range map[string]string{
+		"main": "main", "release-1.0": "release-1.0", "feat/x": "feat/x",
+		"has space": "", "tab\t": "", "ctl\x7f": "", "bad\xff": "",
+		strings.Repeat("a", MaxCIBaseBytes): strings.Repeat("a", MaxCIBaseBytes), strings.Repeat("a", MaxCIBaseBytes+1): "",
+	} {
+		if got := BoundCIBase(in); got != want {
+			t.Errorf("BoundCIBase(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if (&CISummary{SHA: "a", Base: "main"}).Equal(&CISummary{SHA: "a"}) {
+		t.Error("Equal ignores the base")
+	}
+}

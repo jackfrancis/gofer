@@ -200,7 +200,9 @@ review's text is written by a model, so this feature needs that rule amended.
    comments and **no `event`**. GitHub treats `commit_id` as an anchor, not a
    precondition (it accepts an older commit), so these checks are gofer's, made as close
    to the write as the API allows. gofer does not submit the review here; only the
-   owner's later click on the receipt does (see "Submitting from gofer").
+   owner's later click on the receipt does (see "Submitting from gofer"). ADR 0012
+   adds the one other review gofer submits: the bulk comment's Approve PR, an
+   approval with no body.
 
 ### Consensus
 

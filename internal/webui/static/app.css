@@ -172,6 +172,7 @@ body {
    wrapping inside it; only when less than 240px is left (a narrow screen) does it
    move to a line of its own. */
 .zz-labels { display: flex; flex: 1 1 240px; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.zz-rev { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .zz-item .zz-meta { align-items: flex-start; } /* the repo line meets the labels' first row */
 .zz-ghlabel {
   color: var(--muted); border-color: var(--border);
@@ -375,6 +376,11 @@ body {
 .zz-target-ok .zz-target-status { color: var(--success); }
 .zz-target-fail .zz-target-status { color: var(--danger); }
 .zz-target-unknown .zz-target-status { color: var(--attention); }
+/* Approve PR (ADR 0012): the approval's own outcome beside a posted comment's. */
+.zz-targets .zz-approve-ok { color: var(--success); }
+.zz-targets .zz-approve-fail { color: var(--danger); }
+.zz-targets .zz-approve-unknown { color: var(--attention); }
+.btn[data-comment-approve][hidden], .zz-compose-hint[hidden] { display: none; }
 .zz-comment-outcome { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--border); border-radius: 8px; }
 .zz-comment-outcome h2 { font-size: 15px; margin: 0 0 6px; }
 .zz-comment-outcome > p { margin: 0 0 6px; font-size: 14px; }

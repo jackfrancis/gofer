@@ -137,6 +137,7 @@ var projectables = []projectable{
 			if len(c.FailedURLs) == 0 {
 				c.FailedURLs = nil
 			}
+			c.Base = BoundCIBase(c.Base) // stored bounded (RunPolicy.Apply); never pass on more
 			w.GitHub.CI = c
 		}},
 	{"signals.roadmap_themes", func(w *WorkItem) any { return w.Signals.RoadmapThemes },

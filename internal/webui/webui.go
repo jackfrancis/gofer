@@ -334,7 +334,9 @@ type pageData struct {
 	CommentCleanupPending    bool                      // worklist: a disconnect has not finished deleting gofer's copy; offer a retry
 	Comment                  *commentView              // worklist: the outcome of the bulk comment the radar was sent back from
 	CommentKey               string                    // worklist: the comment form's one-time key
+	CommentApprove           bool                      // worklist: the comment box offers Approve PR for a comment that asks for one (ADR 0012)
 	CommentChecked           map[string]comment.Target // worklist: rows to show checked again, by item, with the destination each was checked for
+	CommentUnchecked         []string                  // worklist: Approve PR rows not checked again, since their revision changed
 	Draft                    *draftThread              // thread: the draft review's button and newest draft (draftreview.go); nil shows neither
 	DraftResult              *draftResult              // draft-review-result view
 	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
@@ -1322,6 +1324,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 			data.CommentNotice = commentNotices[r.URL.Query().Get("commenting")]
 			if data.CommentConnected {
 				data.CommentKey = h.newCommentKey(user.ID, h.now())
+				_, data.CommentApprove = h.approver()
 			}
 			data.Comment = h.commentOutcome(r, user)
 			if data.CommentConnected && data.Comment == nil {
@@ -1334,11 +1337,8 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 			if data.Comment.Retry() {
 				// Nothing went to GitHub: offer the same comment and selection again. A
 				// row is checked again only while it names the destination it was
-				// checked for.
-				data.CommentChecked = make(map[string]comment.Target, len(data.Comment.Selected))
-				for _, p := range data.Comment.Selected {
-					data.CommentChecked[p.ID] = p
-				}
+				// checked for, and, for Approve PR, the revision it showed.
+				data.CommentChecked, data.CommentUnchecked = refillRows(data.Comment, res.Items, res.Waiting)
 			}
 			if d, ok := h.commenter.(commentDetailer); ok {
 				det := d.Details(r.Context(), user.ID)
@@ -1458,6 +1458,8 @@ var funcs = template.FuncMap{
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,
 	"selection":              selectionValue,
+	"revision":               revision,
+	"approvalWords":          comment.ApprovalWords,
 	"waitingBadge":           waitingBadge,
 	"waitingTitle":           waitingTitle,
 	"isSecondOpinionRequest": isSecondOpinionRequest,
