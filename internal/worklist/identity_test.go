@@ -234,3 +234,40 @@ func TestAtPathBringsBackAnUnchangedItem(t *testing.T) {
 		t.Fatalf("A at its path: id=%d thread=%d atPath stored=%v", cur.GitHub.IssueID, len(cur.Thread), cur.GitHub.AtPath)
 	}
 }
+
+// A write of an item at its new path (its repository renamed) naming the row under its
+// former path (MovedFrom) takes that row's owner state when the row records the same
+// GitHub issue ID, and the row keeps none of it, retired; a row of another issue, or
+// one recording no issue ID, gives up nothing.
+func TestMergeRunItemsMovedFrom(t *testing.T) {
+	hidden := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	src := WorkItem{ID: "github:o/r#1", Source: "github", Type: TypePullRequest, CreatedAt: created,
+		GitHub: GitHubRef{Repo: "o/r", Number: 1, IssueID: 101},
+		Thread: []Message{{ID: "m1", Role: RoleUser, Content: "notes"}},
+		Meta:   Metadata{HiddenAt: hidden}}
+	moved := WorkItem{ID: "github:o/new#1", Source: "github", Type: TypePullRequest,
+		GitHub: GitHubRef{Repo: "o/new", Number: 1, IssueID: 101, MovedFrom: src.ID}}
+
+	out := MergeRunItems([]WorkItem{src}, []WorkItem{moved})
+	if len(out) != 2 {
+		t.Fatalf("wrote %d items, want the former row and the moved one", len(out))
+	}
+	former, at := out[0], out[1]
+	if former.ID != src.ID || former.Meta.CompletedAt.IsZero() || len(former.Thread) != 0 || former.IsHidden() {
+		t.Fatalf("the former row kept owner state or stayed open: %+v", former)
+	}
+	if at.ID != moved.ID || len(at.Thread) != 1 || !at.Meta.HiddenAt.Equal(hidden) || !at.CreatedAt.Equal(created) || at.GitHub.MovedFrom != "" {
+		t.Fatalf("the moved item did not take its owner state: %+v", at)
+	}
+
+	for name, other := range map[string]WorkItem{
+		"another issue": func() WorkItem { o := src; o.GitHub.IssueID = 202; return o }(),
+		"no issue id":   func() WorkItem { o := src; o.GitHub.IssueID = 0; return o }(),
+	} {
+		out := MergeRunItems([]WorkItem{other}, []WorkItem{moved})
+		if len(out) != 1 || out[0].ID != moved.ID || len(out[0].Thread) != 0 || out[0].IsHidden() {
+			t.Fatalf("%s: a row gave up its owner state: %+v", name, out)
+		}
+	}
+}

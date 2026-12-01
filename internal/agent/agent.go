@@ -17,6 +17,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -330,6 +331,10 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	}
 	items = append(items, tiedRetired...)
 	items = append(items, occupantRetired...)
+	// An item now kept under another path than the row that holds its conversation
+	// (its repository renamed) takes that row's owner state; a row a rename left
+	// holding another item's former address is retired (relocate).
+	items = relocate(items, existing, fetch.Renamed, now)
 	// An empty write-back does not mean there is nothing to enrich: a live item the
 	// search found as an older copy is left out when nothing about it changed
 	// (settlePins), yet its CI may have moved on the same commit, and a request kept
@@ -792,6 +797,96 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 		reopened[it.ID] = true
 	}
 	return items, reopened, retired
+}
+
+// relocate settles the rows a repository rename left behind, given the write batch,
+// the stored items and github.Fetch.Renamed:
+//   - an item in the batch with no stored row of its own (by issue ID, SameGitHubItem
+//     at its ID) whose GitHub issue ID a stored row under another ID records is that
+//     item at its new path: it is written with MovedFrom naming that row (the live
+//     one before an archive, the newest), whose thread, read cursor and hidden flag
+//     the merge moves to it (worklist.MergeRunItems), and any other write of that
+//     row in the batch (its "missing" retirement) is dropped, since the merge retires
+//     it. An archive of its own ID is left to the merge (FindArchive).
+//   - a stored row, not yet retired, under a repository's former name, whose
+//     canonical path the batch writes for another GitHub item, is retired: that
+//     address now names the other item, partial fetch or not.
+//
+// A move is skipped when the batch also writes another GitHub item at the row's ID,
+// which the merge then archives as usual.
+func relocate(items, existing []worklist.WorkItem, renamed map[string]string, now time.Time) []worklist.WorkItem {
+	stored := make(map[string]worklist.WorkItem, len(existing))
+	byIssue := make(map[int64][]worklist.WorkItem)
+	for _, it := range existing {
+		stored[it.ID] = it
+		if it.GitHub.IssueID != 0 {
+			byIssue[it.GitHub.IssueID] = append(byIssue[it.GitHub.IssueID], it)
+		}
+	}
+	writes := make(map[string][]worklist.WorkItem, len(items))
+	for _, it := range items {
+		writes[it.ID] = append(writes[it.ID], it)
+	}
+	// otherAt reports whether the batch writes a GitHub item other than row at its ID.
+	otherAt := func(row worklist.WorkItem) bool {
+		for _, w := range writes[row.ID] {
+			if !sameItem(w, row) {
+				return true
+			}
+		}
+		return false
+	}
+	sources := make(map[string]bool)
+	for i, it := range items {
+		if it.GitHub.IssueID == 0 {
+			continue
+		}
+		if cur, ok := stored[it.ID]; ok && sameItem(cur, it) {
+			continue
+		}
+		var src worklist.WorkItem
+		found := false
+		for _, r := range byIssue[it.GitHub.IssueID] {
+			live, srcLive := !strings.Contains(r.ID, "@"), !strings.Contains(src.ID, "@")
+			switch {
+			case r.ID == it.ID, strings.HasPrefix(r.ID, it.ID+"@"), sources[r.ID], otherAt(r):
+				continue
+			case !found, live && !srcLive, live == srcLive && r.GitHub.UpdatedAt.After(src.GitHub.UpdatedAt):
+				src, found = r, true
+			}
+		}
+		if found {
+			items[i].GitHub.MovedFrom = src.ID
+			sources[src.ID] = true
+		}
+	}
+	if len(sources) > 0 {
+		items = slices.DeleteFunc(items, func(w worklist.WorkItem) bool {
+			return sources[w.ID] && w.GitHub.MovedFrom == "" // the source's own write
+		})
+	}
+	for _, r := range existing {
+		canon, ok := renamed[strings.ToLower(r.GitHub.Repo)]
+		if !ok || sources[r.ID] || !r.Meta.CompletedAt.IsZero() || strings.Contains(r.ID, "@") {
+			continue
+		}
+		path := "github:" + canon + "#" + strconv.Itoa(r.GitHub.Number)
+		displaced := false
+		for _, w := range writes[path] {
+			displaced = displaced || !sameItem(w, r)
+		}
+		if !displaced {
+			continue
+		}
+		retiredAlready := false
+		for _, w := range writes[r.ID] {
+			retiredAlready = retiredAlready || (sameItem(w, r) && !w.Meta.CompletedAt.IsZero())
+		}
+		if !retiredAlready {
+			items = append(items, retire(r, now))
+		}
+	}
+	return items
 }
 
 // returnsResult is what confirmReturns settled: the hits and drafts to go on with,

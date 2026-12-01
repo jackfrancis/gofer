@@ -751,21 +751,23 @@ func TestRunIngestAssignmentFollowsTheWinningSnapshot(t *testing.T) {
 	}
 }
 
-// A path a direct read proved redirects retires the item displaced there even when
-// an unrelated search was partial: that is proof, not an absence. (Reproduced in the
-// PR #70 review.)
+// A repository rename the public-only gate confirmed retires the item displaced at
+// its former name even when an unrelated search was partial: that is proof, not an
+// absence. (Reproduced in the PR #70 review.)
 func TestRunIngestRedirectRetiresDuringAPartialFetch(t *testing.T) {
 	s, _ := returnFixture(t, false)
 	base := redirectServer(t)
-	var verified atomic.Bool
-	// Only the *unrelated issue search* is partial. Both PR searches, canonical repo lookup and direct PR read still succeed.
+	var partial, renamed atomic.Bool
+	// Only the *unrelated issue search* is partial. Both PR searches and the canonical
+	// repository lookup still succeed.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/search/issues" && strings.Contains(r.URL.Query().Get("q"), "is:issue") {
+			partial.Store(true)
 			fmt.Fprint(w, `{"total_count":0,"items":[],"incomplete_results":true}`)
 			return
 		}
-		if r.URL.Path == "/repos/o/new/issues/1" {
-			verified.Store(true)
+		if r.URL.Path == "/repos/o/r" {
+			renamed.Store(true)
 		}
 		base.Config.Handler.ServeHTTP(w, r)
 	}))
@@ -773,8 +775,8 @@ func TestRunIngestRedirectRetiresDuringAPartialFetch(t *testing.T) {
 	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
 		t.Fatal(err)
 	}
-	if !verified.Load() {
-		t.Fatal("redirect destination not read")
+	if !partial.Load() || !renamed.Load() {
+		t.Fatal("the partial search or the rename lookup was not exercised")
 	}
 	old, newItem := getItem(s, "github:o/r#1"), getItem(s, "github:o/new#1")
 	if !newItem.OnRadar() || newItem.GitHub.IssueID != 101 {
@@ -953,5 +955,89 @@ func TestRunIngestReviewMembershipFollowsARename(t *testing.T) {
 	}
 	if !slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested) {
 		t.Fatalf("the review search actually returned immutable issue 101 under its old name; canonical issue %d reasons=%v", got.GitHub.IssueID, got.Signals.Reasons)
+	}
+}
+
+// Same two independent search snapshots as TestRunIngestReviewMembershipStaysWithItsIssue,
+// except that the issue which no longer owns the path was updated more recently.
+func TestRunIngestTwoIssuesAtOnePathAreSettledByARead(t *testing.T) {
+	a := withIssueID(tieHit(1, "Old A no longer at this path", tieOpened, tieLater, false), 101)
+	b := withIssueID(tieHit(1, "Current B", tieEarlier, tieAt, false), 202)
+	b = strings.Replace(b, `"number":1`, `"number":1,"assignees":[{"login":"me"}]`, 1)
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+			fmt.Fprintf(w, `{"total_count":1,"items":[%s]}`, a)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "is:pr") && strings.Contains(q, "involves:@me"):
+			fmt.Fprintf(w, `{"total_count":1,"items":[%s]}`, b)
+		case r.URL.Path == "/search/issues":
+			fmt.Fprint(w, `{"total_count":0,"items":[]}`)
+		case r.URL.Path == "/repos/o/r/issues/1":
+			fmt.Fprint(w, b)
+		case r.URL.Path == "/repos/o/r/pulls/1":
+			fmt.Fprint(w, withIssueID(tiePull(1, "Current B", tieEarlier, tieAt, false), 1202))
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	s := worklist.NewMemoryStore()
+	ctx := context.Background()
+	if err := Run(ctx, Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	got := getItem(s, "github:o/r#1")
+	if !got.OnRadar() || got.GitHub.IssueID != 202 || !slices.Contains(got.Signals.Reasons, worklist.ReasonAssignee) {
+		t.Fatalf("actual PR at the path is assigned issue 202; refreshed row is id=%d title=%q reasons=%v", got.GitHub.IssueID, got.GitHub.Title, got.Signals.Reasons)
+	}
+}
+
+// An ordinary rename, with no older displaced issue archived under the original
+// path. The original implementation's rename test pre-seeds that special history.
+func TestRunIngestRenameKeepsOneRow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		hidden bool
+	}{{"empty radar", false}, {"old path was hidden", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := worklist.NewMemoryStore()
+			if tc.hidden {
+				a := prItem(1, worklist.Message{ID: "q", Role: worklist.RoleUser, Content: "notes on the original PR"})
+				a.GitHub.IssueID = 101
+				a.GitHub.Author = "alice"
+				a.GitHub.Title = "A"
+				a.Signals.OpenedAt = mustTime(tieOpened)
+				a.GitHub.UpdatedAt = mustTime(tieAt)
+				worklist.HideItem(&a, mustTime(tieLater))
+				s.Seed("owner", a)
+			}
+			srv := redirectServer(t)
+			ctx := context.Background()
+			if err := Run(ctx, Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := s.List(ctx, "owner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var active []string
+			for _, it := range rows {
+				if it.OnRadar() && it.GitHub.IssueID == 101 {
+					active = append(active, it.ID)
+				}
+			}
+			if tc.hidden {
+				if len(active) != 0 {
+					t.Errorf("the viewer hid immutable issue 101 before its repo rename; it resurfaced under %v", active)
+				}
+				return
+			}
+			if len(active) != 1 || active[0] != "github:o/new#1" {
+				t.Fatalf("a single PR with immutable ID 101 produced active rows %v", active)
+			}
+		})
 	}
 }

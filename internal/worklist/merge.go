@@ -63,15 +63,20 @@ import (
 // archived item returning (read at its path, AtPath), with its own owner state moved back from
 // its archive (thread, read cursor, hidden flag, creation time), the archive left
 // empty, so one conversation is never in two places nor lost to a later archiving.
+// A write of an item with no stored row of its own that names the row holding it
+// under a former path (GitHubRef.MovedFrom: its repository renamed) takes that row's
+// owner state the same way, the row left retired and empty, but only from a row
+// recording the same GitHub issue ID.
 func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	stored := make(map[string]WorkItem, len(current))
 	for _, it := range current {
 		stored[it.ID] = it
 	}
 	out := make([]WorkItem, 0, len(incoming))
+	moved := make(map[string]bool) // rows whose owner state moved to another ID
 	for _, it := range incoming {
-		atPath := it.GitHub.AtPath
-		it.GitHub.AtPath = false // write-only: never stored
+		atPath, movedFrom := it.GitHub.AtPath, it.GitHub.MovedFrom
+		it.GitHub.AtPath, it.GitHub.MovedFrom = false, "" // write-only: never stored
 		old, ok := stored[it.ID]
 		if ok && !SameGitHubItem(it, old) {
 			a, was := FindArchive(current, it)
@@ -86,6 +91,17 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 				out = append(out, emptyArchive(a))
 				a.ID = it.ID
 				old, ok = a, true
+			}
+		}
+		if !ok && movedFrom != "" && movedFrom != it.ID && !moved[movedFrom] {
+			// The item at its new path (its repository renamed): its owner state comes
+			// from the row under its former path, which keeps none of it. Only a row
+			// recording the same GitHub issue ID gives it up.
+			if src, found := stored[movedFrom]; found && src.GitHub.IssueID != 0 && src.GitHub.IssueID == it.GitHub.IssueID {
+				moved[movedFrom] = true
+				out = append(out, movedAway(src))
+				src.ID = it.ID
+				old, ok = src, true
 			}
 		}
 		if !ok {
@@ -124,6 +140,18 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		out = append(out, it)
 	}
 	return out
+}
+
+// movedAway returns the row src after its item moved to a new path and took its owner
+// state: retired under its former ID (no refresh finds it there again), with no
+// conversation or hidden flag of its own.
+func movedAway(src WorkItem) WorkItem {
+	src = emptyArchive(src)
+	if src.Meta.CompletedAt.IsZero() {
+		src.Meta.CompletedAt = time.Now().UTC()
+	}
+	src.Meta.AwaitingRefresh = false
+	return src
 }
 
 // emptyArchive returns the archive a after its item returned to its path and took its

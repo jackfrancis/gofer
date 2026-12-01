@@ -109,11 +109,20 @@ Ingest leaves out another contributor's draft pull request, whatever the user's
 relationship to it (`github.searchItem.othersDraft`); the user's own drafts stay.
 Hits are reconciled by ID first, and the copy with the newest `updated_at` decides
 the state, since the searches are walked at different moments; GitHub's timestamps
-are to the second, so on a tie the draft wins (`github.newerState`). Reasons are
-merged only across copies of the same GitHub item (issue ID), never across two items
-seen at one reused path, and the review search's membership is recorded by issue ID,
-so it follows its item to whichever path it is kept at (a rename) and never lands on
-another item at the same path. The fetch still
+are to the second, so on a tie the draft wins (`github.newerState`). Copies are
+grouped by GitHub item (issue ID), across searches and paths, and reasons are merged
+only within one item; the review search's membership is recorded by issue ID, so it
+follows its item and never lands on another. Each item is kept under its
+repository's canonical name, as the public-only gate reports it (a hit under a
+former name is that item at its new path, `github.Fetch.Renamed`), and when two
+GitHub items claim one path, a direct read of the path decides which is there
+(`github.issueAt`, at most `maxPathReads` a fetch), never which was updated last;
+unsettled, neither is kept and the fetch counts as incomplete (the review search
+too). Ingest then moves a renamed item's owner state from the row under its former
+path (`agent.relocate`, `GitHubRef.MovedFrom`, write-only: the merge takes the
+thread, read cursor, hidden flag and creation time from that row only when it
+records the same issue ID, and retires it empty), and retires a row under a former
+name whose canonical path now holds another GitHub item, partial fetch or not. The fetch still
 counts as complete, and it names the drafts it saw with their `updated_at`
 (`github.Fetch.OthersDrafts`), so a stored PR converted back to draft is retired
 (thread kept) even by a partial refresh (`agent.retireDrafts`), and resurfaces once
