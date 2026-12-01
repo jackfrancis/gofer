@@ -382,3 +382,51 @@ func TestContestedCIOutlivesLaterMarkWrites(t *testing.T) {
 		}
 	}
 }
+
+// Review P2 (third round): the base branch is part of the revision a CI write is
+// judged by. Two runs that read the same head on either side of a retarget conflict
+// like two that read different heads, so the older can never replace the newer base
+// unnoticed; the write-only CIReadBase is never stored, and a run's base is bounded.
+func TestSettleCIBaseIsPartOfTheRevision(t *testing.T) {
+	sha := func(s string) *string { return &s }
+	pr := func(base string) WorkItem {
+		it := WorkItem{ID: "pr", Type: TypePullRequest}
+		it.GitHub.CI = &CISummary{SHA: reviewA, Base: base, Passed: 1}
+		return it
+	}
+	write := func(base, readBase string) WorkItem {
+		it := pr(base)
+		it.GitHub.CIRead, it.GitHub.CIReadBase = sha(reviewA), readBase
+		return it
+	}
+	for _, tc := range []struct {
+		name          string
+		stored, in    WorkItem
+		wantBase      string
+		wantContested bool
+	}{
+		{"older read lands after a retarget", pr("release"), write("main", "main"), "release", true},
+		{"retarget over the summary read", pr("main"), write("release", "main"), "release", false},
+		{"same revision stored meanwhile", pr("release"), write("release", "main"), "release", false},
+	} {
+		in := []WorkItem{tc.in}
+		NewRunPolicy(nil).Apply(in)
+		got := MergeRunItems([]WorkItem{tc.stored}, in)[0]
+		if ci := got.GitHub.CI; ci == nil || ci.Base != tc.wantBase || ci.Contested != tc.wantContested {
+			t.Errorf("%s: CI = %+v, want base %s contested=%v", tc.name, ci, tc.wantBase, tc.wantContested)
+		}
+		if got.GitHub.CIReadBase != "" {
+			t.Errorf("%s: CIReadBase stored", tc.name)
+		}
+	}
+	long := write(strings.Repeat("b", MaxCIBaseBytes+1), "a b")
+	held := long.GitHub.CI
+	in := []WorkItem{long}
+	NewRunPolicy(nil).Apply(in)
+	if in[0].GitHub.CI.Base != "" || in[0].GitHub.CIReadBase != "" {
+		t.Fatalf("an unbounded base was kept: %q / %q", in[0].GitHub.CI.Base, in[0].GitHub.CIReadBase)
+	}
+	if held.Base == "" {
+		t.Fatal("Apply changed the caller's summary in place")
+	}
+}

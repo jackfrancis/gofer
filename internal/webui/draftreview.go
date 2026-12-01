@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,8 +24,10 @@ import (
 // run, which answers with the comments the conversation agrees on (a DraftReview on
 // its reply). Under the newest draft the thread offers a selection and "Create
 // pending review": the web tier then creates a PENDING review on GitHub with the
-// write grant, from the stored draft, never from the form. Nothing is submitted: the
-// review stays a draft only the user sees until they submit it on GitHub.
+// write grant, from the stored draft, never from the form. Nothing is submitted then:
+// the review stays a draft only the user sees until they submit it, on GitHub or with
+// the receipt's "Submit review" (SubmitDraftReview), which sends the body
+// GitHub's own submit dialog can drop.
 
 // draftReviewPrompt is the request turn the button posts.
 const draftReviewPrompt = "Draft review comments for the points this conversation agrees on."
@@ -63,6 +66,14 @@ type draftThread struct {
 	// than draftReviewTimeout, whose request gofer never settled.
 	Receipt     *worklist.DraftReceipt
 	Interrupted bool
+	// Submit offers to submit the review the receipt's confirmation created
+	// (SubmitDraftReview: DraftReceipt.Submittable, a current draft, and a commenter
+	// that submits); SubmitApprove says it is submitted as an approval
+	// (submitsApproval). OwnPR marks an approving draft on the owner's own pull
+	// request, which GitHub will not let them approve: it is submitted as a comment.
+	Submit        bool
+	SubmitApprove bool
+	OwnPR         bool
 	// PRURL is the pull request the offered draft is pinned to (draftPRURL), which the
 	// receipt links when GitHub gave no link to the review.
 	PRURL string
@@ -183,6 +194,18 @@ func (h *Handler) reviewCreator() (ReviewCreator, bool) {
 	return rc, ok
 }
 
+// ReviewSubmitter submits a pending review gofer created (comment.Service). A
+// Commenter that does not implement it offers no submit button: the receipt then
+// leaves submitting to GitHub.
+type ReviewSubmitter interface {
+	SubmitReview(ctx context.Context, userID string, s comment.Submission) (comment.SubmitResult, error)
+}
+
+func (h *Handler) reviewSubmitter() (ReviewSubmitter, bool) {
+	rs, ok := h.commenter.(ReviewSubmitter)
+	return rs, ok
+}
+
 // draftThreadView builds the thread's draft-review state for item it.
 func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it worklist.WorkItem, now time.Time) *draftThread {
 	if _, ok := h.reviewCreator(); !ok || !h.convEnabled || it.Type != worklist.TypePullRequest || !it.OnRadar() {
@@ -251,8 +274,49 @@ func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it wo
 		v.PRURL = draftPRURL(it.Thread[i].Draft, it)
 		v.Receipt = it.Thread[i].DraftReceipt
 		v.Interrupted = v.Receipt != nil && v.Receipt.State == worklist.DraftCreating && now.Sub(v.Receipt.At) > draftReviewTimeout
+		// A draft stored under older rules still shows its receipt, read-only: gofer
+		// will not send text today's rules would change.
+		_, submits := h.reviewSubmitter()
+		d := it.Thread[i].Draft
+		v.Submit = submits && v.Receipt.Submittable() && d.Current()
+		v.SubmitApprove = submitsApproval(it, user, v.Receipt, d)
+		v.OwnPR = v.Receipt.SubmitsApproval(d) && !v.SubmitApprove
 	}
 	return v
+}
+
+// submitsApproval reports whether submitting the review rec's confirmation created
+// approves it: the draft approves, the owner kept the approval commands
+// (DraftReceipt.SubmitsApproval), and the owner did not open the pull request, since
+// GitHub refuses an author's approval. Otherwise it is submitted as a comment.
+func submitsApproval(it worklist.WorkItem, user *session.User, rec *worklist.DraftReceipt, d *worklist.DraftReview) bool {
+	return rec.SubmitsApproval(d) && !ownPR(it, user)
+}
+
+// ownPR reports whether the owner opened the item's pull request: its stored author
+// is their login, or, for an item stored before gofer recorded authors, its signals
+// name them the author (worklist.ReasonAuthor, as enrichment reads it).
+func ownPR(it worklist.WorkItem, user *session.User) bool {
+	if user != nil && it.GitHub.Author != "" && strings.EqualFold(it.GitHub.Author, user.Login) {
+		return true
+	}
+	return slices.Contains(it.Signals.Reasons, worklist.ReasonAuthor)
+}
+
+// Events a submit form names (form "event"): the action its button offered, which
+// the handler recomputes from the store and compares, so a form rendered for one
+// never does the other (a refresh that filled in the author, say).
+const (
+	submitApprove = "approve"
+	submitComment = "comment"
+)
+
+// submitEvent is the form value for an approval or a comment.
+func submitEvent(approve bool) string {
+	if approve {
+		return submitApprove
+	}
+	return submitComment
 }
 
 // draftable reports whether a draft-review request may be added to it now: a pull
@@ -463,6 +527,8 @@ type draftResult struct {
 	// that replaces it.
 	Body  string
 	Error string
+	// Submitted is the receipt's DraftReceipt.Submitted: what became of the review.
+	Submitted string
 }
 
 // pin sets the result's pull request from draft d, the one the confirmation was for,
@@ -667,6 +733,135 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 	h.render(w, status, pageData{View: "draft-review-result", User: user, Item: it, DraftResult: &view})
 }
 
+// SubmitDraftReview handles POST /items/draft-review/submit (same-origin only), the
+// receipt's "Submit review" ("Submit and approve" for an approval). It submits the
+// pending review the confirmation created, sending the body it was created with:
+// GitHub's own "Finish your review" dialog can open with an empty summary and replace
+// it, losing the summary and any approval commands. It submits as an approval when
+// the draft approves and the owner kept the approval commands, unless the owner
+// opened the pull request (submitsApproval), and as a comment otherwise.
+//
+// The form names the item, the turn and the confirmation attempt (its claim time);
+// everything sent comes from the store: the receipt's body and review link, and the
+// draft's pull request and, for an approval, the revision approved. The receipt must
+// be the one the thread offers to submit (the newest draft's, pinned to the item's
+// pull request, created, not yet known submitted). GitHub's side is checked by
+// comment.Service.SubmitReview (still pending, summary unchanged, and for an
+// approval the revision unmoved). A submission, or a review found no longer pending,
+// is recorded on the receipt (worklist.MarkDraftSubmitted), so the thread stops
+// offering it; a lost answer records nothing, and the next click reads the review
+// again.
+func (h *Handler) SubmitDraftReview(w http.ResponseWriter, r *http.Request) {
+	user := h.sessions.CurrentUser(r)
+	rs, submits := h.reviewSubmitter()
+	enabled, connected := h.commentState(r.Context(), user)
+	if user == nil || !submits || !enabled {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if !parseURLEncoded(r) {
+		h.commentFailure(w, user, http.StatusBadRequest, "gofer could not read that form. Go back and try again.")
+		return
+	}
+	if !sameOrigin(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
+	id, key := r.PostForm.Get("id"), r.PostForm.Get("msg")
+	nanos, perr := strconv.ParseInt(r.PostForm.Get("at"), 10, 64)
+	back := "/items/thread?id=" + url.QueryEscape(id)
+	fail := func(status int, msg string) {
+		h.render(w, status, pageData{View: "error", User: user, Failure: msg, RetryURL: back})
+	}
+	const notOffered = "This pending review is not one gofer can submit from here now: the conversation changed, or gofer already knows it was submitted. Nothing was submitted; look at the thread again, or submit it on GitHub."
+	if perr != nil {
+		fail(http.StatusBadRequest, notOffered)
+		return
+	}
+	claimedAt := time.Unix(0, nanos)
+	it, ok, err := h.store.Get(r.Context(), user.ID, id)
+	switch {
+	case err != nil:
+		fail(http.StatusBadGateway, "gofer could not read this item right now. Nothing was submitted; try again in a moment.")
+		return
+	case !ok || !it.OnRadar():
+		fail(http.StatusConflict, "This pull request is no longer on your radar, so gofer submitted nothing.")
+		return
+	}
+	j, ok := it.TurnIndex(key)
+	if !ok || j != it.LatestDraft() || !it.Thread[j].Draft.For(it) || it.Thread[j].DraftReceipt == nil || !it.Thread[j].DraftReceipt.At.Equal(claimedAt) {
+		fail(http.StatusConflict, notOffered)
+		return
+	}
+	rec, draft := it.Thread[j].DraftReceipt, it.Thread[j].Draft
+	if rec.Submitted != "" {
+		// Already done (another tab, a resubmitted form): the receipt says what.
+		http.Redirect(w, r, draftReceiptURL(id, key, rec.At, false), http.StatusSeeOther)
+		return
+	}
+	if !rec.Submittable() || !draft.Current() {
+		// A draft under older rules keeps a read-only receipt (draftThreadView).
+		fail(http.StatusConflict, notOffered)
+		return
+	}
+	if !connected {
+		http.Redirect(w, r, "/?commenting=connect", http.StatusSeeOther)
+		return
+	}
+	approve := submitsApproval(it, user, rec, draft)
+	if r.PostForm.Get("event") != submitEvent(approve) {
+		fail(http.StatusConflict, "What this button submits changed since the page was shown (as an approval, or as a comment). Nothing was submitted; look at the thread again and confirm.")
+		return
+	}
+	sub := comment.Submission{Repo: draft.Repo, Number: draft.Number, Submission: ghcomment.Submission{ReviewID: rec.ReviewID(), Body: rec.Body, Approve: approve}}
+	if rec.SubmitsApproval(draft) {
+		// The approval commands are in the body: whatever the event (a comment on the
+		// owner's own pull request), a bot acts on them, so they go only with the
+		// revision the review read.
+		sub.Commit, sub.BaseRef, sub.Diff = draft.Commit, draft.BaseRef, draft.Diff
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), draftReviewTimeout)
+	defer cancel()
+	res, err := rs.SubmitReview(ctx, user.ID, sub)
+	slog.InfoContext(ctx, "submit pending review", "user", user.ID, "submitted", res.Submitted, "unknown", res.Unknown, "gone", res.Gone, "approve", approve)
+	mark := ""
+	switch {
+	case errors.Is(err, comment.ErrNotConnected):
+		http.Redirect(w, r, "/?commenting=connect", http.StatusSeeOther)
+		return
+	case err != nil:
+		slog.WarnContext(ctx, "submit pending review failed", "user", user.ID, "err", err)
+		fail(http.StatusBadGateway, "gofer could not submit the review right now; nothing was submitted. Try again in a moment.")
+		return
+	case res.Submitted && approve:
+		mark = worklist.SubmittedApproved
+	case res.Submitted:
+		mark = worklist.SubmittedCommented
+	case res.Gone:
+		mark = worklist.SubmittedElsewhere
+	case res.Unknown:
+		fail(http.StatusOK, res.Error)
+		return
+	default:
+		fail(http.StatusConflict, res.Error)
+		return
+	}
+	sctx, scancel := context.WithTimeout(context.WithoutCancel(r.Context()), settleTimeout)
+	defer scancel()
+	if marked, err := worklist.MarkDraftSubmitted(sctx, h.store, user.ID, id, key, claimedAt, mark); err != nil || !marked {
+		// The thread would not show it, so say it here.
+		slog.WarnContext(ctx, "submit pending review: could not record the outcome", "user", user.ID, "err", err)
+		msg := res.Error
+		if res.Submitted {
+			msg = "gofer submitted the review on GitHub, but could not record that here, so the thread may still offer to submit it: GitHub will not submit it twice."
+		}
+		fail(http.StatusOK, msg)
+		return
+	}
+	http.Redirect(w, r, draftReceiptURL(id, key, claimedAt, false), http.StatusSeeOther)
+}
+
 // Parts names what the review was created with, for the result page: "2 inline
 // comments, a summary and the approval commands", "the approval commands", ...
 func (v draftResult) Parts() string {
@@ -692,6 +887,12 @@ func (v draftResult) Parts() string {
 	}
 	return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
 }
+
+// submittedView is what the "submittedReceipt" template shows for a created review
+// gofer knows is no longer pending, on the thread's receipt and on the result page
+// alike: what became of it (DraftReceipt.Submitted), its link, the body gofer saved,
+// and the pull request to fall back to.
+type submittedView struct{ Submitted, URL, Body, PRURL string }
 
 // receiptAnchor is the thread page's element holding the offered draft's receipt.
 const receiptAnchor = "pending-review"
@@ -773,7 +974,7 @@ func (h *Handler) threadReceipt(w http.ResponseWriter, r *http.Request, user *se
 // replay marks a confirmation that sent nothing now and found this one.
 func (h *Handler) renderReceipt(w http.ResponseWriter, user *session.User, it worklist.WorkItem, j int, replay bool, now time.Time) {
 	rec := it.Thread[j].DraftReceipt
-	view := draftResult{Item: it, Repeat: replay, Created: rec.State == worklist.DraftCreated, URL: rec.URL, Body: rec.Body}
+	view := draftResult{Item: it, Repeat: replay, Created: rec.State == worklist.DraftCreated, URL: rec.URL, Body: rec.Body, Submitted: rec.Submitted}
 	view.pin(it.Thread[j].Draft)
 	if !view.Created {
 		view.Unknown = true

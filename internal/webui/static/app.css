@@ -143,7 +143,7 @@ body {
    pull request's current head, yellow with an empty box once the author pushed since.
    The icon, not only the color, tells them apart. */
 .zz-title .zz-reviewed {
-  display: inline-flex; flex: none; align-items: center; gap: 4px; align-self: center;
+  flex: none; gap: 4px; align-self: flex-start;
   margin-left: 4px; white-space: nowrap; font-weight: 600; text-decoration: none;
   background: var(--success); border-color: var(--success); color: #fff;
 }
@@ -172,6 +172,7 @@ body {
    wrapping inside it; only when less than 240px is left (a narrow screen) does it
    move to a line of its own. */
 .zz-labels { display: flex; flex: 1 1 240px; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.zz-rev { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .zz-item .zz-meta { align-items: flex-start; } /* the repo line meets the labels' first row */
 .zz-ghlabel {
   color: var(--muted); border-color: var(--border);
@@ -224,7 +225,18 @@ body {
 
 /* Discuss affordance + assistive conversation thread. */
 .zz-item-actions { display: flex; gap: 8px; align-items: flex-start; }
-.zz-item-actions form { margin: 0; }
+/* The row's buttons (Discuss, a link; Hide, a button; and the review button beside
+   the title) share one box, so their tops and baselines line up: a <button> takes
+   the browser's font and line height, not the page's, and an emoji in Discuss's
+   badge would grow a line box sized by the font. Each is top-aligned in its own
+   column, whatever the title's height, and Hide's form adds no line box. The box
+   is a minimum, not a fixed height, so the three grow together with enlarged text
+   (a minimum font size) instead of clipping their labels. */
+.zz-item-actions .btn, .zz-title .zz-reviewed {
+  display: inline-flex; align-items: center; box-sizing: border-box;
+  min-height: 24px; padding: 2px 8px; font-family: inherit; line-height: 1.5;
+}
+.zz-item-actions form { margin: 0; display: flex; }
 .zz-thread-head .zz-meta form { margin: 0; }
 .zz-hidden-item { font-style: italic; }
 /* The radar's hidden section: greyscale, unscored rows below the ranked list. The
@@ -374,6 +386,11 @@ body {
 .zz-target-ok .zz-target-status { color: var(--success); }
 .zz-target-fail .zz-target-status { color: var(--danger); }
 .zz-target-unknown .zz-target-status { color: var(--attention); }
+/* Approve PR (ADR 0012): the approval's own outcome beside a posted comment's. */
+.zz-targets .zz-approve-ok { color: var(--success); }
+.zz-targets .zz-approve-fail { color: var(--danger); }
+.zz-targets .zz-approve-unknown { color: var(--attention); }
+.btn[data-comment-approve][hidden], .zz-compose-hint[hidden] { display: none; }
 .zz-comment-outcome { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--border); border-radius: 8px; }
 .zz-comment-outcome h2 { font-size: 15px; margin: 0 0 6px; }
 .zz-comment-outcome > p { margin: 0 0 6px; font-size: 14px; }

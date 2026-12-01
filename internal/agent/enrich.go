@@ -105,11 +105,14 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	// (worklist.SettleCI).
 	// Its contest revision goes with it, so a contest recorded since is not cleared
 	// by a run that never saw it.
+	// Its base branch goes with it too, so a retarget seen by another run is a
+	// conflict like a push.
 	ciRead := make([]string, len(items))
 	ciReadRev := make([]uint64, len(items))
+	ciReadBase := make([]string, len(items))
 	for i := range items {
 		if c := items[i].GitHub.CI; c != nil {
-			ciRead[i], ciReadRev[i] = c.SHA, c.ContestRev
+			ciRead[i], ciReadRev[i], ciReadBase[i] = c.SHA, c.ContestRev, c.Base
 		}
 	}
 	open := func(it worklist.WorkItem) bool {
@@ -192,7 +195,7 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 				items[i].GitHub.MyReview = nil
 			}
 			if ciChanged[i] {
-				items[i].GitHub.CIRead, items[i].GitHub.CIReadRev = &ciRead[i], ciReadRev[i]
+				items[i].GitHub.CIRead, items[i].GitHub.CIReadRev, items[i].GitHub.CIReadBase = &ciRead[i], ciReadRev[i], ciReadBase[i]
 			}
 			out = append(out, items[i])
 		}

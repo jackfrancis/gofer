@@ -62,8 +62,8 @@ internal/checkout/   unpack a repo tarball safely; search/list/read it (workload
 internal/prow/       read a Prow job's public logs/artifacts from GCS, allowlisted (workload-only)
 internal/llm/        LLM ranking / converse (workload-only)
 internal/markdown/   render + sanitize assistant Markdown
-internal/comment/    bulk comment: post the user's comment with the write grant; @ suggestions; create a pending review from a confirmed draft (web tier, ADR 0009, ADR 0010)
-internal/ghcomment/  the web tier's only GitHub client: public check, post a comment, list assignees, create a pending review
+internal/comment/    bulk comment: post the user's comment with the write grant, and approve after it (Approve PR); @ suggestions; create a pending review from a confirmed draft (web tier, ADR 0009, ADR 0010, ADR 0012)
+internal/ghcomment/  the web tier's only GitHub client: public check, post a comment, list assignees, create a pending review, approve a pull request
 internal/metrics/    Prometheus metrics
 Dockerfile           web-tier image
 Dockerfile.runtime   agent-runtime image (AEI launches it per run)
@@ -167,7 +167,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   never leaves the web tier: `auth.Handler.Credential` and the broker each refuse it,
   independently. It posts only what the user confirmed: their own comment, with no
   model involved, or the comments they kept from a draft review, created as a
-  PENDING review that only they see until they submit it on GitHub (ADR 0010).
+  PENDING review that only they see until they submit it, on GitHub or with the
+  receipt's own Submit button, which resends the text they confirmed (ADR 0010), or,
+  when they press Approve PR after such a comment, an approving review with no body
+  (ADR 0012).
   Where the deployment allows it (`GITHUB_WRITE_TOKENS`, ADR 0011), the user may
   connect with a classic personal access token instead, in the same vault slot:
   exactly `public_repo` (checked at connection and again before every write), an
@@ -715,9 +718,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`worklist.KeepCI`, in the merge), so every pass but enrich's CI pass (refresh,
   retire, rank, and an enrich write that changed only the timeline) sends none: never write back CI from a run's read, which may be a projection or
   older than an enrich that landed meanwhile. Every enrich CI write carries the
-  commit and contest revision of the summary its run read (`GitHubRef.CIRead`,
-  `CIReadRev`, write-only, never stored), and a write that would replace CI another
-  run stored since for another head is refused: the stored summary is kept, marked
+  commit, base branch and contest revision of the summary its run read
+  (`GitHubRef.CIRead`, `CIReadBase`, `CIReadRev`, write-only, never stored), and a
+  write that would replace CI another run stored since for another head, or the same
+  head against another base branch (`CISummary.Base`, bounded by `RunPolicy.Apply`
+  and projection), is refused: the stored summary is kept, marked
   `Contested` under a new `ContestRev`, since which run read the later head is
   unknown (`worklist.SettleCI`), and the page labels it as last known, with its
   commit. Only a write whose run read that revision clears it: a contest keeps the
@@ -972,7 +977,65 @@ Wired on the web-tier side; they define what a runtime must respect:
   related merge into the base can move the merge base without moving head or base
   branch), and, checked last, the pull request is open with the draft's head and base
   branch; the POST has no `event`, so GitHub keeps it pending. Any 5xx on a ghcomment
-  POST is an unknown outcome, never "not posted". gofer never submits a review.
+  POST is an unknown outcome, never "not posted". Apart from Approve PR's approval
+  (below), gofer submits a review only on the owner's click on its receipt ("Submit review", "Submit and approve" when the kept
+  body carries the approval commands; `webui.SubmitDraftReview`), since GitHub's
+  "Finish your review" dialog can open empty and replace the body: it sends the
+  receipt's `Body` again (`POST …/reviews/{id}/events`, the ID read from the receipt's
+  link, `DraftReceipt.ReviewID`), offered only for the receipt the thread shows, with
+  a summary (`DraftReceipt.Submittable`), of a current draft (an outdated draft's
+  receipt stays read-only), and everything sent comes from the store.
+  `ghcomment.Client.SubmitReview` reads the review still PENDING with exactly that
+  body (else `ErrReviewGone` / `ErrReviewEdited`: never overwrite an edit made on
+  GitHub; a 404 is `ErrReviewUnseen`, which records nothing, since it may be only the
+  access failing; only a known submitted state is gone, a missing or unknown one is
+  an error). The event is `APPROVE` when the draft approves, the commands were kept,
+  and the PR is not the owner's own (`webui.submitsApproval`; `webui.ownPR` falls back
+  to `ReasonAuthor` when no author is stored), else `COMMENT`; the form names the
+  event its button showed and the handler refuses a mismatch. Whenever the body keeps
+  the approval commands, whatever the event (Prow reads `/approve` in a COMMENT too),
+  it runs creation's revision check (`checkRevision`) and then reads the review again,
+  last; the moment between that read and the POST is unguarded (GitHub has no
+  precondition). A body without the commands skips the revision check. A submission, or a review found
+  already submitted, is recorded (`DraftReceipt.Submitted`,
+  `worklist.MarkDraftSubmitted`; a confirmed submission replaces "elsewhere", which a
+  racing tab can record first) and the receipt stops offering it, on the thread and
+  the fallback result page alike (`submittedReceipt`), keeping the saved body
+  copyable after a submission elsewhere; a lost answer records nothing, and the next
+  click reads the review again.
+- Approve PR (ADR 0012, `internal/comment/approve.go`, `ghcomment.Approvable`/
+  `Approve`): the bulk comment box shows it beside Post while the comment asks for an
+  approval (`comment.ApprovalWords`: "lgtm" or "approve" in any case, and no line
+  cancelling one as Prow's approve plugin reads it: `/lgtm` or `/approve` with
+  "cancel" anywhere in its arguments, or `/remove-lgtm`, `/remove-approve`;
+  `static/comment.js` mirrors it, and the server checks it again for form
+  `action=approve`). It approves only the revision the radar row showed: each
+  checkbox carries the head commit and base branch (`selectionValue`, `head`/`base`,
+  from `webui.approvalRevision`: the CI summary's commit and the base enrich read
+  with it, `CISummary.Base`, unless contested, stale, or not the review mark's head),
+  the row shows them (`revision`), and a row without them cannot be approved
+  (`Target.Head`/`Base`). A refill of the box re-checks a Post's rows by destination
+  (`pinMatches`) but an Approve PR's only at the revision they were checked at,
+  naming the rows it left unchecked (`refillRows`; a kept draft records which it
+  was). Every target must be a pull request, checked as stored
+  (`webui.approveRefusal`; the stored author's login is not judged, since a rename
+  or reused handle can change whom it names) and then on GitHub (`Approvable`): no
+  pending review of the user's, and then, read last so a push or retarget during the
+  review pages is seen, open, still at that head and base, and not opened by the
+  user's numeric account id (from `github:<id>`), before anything is written; if one
+  fails, nothing posts and the box reopens. Then, per target, `Approvable` runs again
+  right before the comment (a Prow command carries no commit, so a change found then
+  skips that target), the grant is re-read after it, the comment posts as Post posts
+  it, and only after a certain 201, the pause, and `Approvable` once more (the
+  approval's `commit_id` pins the head, not the base; a change then skips only the
+  approval, and the comment's receipt stands), an APPROVE review with no body, pinned
+  to that head. Approvals are writes like posts: spaced, the grant
+  re-read right before each, stopped by a 401, rate limit or widened scopes, and a
+  lost answer, or a 200 that does not say `APPROVED`, is `ApproveUnknown`, never
+  "approved" or "not approved". The commenter offers it only through
+  `webui.CommentApprover` (`CanApprove`; `comment` asserts `ghcomment.Client` is an
+  `Approver` at compile time). Enrich must ship with the web tier: CI stored by an
+  older runtime has no base, so Approve PR refuses those rows until a refresh.
 - Commenting with a personal access token (ADR 0011, `internal/auth/token.go`) is
   opt-in (`GITHUB_WRITE_TOKENS=true`, which config refuses without the write
   client or without an https `BASE_URL`, loopback excepted; a bad value is never

@@ -56,6 +56,8 @@ func (p RunPolicy) IsBot(login string) bool {
 //     take an item read's whole budget; the page checks it again when it renders.
 //   - GitHub.MyReview is kept only when it names two commit SHAs (boundReviewMark),
 //     and GitHub.CIRead to a commit SHA or none (boundCIRead).
+//   - GitHub.CI.Base and GitHub.CIReadBase are kept only as a bounded branch name
+//     (BoundCIBase), as enrich reads them; projection applies the same bound.
 func (p RunPolicy) Apply(items []WorkItem) {
 	for i := range items {
 		items[i].Meta.Origin = OriginAgent
@@ -63,6 +65,12 @@ func (p RunPolicy) Apply(items []WorkItem) {
 		items[i].GitHub.AuthorAvatar = NormalizeAvatarPath(items[i].GitHub.AuthorAvatar)
 		items[i].GitHub.MyReview = boundReviewMark(items[i].GitHub.MyReview)
 		items[i].GitHub.CIRead = boundCIRead(items[i].GitHub.CIRead)
+		items[i].GitHub.CIReadBase = BoundCIBase(items[i].GitHub.CIReadBase)
+		if ci := items[i].GitHub.CI; ci != nil && ci.Base != "" {
+			c := *ci // the write's own copy: never alias a summary the caller still holds
+			c.Base = BoundCIBase(c.Base)
+			items[i].GitHub.CI = &c
+		}
 	}
 	p.Classify(items)
 }

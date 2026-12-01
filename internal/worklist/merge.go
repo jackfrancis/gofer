@@ -94,8 +94,8 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.ThreadReadThrough = ""
 			it.Meta.HiddenAt = time.Time{}
 			it.Projected = nil
-			read, readRev := carriedCIRead(&it)
-			SettleCI(&it, WorkItem{}, read, readRev)
+			read, readBase, readRev := carriedCIRead(&it)
+			SettleCI(&it, WorkItem{}, read, readBase, readRev)
 			KeepReviewMark(&it, WorkItem{}) // a mark made over one never stored is dropped
 			out = append(out, it)
 			continue
@@ -109,8 +109,8 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.CreatedAt = old.CreatedAt
 		}
 		KeepModelSignals(&it.Signals, old.Signals)
-		read, readRev := carriedCIRead(&it)
-		SettleCI(&it, old, read, readRev)
+		read, readBase, readRev := carriedCIRead(&it)
+		SettleCI(&it, old, read, readBase, readRev)
 		KeepCI(&it, old)
 		KeepReviewMark(&it, old)
 		if it.IsHidden() {
@@ -161,40 +161,41 @@ func KeepCI(incoming *WorkItem, stored WorkItem) {
 
 // SettleCI decides a CI write against the summary stored now (before KeepCI), given
 // the summary the write's run read: its commit (ciRead, the write's CIRead; nil when
-// the write carries none, as only enrich sends one) and contest revision (readRev,
-// CIReadRev). Another run may have stored CI since that read, and arrival order is
-// not observation order.
+// the write carries none, as only enrich sends one), base branch (readBase,
+// CIReadBase) and contest revision (readRev, CIReadRev). Another run may have stored
+// CI since that read, and arrival order is not observation order. A revision is the
+// head commit and base branch together: a retarget is a change like a push.
 //
-// The stored summary is the one read (same commit and ContestRev): the write stands
+// The stored summary is the one read (same revision and ContestRev): the write stands
 // and clears any contest, since its run read the summary it replaces, contest
-// included. CI stored since for the same head as the write: the write stands, a
-// newer reading of that head, and a standing contest is kept. CI stored since for
-// another head: two runs read different heads and which is the later is unknown, so
+// included. CI stored since for the same revision as the write: the write stands, a
+// newer reading of that revision, and a standing contest is kept. CI stored since for
+// another revision: two runs read different ones and which is the later is unknown, so
 // the stored summary is kept, never rolled back, and marked Contested under a new
 // ContestRev, which only a write whose run read that revision clears, and beside
 // which no review badge shows, since the stored head may be the older one. A write
 // with no CIRead (from an older runtime) stands as sent but cannot touch the
 // contest. Whatever the run sent as Contested or ContestRev is replaced: only this
 // function sets them.
-func SettleCI(incoming *WorkItem, stored WorkItem, ciRead *string, readRev uint64) {
+func SettleCI(incoming *WorkItem, stored WorkItem, ciRead *string, readBase string, readRev uint64) {
 	ci := incoming.GitHub.CI
 	if ci == nil {
 		return
 	}
 	s := stored.GitHub.CI
-	now, rev, contested := "", uint64(0), false
+	now, nowBase, rev, contested := "", "", uint64(0), false
 	if s != nil {
-		now, rev, contested = s.SHA, s.ContestRev, s.Contested
+		now, nowBase, rev, contested = s.SHA, s.Base, s.ContestRev, s.Contested
 	}
 	c := *ci
 	c.Contested, c.ContestRev = contested, rev
 	switch {
 	case ciRead == nil:
 		// stands as sent; the contest is the store's
-	case strings.EqualFold(now, *ciRead) && readRev == rev:
+	case strings.EqualFold(now, *ciRead) && nowBase == readBase && readRev == rev:
 		c.Contested = false
-	case strings.EqualFold(now, c.SHA):
-		// a newer reading of the stored head; a contest stands
+	case strings.EqualFold(now, c.SHA) && nowBase == c.Base:
+		// a newer reading of the stored revision; a contest stands
 	case s != nil:
 		c = *cloneCI(s)
 		c.Contested, c.ContestRev = true, rev+1
@@ -440,14 +441,14 @@ func applyReply(ctx context.Context, store Store, ownerID, itemID, replyTo strin
 	return synth, nil
 }
 
-// carriedCIRead takes the write-only CIRead and CIReadRev off a write-back, so they
-// are never stored, and returns them when the write carries CI for them to describe
-// (nil and 0 otherwise).
-func carriedCIRead(it *WorkItem) (*string, uint64) {
-	read, rev := it.GitHub.CIRead, it.GitHub.CIReadRev
-	it.GitHub.CIRead, it.GitHub.CIReadRev = nil, 0
+// carriedCIRead takes the write-only CIRead, CIReadBase and CIReadRev off a
+// write-back, so they are never stored, and returns them when the write carries CI
+// for them to describe (nil, "" and 0 otherwise).
+func carriedCIRead(it *WorkItem) (*string, string, uint64) {
+	read, base, rev := it.GitHub.CIRead, it.GitHub.CIReadBase, it.GitHub.CIReadRev
+	it.GitHub.CIRead, it.GitHub.CIReadBase, it.GitHub.CIReadRev = nil, "", 0
 	if it.GitHub.CI == nil {
-		return nil, 0
+		return nil, "", 0
 	}
-	return read, rev
+	return read, base, rev
 }
