@@ -440,12 +440,16 @@ func (h *Handler) Comment(w http.ResponseWriter, r *http.Request) {
 	body := strings.Clone(strings.ReplaceAll(r.PostForm.Get("content"), "\r\n", "\n"))
 	pins, readable := parseSelections(r.PostForm["item"])
 	tooLong := len(body) > maxMessageBytes
+	// The action the form was submitted with goes with every copy of its selection
+	// kept to offer again (a draft, a refusal), so an Approve PR's refill holds its
+	// rows to their revision (refillRows) whichever way it came back.
+	approve := r.PostForm.Get("action") == "approve"
 	if valid && !connected && !tooLong {
 		// Keep the comment and selection through the connect flow, with the form's
 		// key: the radar offers them again once commenting is connected, under that
 		// same key, so this form and the restored one post at most once between them.
 		// Only a form verified as this account's, and unused, is kept.
-		h.batches.saveDraft(user.ID, draft{body: body, pins: capPins(pins), key: strings.Clone(key), approve: r.PostForm.Get("action") == "approve"}, now)
+		h.batches.saveDraft(user.ID, draft{body: body, pins: capPins(pins), key: strings.Clone(key), approve: approve}, now)
 		http.Redirect(w, r, "/?commenting=connect", http.StatusSeeOther)
 		return
 	}
@@ -461,12 +465,12 @@ func (h *Handler) Comment(w http.ResponseWriter, r *http.Request) {
 		refusal = &commentView{Error: staleCommentForm}
 	case !valid:
 		// Expired, but this account's own form: its comment is offered again.
-		refusal = &commentView{Body: body, Selected: capPins(pins), Error: staleCommentForm}
+		refusal = &commentView{Body: body, Selected: capPins(pins), Error: staleCommentForm, Approve: approve}
 	case tooLong:
 		// Refused without keeping a copy: nothing over the limit is ever retained.
 		refusal = &commentView{Error: messageTooLong}
 	case !readable:
-		refusal = &commentView{Body: body, Selected: capPins(pins), Error: badSelection}
+		refusal = &commentView{Body: body, Selected: capPins(pins), Error: badSelection, Approve: approve}
 	case !connected:
 		http.Redirect(w, r, "/?commenting=connect", http.StatusSeeOther)
 		return
@@ -492,7 +496,6 @@ func (h *Handler) Comment(w http.ResponseWriter, r *http.Request) {
 		} else {
 			// A comment being posted supersedes any kept for after reconnecting.
 			h.batches.dropDraft(user.ID)
-			approve := r.PostForm.Get("action") == "approve"
 			go h.runBatch(context.WithoutCancel(r.Context()), bt, user, body, pins, approve)
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackfrancis/gofer/internal/comment"
 	"github.com/jackfrancis/gofer/internal/session"
@@ -350,5 +351,52 @@ func TestGitHubAccount(t *testing.T) {
 	}
 	if _, ok := githubAccount(&session.User{ID: "github:42", Provider: "google"}); ok {
 		t.Error("an account from another provider")
+	}
+}
+
+// Review P2 (fourth round): an Approve PR form refused before any batch ran (its key
+// expired, or a selection could not be read) comes back as an Approve PR refill, so
+// a row whose commit changed since is left unchecked and named, never re-checked at
+// the new commit.
+func TestApproveRefusedFormKeepsRevisionRefill(t *testing.T) {
+	moved := selectionValue(worklist.WorkItem{ID: "github:a/one#1", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Repo: "a/one", Number: 1, CI: &worklist.CISummary{SHA: "fedcba9876543210fedcba9876543210fedcba98", Base: "main"}}})
+	for name, tc := range map[string]struct {
+		form func(h *Handler) url.Values
+		want string
+	}{
+		"expired": {func(h *Handler) url.Values {
+			form := approveForm(h, "/lgtm", "github:b/two#2")
+			form.Set("key", h.newCommentKey(commentOwner, time.Now().Add(-commentKeyTTL-time.Minute)))
+			form.Add("item", moved)
+			return form
+		}, "whether an earlier submission"},
+		"unreadable": {func(h *Handler) url.Values {
+			form := approveForm(h, "/lgtm", "github:b/two#2")
+			form.Add("item", moved)
+			form.Add("item", "n=x")
+			return form
+		}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &approvingCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+			h := approveFixture(t, c)
+			page := posted(t, h, tc.form(h))
+			if c.approvalCount() != 0 || c.postCount() != 0 {
+				t.Fatal("something was posted")
+			}
+			if tc.want != "" && !strings.Contains(page, tc.want) {
+				t.Fatalf("not the expected refusal:\n%s", page)
+			}
+			if strings.Contains(page, `checked aria-label="Select a/one #1`) {
+				t.Error("a row checked at another commit came back checked")
+			}
+			if !strings.Contains(page, `checked aria-label="Select b/two #2`) {
+				t.Error("the unchanged row did not come back checked, so the refill was not exercised")
+			}
+			if !strings.Contains(page, "Not checked again") || !strings.Contains(page, "a/one #1") {
+				t.Error("the box does not say which row was left unchecked")
+			}
+		})
 	}
 }
