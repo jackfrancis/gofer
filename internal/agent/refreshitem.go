@@ -22,8 +22,9 @@ import (
 // which one read cannot tell, so resurfacing it is left to a full refresh.
 //
 // What one read can and cannot show decides the rest, in this order:
-//   - another GitHub item at the path (a reused number): nothing is written, and the
-//     full refresh's searches decide whether it is the user's work;
+//   - another GitHub item at the path (a reused number), or a path that redirects
+//     to another repository: nothing is written, and the full refresh's searches
+//     decide;
 //   - older than the stored state (newerState): a stale answer. It closes nothing,
 //     and changes nothing about the item; enrich and rank go on;
 //   - closed or merged: the item is retired, with the state read (retireItem), a
@@ -95,8 +96,14 @@ func runIngestItem(ctx context.Context, p Params, vendor Vendor, sink Sink) erro
 func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkItem, read github.ItemRead) (open bool, carried map[string]bool, err error) {
 	log := p.logger().With("item", stored.ID)
 	fresh := read.Item
-	// The stored identity stands: a renamed repository is the full refresh's to
-	// reconcile, and a one-item write must land on the item it was asked for.
+	if !strings.EqualFold(fresh.GitHub.Repo, stored.GitHub.Repo) {
+		// The path redirects (the repository was renamed or transferred): the item
+		// lives under another ID now, which the full refresh's searches find. Nothing
+		// is written under the old name.
+		log.Info("ingest item: the path redirects to another repository; leaving it to a full refresh")
+		return false, nil, nil
+	}
+	// A one-item write must land on the item it was asked for.
 	fresh.ID, fresh.GitHub.Repo = stored.ID, stored.GitHub.Repo
 	if !sameItem(stored, fresh) {
 		// GitHub serves another item at this path now (a repository recreated or

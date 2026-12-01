@@ -316,9 +316,8 @@ func (c *Client) addComment(ctx context.Context, token, node, body string) (stri
 	return graphQLOutcome(resp, hdr, time.Now())
 }
 
-// graphQLError is one entry of a GraphQL answer's errors list. Path is set for an
-// error raised while the mutation executed; one with none was raised before it ran
-// (the request was parsed and validated, and refused).
+// graphQLError is one entry of a GraphQL answer's errors list. Whether the mutation
+// ran is told by the answer's data entry, not by Path (graphQLOutcome).
 type graphQLError struct {
 	Type    string `json:"type"`
 	Message string `json:"message"`
@@ -328,56 +327,84 @@ type graphQLError struct {
 // graphQLOutcome reads an addComment answer:
 //   - the created comment is named (commentEdge.node): posted, with its link when it
 //     is an https URL;
+//   - an addComment payload without the comment: unknown (ErrOutcomeUnknown), since
+//     the mutation returned and the comment may exist; joined with a RateLimitError
+//     when a rate limit (below) is why the rest could not be read, so the batch
+//     still stops and waits;
 //   - a rate limit (type RATE_LIMITED, or a message naming one, whatever the type, as
-//     GitHub's secondary limits arrive as FORBIDDEN): a RateLimitError, with the wait
-//     the headers ask for, which stops a batch;
-//   - a definite refusal (FORBIDDEN, NOT_FOUND, UNPROCESSABLE, or an error raised
-//     before the mutation ran): not posted, worded as the REST client's errors are;
-//   - anything else (INTERNAL, an unknown type, no errors, partial data without the
-//     comment): ErrOutcomeUnknown, since the mutation may have committed.
+//     GitHub's secondary limits arrive as FORBIDDEN), with no payload: a
+//     RateLimitError, with the wait the headers ask for, which stops a batch;
+//   - a definite refusal: a typed one (FORBIDDEN, NOT_FOUND, UNPROCESSABLE), or any
+//     error when the answer has no data entry at all, which GraphQL omits only when
+//     the request was refused before execution began: not posted, worded as the REST
+//     client's errors are;
+//   - anything else (INTERNAL, an unknown type, an untyped execution error with data
+//     present, even null, no errors): ErrOutcomeUnknown, since the mutation may have
+//     committed.
 func graphQLOutcome(raw []byte, hdr http.Header, now time.Time) (string, error) {
 	var out struct {
-		Data *struct {
-			AddComment *struct {
-				CommentEdge *struct {
-					Node *struct {
-						URL string `json:"url"`
-					} `json:"node"`
-				} `json:"commentEdge"`
-			} `json:"addComment"`
-		} `json:"data"`
-		Errors []graphQLError `json:"errors"`
+		Data   json.RawMessage `json:"data"` // nil when the answer has no data entry; "null" when it is null
+		Errors []graphQLError  `json:"errors"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return "", ErrOutcomeUnknown
 	}
-	if d := out.Data; d != nil && d.AddComment != nil && d.AddComment.CommentEdge != nil && d.AddComment.CommentEdge.Node != nil {
-		link := d.AddComment.CommentEdge.Node.URL
-		if u, perr := url.Parse(link); perr != nil || u.Scheme != "https" {
-			link = "" // posted, but no link worth showing
+	var data struct {
+		AddComment *struct {
+			CommentEdge *struct {
+				Node *struct {
+					URL string `json:"url"`
+				} `json:"node"`
+			} `json:"commentEdge"`
+		} `json:"addComment"`
+	}
+	if len(out.Data) > 0 {
+		if err := json.Unmarshal(out.Data, &data); err != nil {
+			return "", ErrOutcomeUnknown
 		}
-		return link, nil
 	}
-	for _, e := range out.Errors {
-		if e.Type == "RATE_LIMITED" || strings.Contains(strings.ToLower(e.Message), "rate limit") {
-			return "", &RateLimitError{RetryAfter: retryAfter(hdr, now)}
+	if ac := data.AddComment; ac != nil {
+		if ac.CommentEdge != nil && ac.CommentEdge.Node != nil {
+			link := ac.CommentEdge.Node.URL
+			if u, perr := url.Parse(link); perr != nil || u.Scheme != "https" {
+				link = "" // posted, but no link worth showing
+			}
+			return link, nil
 		}
+		// The mutation returned, but not the comment: it may exist.
+		if rl := graphQLRateLimit(out.Errors, hdr, now); rl != nil {
+			return "", errors.Join(ErrOutcomeUnknown, rl)
+		}
+		return "", ErrOutcomeUnknown
 	}
-	if d := out.Data; d != nil && d.AddComment != nil {
-		return "", ErrOutcomeUnknown // the mutation returned, but not the comment: it may exist
+	if rl := graphQLRateLimit(out.Errors, hdr, now); rl != nil {
+		return "", rl
 	}
+	executed := out.Data != nil // a data entry, even null, means execution began
 	for _, e := range out.Errors {
-		if err := graphQLRefusal(e); err != nil {
+		if err := graphQLRefusal(e, executed); err != nil {
 			return "", err
 		}
 	}
 	return "", ErrOutcomeUnknown
 }
 
+// graphQLRateLimit is the RateLimitError errs report (type RATE_LIMITED, or a
+// message naming a rate limit), with the wait hdr asks for, or nil.
+func graphQLRateLimit(errs []graphQLError, hdr http.Header, now time.Time) *RateLimitError {
+	for _, e := range errs {
+		if e.Type == "RATE_LIMITED" || strings.Contains(strings.ToLower(e.Message), "rate limit") {
+			return &RateLimitError{RetryAfter: retryAfter(hdr, now)}
+		}
+	}
+	return nil
+}
+
 // graphQLRefusal words a definite refusal as the REST client's errors, so the caller
 // words it the same way, or returns nil for an error that does not say nothing was
-// written.
-func graphQLRefusal(e graphQLError) error {
+// written. executed says the answer had a data entry: execution began, so an untyped
+// error is no proof the mutation did not run.
+func graphQLRefusal(e graphQLError, executed bool) error {
 	m := e.Message
 	if len(m) > 200 {
 		m = m[:200]
@@ -395,8 +422,9 @@ func graphQLRefusal(e graphQLError) error {
 	case "UNPROCESSABLE":
 		return &StatusError{Status: http.StatusUnprocessableEntity, Message: m}
 	}
-	if len(e.Path) == 0 && e.Type != "INTERNAL" {
-		// Raised before the mutation ran (parse, validation): nothing was written.
+	if !executed {
+		// No data entry: refused before execution began (parse, validation), so
+		// nothing was written.
 		return &StatusError{Status: http.StatusUnprocessableEntity, Message: m}
 	}
 	return nil

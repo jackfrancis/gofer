@@ -488,6 +488,18 @@ func TestGraphQLOutcome(t *testing.T) {
 			}},
 		{"unreadable", `{"data":`, nil,
 			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		// Data present, even null, means execution began: an untyped error there does
+		// not show the mutation never ran. (Reproduced in the PR #70 review.)
+		{"untyped error, data null", `{"data":null,"errors":[{"message":"Something went wrong while executing your query."}]}`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		// A rate limit while reading back a comment the mutation returned: unknown, and
+		// still a rate limit, so the batch stops and waits. (Reproduced in the PR #70
+		// review.)
+		{"rate limit after the mutation returned", `{"data":{"addComment":{"commentEdge":null}},"errors":[{"type":"RATE_LIMITED","path":["addComment","commentEdge"],"message":"Rate limit exceeded"}]}`, wait,
+			func(_ string, err error) bool {
+				var rl *RateLimitError
+				return errors.Is(err, ErrOutcomeUnknown) && errors.As(err, &rl) && rl.RetryAfter == 75*time.Second
+			}},
 	} {
 		link, err := graphQLOutcome([]byte(tc.body), tc.hdr, time.Now())
 		if !tc.check(link, err) {

@@ -231,9 +231,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   (a later one proves activity, not the path; a repository moved back onto a path
   updates none of its items). A full refresh settles every such observation, search
   hit or draft, by a direct read (`agent.confirmReturns`, within the tie reads'
-  reserve) and writes what the read says: another issue ID at the path drops the
-  observation; the same one is written from the read with AtPath, retired if closed,
-  merged or another contributor's draft. A confirmed item is that item back at its
+  reserve), matched by issue ID to the history of the item it names, with the usual
+  state rules (`newerState`: a merge is final, an older answer never rolls a
+  recorded state back): naming the archived item, it is written back with AtPath in
+  the newer of the read's and the archive's states, retired if closed, merged or
+  another contributor's draft; naming the current item, the observation is dropped
+  and a newer closed or draft state the read shows for that item is recorded; a read
+  from another repository (the path redirects: the item moved) restores nothing
+  under the old name, and neither do tie reads (`resolveTies`) or a one-item refresh,
+  which writes nothing then. A confirmed item is that item back at its
   path, and takes its thread, read cursor and hidden flag back from the archive,
   which keeps none of them (one conversation is never in two places, nor overwritten
   by a later archiving). The "missing from a complete fetch" retirement takes the
@@ -804,10 +810,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   the created comment; a rate limit (type `RATE_LIMITED`, or a message naming one,
   as secondary limits arrive as `FORBIDDEN`) is a `RateLimitError` with the headers'
   wait, which stops the batch; not posted only on a definite refusal (`FORBIDDEN`,
-  `NOT_FOUND`, `UNPROCESSABLE`, or an error raised before the mutation ran, with no
-  path); anything else (`INTERNAL`, an unknown type, partial data without the
+  `NOT_FOUND`, `UNPROCESSABLE`, or any error in an answer with no `data` entry,
+  which GraphQL omits only when it refused the request before execution began; an
+  error's missing path proves nothing); anything else (`INTERNAL`, an unknown type,
+  an untyped error with `data` present, even null, partial data without the
   comment, a lost or unreadable body) is an unknown outcome, never offered as a
-  retry that could post twice. A refill re-checks a row only while it is that item and names the
+  retry that could post twice. A rate limit that arrives with an `addComment`
+  payload but no comment is both (`errors.Join`): that target is unknown, and the
+  batch still stops and waits. A refill re-checks a row only while it is that item and names the
   destination it was checked for (`pinMatches`). An unsent comment is kept per owner (`saveDraft`) only from a
   verified, unused form of that account posted without a grant (kept with its key,
   so the original tab and the restored form share one batch, `restoreDraft`) or a

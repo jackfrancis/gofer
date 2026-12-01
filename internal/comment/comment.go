@@ -221,6 +221,11 @@ func (s *Service) Post(ctx context.Context, userID string, targets []Target, bod
 		case errors.Is(err, ghcomment.ErrOutcomeUnknown):
 			out[i].Unknown = true
 			out[i].Error = "Unknown: GitHub's answer was lost, so this may have been posted. Check the item before posting again."
+			if errors.As(err, &rl) {
+				// The comment may exist, and GitHub also asked gofer to wait: the rest
+				// of the batch waits too.
+				stopped = "Not attempted: GitHub is rate-limiting gofer. Try again in " + waitFor(rl) + "."
+			}
 		case errors.Is(err, ghcomment.ErrUnauthorized):
 			s.creds.WriteRejected(context.WithoutCancel(ctx), userID, cred.Version)
 			out[i].Error = "Not posted: GitHub rejected gofer's access. Connect commenting again."
@@ -233,13 +238,7 @@ func (s *Service) Post(ctx context.Context, userID string, targets []Target, bod
 			out[i].Error = "Not posted: " + scopesUnknown
 			stopped = "Not attempted: " + scopesUnknown
 		case errors.As(err, &rl):
-			wait := "a while"
-			if rl.RetryAfter > 0 {
-				wait = rl.RetryAfter.Round(time.Minute).String()
-				if rl.RetryAfter < time.Minute {
-					wait = "a minute"
-				}
-			}
+			wait := waitFor(rl)
 			out[i].Error = "Not posted: GitHub is rate-limiting gofer. Try again in " + wait + "."
 			stopped = "Not attempted: GitHub is rate-limiting gofer. Try again in " + wait + "."
 		default:
@@ -247,6 +246,17 @@ func (s *Service) Post(ctx context.Context, userID string, targets []Target, bod
 		}
 	}
 	return out, nil
+}
+
+// waitFor words how long a rate limit asks gofer to wait.
+func waitFor(rl *ghcomment.RateLimitError) string {
+	switch {
+	case rl.RetryAfter <= 0:
+		return "a while"
+	case rl.RetryAfter < time.Minute:
+		return "a minute"
+	}
+	return rl.RetryAfter.Round(time.Minute).String()
 }
 
 // expect is what a target's identity (Target.Key, worklist.Identity) says GitHub must

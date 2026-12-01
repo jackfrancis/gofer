@@ -458,3 +458,25 @@ func TestPostRefusesATypeOnlySelection(t *testing.T) {
 		t.Fatalf("calls = %v; want only the public check", calls)
 	}
 }
+
+// An outcome GitHub left unknown because it rate-limited the read of the comment the
+// mutation returned is unknown for that target (never offered as a retry that could
+// post twice), and the rest of the batch waits as for any rate limit.
+func TestPostUnknownRateLimitedStopsTheBatch(t *testing.T) {
+	gh := &fakeGH{fail: map[string]error{"a/one": errors.Join(ghcomment.ErrOutcomeUnknown, &ghcomment.RateLimitError{RetryAfter: 2 * time.Minute})}}
+	s := New(&fakeCreds{}, gh)
+	s.spacing = 0
+	res, err := s.Post(context.Background(), "u", []Target{
+		{ID: "1", Key: "gh-1", Repo: "a/one", Number: 1},
+		{ID: "2", Key: "gh-2", Repo: "b/two", Number: 2},
+	}, "hi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res[0].Unknown || res[0].Posted {
+		t.Fatalf("first: %+v; want unknown", res[0])
+	}
+	if res[1].Posted || !strings.Contains(res[1].Error, "rate-limiting") || len(gh.posts) != 0 {
+		t.Fatalf("second: %+v, posts %v; want not attempted, rate-limited", res[1], gh.posts)
+	}
+}

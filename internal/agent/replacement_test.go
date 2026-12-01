@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -438,5 +439,125 @@ func TestRunIngestReturningDraftDisplaces(t *testing.T) {
 	got, _, _ := s.Get(context.Background(), "owner", a.ID)
 	if got.OnRadar() || got.GitHub.IssueID != 101 || len(got.Thread) != 1 {
 		t.Fatalf("stored id=%d onRadar=%t title=%q thread=%d; want A's draft, retired, with its conversation", got.GitHub.IssueID, got.OnRadar(), got.GitHub.Title, len(got.Thread))
+	}
+}
+
+// getItem reads id from the owner's store.
+func getItem(s *worklist.MemoryStore, id string) worklist.WorkItem {
+	it, _, _ := s.Get(context.Background(), "owner", id)
+	return it
+}
+
+// A direct read proving an archived item is back at its path is reconciled with that
+// item's history: an open answer older than its recorded merge brings it back merged
+// and retired, never reopened. (Reproduced in the PR #70 review.)
+func TestRunIngestArchivedMergeStaysFinal(t *testing.T) {
+	a := closedAtTie()
+	a.GitHub.IssueID = 101
+	a.GitHub.Merged = true
+	a.GitHub.Title = "A was merged"
+	s := worklist.NewMemoryStore()
+	s.Seed("owner", a)
+	b := withIssueID(tieHit(1, "B", tieEarlier, tieLater, false), 202)
+	storeRefresh(t, s, b, b, withIssueID(tiePull(1, "B", tieEarlier, tieLater, false), 1202))
+	if cur, arch := getItem(s, a.ID), getItem(s, worklist.ArchivedID(a)); cur.GitHub.IssueID != 202 || !arch.GitHub.Merged {
+		t.Fatalf("bad precondition: cur=%+v arch=%+v", cur.GitHub, arch.GitHub)
+	}
+	old := withIssueID(tieHit(1, "Old A", tieOpened, tieEarlier, false), 101)
+	storeRefresh(t, s, old, old, withIssueID(tiePull(1, "Old A", tieOpened, tieEarlier, false), 1101))
+	if cur := getItem(s, a.ID); cur.GitHub.IssueID != 101 || cur.OnRadar() || !cur.GitHub.Merged {
+		t.Fatalf("id=%d updated=%s merged=%t onRadar=%t; want A back, merged, retired", cur.GitHub.IssueID, cur.GitHub.UpdatedAt, cur.GitHub.Merged, cur.OnRadar())
+	}
+}
+
+// A direct read that names the current item, not the archived one a lagging search
+// showed, still counts: a newer merge it shows retires the current item. (Reproduced
+// in the PR #70 review.)
+func TestRunIngestReadOfTheCurrentItemIsKept(t *testing.T) {
+	s, a := returnFixture(t, false)
+	staleHit := withIssueID(tieHit(1, "A from search", tieOpened, tieAt, false), 101)
+	const closedAt = "2026-03-05T00:00:00Z"
+	merge := func(s string) string {
+		return strings.Replace(s, `"state":"open"`, `"state":"closed","merged_at":"`+closedAt+`"`, 1)
+	}
+	storeRefresh(t, s, staleHit, merge(withIssueID(tieHit(1, "B now merged", tieEarlier, closedAt, false), 202)),
+		merge(withIssueID(tiePull(1, "B now merged", tieEarlier, closedAt, false), 1202)))
+	if cur := getItem(s, a.ID); cur.GitHub.IssueID != 202 || cur.OnRadar() || !cur.GitHub.Merged {
+		t.Fatalf("id=%d merged=%t onRadar=%t; want B, merged, retired", cur.GitHub.IssueID, cur.GitHub.Merged, cur.OnRadar())
+	}
+}
+
+// redirectServer serves o/r as renamed to o/new (o/r redirects to it), where issue 1
+// is A (101). The full refresh's review search still shows A under its old path, the
+// PR search under the new one.
+func redirectServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	asNew := func(raw string) string { return strings.ReplaceAll(raw, "o/r", "o/new") }
+	oldHit := withIssueID(tieHit(1, "A", tieOpened, tieAt, false), 101)
+	newHit, newPull := asNew(oldHit), asNew(withIssueID(tiePull(1, "A", tieOpened, tieAt, false), 1101))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+			fmt.Fprintf(w, `{"total_count":1,"items":[%s]}`, oldHit)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "is:pr") && strings.Contains(q, "involves:@me"):
+			fmt.Fprintf(w, `{"total_count":1,"items":[%s]}`, newHit)
+		case r.URL.Path == "/search/issues":
+			fmt.Fprint(w, `{"total_count":0,"items":[]}`)
+		case r.URL.Path == "/repos/o/r":
+			http.Redirect(w, r, "/repositories/7", http.StatusMovedPermanently)
+		case r.URL.Path == "/repositories/7" || r.URL.Path == "/repos/o/new":
+			fmt.Fprint(w, `{"id":7,"full_name":"o/new","private":false}`)
+		case r.URL.Path == "/repos/o/new/issues/1":
+			fmt.Fprint(w, newHit)
+		case r.URL.Path == "/repos/o/new/pulls/1":
+			fmt.Fprint(w, newPull)
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A path that redirects (the repository was renamed) is not the archived item's return
+// to its old path: nothing is restored under the old name, so the item is on the radar
+// once, under the canonical one. (Reproduced in the PR #70 review.)
+func TestRunIngestRedirectIsNotAReturn(t *testing.T) {
+	s, _ := returnFixture(t, false)
+	srv := redirectServer(t)
+	ctx := context.Background()
+	if err := Run(ctx, Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.List(ctx, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var repos []string
+	for _, it := range items {
+		if it.GitHub.IssueID == 101 && it.OnRadar() {
+			repos = append(repos, it.GitHub.Repo)
+		}
+	}
+	if len(repos) != 1 || repos[0] != "o/new" {
+		t.Fatalf("the same PR is on the radar under %v; only o/new is canonical", repos)
+	}
+}
+
+// A one-item refresh of an item whose path now redirects writes nothing under the old
+// name: the item lives under another ID, which a full refresh finds.
+func TestRunIngestItemStopsAtARedirect(t *testing.T) {
+	a := prItem(1)
+	a.GitHub.IssueID, a.GitHub.Title = 101, "A, before the rename"
+	a.Signals.OpenedAt = mustTime(tieOpened)
+	s := worklist.NewMemoryStore()
+	s.Seed("owner", a)
+	srv := redirectServer(t)
+	runItemRefresh(t, srv, NewStoreSink(s, "owner"), a.ID, nil)
+	if got := getItem(s, a.ID); got.GitHub.Title != "A, before the rename" || got.GitHub.Repo != "o/r" {
+		t.Fatalf("wrote under the old name: %+v", got.GitHub)
 	}
 }
