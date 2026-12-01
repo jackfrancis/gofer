@@ -36,7 +36,7 @@ func runReadTurns(ctx context.Context, p Params, sink Sink) error {
 		return nil
 	}
 	log := p.logger()
-	items, err := readAll(ctx, p, sink, worklist.Selection{Open: true})
+	items, err := readTargets(ctx, p, sink, worklist.Selection{Open: true})
 	if err != nil {
 		return fmt.Errorf("list worklist: %w", err)
 	}

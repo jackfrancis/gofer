@@ -164,6 +164,8 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 	mux.Handle("POST /items/review-all", http.HandlerFunc(webHandler.ReviewAllPRs))
 	// Force a re-ingest to pull newly created or updated work onto the radar.
 	mux.Handle("POST /items/refresh", http.HandlerFunc(webHandler.Refresh))
+	// Refresh one item alone from GitHub (its row's, or its thread's, refresh button).
+	mux.Handle("POST /items/refresh-item", http.HandlerFunc(webHandler.RefreshItem))
 	// The radar polls this to notice a refresh that ran while it was open (reload.js).
 	mux.Handle("GET /items/refresh-status", http.HandlerFunc(webHandler.RefreshStatus))
 	// The radar's project filter: saves which repositories the radar shows.

@@ -1,0 +1,220 @@
+package agent
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackfrancis/gofer/internal/github/githubtest"
+	"github.com/jackfrancis/gofer/internal/worklist"
+)
+
+// itemGitHub stubs GitHub for a one-item refresh of o/r#1: issue is the issues
+// endpoint's body for it, pull the pulls endpoint's, timeline its timeline. Every
+// request path is recorded.
+type itemGitHub struct {
+	mu    sync.Mutex
+	paths []string
+}
+
+func (g *itemGitHub) server(t *testing.T, issue, pull, timeline string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		g.paths = append(g.paths, r.URL.Path)
+		g.mu.Unlock()
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case "/repos/o/r/issues/1":
+			_, _ = w.Write([]byte(issue))
+		case "/repos/o/r/pulls/1":
+			_, _ = w.Write([]byte(pull))
+		case "/repos/o/r/issues/1/timeline":
+			_, _ = w.Write([]byte(timeline))
+		case "/repos/o/r/commits/sha1/status":
+			_, _ = w.Write([]byte(`{"sha":"sha1","total_count":1,"statuses":[{"context":"unit","state":"success"}]}`))
+		case "/repos/o/r/commits/sha1/check-runs":
+			_, _ = w.Write([]byte(`{"total_count":0,"check_runs":[]}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// touched reports whether any recorded request path contains s.
+func (g *itemGitHub) touched(s string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.ContainsFunc(g.paths, func(p string) bool { return strings.Contains(p, s) })
+}
+
+// itemIDRanker proposes for every item and records which.
+type itemIDRanker struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (r *itemIDRanker) Propose(_ context.Context, it worklist.WorkItem) (worklist.AxisProposal, error) {
+	r.mu.Lock()
+	r.ids = append(r.ids, it.ID)
+	r.mu.Unlock()
+	return worklist.AxisProposal{Relevance: 0.5, Impact: 0.5, Engagement: 0.5, Urgency: 0.5}, nil
+}
+
+func runItemRefresh(t *testing.T, srv *httptest.Server, sink Sink, id string, ranker worklist.AxisRanker) {
+	t.Helper()
+	if err := Run(context.Background(), Params{JobType: JobIngest, ItemID: id, Provider: "github",
+		GitHubBaseURL: srv.URL, Client: srv.Client(), Ranker: ranker}, fakeVendor{token: "tok"}, sink); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const openPR1 = `{"number":1,"title":"Fresh title","html_url":"https://github.com/o/r/pull/1","state":"open",
+	"updated_at":"2026-02-01T00:00:00Z","labels":[{"name":"bug","color":"d73a4a"}],"pull_request":{"url":"x"}}`
+
+const readyPull1 = `{"number":1,"draft":false,"head":{"ref":"b","sha":"sha1"},"base":{"repo":{"full_name":"o/r"}}}`
+
+// A one-item refresh reads that item directly, with no search, and takes its fresh
+// GitHub fields, timeline and CI, keeping the thread; enrich and rank touch it alone.
+func TestRunIngestItemRefreshesOneItem(t *testing.T) {
+	g := &itemGitHub{}
+	srv := g.server(t, openPR1, readyPull1,
+		`[{"event":"review_requested","created_at":"2026-01-02T00:00:00Z","requested_reviewer":{"login":"me"},"actor":{"login":"bob"}}]`)
+	turn := worklist.Message{ID: "m1", Role: worklist.RoleUser, Content: "hi"}
+	one := prItem(1, turn)
+	one.GitHub.Title = "Stale title"
+	one.GitHub.UpdatedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	other := prItem(2)
+	other.GitHub.Title = "Untouched"
+	sink := &memSink{items: []worklist.WorkItem{one, other}}
+	ranker := &itemIDRanker{}
+
+	runItemRefresh(t, srv, sink, one.ID, ranker)
+
+	got := itemByID(t, sink.items, one.ID)
+	if got.GitHub.Title != "Fresh title" || !slices.Equal(got.Signals.Labels, []string{"bug"}) {
+		t.Fatalf("fresh fields not taken: title %q labels %v", got.GitHub.Title, got.Signals.Labels)
+	}
+	if len(got.Thread) != 1 || got.Thread[0].ID != "m1" {
+		t.Fatalf("thread lost: %+v", got.Thread)
+	}
+	if got.Signals.ReviewRequestedBy != "bob" || got.Signals.AwaitingMeSince.IsZero() {
+		t.Fatalf("enrich did not read the timeline: requester %q, awaiting %v", got.Signals.ReviewRequestedBy, got.Signals.AwaitingMeSince)
+	}
+	if got.GitHub.CI == nil || got.GitHub.CI.Passed != 1 {
+		t.Fatalf("CI not read: %+v", got.GitHub.CI)
+	}
+	if !got.Meta.CompletedAt.IsZero() {
+		t.Fatal("an open item was retired")
+	}
+	if g.touched("/search/") {
+		t.Fatal("a one-item refresh ran a search")
+	}
+	if g.touched("/issues/2") || g.touched("/pulls/2") {
+		t.Fatal("a one-item refresh read another item")
+	}
+	if !slices.Equal(ranker.ids, []string{one.ID}) {
+		t.Fatalf("ranked %v; want the refreshed item alone", ranker.ids)
+	}
+	if o := itemByID(t, sink.items, other.ID); o.GitHub.Title != "Untouched" || o.Signals.Proposed != nil {
+		t.Fatalf("the other item changed: %+v", o)
+	}
+}
+
+// A one-item refresh that finds the item merged retires it with the state it read,
+// keeping its thread, and spends nothing on enriching or ranking it.
+func TestRunIngestItemRetiresClosed(t *testing.T) {
+	g := &itemGitHub{}
+	srv := g.server(t,
+		`{"number":1,"title":"Done","state":"closed","updated_at":"2026-02-01T00:00:00Z","pull_request":{"url":"x"}}`,
+		`{"number":1,"draft":false,"merged_at":"2026-02-01T00:00:00Z","base":{"repo":{"full_name":"o/r"}}}`, `[]`)
+	one := prItem(1, worklist.Message{ID: "m1", Role: worklist.RoleUser, Content: "hi"})
+	sink := &memSink{items: []worklist.WorkItem{one}}
+	ranker := &itemIDRanker{}
+
+	runItemRefresh(t, srv, sink, one.ID, ranker)
+
+	got := itemByID(t, sink.items, one.ID)
+	if got.Meta.CompletedAt.IsZero() || !got.GitHub.Merged || got.GitHub.State != "closed" {
+		t.Fatalf("not retired as merged: completed %v merged %v state %q", got.Meta.CompletedAt, got.GitHub.Merged, got.GitHub.State)
+	}
+	if len(got.Thread) != 1 {
+		t.Fatal("retiring lost the thread")
+	}
+	if g.touched("/timeline") || len(ranker.ids) > 0 {
+		t.Fatal("a retired item was enriched or ranked")
+	}
+}
+
+// Another contributor's draft is retired, its draft state recorded.
+func TestRunIngestItemRetiresOthersDraft(t *testing.T) {
+	g := &itemGitHub{}
+	srv := g.server(t,
+		`{"number":1,"title":"WIP","state":"open","updated_at":"2026-02-01T00:00:00Z","user":{"login":"alice"},"pull_request":{"url":"x"}}`,
+		`{"number":1,"draft":true,"base":{"repo":{"full_name":"o/r"}}}`, `[]`)
+	sink := &memSink{items: []worklist.WorkItem{prItem(1)}}
+
+	runItemRefresh(t, srv, sink, "github:o/r#1", nil)
+
+	got := sink.items[0]
+	if got.Meta.CompletedAt.IsZero() || !got.GitHub.Draft {
+		t.Fatalf("draft not retired: completed %v draft %v", got.Meta.CompletedAt, got.GitHub.Draft)
+	}
+}
+
+// Only an item on the radar is refreshed: a hidden or retired one, or one that is
+// gone, makes no GitHub call and changes nothing.
+func TestRunIngestItemSkipsOffRadar(t *testing.T) {
+	now := time.Now().UTC()
+	hidden := prItem(1)
+	hidden.Meta.HiddenAt = now
+	retired := prItem(2)
+	retired.Meta.CompletedAt = now
+	for _, id := range []string{hidden.ID, retired.ID, "github:o/r#9"} {
+		g := &itemGitHub{}
+		srv := g.server(t, openPR1, readyPull1, `[]`)
+		sink := &memSink{items: []worklist.WorkItem{hidden, retired}}
+		runItemRefresh(t, srv, sink, id, nil)
+		if g.touched("/") || sink.ingests != 0 {
+			t.Fatalf("%s: GitHub called (%v) or written (%d)", id, g.paths, sink.ingests)
+		}
+	}
+}
+
+// With no review search behind it, a one-item refresh keeps a stored review request
+// for the timeline to judge: kept while it is outstanding, dropped once the timeline
+// shows it withdrawn.
+func TestRunIngestItemCarriedReviewRequest(t *testing.T) {
+	const requested = `{"event":"review_requested","created_at":"2026-01-01T09:00:00Z","requested_reviewer":{"login":"me"},"actor":{"login":"bob"}}`
+	const withdrawn = `{"event":"review_request_removed","created_at":"2026-01-02T09:00:00Z","requested_reviewer":{"login":"me"},"actor":{"login":"bob"}}`
+	for _, tc := range []struct {
+		name     string
+		timeline string
+		want     bool
+	}{
+		{"outstanding", "[" + requested + "]", true},
+		{"withdrawn", "[" + requested + "," + withdrawn + "]", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &itemGitHub{}
+			srv := g.server(t, openPR1, readyPull1, tc.timeline)
+			stored := prItem(1)
+			stored.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested}
+			stored.Signals.ReviewRequestedBy = "bob"
+			sink := &memSink{items: []worklist.WorkItem{stored}}
+			runItemRefresh(t, srv, sink, stored.ID, nil)
+			got := slices.Contains(sink.items[0].Signals.Reasons, worklist.ReasonReviewRequested)
+			if got != tc.want {
+				t.Fatalf("review requested = %v, want %v (reasons %v)", got, tc.want, sink.items[0].Signals.Reasons)
+			}
+		})
+	}
+}

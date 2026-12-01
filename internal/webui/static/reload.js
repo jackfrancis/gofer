@@ -6,8 +6,10 @@
 // appears without a click: from a scheduled pass that started and ended between two
 // polls, or from one that ended while the next was already running. It shows "refreshing from GitHub…" while one runs. It never reloads
 // while the user is mid-choice: a menu (<details>, such as the project filter or a
-// model picker) is open, a form control has focus, or items are checked for a bulk
-// comment (a reload would discard the selection). A failed poll keeps polling.
+// model picker) is open, a form control has focus, items are checked for a bulk
+// comment, or a text box holds text the user typed (a reload would discard the
+// selection or the text). A failed poll keeps polling. The thread page loads it
+// too, while a refresh runs (an item's own refresh), to show that item once it lands.
 // Without script, a <noscript> meta refresh reloads during a refresh shown at render.
 (function () {
   "use strict";
@@ -27,7 +29,16 @@
       return true;
     }
     var a = document.activeElement;
-    return !!(a && a.form && a.matches("input, select, textarea"));
+    if (a && a.form && a.matches("input, select, textarea")) {
+      return true;
+    }
+    var boxes = document.querySelectorAll("textarea");
+    for (var i = 0; i < boxes.length; i++) {
+      if (boxes[i].value !== boxes[i].defaultValue) {
+        return true;
+      }
+    }
+    return false;
   }
   function showActive() {
     var s = document.querySelector("[data-refreshing]");

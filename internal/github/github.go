@@ -701,6 +701,61 @@ func fitsBudget(ctx context.Context, d time.Duration) bool {
 	return time.Until(deadline) > d
 }
 
+// ItemRead is FetchItem's result: the item as GitHub reports it now.
+type ItemRead struct {
+	// Item is the issue or pull request mapped as a search hit is (searchItem.workItem),
+	// under the repository's canonical name. Its reasons are what the payload proves
+	// (author, assignee), else the generic ReasonInvolved: one read cannot say whether
+	// a review is requested of the viewer, so ReasonReviewRequested is never set.
+	Item worklist.WorkItem
+	// OthersDraft reports another contributor's draft pull request
+	// (searchItem.othersDraft), which does not belong on the worklist.
+	OthersDraft bool
+}
+
+// FetchItem reads one issue or pull request directly, rather than through search, so
+// a one-item refresh sees its current state whatever the search index says. The
+// repository must pass the public-only gate first. For a pull request the pull
+// itself is read too, for its draft and merge state, which the issues endpoint may
+// lag or omit; a failed read of either fails the whole read rather than guess.
+func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, viewer string) (ItemRead, error) {
+	repo, err := c.gate(ctx, token, repo)
+	if err != nil {
+		return ItemRead{}, err
+	}
+	body, err := c.getIssue(ctx, token, repo, number)
+	if err != nil {
+		return ItemRead{}, err
+	}
+	var it searchItem
+	if err := json.Unmarshal(body, &it); err != nil {
+		return ItemRead{}, fmt.Errorf("decode issue: %w", err)
+	}
+	if it.Number != number {
+		return ItemRead{}, fmt.Errorf("github answered with item %d for %d", it.Number, number)
+	}
+	if it.PullRequest != nil {
+		pbody, err := c.getPull(ctx, token, repo, number)
+		if err != nil {
+			return ItemRead{}, err
+		}
+		var pr struct {
+			Draft    bool       `json:"draft"`
+			MergedAt *time.Time `json:"merged_at"`
+		}
+		if err := json.Unmarshal(pbody, &pr); err != nil {
+			return ItemRead{}, fmt.Errorf("decode pull request: %w", err)
+		}
+		it.Draft, it.PullRequest.MergedAt = pr.Draft, pr.MergedAt
+	}
+	wi := it.workItem(reasonsFor(worklist.ReasonInvolved, it, viewer), time.Now().UTC())
+	// The canonical name the gate confirmed, not repository_url, which names the API
+	// host it was served from.
+	wi.ID = "github:" + repo + "#" + strconv.Itoa(number)
+	wi.GitHub.Repo = repo
+	return ItemRead{Item: wi, OthersDraft: it.othersDraft(viewer)}, nil
+}
+
 // Login returns the authenticated user's GitHub login.
 func (c *Client) Login(ctx context.Context, token string) (string, error) {
 	body, err := c.get(ctx, token, "/user")

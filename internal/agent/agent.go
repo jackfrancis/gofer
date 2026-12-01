@@ -91,7 +91,7 @@ type Params struct {
 	Client        *http.Client               // shared HTTP client
 	Ranker        worklist.AxisRanker        // llm-rank ranker; nil uses the stub
 	RankLimit     int                        // max items to rank; 0 uses the default
-	ItemID        string                     // target item for a per-item job (github-converse/research)
+	ItemID        string                     // target item for a per-item job (github-converse/research), or the one item a github-ingest refreshes (runIngestItem), to which its enrich, turn reading and rank are then scoped (readTargets)
 	Turn          string                     // converse: Key of the user turn to answer; empty answers the latest unanswered one
 	Model         string                     // chat-model identifier stamped on agent replies (converse)
 	Converser     worklist.Conversationalist // github-converse assistant; required for that job
@@ -238,6 +238,9 @@ func Run(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 // runIngest vends the provider credential, fetches the user's work directly from
 // GitHub, and writes it to the sink. An empty result is a successful no-op.
 func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
+	if p.ItemID != "" {
+		return runIngestItem(ctx, p, vendor, sink)
+	}
 	log := p.logger()
 	provider := p.Provider
 	if provider == "" {
@@ -718,7 +721,7 @@ func runRank(ctx context.Context, p Params, sink Sink) error {
 	// pass replaces, and it may rest on a classification since changed (e.g. a
 	// requester removed from BOT_REVIEWERS), so neither it nor an old research
 	// adjustment may keep the item out of the pass.
-	items, err := readAll(ctx, p, sink, worklist.Selection{Open: true, Top: limit})
+	items, err := readTargets(ctx, p, sink, worklist.Selection{Open: true, Top: limit})
 	if err != nil {
 		return fmt.Errorf("list worklist: %w", err)
 	}

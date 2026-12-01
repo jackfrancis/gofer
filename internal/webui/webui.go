@@ -9,6 +9,7 @@ package webui
 import (
 	"context"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,6 +75,17 @@ type RefreshProber interface {
 // plain Refresh.
 type FollowUpRefresher interface {
 	RefreshFollowUp(ctx context.Context, ownerID string) error
+}
+
+// ItemRefresher is a Pipeline that can refresh one item alone (ingest.Ingestor):
+// RefreshItem dispatches a run that re-reads that item from GitHub, through the same
+// gate as Refresh, so it starts nothing while any refresh of the owner's is in flight.
+// LocalItemRefresh names the item an in-flight one-item refresh covers ("" for none,
+// or for a whole refresh), from what gofer already knows. Without it no item offers
+// its refresh button.
+type ItemRefresher interface {
+	RefreshItem(ctx context.Context, ownerID, itemID string) error
+	LocalItemRefresh(ownerID string) string
 }
 
 // Pipeline triggers a user's backfill when the worklist is empty, schedules an
@@ -290,6 +302,8 @@ type pageData struct {
 	Refreshing               bool                      // worklist: a refresh was in flight before the items were read
 	PollSecs, IdlePollSecs   int                       // worklist: how often reload.js polls while a refresh runs, and while none does
 	FallbackURL              string                    // worklist, no script: where the <noscript> refresh goes while a refresh runs (refreshCheck)
+	ItemRefresh              bool                      // each item on the radar offers its own refresh (ItemRefresher)
+	RefreshingItem           string                    // the item an in-flight one-item refresh covers, if any (ItemRefresher.LocalItemRefresh)
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
 	ReplyStalled             bool                      // a pending reply has not arrived within reviewStaleAfter (thread view)
 	StalledTurn              string                    // the stalled turn's key, which the Retry form names; "" offers no Retry (thread view)
@@ -368,6 +382,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			data := pageData{View: "thread", User: user, Item: it, ConvEnabled: h.convEnabled, Assistant: h.convEnabled, ModelOptions: h.options, SecondOpinionOptions: h.panelChoices(it)}
 			data.SecondOpinionEnabled = h.secondOpinionEnabled() && len(data.SecondOpinionOptions) > 0
 			data.SignInRequired = h.signInRequired(r, user)
+			h.threadRefreshState(r, user, &data)
 			now := h.now().UTC()
 			if it.IsHidden() {
 				// A hidden item is read-only: no new turn, retry, review panel or turn
@@ -459,6 +474,39 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// threadRefreshState sets the thread page's refresh button and, while a refresh of
+// the owner's is in flight, the watch that reloads the page once it ends (reload.js),
+// so a click on the item's refresh lands without another. Unlike the radar, the
+// thread watches only while a refresh runs: a reload would discard a message being
+// written, and reload.js waits while one is. The no-script fallback's reload
+// (refreshCheck) asks the backend, as the radar's does.
+func (h *Handler) threadRefreshState(r *http.Request, user *session.User, data *pageData) {
+	ir, ok := h.pipeline.(ItemRefresher)
+	if !ok || !refreshable(data.Item) {
+		return
+	}
+	data.ItemRefresh = true
+	p, ok := h.pipeline.(RefreshProber)
+	if !ok {
+		return
+	}
+	var done uint64
+	if r.URL.Query().Get(refreshCheck) != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), statusTimeout)
+		done, data.Refreshing, _ = p.RefreshState(ctx, user.ID)
+		cancel()
+	} else {
+		done, data.Refreshing = p.LocalRefreshState(user.ID)
+	}
+	if !data.Refreshing {
+		return
+	}
+	data.RefreshingItem = ir.LocalItemRefresh(user.ID)
+	data.WatchRefresh, data.RefreshDone = true, done
+	data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
+	data.FallbackURL = "/items/thread?" + url.Values{"id": {data.Item.ID}, refreshCheck: {"1"}}.Encode()
 }
 
 // maxMessageBytes bounds one user message in a thread, as ZZ did. Every turn is
@@ -729,6 +777,57 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = h.pipeline.Refresh(r.Context(), user.ID)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// RefreshItem handles POST /items/refresh-item. It asks for a refresh of one item
+// (form "id") alone (ItemRefresher.RefreshItem), then redirects back to the radar, at
+// that item's row, or to the item's thread when the form says so ("back=thread"). An
+// item that is not on the radar (hidden, retired, gone) is not refreshed: the run
+// would refresh nothing (agent.runIngestItem). While any refresh of the owner's is in
+// flight nothing new starts, and the page, which shows that refresh, reloads once it
+// ends. SameSite=Lax cookies give baseline CSRF protection.
+func (h *Handler) RefreshItem(w http.ResponseWriter, r *http.Request) {
+	user := h.sessions.CurrentUser(r)
+	if user == nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	id := r.FormValue("id")
+	back := "/"
+	if id != "" {
+		back = "/#" + itemAnchor(id)
+		if r.FormValue("back") == "thread" {
+			back = "/items/thread?id=" + url.QueryEscape(id)
+		}
+	}
+	if ir, ok := h.pipeline.(ItemRefresher); ok && id != "" {
+		if it, found, err := h.store.Get(r.Context(), user.ID, id); err == nil && found && refreshable(it) {
+			_ = ir.RefreshItem(r.Context(), user.ID, id)
+		}
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// refreshable reports whether a one-item refresh can do anything for it: a GitHub
+// item on the radar (agent.runIngestItem refreshes nothing else).
+func refreshable(it worklist.WorkItem) bool {
+	return it.OnRadar() && it.Source == "github" && it.GitHub.Repo != "" && it.GitHub.Number > 0
+}
+
+// itemAnchor is the HTML id of the item's row on the radar, which RefreshItem's
+// redirect names so the page comes back at the row that was clicked: the item ID in
+// hex, since an ID holds characters a fragment would have to escape.
+func itemAnchor(id string) string {
+	return "item-" + hex.EncodeToString([]byte(id))
+}
+
+// refreshControl is an item's refresh button (the "refreshItem" template): the item,
+// where its form returns, and whether a refresh is in flight, of this item or any.
+type refreshControl struct {
+	ID      string
+	Back    string // "thread" returns to the item's thread; "" to the radar
+	Busy    bool   // a refresh of the owner's is in flight: the button is disabled
+	Running bool   // that refresh is this item's own (it spins)
 }
 
 // ResetConversations handles POST /items/reset-conversations. It clears the Discuss
@@ -1348,6 +1447,12 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		if data.SecondOpinionEnabled && secondCount > 0 {
 			data.SecondOpinionMode, data.SecondOpinionMenuOptions = h.secondOpinionMenu(firstModels)
 		}
+		if ir, ok := h.pipeline.(ItemRefresher); ok {
+			data.ItemRefresh = true
+			if refreshing {
+				data.RefreshingItem = ir.LocalItemRefresh(user.ID)
+			}
+		}
 		if watch {
 			data.WatchRefresh, data.RefreshDone, data.Refreshing = true, done, refreshing
 			data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
@@ -1437,6 +1542,8 @@ var funcs = template.FuncMap{
 	"discussBadge":           discussBadge,
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,
+	"itemAnchor":             itemAnchor,
+	"syncIcon":               syncIcon,
 	"selection":              selectionValue,
 	"waitingBadge":           waitingBadge,
 	"waitingTitle":           waitingTitle,
@@ -1607,17 +1714,33 @@ func titleProvider(s string) string {
 }
 
 // itemRow is what the radar's item template renders: one item, whether the
-// Discuss action is offered, and whether it can be selected for a bulk comment.
+// Discuss action is offered, whether it can be selected for a bulk comment, and its
+// refresh button, if offered.
 type itemRow struct {
 	Item             worklist.WorkItem
 	ConvEnabled      bool
 	CommentConnected bool
-	Checked          bool // selected for a bulk comment (one that posted nothing, offered again)
+	Checked          bool            // selected for a bulk comment (one that posted nothing, offered again)
+	Refresh          *refreshControl // nil: no refresh button
 }
 
-func newItemRow(it worklist.WorkItem, convEnabled, commentConnected bool, checked map[string]comment.Target) itemRow {
-	pin, ok := checked[it.ID]
-	return itemRow{Item: it, ConvEnabled: convEnabled, CommentConnected: commentConnected, Checked: ok && pinMatches(pin, it)}
+// newItemRow builds the row of it on the worklist page.
+func newItemRow(it worklist.WorkItem, page pageData) itemRow {
+	pin, ok := page.CommentChecked[it.ID]
+	row := itemRow{Item: it, ConvEnabled: page.ConvEnabled, CommentConnected: page.CommentConnected, Checked: ok && pinMatches(pin, it)}
+	if page.ItemRefresh && refreshable(it) {
+		row.Refresh = &refreshControl{ID: it.ID, Busy: page.Refreshing, Running: page.Refreshing && page.RefreshingItem == it.ID}
+	}
+	return row
+}
+
+// ThreadRefresh is the thread page's refresh button for its item, or nil when it is
+// not offered.
+func (d pageData) ThreadRefresh() *refreshControl {
+	if !d.ItemRefresh || !refreshable(d.Item) {
+		return nil
+	}
+	return &refreshControl{ID: d.Item.ID, Back: "thread", Busy: d.Refreshing, Running: d.Refreshing && d.RefreshingItem == d.Item.ID}
 }
 
 // waitingBadge labels an item waiting on someone else: who, and for how long ("" for

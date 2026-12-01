@@ -90,7 +90,13 @@
     {{else if eq .View "thread"}}
       <p><a href="/">&larr; Back to radar</a></p>
       <div class="zz-thread-head">
-        <div class="zz-title">{{stateIcon .Item}}<a href="{{.Item.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.Item.GitHub.Title}}</a></div>
+        <div class="zz-item-head">
+          <div class="zz-title">{{stateIcon .Item}}<a href="{{.Item.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.Item.GitHub.Title}}</a></div>
+          {{with .ThreadRefresh}}<div class="zz-item-actions">
+            {{if .Running}}<span class="zz-refresh-note" data-refreshing role="status">Refreshing from GitHub…</span>{{else if .Busy}}<span class="zz-refresh-note" data-refreshing role="status">A refresh from GitHub is running</span>{{end}}
+            {{template "refreshItem" .}}
+          </div>{{end}}
+        </div>
         <div class="zz-meta">
           <span>{{.Item.GitHub.Repo}}{{if .Item.GitHub.Number}} #{{.Item.GitHub.Number}}{{end}}</span>
           {{template "author" .Item}}
@@ -497,7 +503,7 @@
       {{end}}
       {{end}}{{end}}
       {{range .Items}}
-        {{template "item" (row . $.ConvEnabled $.CommentConnected $.CommentChecked)}}
+        {{template "item" (row . $)}}
       {{else}}
         <div class="zz-empty"><p>{{if .Waiting}}Nothing{{template "filterScope" .}} needs you right now.{{else if .LabelsFiltered}}No {{if .HiddenItems}}ranked {{end}}items match the selected {{if .ProjectsFiltered}}projects and {{end}}labels{{if .HiddenItems}}; only hidden ones do{{end}}.{{else if .ProjectsFiltered}}No {{if .HiddenItems}}ranked {{end}}items in the selected projects{{if .HiddenItems}}; only hidden ones{{end}}.{{else}}Nothing on your radar right now.{{end}}</p></div>
       {{end}}
@@ -507,7 +513,7 @@
         <h2 id="zz-waiting-head" class="zz-section-head">Waiting on others <span class="zz-section-count" data-search-section-count>{{len .}}</span></h2>
         <p class="zz-meta">Your last word is the latest, or a review left the next step to the author. These come back up when someone answers.</p>
         {{range .}}
-          {{template "item" (row . $.ConvEnabled $.CommentConnected $.CommentChecked)}}
+          {{template "item" (row . $)}}
         {{end}}
       </section>
       {{end}}
@@ -552,12 +558,19 @@
 {{define "projectScope"}}{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{end}}
 {{/* Words naming what a bulk action covers under the page's filters, for its tooltip. */}}
 {{define "filterScope"}}{{if and .ProjectsFiltered .LabelsFiltered}} in the selected projects with the selected labels{{else if .ProjectsFiltered}} in the selected projects{{else if .LabelsFiltered}} with the selected labels{{end}}{{end}}
+{{/* An item's refresh button (refreshControl): GitHub's sync icon, posting a refresh of that item alone. Disabled while any refresh runs (the page says so and reloads once it ends); spinning while that refresh is this item's. */}}
+{{define "refreshItem"}}<form method="post" action="/items/refresh-item">
+                <input type="hidden" name="id" value="{{.ID}}">{{with .Back}}
+                <input type="hidden" name="back" value="{{.}}">{{end}}
+                <button class="btn btn-sm zz-refresh{{if .Running}} zz-refresh--running{{end}}" type="submit"{{if .Busy}} disabled{{end}} title="{{if .Running}}Refreshing this item from GitHub…{{else if .Busy}}A refresh from GitHub is already running{{else}}Refresh this item from GitHub{{end}}" aria-label="{{if .Running}}Refreshing this item from GitHub{{else}}Refresh this item from GitHub{{end}}">{{syncIcon}}</button>
+              </form>{{end}}
 {{define "item"}}{{with .Item}}
-        <div class="zz-item" data-search-title="{{.GitHub.Title}}">
+        <div class="zz-item" data-search-title="{{.GitHub.Title}}" id="{{itemAnchor .ID}}">
           <div class="zz-item-head">
             {{if $.CommentConnected}}<input class="zz-select" type="checkbox" name="item" value="{{selection .}}" form="zz-bulk-comment" data-comment-item data-repo="{{.GitHub.Repo}}"{{if $.Checked}} checked{{end}} aria-label="Select {{.GitHub.Repo}} #{{.GitHub.Number}} for a comment">{{end}}
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a></div>
             <div class="zz-item-actions">
+              {{with $.Refresh}}{{template "refreshItem" .}}{{end}}
               {{if $.ConvEnabled}}
               <a class="btn btn-sm zz-discuss{{if .HasUnreadReply}} zz-discuss--unread{{end}}" href="/items/thread?id={{.ID | urlquery}}"{{with discussTitle .}} title="{{.}}"{{end}}>{{with discussBadge .}}{{.}} {{end}}Discuss</a>
               {{end}}

@@ -566,6 +566,28 @@ Wired on the web-tier side; they define what a runtime must respect:
 - Without script, the radar's `<noscript>` refresh goes to `/?refresh=1`, whose
   render asks AEI (within 5s) instead of reading local state, so it stops once the
   run has ended.
+- Each item on the radar (ranked and waiting rows) and its thread page offer a
+  refresh of that item alone: GitHub's sync Octicon, posting `POST /items/refresh-item`
+  (`webui.RefreshItem`, only for an item on the radar). `Ingestor.RefreshItem`
+  dispatches a github-ingest run with run parameter `item` (deadline
+  `itemRefreshDeadline`) through the refresh gate on the owner's ingest key, so it
+  starts nothing while any ingest run for the owner is in flight, nothing starts
+  while it runs, and it takes a generation like any ingest run (the radar reloads
+  when it ends). It never pays a follow-up debt (`run.item`). The workload
+  (`agent.runIngestItem`) refreshes only a GitHub item on the radar: it reads the
+  issue and, for a pull request, the pull directly (`github.Client.FetchItem`, behind
+  the public-only gate; no search), keeps the stored ID, and retires the item when
+  the read shows it closed or merged (recording that state) or another contributor's
+  draft (`retireDrafts`). An open item is reconciled as a hit of a refresh whose
+  review search was partial (none ran): a stored request is carried and the chained
+  enrich drops it only if the timeline shows it ended, and no team request is
+  attributed. One read cannot show the item stopped involving the user, so it never
+  retires for that; a retired item is never resurfaced by it. Enrich, the turn
+  reading and rank then read that item alone (`agent.readTargets`, scoped by
+  `Params.ItemID`). While any refresh runs the buttons are disabled and the item's
+  own spins (`Ingestor.LocalItemRefresh`, in memory, so a run restored after a
+  restart counts as a whole refresh); the thread page loads `reload.js` only while a
+  refresh runs, and `reload.js` never reloads over text typed into a text box.
 - The page's CSP admits one third-party origin, GitHub's avatar host, for images
   only, for the header's avatar and each item's author's (`webui.AvatarOrigin`).
   Rendered Markdown never emits an `<img>` (`internal/markdown` renders images as

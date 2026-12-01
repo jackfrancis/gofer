@@ -225,6 +225,16 @@ body {
 .zz-item--hidden .zz-title a { color: var(--muted); font-weight: 500; }
 .btn-sm { padding: 2px 8px; font-size: 12px; }
 .zz-discuss { white-space: nowrap; }
+/* An item's refresh button: GitHub's sync Octicon in a small button, spinning while
+   that item's refresh runs. */
+.zz-refresh { display: inline-flex; align-items: center; justify-content: center; padding: 4px 6px; line-height: 0; color: var(--muted); }
+.zz-refresh:hover:not(:disabled) { color: var(--accent); }
+.zz-sync-icon { display: block; width: 14px; height: 14px; fill: currentColor; }
+.zz-refresh--running:disabled { opacity: 1; color: var(--accent); cursor: progress; }
+.zz-refresh--running .zz-sync-icon { animation: zz-spin 1s linear infinite; }
+@keyframes zz-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .zz-refresh--running .zz-sync-icon { animation: none; } }
+.zz-refresh-note { color: var(--muted); font-size: 12px; font-style: italic; align-self: center; }
 .zz-discuss--unread { border-color: var(--accent); color: var(--accent); font-weight: 600; }
 
 .zz-thread-head { border-bottom: 1px solid var(--border); padding-bottom: 12px; margin-bottom: 16px; }

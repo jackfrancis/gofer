@@ -1,0 +1,117 @@
+package github
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/jackfrancis/gofer/internal/github/githubtest"
+	"github.com/jackfrancis/gofer/internal/worklist"
+)
+
+// FetchItem maps a pull request read directly, as a search hit is mapped, taking its
+// draft and merge state from the pull itself, under the repository's canonical name.
+func TestFetchItemPullRequest(t *testing.T) {
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/issues/7":
+			// The issues endpoint says ready; the pull says draft and wins.
+			_, _ = w.Write([]byte(`{"number":7,"title":"Add a cache","html_url":"https://github.com/o/r/pull/7","state":"open","draft":false,
+				"updated_at":"2026-03-04T05:06:07Z","created_at":"2026-03-01T00:00:00Z","comments":3,
+				"repository_url":"` + "http://" + r.Host + `/repos/o/r",
+				"user":{"login":"Alice","avatar_url":"https://avatars.githubusercontent.com/u/42?v=4"},
+				"assignees":[{"login":"me"}],"labels":[{"name":"bug","color":"d73a4a"}],
+				"pull_request":{"url":"x"}}`))
+		case "/repos/o/r/pulls/7":
+			_, _ = w.Write([]byte(`{"number":7,"draft":true,"merged_at":null,"base":{"repo":{"full_name":"o/r"}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	got, err := newTestClient(srv).FetchItem(context.Background(), "tok", "o/r", 7, "me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := got.Item
+	if it.ID != "github:o/r#7" || it.GitHub.Repo != "o/r" || it.Type != worklist.TypePullRequest {
+		t.Fatalf("item = %q %q %q", it.ID, it.GitHub.Repo, it.Type)
+	}
+	if !it.GitHub.Draft || it.GitHub.Merged || it.GitHub.State != "open" {
+		t.Fatalf("state: draft=%v merged=%v state=%q; want the pull's draft state", it.GitHub.Draft, it.GitHub.Merged, it.GitHub.State)
+	}
+	if !it.GitHub.UpdatedAt.Equal(time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)) || it.Signals.Comments != 3 {
+		t.Fatalf("updated %v comments %d", it.GitHub.UpdatedAt, it.Signals.Comments)
+	}
+	if !slices.Equal(it.Signals.Reasons, []worklist.Reason{worklist.ReasonAssignee}) {
+		t.Fatalf("reasons = %v; want the assignment the payload proves", it.Signals.Reasons)
+	}
+	if it.GitHub.LabelColor("bug") != "d73a4a" || it.GitHub.AuthorAvatar != "u/42" {
+		t.Fatalf("label color %q, avatar %q", it.GitHub.LabelColor("bug"), it.GitHub.AuthorAvatar)
+	}
+	// Alice's draft is not the viewer's work.
+	if !got.OthersDraft {
+		t.Fatal("OthersDraft = false for another contributor's draft")
+	}
+}
+
+// A closed issue reads as closed, with its reason; the viewer's own item is theirs.
+func TestFetchItemClosedIssue(t *testing.T) {
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/issues/9" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"number":9,"title":"Flaky","state":"closed","state_reason":"completed","user":{"login":"ME"}}`))
+	}))
+	defer srv.Close()
+
+	got, err := newTestClient(srv).FetchItem(context.Background(), "tok", "o/r", 9, "me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.OthersDraft || got.Item.Type != worklist.TypeIssue || got.Item.GitHub.State != "closed" || got.Item.GitHub.StateReason != "completed" {
+		t.Fatalf("read = %+v", got)
+	}
+	if !slices.Equal(got.Item.Signals.Reasons, []worklist.Reason{worklist.ReasonAuthor}) {
+		t.Fatalf("reasons = %v", got.Item.Signals.Reasons)
+	}
+}
+
+// A private repository is refused before any item is read, and an unreadable pull
+// fails the read rather than guess its draft state.
+func TestFetchItemRefusals(t *testing.T) {
+	t.Run("private", func(t *testing.T) {
+		var reads int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, ok := githubtest.RepoLookup(r); ok {
+				_, _ = w.Write([]byte(`{"id":1,"full_name":"o/r","private":true}`))
+				return
+			}
+			reads++
+		}))
+		defer srv.Close()
+		_, err := newTestClient(srv).FetchItem(context.Background(), "tok", "o/r", 1, "me")
+		if !errors.Is(err, ErrNotPublic) || reads != 0 {
+			t.Fatalf("err = %v, reads = %d; want ErrNotPublic and no item read", err, reads)
+		}
+	})
+	t.Run("pull unreadable", func(t *testing.T) {
+		srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/repos/o/r/issues/2" {
+				_, _ = w.Write([]byte(`{"number":2,"state":"open","pull_request":{"url":"x"}}`))
+				return
+			}
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		if _, err := newTestClient(srv).FetchItem(context.Background(), "tok", "o/r", 2, "me"); err == nil {
+			t.Fatal("FetchItem succeeded with the pull unreadable")
+		}
+	})
+}
