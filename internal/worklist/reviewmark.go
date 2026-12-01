@@ -96,13 +96,32 @@ func (w WorkItem) ReviewState() ReviewState {
 	return ReviewStale
 }
 
-// KeepReviewMark fills in a pull request's review mark from the stored item when
-// the write-back carries none, as KeepCI does for the CI summary. A mark the
-// write-back carries wins.
+// KeepReviewMark settles a pull request's review mark in a write-back's merge,
+// inside the store's update. A write-back that carries none keeps the stored one, as
+// KeepCI does for the CI summary, and a confirmed mark the write-back carries wins.
+// An unconfirmed one is only an observation of the head (ReviewMark.Observe): it is
+// applied to the mark stored now, never taken as sent, since the run built it from
+// the copy it read and another writer may have confirmed a review since. A stored
+// mark that already names the observed head stands; none stored stays none.
 func KeepReviewMark(incoming *WorkItem, stored WorkItem) {
-	if incoming.GitHub.MyReview == nil && incoming.Type == TypePullRequest && stored.GitHub.MyReview != nil {
-		m := *stored.GitHub.MyReview
-		incoming.GitHub.MyReview = &m
+	if incoming.Type != TypePullRequest {
+		return
+	}
+	m := incoming.GitHub.MyReview
+	switch {
+	case m == nil:
+	case m.Unconfirmed:
+		if o := stored.GitHub.MyReview.Observe(m.Head); o != nil {
+			incoming.GitHub.MyReview = o
+			return
+		}
+	default:
+		return
+	}
+	incoming.GitHub.MyReview = nil
+	if s := stored.GitHub.MyReview; s != nil {
+		c := *s
+		incoming.GitHub.MyReview = &c
 	}
 }
 

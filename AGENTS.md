@@ -620,6 +620,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   unreadable, or the timeline itself), a stored mark whose head differs is kept
   as the last known review, `Unconfirmed`, against the new head
   (`ReviewMark.Observe`), and the button shows nothing until a read confirms it.
+  When the display pass cannot read the head, the head the timeline pass already
+  read for the last word (`ReviewEvidence.Head`, no extra request) serves instead.
+  An unconfirmed mark in a write-back is only a head observation: the merge applies
+  it to the mark stored then (`KeepReviewMark`), so it never undoes a review another
+  writer confirmed after the run read the item.
   A pending review (gofer creates them) is not submitted, and the user's own pull
   request carries none (replying inline makes a review). An unreadable head leaves
   the stored mark standing. It is kept like CI: a write-back that

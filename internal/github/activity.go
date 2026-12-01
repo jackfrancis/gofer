@@ -389,6 +389,9 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 			othersSince = time.Time{}
 		} else {
 			head, headErr := c.pullHead(ctx, token, repo, number)
+			if headErr == nil && a.MyReview.Applies {
+				a.MyReview.Head = head // read anyway: the display pass may need it
+			}
 			switch {
 			case lastEvent != nil && lastEvent.Event == "reviewed" && lastEvent.CommitID != "":
 				// A review names the commit it was made on; it stands while that is the

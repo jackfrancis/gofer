@@ -118,3 +118,29 @@ func TestReviewMarkObserve(t *testing.T) {
 		t.Fatal("a confirmed reading must replace an unconfirmed one")
 	}
 }
+
+// An unconfirmed mark in a write-back is only an observation of the head: the merge
+// applies it to the mark stored now, never takes the run's copy as sent.
+func TestMergeRunItemsAppliesHeadObservationToStoredMark(t *testing.T) {
+	reviewC := strings.Repeat("c", 40)
+	confirmedA := NewReviewMark(reviewA, time.Time{}, reviewA)
+	confirmedB := NewReviewMark(reviewB, time.Time{}, reviewB)
+	observeB := confirmedA.Observe(reviewB) // built from the run's read of A at A
+	for _, tc := range []struct {
+		name   string
+		stored *ReviewMark
+		want   *ReviewMark
+	}{
+		{"stored as read", confirmedA, observeB},
+		// Another writer confirmed the review of B since the run read A.
+		{"confirmed since", confirmedB, confirmedB},
+		{"none stored", nil, nil},
+		{"already unconfirmed at B", observeB, observeB},
+		{"another head stored", NewReviewMark(reviewA, time.Time{}, reviewC), observeB},
+	} {
+		got := MergeRunItems([]WorkItem{reviewedPR(tc.stored)}, []WorkItem{reviewedPR(observeB)})
+		if m := got[0].GitHub.MyReview; !m.Equal(tc.want) {
+			t.Errorf("%s: merged mark %+v, want %+v", tc.name, m, tc.want)
+		}
+	}
+}

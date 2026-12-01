@@ -30,6 +30,12 @@ type ReviewEvidence struct {
 	// submitted, and only its author sees it.
 	Commit string
 	At     time.Time
+	// Head is the pull request's head commit when the timeline pass happened to read
+	// it (to tell whether a push answered login's last word); "" when it did not. No
+	// request is made for it here. It was read after the timeline, so it stands as
+	// an observation that can invalidate a stored mark when the display pass's own
+	// head read fails.
+	Head string
 }
 
 // LatestReview returns the commit and submission time of login's latest submitted

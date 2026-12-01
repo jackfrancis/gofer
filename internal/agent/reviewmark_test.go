@@ -258,6 +258,74 @@ func TestRunEnrichStalledReviewListLeavesTimeForCI(t *testing.T) {
 	}
 }
 
+// A head the ranking pass already read (for the last word) invalidates a stored
+// review of another commit even when the display pass's own head read fails: one
+// refresh that saw the push never leaves the badge green.
+func TestRunEnrichKeepsTheRankingPassHead(t *testing.T) {
+	var mu sync.Mutex
+	heads := 0
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case strings.HasSuffix(r.URL.Path, "/timeline"):
+			// The user's review is the last word, so the ranking pass reads the head.
+			_, _ = w.Write([]byte(`[{"event":"reviewed","id":1,"state":"commented","body":"looks fine","commit_id":"` + markA + `","submitted_at":"2026-01-02T00:00:00Z","user":{"login":"me"}}]`))
+		case r.URL.Path == "/repos/o/r/pulls/1":
+			mu.Lock()
+			heads++
+			first := heads == 1
+			mu.Unlock()
+			if !first {
+				http.Error(w, "gone", http.StatusNotFound) // the display pass's read fails
+				return
+			}
+			_, _ = w.Write([]byte(`{"head":{"ref":"b","sha":"` + markB + `"}}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	sink := &memSink{items: []worklist.WorkItem{{ID: "pr", Source: "github", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Author: "owner", MyReview: worklist.NewReviewMark(markA, time.Time{}, markA)}}}}
+	if err := Run(context.Background(),
+		Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()},
+		fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if heads != 2 {
+		t.Fatalf("fixture: want one head read per pass, got %d", heads)
+	}
+	it := sink.items[0]
+	if lw := it.Signals.LastWord; lw == nil || !lw.Answered {
+		t.Fatalf("fixture: the ranking pass must see the push answer the review, last word %+v", lw)
+	}
+	if m := it.GitHub.MyReview; m == nil || !m.Unconfirmed || m.Head != markB || it.ReviewState() != worklist.ReviewNone {
+		t.Fatalf("mark = %+v (%q), want the review of A unconfirmed against %s, showing nothing", m, it.ReviewState(), markB)
+	}
+}
+
+// An older run that observes the head without reading the reviews must not undo a
+// review another writer confirmed meanwhile: the observation is applied to the mark
+// stored at merge time.
+func TestRunEnrichObservationKeepsANewerConfirmation(t *testing.T) {
+	srv := displayServer(markB, func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "gone", http.StatusNotFound) })
+	defer srv.Close()
+	confirmed := worklist.NewReviewMark(markB, time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC), markB)
+	sink := &memSink{items: []worklist.WorkItem{{ID: "pr", Source: "github", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Author: "owner", MyReview: worklist.NewReviewMark(markA, time.Time{}, markA)}}}}
+	sink.beforeIngest = func() { sink.items[0].GitHub.MyReview = confirmed } // the newer run lands first
+	if err := Run(context.Background(),
+		Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()},
+		fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if it := sink.items[0]; !it.GitHub.MyReview.Equal(confirmed) || it.ReviewState() != worklist.ReviewCurrent {
+		t.Fatalf("mark = %+v (%q), want the newer confirmed review of %s kept", it.GitHub.MyReview, it.ReviewState(), markB)
+	}
+}
+
 // An enrich that cannot read the head writes its other changes without the mark it
 // read, so a newer one stored meanwhile stands; so does rank's write-back.
 func TestReviewMarkSurvivesOtherWriteBacks(t *testing.T) {

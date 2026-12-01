@@ -142,9 +142,16 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 		return open(it) && it.Type == worklist.TypePullRequest
 	}, func(i int) {
 		ci, mark, head := readDisplay(ctx, gh, token, login, items[i].GitHub, evidence[i])
+		if head == "" {
+			// The display pass could not read the head; the timeline pass may have, for
+			// the last word, with no request made for the button.
+			head = evidence[i].Head
+		}
 		if mark == nil && head != "" {
 			// The latest review could not be confirmed, but the head was read: a
-			// stored mark judged against another head must not stay current.
+			// stored mark judged against another head must not stay current. The store
+			// applies the observation to the mark stored when it merges the write-back
+			// (worklist.KeepReviewMark), not to the copy this run read.
 			mark = items[i].GitHub.MyReview.Observe(head)
 		}
 		// A submitted review cannot be withdrawn, so only a newer reading replaces
