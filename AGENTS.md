@@ -761,6 +761,20 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`worklist.ClaimDraft`) before calling GitHub, and settles or releases it
   (`SettleDraft`, under its own deadline, never the request's): a draft creates at
   most one review, and a replayed confirmation shows the receipt and sends nothing.
+  A recorded outcome and a replay redirect to the thread's receipt of one attempt
+  (`draftReceiptURL`: `receipt=<turn key>`, `at=<claim time>`, `replay=1` for a
+  replay, which the receipt then says sent nothing, `#pending-review`), which links
+  to the review; the GET shows that attempt's receipt, or the result page for it
+  (naming the draft's pinned pull request, `draftResult.pin`) when the thread no
+  longer offers that draft (`threadReceipt`), never whichever draft or attempt is
+  current, and when the turn no longer carries that attempt's receipt says its
+  outcome is unavailable and to check GitHub (`ReceiptNote`, which then holds the
+  anchor, and links the pull request only while the turn's draft names it), never
+  that it created nothing: no refusal is recorded. Every fallback link
+  is built from the draft's repository and number (`draftPRURL`), never the item's
+  stored URL. The POST redirects only when `SettleDraft` reports it wrote; a
+  claim gone meanwhile (a reset) gets the result page, writing nothing back. The
+  result page is otherwise only for a refusal or an outcome gofer could not record.
   `comment.Service.PendingReview` creates it with the write grant only while the user
   has no pending review there, every commented file's patch still has its digest (a
   related merge into the base can move the merge base without moving head or base
