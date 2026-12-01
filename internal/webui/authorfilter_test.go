@@ -407,3 +407,20 @@ func TestAuthorFilterSelectAllFollowsRenderedOptions(t *testing.T) {
 		t.Error(`with no options the menu stays reachable and "Select all" must not start checked`)
 	}
 }
+
+// The filter menus share one <details> name, so opening one closes the others: on
+// narrow screens they open in the same spot, where a menu left open would sit on top of
+// the next one and take its taps.
+func TestFilterMenusAreExclusive(t *testing.T) {
+	page := getIndexWith(t, authorsFixture(t), labelCookie("bug"))
+	for _, action := range []string{"/items/projects", "/items/labels", "/items/authors"} {
+		i := strings.Index(page, `action="`+action+`"`)
+		if i < 0 {
+			t.Fatalf("page lacks the %s menu", action)
+		}
+		open := strings.LastIndex(page[:i], "<details")
+		if !strings.HasPrefix(page[open:], `<details class="zz-menu zz-filter" name="zz-filter">`) {
+			t.Errorf("the %s menu's <details> must carry name=\"zz-filter\"", action)
+		}
+	}
+}

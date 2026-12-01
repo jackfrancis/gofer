@@ -128,7 +128,8 @@ body {
 /* On narrow screens a filter menu opening under the second or third button would run
    past the right edge (its Apply off-screen), so every filter menu is anchored to the
    toolbar's lead group instead: it opens below the group, from its left edge, no wider
-   than the group. */
+   than the group. The filter <details> share a name, so opening one closes the others
+   (with or without script) and they never stack in that one spot. */
 @media (max-width: 760px) {
   .zz-toolbar-lead { position: relative; }
   .zz-toolbar-lead > .zz-filter { position: static; }

@@ -342,7 +342,7 @@
       <div class="zz-toolbar">
         <div class="zz-toolbar-lead">
           {{if or (gt (len .Projects) 1) .ProjectsFiltered}}
-          <details class="zz-menu zz-filter">
+          <details class="zz-menu zz-filter" name="zz-filter">
             <summary class="btn btn-sm" title="Choose which projects to show">Projects: {{if .ProjectsFiltered}}{{.SelectedProjects}} of {{len .Projects}}{{else}}All{{end}} &#9662;</summary>
             <form class="zz-menu-list zz-filter-list" method="post" action="/items/projects">
               <input type="hidden" name="offered" value="{{.ProjectsOffered}}">
@@ -360,7 +360,7 @@
           </details>
           {{end}}
           {{if or (gt (len .Labels) 1) .LabelsFiltered}}
-          <details class="zz-menu zz-filter">
+          <details class="zz-menu zz-filter" name="zz-filter">
             <summary class="btn btn-sm" title="Choose which labels to show, within the selected projects">Labels: {{if .LabelsFiltered}}{{.SelectedLabels}} of {{len .Labels}}{{else}}All{{end}} &#9662;</summary>
             <form class="zz-menu-list zz-filter-list" method="post" action="/items/labels">
               <input type="hidden" name="offered" value="{{.LabelsOffered}}">
@@ -379,7 +379,7 @@
           </details>
           {{end}}
           {{if or (gt (len .Authors) 1) .AuthorsFiltered}}
-          <details class="zz-menu zz-filter">
+          <details class="zz-menu zz-filter" name="zz-filter">
             <summary class="btn btn-sm" title="Choose whose items to show, within the selected projects and labels">Authors: {{if .AuthorsFiltered}}{{.SelectedAuthors}} of {{len .Authors}}{{else}}All{{end}} &#9662;</summary>
             <form class="zz-menu-list zz-filter-list" method="post" action="/items/authors">
               <input type="hidden" name="offered" value="{{.AuthorsOffered}}">
