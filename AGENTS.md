@@ -62,8 +62,8 @@ internal/checkout/   unpack a repo tarball safely; search/list/read it (workload
 internal/prow/       read a Prow job's public logs/artifacts from GCS, allowlisted (workload-only)
 internal/llm/        LLM ranking / converse (workload-only)
 internal/markdown/   render + sanitize assistant Markdown
-internal/comment/    bulk comment: post the user's comment with the write grant; @ suggestions; create a pending review from a confirmed draft (web tier, ADR 0009, ADR 0010)
-internal/ghcomment/  the web tier's only GitHub client: public check, post a comment, list assignees, create a pending review
+internal/comment/    bulk comment: post the user's comment with the write grant, and approve after it (Approve PR); @ suggestions; create a pending review from a confirmed draft (web tier, ADR 0009, ADR 0010, ADR 0012)
+internal/ghcomment/  the web tier's only GitHub client: public check, post a comment, list assignees, create a pending review, approve a pull request
 internal/metrics/    Prometheus metrics
 Dockerfile           web-tier image
 Dockerfile.runtime   agent-runtime image (AEI launches it per run)
@@ -158,7 +158,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   never leaves the web tier: `auth.Handler.Credential` and the broker each refuse it,
   independently. It posts only what the user confirmed: their own comment, with no
   model involved, or the comments they kept from a draft review, created as a
-  PENDING review that only they see until they submit it on GitHub (ADR 0010).
+  PENDING review that only they see until they submit it on GitHub (ADR 0010), or,
+  when they press Approve PR after such a comment, an approving review with no body
+  (ADR 0012).
   Where the deployment allows it (`GITHUB_WRITE_TOKENS`, ADR 0011), the user may
   connect with a classic personal access token instead, in the same vault slot:
   exactly `public_repo` (checked at connection and again before every write), an
@@ -851,7 +853,22 @@ Wired on the web-tier side; they define what a runtime must respect:
   related merge into the base can move the merge base without moving head or base
   branch), and, checked last, the pull request is open with the draft's head and base
   branch; the POST has no `event`, so GitHub keeps it pending. Any 5xx on a ghcomment
-  POST is an unknown outcome, never "not posted". gofer never submits a review.
+  POST is an unknown outcome, never "not posted". gofer never submits a review, but
+  for Approve PR's approval (below).
+- Approve PR (ADR 0012, `internal/comment/approve.go`, `ghcomment.Approvable`/
+  `Approve`): the bulk comment box shows it beside Post while the comment asks for an
+  approval (`comment.ApprovalWords`: "lgtm" or "approve" in any case, and no line
+  `/lgtm cancel`, `/approve cancel`, `/remove-lgtm` or `/remove-approve`;
+  `static/comment.js` mirrors it, and the server checks it again for form
+  `action=approve`). Every target must be someone else's open pull request with no
+  pending review of the user's, checked as stored (`webui.approveRefusal`) and then on
+  GitHub (`Approvable`) before anything is written; if one fails, nothing posts and
+  the box reopens. Then, per target, the comment posts as Post posts it, and only
+  after a certain 201 an APPROVE review with no body, pinned (`commit_id`) to the head
+  `Approvable` read. Approvals are writes like posts: spaced, the grant re-read before
+  each, stopped by a 401, rate limit or widened scopes, and a lost answer is
+  `ApproveUnknown`, never "not approved". The commenter offers it only through
+  `webui.CommentApprover` (`CanApprove`).
 - Commenting with a personal access token (ADR 0011, `internal/auth/token.go`) is
   opt-in (`GITHUB_WRITE_TOKENS=true`, which config refuses without the write
   client or without an https `BASE_URL`, loopback excepted; a bad value is never

@@ -65,6 +65,10 @@ type Target struct {
 	Number int
 	Title  string
 	URL    string // the item on GitHub
+	// PullRequest and Author are the item as stored, for the web tier's check before
+	// Approve PR; GitHub's answer (Approvable) is what decides.
+	PullRequest bool
+	Author      string
 }
 
 // Result is what happened to one target: Posted, Unknown (the request reached
@@ -76,6 +80,14 @@ type Result struct {
 	Unknown    bool
 	CommentURL string // the new comment, when GitHub gave a link
 	Error      string // for the user, when not Posted
+	// Approve marks a target of Approve PR (PostAndApprove): an approving review was
+	// due once its comment posted. Approved, ApproveUnknown and ApproveError say what
+	// became of it, as Posted, Unknown and Error do for the comment.
+	Approve        bool
+	Approved       bool
+	ApproveUnknown bool
+	ReviewURL      string // the approving review, when GitHub gave a link
+	ApproveError   string // for the user, when Approve and not Approved
 }
 
 // Mention is one suggested login, against the selected repositories: Repos can
@@ -165,8 +177,8 @@ func (s *Service) Details(ctx context.Context, userID string) Details {
 // longer usable locally: it is read again before every post after the first, so a
 // disconnect (or logout) mid-batch stops the batch even if GitHub has not yet
 // confirmed the revocation, and so does a grant of another version (disconnected and
-// connected again): a batch never continues under a grant it did not start with. A post whose answer was lost is Unknown, never reported
-// as not posted.
+// connected again): a batch never continues under a grant it did not start with. A
+// post whose answer was lost is Unknown, never reported as not posted.
 func (s *Service) Post(ctx context.Context, userID string, targets []Target, body string) ([]Result, error) {
 	cred, err := s.creds.WriteCredential(ctx, userID)
 	if errors.Is(err, vault.ErrSignInRequired) || errors.Is(err, vault.ErrNotFound) {
@@ -175,71 +187,127 @@ func (s *Service) Post(ctx context.Context, userID string, targets []Target, bod
 	if err != nil {
 		return nil, err
 	}
+	return s.run(ctx, userID, cred, targets, body, nil), nil
+}
+
+// run is the batch's writes under cred: for each target in order, the comment and,
+// when heads is set (Approve PR), an APPROVE review pinned to heads[i] once that
+// comment certainly posted. Every write after the first waits out the spacing and
+// reads the grant again first (gate); a stop leaves every later write unattempted.
+func (s *Service) run(ctx context.Context, userID string, cred vault.Credential, targets []Target, body string, heads []string) []Result {
+	approve := heads != nil
+	ap, _ := s.gh.(Approver)
 	out := make([]Result, len(targets))
-	stopped := ""
-	for i, t := range targets {
-		out[i].Target = t
-		if stopped == "" && i > 0 && s.spacing > 0 {
+	halt := "" // why the rest of the batch is not attempted
+	writes := 0
+	// gate is the check before a write: it returns why the batch must stop, or "".
+	gate := func() string {
+		if writes > 0 && s.spacing > 0 {
 			select {
 			case <-time.After(s.spacing):
 			case <-ctx.Done():
 			}
 		}
-		if stopped == "" && ctx.Err() != nil {
-			stopped = "Not attempted: gofer ran out of time."
+		if ctx.Err() != nil {
+			return "gofer ran out of time."
 		}
-		if stopped == "" && i > 0 {
-			fresh, err := s.creds.WriteCredential(ctx, userID)
-			switch {
-			case errors.Is(err, vault.ErrSignInRequired) || errors.Is(err, vault.ErrNotFound):
-				stopped = "Not attempted: commenting was disconnected."
-			case err != nil:
-				stopped = "Not attempted: gofer could not confirm commenting is still connected."
-			case fresh.Version != cred.Version:
-				// Disconnected and connected again (or refreshed) since the batch
-				// began: the batch was approved under the grant it started with, so it
-				// never carries on under another.
-				stopped = "Not attempted: commenting was reconnected while this batch ran."
+		if writes == 0 {
+			return ""
+		}
+		fresh, err := s.creds.WriteCredential(ctx, userID)
+		switch {
+		case errors.Is(err, vault.ErrSignInRequired) || errors.Is(err, vault.ErrNotFound):
+			return "commenting was disconnected."
+		case err != nil:
+			return "gofer could not confirm commenting is still connected."
+		case fresh.Version != cred.Version:
+			// Disconnected and connected again (or refreshed) since the batch began:
+			// the batch was approved under the grant it started with, so it never
+			// carries on under another.
+			return "commenting was reconnected while this batch ran."
+		}
+		return ""
+	}
+	for i, t := range targets {
+		out[i].Target, out[i].Approve = t, approve
+		if halt == "" {
+			halt = gate()
+		}
+		if halt != "" {
+			out[i].Error = "Not attempted: " + halt
+			if approve {
+				out[i].ApproveError = "Not approved: " + halt
 			}
-		}
-		if stopped != "" {
-			out[i].Error = stopped
 			continue
 		}
+		writes++
 		link, err := s.gh.Comment(ctx, cred.AccessToken, t.Repo, t.Number, body)
-		var rl *ghcomment.RateLimitError
 		switch {
 		case err == nil:
 			out[i].Posted, out[i].CommentURL = true, link
 		case errors.Is(err, ghcomment.ErrOutcomeUnknown):
 			out[i].Unknown = true
 			out[i].Error = "Unknown: GitHub's answer was lost, so this may have been posted. Check the item before posting again."
-		case errors.Is(err, ghcomment.ErrUnauthorized):
-			s.creds.WriteRejected(context.WithoutCancel(ctx), userID, cred.Version)
-			out[i].Error = "Not posted: GitHub rejected gofer's access. Connect commenting again."
-			stopped = "Not attempted: GitHub rejected gofer's access. Connect commenting again."
-		case errors.Is(err, ghcomment.ErrTokenScopes):
-			why := scopesChanged(s.creds.WriteScopesChanged(context.WithoutCancel(ctx), userID, cred.Version))
-			out[i].Error = "Not posted: " + why
-			stopped = "Not attempted: " + why
-		case errors.Is(err, ghcomment.ErrScopesUnknown):
-			out[i].Error = "Not posted: " + scopesUnknown
-			stopped = "Not attempted: " + scopesUnknown
-		case errors.As(err, &rl):
-			wait := "a while"
-			if rl.RetryAfter > 0 {
-				wait = rl.RetryAfter.Round(time.Minute).String()
-				if rl.RetryAfter < time.Minute {
-					wait = "a minute"
-				}
-			}
-			out[i].Error = "Not posted: GitHub is rate-limiting gofer. Try again in " + wait + "."
-			stopped = "Not attempted: GitHub is rate-limiting gofer. Try again in " + wait + "."
 		default:
-			out[i].Error = describe(err)
+			out[i].Error, halt = s.failure(ctx, userID, cred, "Not posted", err)
+		}
+		if !approve {
+			continue
+		}
+		switch {
+		case out[i].Unknown:
+			out[i].ApproveError = "Not approved: gofer cannot tell whether the comment posted, so it did not approve."
+			continue
+		case !out[i].Posted:
+			out[i].ApproveError = "Not approved: the comment was not posted."
+			continue
+		}
+		if halt = gate(); halt != "" {
+			out[i].ApproveError = "Not approved: " + halt
+			continue
+		}
+		writes++
+		link, err = ap.Approve(ctx, cred.AccessToken, t.Repo, t.Number, heads[i])
+		switch {
+		case err == nil:
+			out[i].Approved, out[i].ReviewURL = true, link
+		case errors.Is(err, ghcomment.ErrOutcomeUnknown):
+			out[i].ApproveUnknown = true
+			out[i].ApproveError = "Unknown: GitHub's answer was lost, so this pull request may have been approved. Check it on GitHub."
+		default:
+			out[i].ApproveError, halt = s.failure(ctx, userID, cred, "Not approved", err)
 		}
 	}
-	return out, nil
+	return out
+}
+
+// failure words a write's error for the user, after the outcome word ("Not posted",
+// "Not approved"), and, when the batch must stop, why the rest is not attempted: a
+// 401 (which GitHub's check-token confirms before the grant is deleted:
+// WriteRejected), scopes that are no longer exactly public_repo, or a rate limit.
+func (s *Service) failure(ctx context.Context, userID string, cred vault.Credential, outcome string, err error) (msg, stop string) {
+	var rl *ghcomment.RateLimitError
+	switch {
+	case errors.Is(err, ghcomment.ErrUnauthorized):
+		s.creds.WriteRejected(context.WithoutCancel(ctx), userID, cred.Version)
+		stop = "GitHub rejected gofer's access. Connect commenting again."
+	case errors.Is(err, ghcomment.ErrTokenScopes):
+		stop = scopesChanged(s.creds.WriteScopesChanged(context.WithoutCancel(ctx), userID, cred.Version))
+	case errors.Is(err, ghcomment.ErrScopesUnknown):
+		stop = scopesUnknown
+	case errors.As(err, &rl):
+		wait := "a while"
+		if rl.RetryAfter > 0 {
+			wait = rl.RetryAfter.Round(time.Minute).String()
+			if rl.RetryAfter < time.Minute {
+				wait = "a minute"
+			}
+		}
+		stop = "GitHub is rate-limiting gofer. Try again in " + wait + "."
+	default:
+		return describeAs(outcome, err), ""
+	}
+	return outcome + ": " + stop, stop
 }
 
 // scopesChanged explains ghcomment.ErrTokenScopes. It says gofer's copy was deleted

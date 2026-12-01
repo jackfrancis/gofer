@@ -334,6 +334,7 @@ type pageData struct {
 	CommentCleanupPending    bool                      // worklist: a disconnect has not finished deleting gofer's copy; offer a retry
 	Comment                  *commentView              // worklist: the outcome of the bulk comment the radar was sent back from
 	CommentKey               string                    // worklist: the comment form's one-time key
+	CommentApprove           bool                      // worklist: the comment box offers Approve PR for a comment that asks for one (ADR 0012)
 	CommentChecked           map[string]comment.Target // worklist: rows to show checked again, by item, with the destination each was checked for
 	Draft                    *draftThread              // thread: the draft review's button and newest draft (draftreview.go); nil shows neither
 	DraftResult              *draftResult              // draft-review-result view
@@ -1322,6 +1323,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 			data.CommentNotice = commentNotices[r.URL.Query().Get("commenting")]
 			if data.CommentConnected {
 				data.CommentKey = h.newCommentKey(user.ID, h.now())
+				_, data.CommentApprove = h.approver()
 			}
 			data.Comment = h.commentOutcome(r, user)
 			if data.CommentConnected && data.Comment == nil {
@@ -1458,6 +1460,7 @@ var funcs = template.FuncMap{
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,
 	"selection":              selectionValue,
+	"approvalWords":          comment.ApprovalWords,
 	"waitingBadge":           waitingBadge,
 	"waitingTitle":           waitingTitle,
 	"isSecondOpinionRequest": isSecondOpinionRequest,

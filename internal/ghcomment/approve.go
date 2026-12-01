@@ -1,0 +1,131 @@
+package ghcomment
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// shaPattern is a full commit SHA (SHA-1 or SHA-256), as GitHub names a head.
+var shaPattern = regexp.MustCompile(`^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$`)
+
+// This file is the bulk comment's Approve PR (ADR 0012): after the user's comment is
+// posted on a pull request, gofer submits an APPROVE review of it, with no body, as
+// the user. It adds two calls to the client, on a public repository only:
+//
+//   - Approvable reads the pull request (GET /repos/{repo}/pulls/{n}) and the user's
+//     reviews (GET .../reviews), before any comment of the batch is posted, and
+//     returns the head commit the approval is pinned to;
+//   - Approve submits the review (POST .../reviews with event APPROVE and that
+//     commit_id).
+
+// ErrOwnPullRequest means the pull request was opened by the user, whom GitHub does
+// not let approve their own pull request.
+var ErrOwnPullRequest = errors.New("the pull request is the user's own")
+
+// ErrNotPullRequest means the item is an issue, or GitHub has no pull request there.
+var ErrNotPullRequest = errors.New("not a pull request")
+
+// approvalState is what Approvable checks on the pull request.
+type approvalState struct {
+	State string `json:"state"`
+	Head  struct {
+		SHA string `json:"sha"`
+	} `json:"head"`
+	User struct {
+		Login string `json:"login"`
+	} `json:"user"`
+}
+
+// Approvable checks that repo's pull request number can take the user's approval:
+// the repository is public and the token's scopes are still exactly public_repo (the
+// check every write makes, done here so a batch is refused before anything posts),
+// the pull request is open and not opened by login, and the user has no pending
+// review there (GitHub refuses a new review while one is pending). It returns the
+// head commit, which Approve pins the approval to.
+func (c *Client) Approvable(ctx context.Context, token, repo string, number int, login string) (string, error) {
+	if number <= 0 {
+		return "", errors.New("github: no pull request number")
+	}
+	if login == "" {
+		return "", errors.New("github: the user's login is unknown")
+	}
+	canon, err := c.writeRepo(ctx, token, repo)
+	if err != nil {
+		return "", err
+	}
+	pull := "/repos/" + canon + "/pulls/" + strconv.Itoa(number)
+	raw, err := c.do(ctx, token, http.MethodGet, pull, nil, http.StatusOK)
+	if err != nil {
+		var se *StatusError
+		if errors.As(err, &se) && se.Status == http.StatusNotFound {
+			return "", ErrNotPullRequest
+		}
+		return "", err
+	}
+	var pr approvalState
+	if err := json.Unmarshal(raw, &pr); err != nil || !shaPattern.MatchString(pr.Head.SHA) || pr.User.Login == "" {
+		return "", errors.New("github: unreadable pull request")
+	}
+	switch {
+	case !strings.EqualFold(pr.State, "open"):
+		return "", ErrNotOpen
+	case strings.EqualFold(pr.User.Login, login):
+		return "", ErrOwnPullRequest
+	}
+	pending, err := c.hasPendingReview(ctx, token, pull)
+	if err != nil {
+		return "", err
+	}
+	if pending {
+		return "", ErrPendingExists
+	}
+	return pr.Head.SHA, nil
+}
+
+// Approve submits an APPROVE review with no body on repo's pull request number,
+// pinned to commit (the head Approvable read), after checking the repository is
+// public and the token's scopes. It returns the review's web URL when GitHub gave
+// one. A POST whose answer was lost, or that got a server error, is
+// ErrOutcomeUnknown.
+func (c *Client) Approve(ctx context.Context, token, repo string, number int, commit string) (string, error) {
+	if number <= 0 {
+		return "", errors.New("github: no pull request number")
+	}
+	if !shaPattern.MatchString(commit) {
+		return "", errors.New("github: no commit to approve")
+	}
+	canon, err := c.writeRepo(ctx, token, repo)
+	if err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(struct {
+		CommitID string `json:"commit_id"`
+		Event    string `json:"event"`
+	}{commit, "APPROVE"})
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.do(ctx, token, http.MethodPost, "/repos/"+canon+"/pulls/"+strconv.Itoa(number)+"/reviews", payload, http.StatusOK)
+	if err != nil && !errors.Is(err, errBodyLost) {
+		return "", err
+	}
+	var out struct {
+		HTMLURL string `json:"html_url"`
+		State   string `json:"state"`
+	}
+	_ = json.Unmarshal(resp, &out)
+	if u, perr := url.Parse(out.HTMLURL); perr != nil || u.Scheme != "https" {
+		out.HTMLURL = ""
+	}
+	if out.State != "" && !strings.EqualFold(out.State, "APPROVED") {
+		return out.HTMLURL, fmt.Errorf("github: the review was created %s, not approved", strings.ToLower(out.State))
+	}
+	return out.HTMLURL, nil
+}

@@ -76,6 +76,22 @@ const (
 	maxMentionQuery = comment.MaxTargets
 )
 
+// CommentApprover is a Commenter that also offers Approve PR (comment.Service, ADR
+// 0012): post the comment, then approve each pull request it certainly posted on.
+type CommentApprover interface {
+	CanApprove() bool
+	PostAndApprove(ctx context.Context, userID, login string, targets []comment.Target, body string) ([]comment.Result, error)
+}
+
+// approver returns the commenter's Approve PR side, if it has one.
+func (h *Handler) approver() (CommentApprover, bool) {
+	ap, ok := h.commenter.(CommentApprover)
+	if !ok || !ap.CanApprove() {
+		return nil, false
+	}
+	return ap, true
+}
+
 // commentDetailer is a Commenter that also reports the token side of commenting
 // (comment.Service): whether the user may connect with a personal access token, and
 // whether the connected grant is one (ADR 0011).
@@ -98,6 +114,12 @@ type commentView struct {
 	Repeat   bool   // the radar was reached by resubmitting a form already used
 	Running  bool   // the batch is still posting
 	Error    string // why nothing (more) was posted
+	// Approve marks an Approve PR batch (ADR 0012): each comment that posted was to be
+	// followed by an approval. Approved counts the pull requests approved, and
+	// ApproveUnknown those that may or may not have been.
+	Approve        bool
+	Approved       int
+	ApproveUnknown int
 }
 
 // Retry reports whether the batch is done and certainly put nothing on GitHub, with
@@ -161,6 +183,8 @@ func receiptView(v commentView) commentView {
 				},
 				Posted: res.Posted, Unknown: res.Unknown,
 				CommentURL: receiptURL(res.CommentURL), Error: receiptText(res.Error, maxReceiptText),
+				Approve: res.Approve, Approved: res.Approved, ApproveUnknown: res.ApproveUnknown,
+				ReviewURL: receiptURL(res.ReviewURL), ApproveError: receiptText(res.ApproveError, maxReceiptText),
 			}
 		}
 		v.Results = results
@@ -372,8 +396,10 @@ const draftRestored = "Your comment is back from before you connected commenting
 // badSelection answers a form whose selections gofer cannot read.
 const badSelection = "Nothing was posted: gofer could not read the selected items. Reload the radar and select them again."
 
-// Comment handles POST /items/comment, the radar's Post button (same-origin only).
-// It posts the comment to each selected item still on the radar, in order, then
+// Comment handles POST /items/comment, the radar's Post and Approve PR buttons
+// (same-origin only). It posts the comment to each selected item still on the radar,
+// in order (with Approve PR, form action=approve, approving each pull request after
+// its comment posted: runBatch), then
 // redirects to the radar, which shows the results (/?comment=<key>). The form's
 // one-time key (minted with the radar page) makes it post at most once: a resubmit
 // of a used form shows that batch's results and posts nothing, and a key gofer does
@@ -466,7 +492,8 @@ func (h *Handler) Comment(w http.ResponseWriter, r *http.Request) {
 		} else {
 			// A comment being posted supersedes any kept for after reconnecting.
 			h.batches.dropDraft(user.ID)
-			go h.runBatch(context.WithoutCancel(r.Context()), bt, user.ID, body, pins)
+			approve := r.PostForm.Get("action") == "approve"
+			go h.runBatch(context.WithoutCancel(r.Context()), bt, user, body, pins, approve)
 		}
 	}
 	h.awaitBatch(w, r, bt, key, !mine)
@@ -525,12 +552,15 @@ func commentReturnURL(r *http.Request) string {
 	return "/?" + out.Encode()
 }
 
-// runBatch checks the form, resolves its items against the owner's radar now, posts,
-// and records the outcome on bt.
-func (h *Handler) runBatch(ctx context.Context, bt *batch, userID, body string, pins []comment.Target) {
+// runBatch checks the form, resolves its items against the owner's radar now, posts
+// (and, for Approve PR, approves: approveRefusal, then comment.PostAndApprove), and
+// records the outcome on bt.
+func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, body string, pins []comment.Target, approve bool) {
 	ctx, cancel := context.WithTimeout(ctx, postTimeout)
 	defer cancel()
-	view := commentView{Body: body, Selected: capPins(pins)}
+	userID := user.ID
+	view := commentView{Body: body, Selected: capPins(pins), Approve: approve}
+	ap, canApprove := h.approver()
 	defer func() { bt.finish(view) }()
 	switch {
 	case len(body) > maxMessageBytes:
@@ -546,6 +576,15 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, userID, body string, 
 	case len(pins) > comment.MaxTargets:
 		view.Error = "Select at most 50 items for one comment."
 		return
+	case approve && !canApprove:
+		view.Error = "This gofer cannot approve pull requests; nothing was posted. Press Post to post the comment alone."
+		return
+	case approve && !comment.ApprovalWords(body):
+		view.Error = approveNeedsWords
+		return
+	case approve && user.Login == "":
+		view.Error = "gofer does not know your GitHub login, so it cannot tell your own pull requests from others'; nothing was posted. Sign out and in again, then try again."
+		return
 	}
 	targets, skipped, err := h.pinnedTargets(ctx, userID, pins)
 	view.Total, view.Skipped = len(targets), skipped
@@ -557,8 +596,20 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, userID, body string, 
 		view.Error = "None of the selected items can take a comment now; nothing was posted."
 		return
 	}
-	results, err := h.commenter.Post(ctx, userID, targets, body)
+	var results []comment.Result
+	if approve {
+		if refused := approveRefusal(targets, user.Login); refused != nil {
+			view.Results = refused
+			view.Error = "Approve PR needs every checked item to be someone else's pull request; nothing was posted."
+			return
+		}
+		results, err = ap.PostAndApprove(ctx, userID, user.Login, targets, body)
+	} else {
+		results, err = h.commenter.Post(ctx, userID, targets, body)
+	}
 	switch {
+	case errors.Is(err, comment.ErrNoApproval):
+		view.Error = approveNeedsWords
 	case errors.Is(err, comment.ErrNotConnected):
 		view.Error = "gofer has no GitHub access to post with. Connect commenting, then try again; nothing was posted."
 	case err != nil:
@@ -573,6 +624,12 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, userID, body string, 
 		case res.Unknown:
 			view.Unknown++
 		}
+		switch {
+		case res.Approved:
+			view.Approved++
+		case res.ApproveUnknown:
+			view.ApproveUnknown++
+		}
 	}
 	if view.Posted == 0 && view.Unknown == 0 && (errors.Is(err, comment.ErrNotConnected) || !h.connectedNow(ctx, userID)) {
 		// Nothing reached GitHub and the grant is gone (missing, or a 401 GitHub
@@ -582,7 +639,42 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, userID, body string, 
 		// never kept: posting it again could post twice.
 		h.batches.saveDraft(userID, draft{body: body, pins: capPins(pins)}, h.now())
 	}
-	slog.InfoContext(ctx, "bulk comment", "user", userID, "targets", len(targets), "posted", view.Posted, "unknown", view.Unknown)
+	slog.InfoContext(ctx, "bulk comment", "user", userID, "targets", len(targets), "posted", view.Posted, "unknown", view.Unknown,
+		"approve", approve, "approved", view.Approved, "approve_unknown", view.ApproveUnknown)
+}
+
+// approveNeedsWords refuses Approve PR for a comment that does not ask for an
+// approval (comment.ApprovalWords).
+const approveNeedsWords = "Approve PR is offered only for a comment that says lgtm or approve and cancels neither; nothing was posted."
+
+// approveRefusal checks Approve PR's targets as stored: each must be a pull request,
+// and not one login opened (GitHub does not let a user approve their own). If any
+// fails, it returns every target's result, saying why for those and that nothing was
+// posted for the rest; otherwise nil. An item stored before its author was recorded
+// passes here: GitHub's check before anything posts (comment.PostAndApprove) decides.
+func approveRefusal(targets []comment.Target, login string) []comment.Result {
+	out := make([]comment.Result, len(targets))
+	refused := false
+	for i, t := range targets {
+		out[i] = comment.Result{Target: t, Approve: true, ApproveError: "Not approved: nothing was posted."}
+		switch {
+		case !t.PullRequest:
+			out[i].Error = "Not posted: an issue, not a pull request, so it cannot be approved."
+			refused = true
+		case t.Author != "" && strings.EqualFold(t.Author, login):
+			out[i].Error = "Not posted: your own pull request, which GitHub does not let you approve."
+			refused = true
+		}
+	}
+	if !refused {
+		return nil
+	}
+	for i := range out {
+		if out[i].Error == "" {
+			out[i].Error = "Not posted: another checked item cannot be approved, so gofer posted nothing."
+		}
+	}
+	return out
 }
 
 // connectedNow reports whether the user's write grant is usable now.
@@ -788,6 +880,7 @@ func (h *Handler) commentTargets(ctx context.Context, ownerID string, ids []stri
 			targets = append(targets, comment.Target{
 				ID: it.ID, Repo: it.GitHub.Repo, Number: it.GitHub.Number,
 				Title: it.GitHub.Title, URL: it.GitHub.URL,
+				PullRequest: it.Type == worklist.TypePullRequest, Author: it.GitHub.Author,
 			})
 		}
 	}
