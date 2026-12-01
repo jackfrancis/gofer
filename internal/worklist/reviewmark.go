@@ -8,8 +8,8 @@ import (
 // ReviewMark records the user's latest submitted review of a pull request (the head
 // commit GitHub says it was made on, and when) beside the pull request's head commit
 // as enrich's CI read observed it, so the radar can say whether that review still
-// covers the pull request as it is (WorkItem.ReviewState), judged against the same
-// head as the CI summary. It is display-only: nothing scores on it.
+// covers the pull request as it is (WorkItem.ReviewState), shown only while that
+// head is the one the stored CI summary describes. It is display-only: nothing scores on it.
 //
 // Only enrich reads it, so it is kept like the CI summary: a write-back that
 // carries none keeps the stored one (KeepReviewMark), and every pass but enrich's
@@ -134,10 +134,21 @@ func (m *ReviewMark) Equal(o *ReviewMark) bool {
 // ReviewState says whether the user's latest review covers the pull request's
 // current head. Only a pull request on the radar has one: a hidden item is not
 // enriched, and a retired one's head is no longer read. An unconfirmed mark has
-// none either: which review is the latest is unknown.
+// none either: which review is the latest is unknown. Nor does a mark judged against
+// another head than the stored CI summary's: the badge sits beside the CI and must
+// describe the same head. A run's mark and CI come from one head read, so they differ
+// only when they were not stored together: the mark or the CI lost a race to an
+// overlapping run (a mark's write is conditional, a CI write is not, and either may
+// travel alone, since a run sends only what changed), or the run read a head but not
+// its CI. Which head is the later one is unknown, so the badge shows nothing until a
+// refresh stores both from one read. Judging it here, on every read of the stored
+// item, covers every way the two can come apart.
 func (w WorkItem) ReviewState() ReviewState {
 	m := w.GitHub.MyReview
 	if w.Type != TypePullRequest || !w.OnRadar() || !m.Valid() || m.Unconfirmed {
+		return ReviewNone
+	}
+	if ci := w.GitHub.CI; ci != nil && ci.SHA != "" && !strings.EqualFold(ci.SHA, m.Head) {
 		return ReviewNone
 	}
 	if strings.EqualFold(m.Commit, m.Head) {
@@ -180,24 +191,6 @@ func KeepReviewMark(incoming *WorkItem, stored WorkItem) {
 		v := s.version()
 		incoming.GitHub.MyReview = &v
 	}
-}
-
-// PairReviewWithCI hides w's review mark when it is confirmed against another head
-// than the CI summary a write-back just stored: the caller applies it only to a
-// merge whose write-back carried its own CI. A run's mark and CI come from one head
-// read, so they agree whenever the mark applied; they differ only when the mark lost
-// a conflict (KeepReviewMark) to a write from an overlapping run, while the CI, which
-// is not conditional, landed. Which run saw the later head is unknown, so the badge
-// shows nothing (the review stays, Unconfirmed) rather than a verdict on a head the
-// CI beside it does not describe. The next refresh judges it again.
-func PairReviewWithCI(w *WorkItem) {
-	m, ci := w.GitHub.MyReview, w.GitHub.CI
-	if m == nil || m.Unconfirmed || !m.Valid() || ci == nil || !validSHA(ci.SHA) || strings.EqualFold(m.Head, ci.SHA) {
-		return
-	}
-	v := m.version()
-	v.Unconfirmed = true
-	w.GitHub.MyReview = &v
 }
 
 // boundReviewMark returns m normalized, or nil when it is not a valid mark: the

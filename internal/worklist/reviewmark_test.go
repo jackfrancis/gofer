@@ -207,21 +207,49 @@ func TestMergeRunItemsConditionalWrites(t *testing.T) {
 
 func reviewC() string { return strings.Repeat("c", 40) }
 
-// A merge never leaves a confirmed badge for another head beside the CI its write
-// stored, and an item that is not a pull request keeps no review mark at all.
-func TestMergeRunItemsPairsReviewWithCI(t *testing.T) {
+// The badge shows only beside CI for the head its mark was judged against, however
+// the two were stored: a write carrying both, a write carrying only one of them, or a
+// first insert. An item that is not a pull request keeps no review mark at all.
+func TestReviewStatePairsWithCI(t *testing.T) {
+	withCI := func(it WorkItem, sha string) WorkItem {
+		it.GitHub.CI = &CISummary{SHA: sha, Passed: 1}
+		return it
+	}
 	stored := reviewedPR(NewReviewMark(reviewA, time.Time{}, reviewA))
-	in := reviewedPR(NewReviewMark(reviewA, time.Time{}, reviewB).OverRead(nil)) // loses the conflict
+	for _, tc := range []struct {
+		name string
+		it   WorkItem
+		want ReviewState
+	}{
+		{"CI on the head", withCI(stored, strings.ToUpper(reviewA)), ReviewCurrent},
+		{"CI on another head", withCI(stored, reviewB), ReviewNone},
+		{"stale beside CI on its head", withCI(reviewedPR(NewReviewMark(reviewA, time.Time{}, reviewB)), reviewB), ReviewStale},
+		{"stale beside CI on another head", withCI(reviewedPR(NewReviewMark(reviewA, time.Time{}, reviewB)), reviewA), ReviewNone},
+		{"CI naming no commit", withCI(stored, ""), ReviewCurrent},
+	} {
+		if got := tc.it.ReviewState(); got != tc.want {
+			t.Errorf("%s: ReviewState = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// The write's mark loses the conflict but its CI lands: the stored review stays,
+	// confirmed, and shows nothing beside CI for B.
+	in := reviewedPR(NewReviewMark(reviewA, time.Time{}, reviewB).OverRead(nil))
 	in.GitHub.CI = &CISummary{SHA: reviewB, Passed: 1}
 	got := MergeRunItems([]WorkItem{stored}, []WorkItem{in})[0]
-	if m := got.GitHub.MyReview; m == nil || m.Commit != reviewA || !m.Unconfirmed || got.ReviewState() != ReviewNone {
-		t.Fatalf("mark = %+v (%q), want the stored review hidden beside CI for B", m, got.ReviewState())
+	if !got.GitHub.MyReview.Equal(stored.GitHub.MyReview) || got.ReviewState() != ReviewNone {
+		t.Fatalf("mark = %+v (%q), want the stored review kept and hidden beside CI for B", got.GitHub.MyReview, got.ReviewState())
 	}
-	// A write with no CI of its own leaves the stored pairing alone.
-	plain := reviewedPR(nil)
-	stored.GitHub.CI = &CISummary{SHA: reviewB}
-	if got := MergeRunItems([]WorkItem{stored}, []WorkItem{plain})[0]; got.ReviewState() != ReviewCurrent {
-		t.Fatalf("a write without CI changed the badge to %q", got.ReviewState())
+	// A write carrying only a mark lands beside CI another run stored for B.
+	ciB := withCI(reviewedPR(nil), reviewB)
+	markOnly := reviewedPR(NewReviewMark(reviewA, time.Time{}, reviewA).OverRead(nil))
+	if got := MergeRunItems([]WorkItem{ciB}, []WorkItem{markOnly})[0]; got.GitHub.MyReview == nil || got.ReviewState() != ReviewNone {
+		t.Fatalf("mark-only write beside CI for B: %+v (%q), want it kept and hidden", got.GitHub.MyReview, got.ReviewState())
+	}
+	// A first insert carrying both.
+	first := withCI(reviewedPR(NewReviewMark(reviewA, time.Time{}, reviewA).OverRead(nil)), reviewB)
+	if got := MergeRunItems(nil, []WorkItem{first})[0]; got.ReviewState() != ReviewNone {
+		t.Fatalf("first insert with CI for B shows %q", got.ReviewState())
 	}
 
 	for _, current := range [][]WorkItem{nil, {{ID: "issue", Type: TypeIssue}}} {

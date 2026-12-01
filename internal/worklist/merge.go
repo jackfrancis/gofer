@@ -28,8 +28,9 @@ import (
 // (KeepCI), and every other pass (refresh, retire, rank) sends none, never the copy
 // it read. It is a GitHub field, so a hidden item keeps it (enrich skips hidden
 // items, so it is the last one read). The user's review mark (GitHubRef.MyReview) is kept the same way
-// (KeepReviewMark), applied only over the mark the run read, and never left confirmed
-// against another head than the CI a write-back stores (PairReviewWithCI).
+// (KeepReviewMark), applied only over the mark the run read; the two may still come
+// apart (each lands alone), so the badge shows only while they name one head
+// (WorkItem.ReviewState).
 //
 // The model-derived signals are the exception to "the run owns its signals": a
 // GitHub fetch cannot produce them, so a refresh sends none, and a scoring pass that
@@ -72,12 +73,8 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.CreatedAt = old.CreatedAt
 		}
 		KeepModelSignals(&it.Signals, old.Signals)
-		ranCI := it.GitHub.CI != nil // the run's own CI read, before the store's fills in
 		KeepCI(&it, old)
 		KeepReviewMark(&it, old)
-		if ranCI {
-			PairReviewWithCI(&it)
-		}
 		if it.IsHidden() {
 			StripScoring(&it) // GitHub fields, the CI summary among them, stay
 		}

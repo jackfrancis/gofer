@@ -416,7 +416,8 @@ func TestRunEnrichConfirmsReReviewFromTheRankingPass(t *testing.T) {
 // An older observation that lands after another writer confirmed a review on a newer
 // head never replaces that review: it was made over a mark no longer stored. Its CI
 // (for B) does land, and the confirmed review of C is no verdict on the head that CI
-// describes, so the badge shows nothing until the next refresh, never green.
+// describes, so the badge shows nothing until the next refresh, never green; the
+// review of C itself stays stored as it was.
 func TestRunEnrichOlderObservationKeepsANewerHead(t *testing.T) {
 	markC := strings.Repeat("c", 40)
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -435,8 +436,8 @@ func TestRunEnrichOlderObservationKeepsANewerHead(t *testing.T) {
 	if it.GitHub.CI == nil || it.GitHub.CI.SHA != markB {
 		t.Fatalf("fixture: CI = %+v, want this run's for %s", it.GitHub.CI, markB)
 	}
-	if m := it.GitHub.MyReview; m == nil || m.Commit != markC || m.Head != markC || !m.Unconfirmed || it.ReviewState() != worklist.ReviewNone {
-		t.Fatalf("mark = %+v (%q), want the review of %s kept, unconfirmed beside CI for %s", m, it.ReviewState(), markC, markB)
+	if m := it.GitHub.MyReview; !m.Equal(newest) || it.ReviewState() != worklist.ReviewNone {
+		t.Fatalf("mark = %+v (%q), want the review of %s kept as stored, hidden beside CI for %s", m, it.ReviewState(), markC, markB)
 	}
 }
 
@@ -562,6 +563,78 @@ func TestOverlappingRunsKeepBadgeAndCIConsistent(t *testing.T) {
 	}
 	if st := it.ReviewState(); st == worklist.ReviewCurrent {
 		t.Fatalf("badge %q for %+v beside CI for %s", st, it.GitHub.MyReview, markB)
+	}
+}
+
+// writeTap hands a run's write-back to the test, then holds it until released.
+type writeTap struct {
+	Sink
+	items   chan []worklist.WorkItem
+	release chan struct{}
+}
+
+func (s *writeTap) Ingest(ctx context.Context, items []worklist.WorkItem) error {
+	s.items <- items
+	select {
+	case <-s.release:
+		return s.Sink.Ingest(ctx, items)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// CI was already on A, so the run that confirms the review of A at A sends only the
+// mark; an overlapping run that read head B but not the reviews sends only CI. The
+// CI lands first, then the mark, whose precondition still holds: the badge must not
+// say Reviewed beside CI for B.
+func TestMarkOnlyWriteBesideNewerCI(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := worklist.NewMemoryStore()
+	store.Seed("me", worklist.WorkItem{ID: "pr", Source: "github", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Author: "owner", CI: &worklist.CISummary{SHA: markA, Passed: 1}}})
+	sink := NewStoreSink(store, "me")
+	a := displayServer(markA, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"user":{"login":"me"},"state":"APPROVED","commit_id":"` + markA + `","submitted_at":"2026-01-01T00:00:00Z"}]`))
+	})
+	defer a.Close()
+	b := displayServer(markB, func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "gone", http.StatusNotFound) })
+	defer b.Close()
+	stage := func(srv *httptest.Server) (*writeTap, worklist.WorkItem, chan error) {
+		h := &writeTap{Sink: sink, items: make(chan []worklist.WorkItem, 1), release: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(ctx, Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "t"}, h)
+		}()
+		select {
+		case items := <-h.items:
+			return h, items[0], done
+		case err := <-done:
+			t.Fatalf("fixture: run ended before writing: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("fixture: run never reached its write")
+		}
+		return nil, worklist.WorkItem{}, nil
+	}
+	ha, wa, da := stage(a)
+	hb, wb, db := stage(b)
+	if wa.GitHub.CI != nil || wa.GitHub.MyReview == nil || wb.GitHub.CI == nil || wb.GitHub.MyReview != nil {
+		t.Fatalf("fixture: want a mark-only write and a CI-only write: A=%+v B=%+v", wa.GitHub, wb.GitHub)
+	}
+	close(hb.release)
+	if err := <-db; err != nil {
+		t.Fatal(err)
+	}
+	close(ha.release)
+	if err := <-da; err != nil {
+		t.Fatal(err)
+	}
+	it, ok, err := store.Get(ctx, "me", "pr")
+	if !ok || err != nil || it.GitHub.CI == nil || it.GitHub.CI.SHA != markB {
+		t.Fatalf("fixture: want CI for %s stored: %+v, %v", markB, it.GitHub.CI, err)
+	}
+	if st := it.ReviewState(); st != worklist.ReviewNone {
+		t.Fatalf("badge %q for %+v beside CI for %s, want nothing", st, it.GitHub.MyReview, markB)
 	}
 }
 
