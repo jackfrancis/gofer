@@ -69,6 +69,9 @@ type Target struct {
 	// Approve PR; GitHub's answer (Approvable) is what decides.
 	PullRequest bool
 	Author      string
+	// Head is the pull request's head commit as the radar row showed it ("" when
+	// unknown): the commit Approve PR approves, and only while GitHub still has it.
+	Head string
 }
 
 // Result is what happened to one target: Posted, Unknown (the request reached
@@ -190,12 +193,17 @@ func (s *Service) Post(ctx context.Context, userID string, targets []Target, bod
 	return s.run(ctx, userID, cred, targets, body, nil), nil
 }
 
+// approvable is Approve PR's check of one target right before its comment posts.
+type approvable func(Target) error
+
 // run is the batch's writes under cred: for each target in order, the comment and,
-// when heads is set (Approve PR), an APPROVE review pinned to heads[i] once that
-// comment certainly posted. Every write after the first waits out the spacing and
-// reads the grant again first (gate); a stop leaves every later write unattempted.
-func (s *Service) run(ctx context.Context, userID string, cred vault.Credential, targets []Target, body string, heads []string) []Result {
-	approve := heads != nil
+// when check is set (Approve PR), first that check, then, once the comment certainly
+// posted, an APPROVE review pinned to the target's Head. Every write waits out the
+// spacing after the first and reads the grant again first (gate), the first write of
+// an Approve PR batch included, since its checks ran after the grant was read; a stop
+// leaves every later write unattempted.
+func (s *Service) run(ctx context.Context, userID string, cred vault.Credential, targets []Target, body string, check approvable) []Result {
+	approve := check != nil
 	ap, _ := s.gh.(Approver)
 	out := make([]Result, len(targets))
 	halt := "" // why the rest of the batch is not attempted
@@ -211,8 +219,8 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 		if ctx.Err() != nil {
 			return "gofer ran out of time."
 		}
-		if writes == 0 {
-			return ""
+		if writes == 0 && !approve {
+			return "" // Post read the grant just before
 		}
 		fresh, err := s.creds.WriteCredential(ctx, userID)
 		switch {
@@ -239,6 +247,19 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 				out[i].ApproveError = "Not approved: " + halt
 			}
 			continue
+		}
+		if approve {
+			// The comment is a Prow command with no commit: check the head (and the
+			// rest) again right before it, not only before the batch.
+			if err := check(t); err != nil {
+				if msg := refusal(err); msg != "" {
+					out[i].Error = "Not posted: " + msg
+				} else {
+					out[i].Error, halt = s.failure(ctx, userID, cred, "Not posted", err)
+				}
+				out[i].ApproveError = "Not approved: the comment was not posted."
+				continue
+			}
 		}
 		writes++
 		link, err := s.gh.Comment(ctx, cred.AccessToken, t.Repo, t.Number, body)
@@ -267,7 +288,7 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 			continue
 		}
 		writes++
-		link, err = ap.Approve(ctx, cred.AccessToken, t.Repo, t.Number, heads[i])
+		link, err = ap.Approve(ctx, cred.AccessToken, t.Repo, t.Number, t.Head)
 		switch {
 		case err == nil:
 			out[i].Approved, out[i].ReviewURL = true, link

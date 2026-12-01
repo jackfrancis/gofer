@@ -12,14 +12,28 @@ import (
 
 const testHead = "0123456789abcdef0123456789abcdef01234567"
 
+// me is the signed-in user's GitHub account id in these tests.
+const me = 42
+
+// approveTargets is targets, each at testHead as the radar showed it.
+func approveTargets(repos ...string) []Target {
+	out := targets(repos...)
+	for i := range out {
+		out[i].Head = testHead
+	}
+	return out
+}
+
 // approveGH is fakeGH that also approves, recording every write in order.
 type approveGH struct {
 	fakeGH
-	ops         []string            // "comment repo" / "approve repo@head", in order
-	notApprove  map[string]error    // repo -> Approvable's refusal
-	approveFail map[string]error    // repo -> Approve's error
-	checked     []string            // repos Approvable read
-	logins      map[string]struct{} // logins Approvable compared against
+	ops         []string         // "check repo" / "comment repo" / "approve repo@head", in order
+	notApprove  map[string]error // repo -> Approvable's refusal
+	recheckFail map[string]error // repo -> Approvable's refusal from its second check on
+	approveFail map[string]error // repo -> Approve's error
+	checked     []string         // repos Approvable read
+	accounts    map[int64]bool   // accounts Approvable compared against
+	heads       map[string]bool  // heads Approvable was asked to confirm
 }
 
 func (g *approveGH) Comment(ctx context.Context, token, repo string, number int, body string) (string, error) {
@@ -32,18 +46,26 @@ func (g *approveGH) Comment(ctx context.Context, token, repo string, number int,
 	return link, err
 }
 
-func (g *approveGH) Approvable(_ context.Context, _, repo string, _ int, login string) (string, error) {
+func (g *approveGH) Approvable(_ context.Context, _, repo string, _ int, account int64, head string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	again := false
+	for _, r := range g.checked {
+		again = again || r == repo
+	}
 	g.checked = append(g.checked, repo)
-	if g.logins == nil {
-		g.logins = map[string]struct{}{}
+	g.ops = append(g.ops, "check "+repo)
+	if g.accounts == nil {
+		g.accounts, g.heads = map[int64]bool{}, map[string]bool{}
 	}
-	g.logins[login] = struct{}{}
+	g.accounts[account], g.heads[head] = true, true
 	if err := g.notApprove[repo]; err != nil {
-		return "", err
+		return err
 	}
-	return testHead, nil
+	if err := g.recheckFail[repo]; err != nil && again {
+		return err
+	}
+	return nil
 }
 
 func (g *approveGH) Approve(_ context.Context, _, repo string, _ int, commit string) (string, error) {
@@ -76,6 +98,11 @@ func TestApprovalWords(t *testing.T) {
 		"/lgtm\r\n/approve cancel\r\n":  false,
 		"/approve no-issue":             true,
 		"we cancel the /lgtm next week": true,
+		"/approve no-issue cancel":      false,
+		"/APPROVE Cancelled":            false,
+		"/lgtm please cancel":           false,
+		"/approve\n/lgtm\n/approve no-issue CANCEL": false,
+		"/lgtm\n/approve, cancel":                   true, // "/approve," is not the approve command
 	} {
 		if got := ApprovalWords(body); got != want {
 			t.Errorf("ApprovalWords(%q) = %v, want %v", body, got, want)
@@ -83,24 +110,23 @@ func TestApprovalWords(t *testing.T) {
 	}
 }
 
-// Each pull request gets the comment and then, once it posted, an approval pinned
-// to the head checked first; every check runs before anything is posted.
+// Each pull request is checked before anything is posted, then in turn checked again,
+// commented on and, once the comment posted, approved at the head the radar showed.
 func TestPostAndApproveCommentsThenApproves(t *testing.T) {
 	gh := &approveGH{}
 	s := newTestService(&fakeCreds{}, gh)
-	res, err := s.PostAndApprove(context.Background(), "u", "me", targets("a/one", "b/two"), "/lgtm\n/approve")
+	res, err := s.PostAndApprove(context.Background(), "u", me, approveTargets("a/one", "b/two"), "/lgtm\n/approve")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"comment a/one", "approve a/one@" + testHead, "comment b/two", "approve b/two@" + testHead}
+	want := []string{"check a/one", "check b/two",
+		"check a/one", "comment a/one", "approve a/one@" + testHead,
+		"check b/two", "comment b/two", "approve b/two@" + testHead}
 	if !reflect.DeepEqual(gh.ops, want) {
 		t.Fatalf("ops = %v, want %v", gh.ops, want)
 	}
-	if !reflect.DeepEqual(gh.checked, []string{"a/one", "b/two"}) {
-		t.Fatalf("checked = %v", gh.checked)
-	}
-	if _, ok := gh.logins["me"]; !ok || len(gh.logins) != 1 {
-		t.Fatalf("Approvable compared against %v, want me", gh.logins)
+	if !gh.accounts[me] || len(gh.accounts) != 1 || !gh.heads[testHead] || len(gh.heads) != 1 {
+		t.Fatalf("Approvable compared against accounts %v and heads %v, want %d at %s", gh.accounts, gh.heads, me, testHead)
 	}
 	for _, r := range res {
 		if !r.Approve || !r.Posted || !r.Approved || r.ReviewURL == "" || r.ApproveError != "" {
@@ -117,12 +143,12 @@ func TestPostAndApproveCommentsThenApproves(t *testing.T) {
 func TestPostAndApproveRefusesMixed(t *testing.T) {
 	gh := &approveGH{notApprove: map[string]error{"b/mine": ghcomment.ErrOwnPullRequest}}
 	s := newTestService(&fakeCreds{}, gh)
-	res, err := s.PostAndApprove(context.Background(), "u", "me", targets("a/one", "b/mine", "c/three"), "/lgtm")
+	res, err := s.PostAndApprove(context.Background(), "u", me, approveTargets("a/one", "b/mine", "c/three"), "/lgtm")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(gh.ops) != 0 || len(gh.posts) != 0 {
-		t.Fatalf("wrote %v; want nothing", gh.ops)
+	if len(gh.posts) != 0 || len(gh.ops) != 3 {
+		t.Fatalf("ops %v; want three checks and nothing written", gh.ops)
 	}
 	if len(gh.checked) != 3 {
 		t.Fatalf("checked %v; want every target checked, to say why for each", gh.checked)
@@ -148,11 +174,11 @@ func TestPostAndApproveCheckUnauthorized(t *testing.T) {
 	gh := &approveGH{notApprove: map[string]error{"a/one": ghcomment.ErrUnauthorized}}
 	creds := &fakeCreds{}
 	s := newTestService(creds, gh)
-	res, err := s.PostAndApprove(context.Background(), "u", "me", targets("a/one", "b/two"), "/lgtm")
+	res, err := s.PostAndApprove(context.Background(), "u", me, approveTargets("a/one", "b/two"), "/lgtm")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(gh.ops) != 0 || len(gh.checked) != 1 || len(creds.rejected) != 1 {
+	if len(gh.posts) != 0 || len(gh.checked) != 1 || len(creds.rejected) != 1 {
 		t.Fatalf("ops %v, checked %v, rejected %v", gh.ops, gh.checked, creds.rejected)
 	}
 	if !strings.HasPrefix(res[1].Error, "Not attempted:") {
@@ -168,12 +194,12 @@ func TestPostAndApproveSkipsApprovalWithoutComment(t *testing.T) {
 		"b/locked": &ghcomment.StatusError{Status: 403, Message: "locked"},
 	}}}
 	s := newTestService(&fakeCreds{}, gh)
-	res, err := s.PostAndApprove(context.Background(), "u", "me", targets("a/lost", "b/locked", "c/ok"), "/lgtm")
+	res, err := s.PostAndApprove(context.Background(), "u", me, approveTargets("a/lost", "b/locked", "c/ok"), "/lgtm")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"comment c/ok", "approve c/ok@" + testHead}; !reflect.DeepEqual(gh.ops, want) {
-		t.Fatalf("ops = %v, want %v", gh.ops, want)
+	if want := []string{"comment c/ok", "approve c/ok@" + testHead}; !reflect.DeepEqual(writes(gh.ops), want) {
+		t.Fatalf("writes = %v, want %v", gh.ops, want)
 	}
 	if !res[0].Unknown || res[0].Approved || !strings.Contains(res[0].ApproveError, "cannot tell whether the comment posted") {
 		t.Fatalf("unknown comment: %+v", res[0])
@@ -194,12 +220,12 @@ func TestPostAndApproveApprovalFailures(t *testing.T) {
 		"b/limited": &ghcomment.RateLimitError{},
 	}}
 	s := newTestService(&fakeCreds{}, gh)
-	res, err := s.PostAndApprove(context.Background(), "u", "me", targets("a/lost", "b/limited", "c/later"), "/approve")
+	res, err := s.PostAndApprove(context.Background(), "u", me, approveTargets("a/lost", "b/limited", "c/later"), "/approve")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"comment a/lost", "comment b/limited"}; !reflect.DeepEqual(gh.ops, want) {
-		t.Fatalf("ops = %v, want %v", gh.ops, want)
+	if want := []string{"comment a/lost", "comment b/limited"}; !reflect.DeepEqual(writes(gh.ops), want) {
+		t.Fatalf("writes = %v, want %v", gh.ops, want)
 	}
 	if !res[0].Posted || !res[0].ApproveUnknown || res[0].Approved {
 		t.Fatalf("lost approval: %+v", res[0])
@@ -216,14 +242,15 @@ func TestPostAndApproveApprovalFailures(t *testing.T) {
 // grant is read again before every write.
 func TestPostAndApproveRereadsGrantBeforeApproval(t *testing.T) {
 	gh := &approveGH{}
-	// Call 1 starts the batch; call 2 is the read before the first approval.
-	s := newTestService(&fakeCreds{disconnectAfter: 1}, gh)
-	res, err := s.PostAndApprove(context.Background(), "u", "me", targets("a/one", "b/two"), "/lgtm")
+	// Call 1 starts the batch, call 2 is the read before the first comment, and call
+	// 3 the read before the first approval.
+	s := newTestService(&fakeCreds{disconnectAfter: 2}, gh)
+	res, err := s.PostAndApprove(context.Background(), "u", me, approveTargets("a/one", "b/two"), "/lgtm")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"comment a/one"}; !reflect.DeepEqual(gh.ops, want) {
-		t.Fatalf("ops = %v, want %v", gh.ops, want)
+	if want := []string{"comment a/one"}; !reflect.DeepEqual(writes(gh.ops), want) {
+		t.Fatalf("writes = %v, want %v", gh.ops, want)
 	}
 	if !res[0].Posted || res[0].Approved || !strings.Contains(res[0].ApproveError, "disconnected") {
 		t.Fatalf("first: %+v", res[0])
@@ -238,10 +265,10 @@ func TestPostAndApproveRereadsGrantBeforeApproval(t *testing.T) {
 func TestPostAndApproveRefusals(t *testing.T) {
 	gh := &approveGH{}
 	s := newTestService(&fakeCreds{}, gh)
-	if _, err := s.PostAndApprove(context.Background(), "u", "me", targets("a/one"), "/lgtm cancel"); !errors.Is(err, ErrNoApproval) {
+	if _, err := s.PostAndApprove(context.Background(), "u", me, approveTargets("a/one"), "/lgtm cancel"); !errors.Is(err, ErrNoApproval) {
 		t.Fatalf("err = %v, want ErrNoApproval", err)
 	}
-	if len(gh.checked) != 0 || len(gh.ops) != 0 {
+	if len(gh.ops) != 0 {
 		t.Fatal("a refused comment reached GitHub")
 	}
 	if !s.CanApprove() {
@@ -251,10 +278,62 @@ func TestPostAndApproveRefusals(t *testing.T) {
 	if plain.CanApprove() {
 		t.Fatal("CanApprove is true without an approving client")
 	}
-	if _, err := plain.PostAndApprove(context.Background(), "u", "me", targets("a/one"), "/lgtm"); !errors.Is(err, ErrApprovalUnsupported) {
+	if _, err := plain.PostAndApprove(context.Background(), "u", me, approveTargets("a/one"), "/lgtm"); !errors.Is(err, ErrApprovalUnsupported) {
 		t.Fatalf("err = %v, want ErrApprovalUnsupported", err)
 	}
-	if _, err := newTestService(&fakeCreds{writeErr: ErrNotConnected}, gh).PostAndApprove(context.Background(), "u", "me", targets("a/one"), "/lgtm"); err == nil {
+	if _, err := newTestService(&fakeCreds{writeErr: ErrNotConnected}, gh).PostAndApprove(context.Background(), "u", me, approveTargets("a/one"), "/lgtm"); err == nil {
 		t.Fatal("no error without a write grant")
+	}
+}
+
+// writes is ops without the checks.
+func writes(ops []string) []string {
+	var out []string
+	for _, op := range ops {
+		if !strings.HasPrefix(op, "check ") {
+			out = append(out, op)
+		}
+	}
+	return out
+}
+
+// Review P1: a disconnect while the checks run stops the batch before its first
+// comment, though the batch read the grant before the checks.
+func TestPostAndApproveRereadsGrantBeforeFirstComment(t *testing.T) {
+	gh := &approveGH{}
+	s := newTestService(&fakeCreds{disconnectAfter: 1}, gh)
+	res, err := s.PostAndApprove(context.Background(), "u", me, approveTargets("a/one", "b/two"), "/lgtm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.posts) != 0 || len(writes(gh.ops)) != 0 {
+		t.Fatalf("wrote %v after the disconnect", gh.ops)
+	}
+	for _, r := range res {
+		if r.Posted || !strings.Contains(r.Error, "disconnected") || !strings.Contains(r.ApproveError, "disconnected") {
+			t.Fatalf("result %+v; want not attempted, disconnected", r)
+		}
+	}
+}
+
+// Review P1: a push to a pull request after the batch's checks, before its turn,
+// stops that pull request's comment and approval (the comment carries no commit);
+// the batch goes on to the next.
+func TestPostAndApproveRechecksHeadBeforeComment(t *testing.T) {
+	gh := &approveGH{recheckFail: map[string]error{"b/pushed": ghcomment.ErrHeadMoved}}
+	s := newTestService(&fakeCreds{}, gh)
+	res, err := s.PostAndApprove(context.Background(), "u", me, approveTargets("a/one", "b/pushed", "c/three"), "/lgtm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"comment a/one", "approve a/one@" + testHead, "comment c/three", "approve c/three@" + testHead}
+	if !reflect.DeepEqual(writes(gh.ops), want) {
+		t.Fatalf("writes = %v, want %v", gh.ops, want)
+	}
+	if res[1].Posted || res[1].Approved || !strings.Contains(res[1].Error, "new commits") || res[1].ApproveError == "" {
+		t.Fatalf("pushed: %+v", res[1])
+	}
+	if !res[0].Approved || !res[2].Approved {
+		t.Fatalf("others: %+v / %+v", res[0], res[2])
 	}
 }

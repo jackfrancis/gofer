@@ -43,8 +43,8 @@
   var postNote = null;
 
   // approvalWords mirrors comment.ApprovalWords: "lgtm" or "approve" in any case, and
-  // no line cancelling one (/lgtm cancel, /approve cancel, /remove-lgtm,
-  // /remove-approve).
+  // no line cancelling one (/lgtm or /approve with "cancel" anywhere in its
+  // arguments, as Prow's approve plugin reads it, or /remove-lgtm, /remove-approve).
   function approvalWords(body) {
     var low = body.toLowerCase();
     if (low.indexOf("lgtm") < 0 && low.indexOf("approve") < 0) {
@@ -53,7 +53,7 @@
     var lines = low.split("\n");
     for (var i = 0; i < lines.length; i++) {
       var f = lines[i].trim().split(/\s+/);
-      if ((f[0] === "/lgtm" || f[0] === "/approve") && f[1] === "cancel") {
+      if ((f[0] === "/lgtm" || f[0] === "/approve") && f.slice(1).join(" ").indexOf("cancel") >= 0) {
         return false;
       }
       if (f[0] === "/remove-lgtm" || f[0] === "/remove-approve") {

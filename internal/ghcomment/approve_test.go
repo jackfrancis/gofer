@@ -9,11 +9,17 @@ import (
 	"testing"
 )
 
-// approveAPI serves a public pull request Org/Public#7 by author, and records the
-// review POST.
+// me is the signed-in user's GitHub account id in these tests.
+const me = 1
+
+// movedHead is a head other than reviewHead.
+const movedHead = "fedcba9876543210fedcba9876543210fedcba98"
+
+// approveAPI serves a public pull request Org/Public#7 by the account author, and
+// records the review POST.
 type approveAPI struct {
 	state   string
-	author  string
+	author  int64
 	head    string
 	reviews []map[string]string
 	scopes  string // X-OAuth-Scopes; "" = public_repo, "-" = none sent
@@ -42,7 +48,7 @@ func (a *approveAPI) server(t *testing.T) *httptest.Server {
 		case r.URL.Path == "/repos/org/public":
 			_, _ = w.Write([]byte(`{"full_name":"Org/Public","private":false}`))
 		case r.URL.Path == "/repos/Org/Public/pulls/7" && r.Method == http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]any{"state": a.state, "head": map[string]any{"sha": a.head}, "user": map[string]any{"login": a.author}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": a.state, "head": map[string]any{"sha": a.head}, "user": map[string]any{"login": "renamed", "id": a.author}})
 		case r.URL.Path == "/repos/Org/Public/pulls/7/reviews" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode(a.reviews)
 		case r.URL.Path == "/repos/Org/Public/pulls/7/reviews" && r.Method == http.MethodPost:
@@ -65,33 +71,35 @@ func (a *approveAPI) server(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// Approvable returns the head of an open pull request someone else opened, on which
-// the user has no pending review.
-func TestApprovableReturnsHead(t *testing.T) {
-	api := &approveAPI{state: "open", author: "someone", head: reviewHead, reviews: []map[string]string{{"state": "COMMENTED"}}}
-	head, err := New(api.server(t).URL, nil).Approvable(context.Background(), token, "org/public", 7, "me")
-	if err != nil || head != reviewHead {
-		t.Fatalf("Approvable = %q, %v; want the head", head, err)
+// Approvable accepts an open pull request another account opened, still at the
+// head the user saw, on which the user has no pending review.
+func TestApprovableAccepts(t *testing.T) {
+	api := &approveAPI{state: "open", author: 2, head: reviewHead, reviews: []map[string]string{{"state": "COMMENTED"}}}
+	if err := New(api.server(t).URL, nil).Approvable(context.Background(), token, "org/public", 7, me, reviewHead); err != nil {
+		t.Fatalf("Approvable = %v; want nil", err)
 	}
 }
 
-// Approvable refuses what GitHub would refuse, or what the user could not mean.
+// Approvable refuses what GitHub would refuse, or what the user did not confirm. The
+// author is compared by account id, whatever the login (the stub always answers
+// "renamed").
 func TestApprovableRefuses(t *testing.T) {
 	for name, tc := range map[string]struct {
 		api  approveAPI
 		repo string
 		want error
 	}{
-		"own":       {approveAPI{state: "open", author: "ME", head: reviewHead}, "org/public", ErrOwnPullRequest},
-		"closed":    {approveAPI{state: "closed", author: "someone", head: reviewHead}, "org/public", ErrNotOpen},
-		"pending":   {approveAPI{state: "open", author: "someone", head: reviewHead, reviews: []map[string]string{{"state": "PENDING"}}}, "org/public", ErrPendingExists},
-		"scopes":    {approveAPI{state: "open", author: "someone", head: reviewHead, scopes: "public_repo, repo"}, "org/public", ErrTokenScopes},
-		"no scopes": {approveAPI{state: "open", author: "someone", head: reviewHead, scopes: "-"}, "org/public", ErrScopesUnknown},
-		"issue":     {approveAPI{state: "open", author: "someone", head: reviewHead}, "org/public#issue", ErrInvalidRepo},
+		"own":       {approveAPI{state: "open", author: me, head: reviewHead}, "org/public", ErrOwnPullRequest},
+		"closed":    {approveAPI{state: "closed", author: 2, head: reviewHead}, "org/public", ErrNotOpen},
+		"moved":     {approveAPI{state: "open", author: 2, head: movedHead}, "org/public", ErrHeadMoved},
+		"pending":   {approveAPI{state: "open", author: 2, head: reviewHead, reviews: []map[string]string{{"state": "PENDING"}}}, "org/public", ErrPendingExists},
+		"scopes":    {approveAPI{state: "open", author: 2, head: reviewHead, scopes: "public_repo, repo"}, "org/public", ErrTokenScopes},
+		"no scopes": {approveAPI{state: "open", author: 2, head: reviewHead, scopes: "-"}, "org/public", ErrScopesUnknown},
+		"issue":     {approveAPI{state: "open", author: 2, head: reviewHead}, "org/public#issue", ErrInvalidRepo},
 	} {
 		t.Run(name, func(t *testing.T) {
 			api := tc.api
-			_, err := New(api.server(t).URL, nil).Approvable(context.Background(), token, tc.repo, 7, "me")
+			err := New(api.server(t).URL, nil).Approvable(context.Background(), token, tc.repo, 7, me, reviewHead)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("Approvable err = %v, want %v", err, tc.want)
 			}
@@ -99,27 +107,34 @@ func TestApprovableRefuses(t *testing.T) {
 	}
 }
 
-// A number with no pull request (an issue) is ErrNotPullRequest, and an unreadable
-// head is never approvable.
+// A number with no pull request (an issue) is ErrNotPullRequest; an unreadable head
+// or author, an unknown account or no confirmed head is never approvable.
 func TestApprovableNotPullRequest(t *testing.T) {
-	api := &approveAPI{state: "open", author: "someone", head: reviewHead}
+	api := &approveAPI{state: "open", author: 2, head: reviewHead}
 	c := New(api.server(t).URL, nil)
-	if _, err := c.Approvable(context.Background(), token, "org/public", 8, "me"); !errors.Is(err, ErrNotPullRequest) {
+	if err := c.Approvable(context.Background(), token, "org/public", 8, me, reviewHead); !errors.Is(err, ErrNotPullRequest) {
 		t.Fatalf("Approvable on #8 err = %v, want ErrNotPullRequest", err)
 	}
-	api.head = "main"
-	if _, err := c.Approvable(context.Background(), token, "org/public", 7, "me"); err == nil {
-		t.Fatal("Approvable accepted a head that is not a commit SHA")
+	if err := c.Approvable(context.Background(), token, "org/public", 7, 0, reviewHead); err == nil {
+		t.Fatal("Approvable ran with no account to compare the author against")
 	}
-	if _, err := c.Approvable(context.Background(), token, "org/public", 7, ""); err == nil {
-		t.Fatal("Approvable ran with no login to compare the author against")
+	if err := c.Approvable(context.Background(), token, "org/public", 7, me, ""); err == nil {
+		t.Fatal("Approvable ran with no confirmed head")
+	}
+	api.author = 0
+	if err := c.Approvable(context.Background(), token, "org/public", 7, me, reviewHead); err == nil {
+		t.Fatal("Approvable accepted a pull request with no author id")
+	}
+	api.author, api.head = 2, "main"
+	if err := c.Approvable(context.Background(), token, "org/public", 7, me, reviewHead); err == nil {
+		t.Fatal("Approvable accepted a head that is not a commit SHA")
 	}
 }
 
 // Approve submits an APPROVE review with no body, pinned to the commit, on the
 // canonical repository, and returns its link.
 func TestApproveSubmitsApproval(t *testing.T) {
-	api := &approveAPI{state: "open", author: "someone", head: reviewHead}
+	api := &approveAPI{state: "open", author: 2, head: reviewHead}
 	link, err := New(api.server(t).URL, nil).Approve(context.Background(), token, "org/public", 7, reviewHead)
 	if err != nil {
 		t.Fatal(err)
@@ -142,7 +157,7 @@ func TestApproveSubmitsApproval(t *testing.T) {
 // refusal is GitHub's message, a server error is an unknown outcome, and a review
 // GitHub did not record as approved is an error.
 func TestApproveFailures(t *testing.T) {
-	api := &approveAPI{state: "open", author: "someone", head: reviewHead, scopes: "repo"}
+	api := &approveAPI{state: "open", author: 2, head: reviewHead, scopes: "repo"}
 	c := New(api.server(t).URL, nil)
 	if _, err := c.Approve(context.Background(), token, "org/public", 7, reviewHead); !errors.Is(err, ErrTokenScopes) || api.posted != nil {
 		t.Fatalf("Approve with widened scopes: err %v, posted %v", err, api.posted)
@@ -161,7 +176,14 @@ func TestApproveFailures(t *testing.T) {
 		t.Fatalf("Approve with a 502: err %v, want ErrOutcomeUnknown", err)
 	}
 	api.answer, api.reply = 0, `{"state":"COMMENTED"}`
-	if _, err := c.Approve(context.Background(), token, "org/public", 7, reviewHead); err == nil {
-		t.Fatal("Approve accepted a review GitHub recorded as commented")
+	if _, err := c.Approve(context.Background(), token, "org/public", 7, reviewHead); err == nil || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("Approve with a review GitHub recorded as commented: err %v", err)
+	}
+	// A 200 that does not say APPROVED is unknown, never approved.
+	for _, reply := range []string{`{"html_url":"https://github.com/Org/Public/pull/7#pullrequestreview-9"}`, `{"state":"APPRO`, `[]`} {
+		api.reply = reply
+		if _, err := c.Approve(context.Background(), token, "org/public", 7, reviewHead); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("Approve answered %s: err %v, want ErrOutcomeUnknown", reply, err)
+		}
 	}
 }

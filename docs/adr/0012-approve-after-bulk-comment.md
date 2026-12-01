@@ -20,40 +20,53 @@ Post. Pressing it posts the comment, exactly as written, and then submits an app
 review of each pull request, as the user, with the same write grant.
 
 1. **When it is offered.** `comment.ApprovalWords`: the comment holds `lgtm` or
-   `approve` in any case, and no line cancels one (a line that is `/lgtm cancel`,
-   `/approve cancel`, `/remove-lgtm` or `/remove-approve`, read as Prow reads command
-   lines). `static/comment.js` mirrors the rule to show the button (and a line saying
+   `approve` in any case, and no line cancels one: a line whose command is `/lgtm` or
+   `/approve` (any case) with `cancel` anywhere in its arguments, as Prow's approve
+   plugin reads it (so `/approve no-issue cancel` cancels), or `/remove-lgtm` or
+   `/remove-approve`. A line may start with spaces, which Prow does not allow: reading
+   more lines as cancels only withholds the button. `static/comment.js` mirrors the rule to show the button (and a line saying
    what it does) as the user types; the server checks it again and refuses Approve PR
    for any other comment (form `action=approve`). Without script the button shows only
    on a form the radar offers again with a matching comment. Post with such a comment
    still only posts. Plain substring matching is deliberate: "disapprove" also offers
    the button, which only offers; nothing is approved unless the user presses it.
-2. **Every target must be someone else's pull request, or nothing is posted.** The web
+2. **Only the commit the user saw.** Each radar checkbox carries the pull request's
+   head as the row shows it (`webui.approvalHead`: the commit its CI summary was read
+   on, unless that summary is contested or from before a hide, or the review mark read
+   another head). A row with no such head cannot be approved: gofer has not read which
+   commit the user would approve. The head is checked on GitHub before the batch and
+   again right before each comment, since the comment is a Prow command that names no
+   commit; a pull request pushed to since gets neither the comment nor the approval.
+3. **Every target must be someone else's pull request, or nothing is posted.** The web
    tier checks the items as stored (`webui.approveRefusal`: a pull request, not opened
-   by the signed-in login; an item stored before its author was recorded passes to
-   the next check). Then, before anything is written, `comment.PostAndApprove` checks
-   each on GitHub (`ghcomment.Approvable`): the repository public and the grant's
-   scopes exactly `public_repo` (the check every write makes), the pull request open
-   and not opened by the user (GitHub refuses self-approval), and no pending review of
-   the user's there (GitHub takes no other review while one is pending). If any fails,
+   by the signed-in login, with a head; an item stored before its author was recorded
+   passes to the next check). Then, before anything is written, `comment.PostAndApprove`
+   checks each on GitHub (`ghcomment.Approvable`): the repository public and the grant's
+   scopes exactly `public_repo` (the check every write makes), the pull request open,
+   still at the head the row showed, and not opened by the user (GitHub refuses
+   self-approval; compared by numeric account id, from the session's `github:<id>`,
+   since a session can outlive a rename of its login), and no pending review of the
+   user's there (GitHub takes no other review while one is pending). If any fails,
    the batch posts nothing, each failing target says why and the rest say another
    could not be approved, and the comment box reopens with the comment and selection.
    Selected items the bulk comment would skip anyway (gone, hidden, closed) are
-   skipped as before.
-3. **Serial order: comment, then approval.** For each target in turn, gofer posts the
+   skipped as before, and the checks apply to the rest; the box says so.
+4. **Serial order: comment, then approval.** For each target in turn, gofer posts the
    comment, and only if GitHub certainly created it (a 201), submits
    `POST /repos/{repo}/pulls/{n}/reviews` with `event: APPROVE`, **no body** (the
    comment already carries the words, and a repeated body would run its Prow commands
-   twice), and `commit_id` the head the check read, so the approval is of the commit
-   gofer saw before posting, never one pushed meanwhile (GitHub then shows it as an
-   approval of an earlier commit). A comment whose answer was lost is not followed by
+   twice), and `commit_id` the head the row showed, so the approval is of the commit
+   the user saw, never one pushed meanwhile (GitHub then shows it as an approval of an
+   earlier commit). A comment whose answer was lost is not followed by
    an approval. Every write, approvals included, keeps the bulk comment's rules: a
-   second apart, the grant read again before each (a disconnect or reconnect stops the
-   batch), a 401, a rate limit or widened scopes stops the rest, and an approval whose
-   answer was lost (or got a 5xx) is reported unknown, never "not approved". The form's
+   second apart, the grant read again before each, the first comment included since the
+   checks take time (a disconnect or reconnect stops the batch), a 401, a rate limit or
+   widened scopes stops the rest, and an approval whose answer was lost, got a 5xx, or
+   does not say `APPROVED` is reported unknown, never "approved" or "not approved". The form's
    one-time key covers the whole batch, so a resubmit approves nothing twice.
-4. **The radar shows both outcomes.** Each target shows whether the comment posted and
-   whether the pull request was approved, with links to both; the heading counts each.
+5. **The radar shows both outcomes.** Each target shows whether the comment posted and
+   whether the pull request was approved (or why no approval was attempted), with links
+   to both; the heading counts each.
 
 ## Consequences
 
@@ -65,5 +78,8 @@ review of each pull request, as the user, with the same write grant.
   access token review public pull requests, so no new scope or connection is needed.
 - An approval cannot be taken back from gofer (dismissing it on GitHub is the user's,
   or a maintainer's, to do). The box says so beside the button.
-- The approval names the head read before the batch started, which may be a few
-  seconds older than the comment for a long batch.
+- The approval names the head the radar showed, which may be older than GitHub's by
+  the time the user presses the button; then that pull request is refused (before the
+  batch) or skipped (during it), and the user refreshes to see the new commits. A push
+  between the last check and the comment, a fraction of a second, is not caught for
+  the comment; the approval still names the checked commit.

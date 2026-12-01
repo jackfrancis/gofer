@@ -20,8 +20,8 @@ var shaPattern = regexp.MustCompile(`^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$`)
 // the user. It adds two calls to the client, on a public repository only:
 //
 //   - Approvable reads the pull request (GET /repos/{repo}/pulls/{n}) and the user's
-//     reviews (GET .../reviews), before any comment of the batch is posted, and
-//     returns the head commit the approval is pinned to;
+//     reviews (GET .../reviews), before any comment of the batch is posted and again
+//     right before each, and confirms the head is still the commit the user saw;
 //   - Approve submits the review (POST .../reviews with event APPROVE and that
 //     commit_id).
 
@@ -39,61 +39,68 @@ type approvalState struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
 	User struct {
-		Login string `json:"login"`
+		ID int64 `json:"id"`
 	} `json:"user"`
 }
 
-// Approvable checks that repo's pull request number can take the user's approval:
-// the repository is public and the token's scopes are still exactly public_repo (the
-// check every write makes, done here so a batch is refused before anything posts),
-// the pull request is open and not opened by login, and the user has no pending
-// review there (GitHub refuses a new review while one is pending). It returns the
-// head commit, which Approve pins the approval to.
-func (c *Client) Approvable(ctx context.Context, token, repo string, number int, login string) (string, error) {
+// Approvable checks that repo's pull request number can take the user's approval of
+// head, the commit they saw when they confirmed: the repository is public and the
+// token's scopes are still exactly public_repo (the check every write makes, done
+// here so a batch is refused before anything posts), the pull request is open, its
+// head is still head (ErrHeadMoved), it was not opened by the GitHub account account
+// (the numeric id, which a rename does not change: ErrOwnPullRequest), and the user
+// has no pending review there (GitHub refuses a new review while one is pending).
+func (c *Client) Approvable(ctx context.Context, token, repo string, number int, account int64, head string) error {
 	if number <= 0 {
-		return "", errors.New("github: no pull request number")
+		return errors.New("github: no pull request number")
 	}
-	if login == "" {
-		return "", errors.New("github: the user's login is unknown")
+	if account <= 0 {
+		return errors.New("github: the user's GitHub account is unknown")
+	}
+	if !shaPattern.MatchString(head) {
+		return errors.New("github: no commit to approve")
 	}
 	canon, err := c.writeRepo(ctx, token, repo)
 	if err != nil {
-		return "", err
+		return err
 	}
 	pull := "/repos/" + canon + "/pulls/" + strconv.Itoa(number)
 	raw, err := c.do(ctx, token, http.MethodGet, pull, nil, http.StatusOK)
 	if err != nil {
 		var se *StatusError
 		if errors.As(err, &se) && se.Status == http.StatusNotFound {
-			return "", ErrNotPullRequest
+			return ErrNotPullRequest
 		}
-		return "", err
+		return err
 	}
 	var pr approvalState
-	if err := json.Unmarshal(raw, &pr); err != nil || !shaPattern.MatchString(pr.Head.SHA) || pr.User.Login == "" {
-		return "", errors.New("github: unreadable pull request")
+	if err := json.Unmarshal(raw, &pr); err != nil || !shaPattern.MatchString(pr.Head.SHA) || pr.User.ID <= 0 {
+		return errors.New("github: unreadable pull request")
 	}
 	switch {
 	case !strings.EqualFold(pr.State, "open"):
-		return "", ErrNotOpen
-	case strings.EqualFold(pr.User.Login, login):
-		return "", ErrOwnPullRequest
+		return ErrNotOpen
+	case pr.User.ID == account:
+		return ErrOwnPullRequest
+	case !strings.EqualFold(pr.Head.SHA, head):
+		return ErrHeadMoved
 	}
 	pending, err := c.hasPendingReview(ctx, token, pull)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if pending {
-		return "", ErrPendingExists
+		return ErrPendingExists
 	}
-	return pr.Head.SHA, nil
+	return nil
 }
 
 // Approve submits an APPROVE review with no body on repo's pull request number,
 // pinned to commit (the head Approvable read), after checking the repository is
 // public and the token's scopes. It returns the review's web URL when GitHub gave
-// one. A POST whose answer was lost, or that got a server error, is
-// ErrOutcomeUnknown.
+// one. A POST whose answer was lost, that got a server error, or whose answer does
+// not say the review is APPROVED (unreadable, or with no state) is
+// ErrOutcomeUnknown: only an explicit APPROVED is reported as approved.
 func (c *Client) Approve(ctx context.Context, token, repo string, number int, commit string) (string, error) {
 	if number <= 0 {
 		return "", errors.New("github: no pull request number")
@@ -116,16 +123,24 @@ func (c *Client) Approve(ctx context.Context, token, repo string, number int, co
 	if err != nil && !errors.Is(err, errBodyLost) {
 		return "", err
 	}
-	var out struct {
+	type answer struct {
 		HTMLURL string `json:"html_url"`
 		State   string `json:"state"`
 	}
-	_ = json.Unmarshal(resp, &out)
+	var out answer
+	if json.Unmarshal(resp, &out) != nil {
+		out = answer{} // a partly decoded answer says nothing
+	}
 	if u, perr := url.Parse(out.HTMLURL); perr != nil || u.Scheme != "https" {
 		out.HTMLURL = ""
 	}
-	if out.State != "" && !strings.EqualFold(out.State, "APPROVED") {
-		return out.HTMLURL, fmt.Errorf("github: the review was created %s, not approved", strings.ToLower(out.State))
+	switch {
+	case strings.EqualFold(out.State, "APPROVED"):
+		return out.HTMLURL, nil
+	case out.State == "":
+		// A 200 whose body was lost or cannot be read: a review was created, but
+		// gofer cannot tell it is an approval.
+		return out.HTMLURL, ErrOutcomeUnknown
 	}
-	return out.HTMLURL, nil
+	return out.HTMLURL, fmt.Errorf("github: the review was created %s, not approved", strings.ToLower(out.State))
 }

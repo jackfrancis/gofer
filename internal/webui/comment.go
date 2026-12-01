@@ -80,7 +80,7 @@ const (
 // 0012): post the comment, then approve each pull request it certainly posted on.
 type CommentApprover interface {
 	CanApprove() bool
-	PostAndApprove(ctx context.Context, userID, login string, targets []comment.Target, body string) ([]comment.Result, error)
+	PostAndApprove(ctx context.Context, userID string, account int64, targets []comment.Target, body string) ([]comment.Result, error)
 }
 
 // approver returns the commenter's Approve PR side, if it has one.
@@ -561,6 +561,7 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 	userID := user.ID
 	view := commentView{Body: body, Selected: capPins(pins), Approve: approve}
 	ap, canApprove := h.approver()
+	account, accountOK := githubAccount(user)
 	defer func() { bt.finish(view) }()
 	switch {
 	case len(body) > maxMessageBytes:
@@ -582,8 +583,8 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 	case approve && !comment.ApprovalWords(body):
 		view.Error = approveNeedsWords
 		return
-	case approve && user.Login == "":
-		view.Error = "gofer does not know your GitHub login, so it cannot tell your own pull requests from others'; nothing was posted. Sign out and in again, then try again."
+	case approve && !accountOK:
+		view.Error = "gofer does not know your GitHub account, so it cannot tell your own pull requests from others'; nothing was posted. Sign out and in again, then try again."
 		return
 	}
 	targets, skipped, err := h.pinnedTargets(ctx, userID, pins)
@@ -600,10 +601,10 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 	if approve {
 		if refused := approveRefusal(targets, user.Login); refused != nil {
 			view.Results = refused
-			view.Error = "Approve PR needs every checked item to be someone else's pull request; nothing was posted."
+			view.Error = "Approve PR needs every checked item to be someone else's pull request whose commits gofer has read; nothing was posted."
 			return
 		}
-		results, err = ap.PostAndApprove(ctx, userID, user.Login, targets, body)
+		results, err = ap.PostAndApprove(ctx, userID, account, targets, body)
 	} else {
 		results, err = h.commenter.Post(ctx, userID, targets, body)
 	}
@@ -648,10 +649,12 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 const approveNeedsWords = "Approve PR is offered only for a comment that says lgtm or approve and cancels neither; nothing was posted."
 
 // approveRefusal checks Approve PR's targets as stored: each must be a pull request,
-// and not one login opened (GitHub does not let a user approve their own). If any
-// fails, it returns every target's result, saying why for those and that nothing was
-// posted for the rest; otherwise nil. An item stored before its author was recorded
-// passes here: GitHub's check before anything posts (comment.PostAndApprove) decides.
+// not one login opened (GitHub does not let a user approve their own), whose row
+// named the head commit it showed (Target.Head, the commit the approval is pinned
+// to). If any fails, it returns every target's result, saying why for those and that
+// nothing was posted for the rest; otherwise nil. An item stored before its author
+// was recorded passes here: GitHub's check before anything posts
+// (comment.PostAndApprove), by account id, decides.
 func approveRefusal(targets []comment.Target, login string) []comment.Result {
 	out := make([]comment.Result, len(targets))
 	refused := false
@@ -663,6 +666,9 @@ func approveRefusal(targets []comment.Target, login string) []comment.Result {
 			refused = true
 		case t.Author != "" && strings.EqualFold(t.Author, login):
 			out[i].Error = "Not posted: your own pull request, which GitHub does not let you approve."
+			refused = true
+		case t.Head == "":
+			out[i].Error = "Not posted: gofer has not read this pull request's latest commit yet, so it cannot tell which commit you would approve. Refresh the radar and try again."
 			refused = true
 		}
 	}
@@ -685,9 +691,59 @@ func (h *Handler) connectedNow(ctx context.Context, userID string) bool {
 
 // selectionValue is a radar checkbox's value: the item and the destination the row
 // showed, so a write-back that changes the item's repository or number under the
-// same ID is caught, never followed (pinnedTargets).
+// same ID is caught, never followed (pinnedTargets), and, for a pull request whose
+// head gofer knows (approvalHead), that head: the commit Approve PR may approve.
 func selectionValue(it worklist.WorkItem) string {
-	return url.Values{"id": {it.ID}, "repo": {it.GitHub.Repo}, "n": {strconv.Itoa(it.GitHub.Number)}}.Encode()
+	v := url.Values{"id": {it.ID}, "repo": {it.GitHub.Repo}, "n": {strconv.Itoa(it.GitHub.Number)}}
+	if head := approvalHead(it); head != "" {
+		v.Set("head", head)
+	}
+	return v.Encode()
+}
+
+// approvalHead is the pull request's head commit as the radar shows it, or "" when
+// gofer cannot vouch for one: the commit its CI summary was read on, unless that
+// summary is contested or from before a hide, or the review mark read another head
+// (WorkItem.ReviewState shows nothing then either).
+func approvalHead(it worklist.WorkItem) string {
+	ci := it.GitHub.CI
+	if it.Type != worklist.TypePullRequest || ci == nil || ci.Contested || ci.Stale || !commitSHA(ci.SHA) {
+		return ""
+	}
+	if m := it.GitHub.MyReview; m != nil && m.Head != "" && !strings.EqualFold(m.Head, ci.SHA) {
+		return ""
+	}
+	return strings.ToLower(ci.SHA)
+}
+
+// commitSHA reports whether s is a full commit SHA (SHA-1 or SHA-256).
+func commitSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// githubAccount is the signed-in user's numeric GitHub account id (the stable part
+// of session.User.ID, which a rename does not change).
+func githubAccount(u *session.User) (int64, bool) {
+	if u == nil || u.Provider != "github" {
+		return 0, false
+	}
+	id, ok := strings.CutPrefix(u.ID, "github:")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != id {
+		return 0, false
+	}
+	return n, true
 }
 
 // parseSelections reads the checked rows, first per item. ok is false if any could
@@ -700,8 +756,8 @@ func parseSelections(values []string) (pins []comment.Target, ok bool) {
 	for _, v := range values {
 		q, err := url.ParseQuery(v)
 		n, nerr := strconv.Atoi(q.Get("n"))
-		id, repo := q.Get("id"), q.Get("repo")
-		if err != nil || nerr != nil || id == "" || len(id) > maxPinIDBytes || len(repo) > maxPinRepoBytes {
+		id, repo, head := q.Get("id"), q.Get("repo"), q.Get("head")
+		if err != nil || nerr != nil || id == "" || len(id) > maxPinIDBytes || len(repo) > maxPinRepoBytes || (head != "" && !commitSHA(head)) {
 			ok = false
 			continue
 		}
@@ -713,7 +769,7 @@ func parseSelections(values []string) (pins []comment.Target, ok bool) {
 			break
 		}
 		// Copied, like the comment: these are kept in receipts and drafts.
-		pins = append(pins, comment.Target{ID: strings.Clone(id), Repo: strings.Clone(repo), Number: n})
+		pins = append(pins, comment.Target{ID: strings.Clone(id), Repo: strings.Clone(repo), Number: n, Head: strings.Clone(strings.ToLower(head))})
 	}
 	return pins, ok
 }
@@ -765,6 +821,7 @@ func (h *Handler) pinnedTargets(ctx context.Context, ownerID string, pins []comm
 				Reason: "now points at " + t.Repo + " #" + itoa(t.Number) + "; not the item you checked",
 			})
 		default:
+			t.Head = p.Head // the head the row showed, which the user confirmed
 			targets = append(targets, t)
 		}
 	}
