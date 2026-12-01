@@ -1,6 +1,6 @@
-// GitHub avatars: the signed-in user's in the header, and each work item's author.
-// The page ships only their URLs (data-avatar on the user's name and on each
-// author's login) and this script adds the images once the page has finished loading.
+// GitHub avatars: the signed-in user's in the header, each work item's author, and
+// each author in the radar's author filter. The page ships only their URLs
+// (data-avatar on the user's name and on each author's login) and this script adds the images once the page has finished loading.
 // An <img> in the markup would hold up the load event until the avatar arrived, and
 // a meta refresh (the processing and pending-reply views poll with one) waits for
 // that event, so a slow avatar host would delay the page noticing finished work.
@@ -26,7 +26,7 @@
   }
 
   function add() {
-    var els = document.querySelectorAll(".zz-user[data-avatar], .zz-author[data-avatar]");
+    var els = document.querySelectorAll(".zz-user[data-avatar], .zz-author[data-avatar], .zz-filter-author[data-avatar]");
     for (var i = 0; i < els.length; i++) {
       addTo(els[i]);
     }

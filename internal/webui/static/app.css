@@ -105,7 +105,9 @@ body {
 .zz-filter-all { font-weight: 600; border-bottom: 1px solid var(--border); border-radius: 6px 6px 0 0; padding-bottom: 6px; margin-bottom: 2px; }
 .zz-filter-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .zz-filter-count { color: var(--muted); font-size: 12px; }
-.zz-filter-none { font-style: italic; color: var(--muted); } /* the label filter's "No label" entry */
+.zz-filter-none { font-style: italic; color: var(--muted); } /* the label filter's "No label" entry, the author filter's "Unknown author" */
+.zz-filter-author { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.zz-filter-author .zz-avatar { width: 16px; height: 16px; flex: none; }
 /* The selected projects, listed under the toolbar while the filter narrows the radar,
    each a link to its repository's pull requests. */
 .zz-selected-projects {
