@@ -118,15 +118,15 @@ marked ready for review. Retiring one records the confirmed state (`Draft`, and
 with no stored row is stored already retired, never on the radar, to remember it.
 The stored GitHub state never moves back in time: a hit older than it
 (`agent.newerState`, which compares only copies of the same GitHub item,
-`agent.sameItem`: same type and creation time, so a new item at a reused number is
-never held back by the old one's state; a merged state always newer than an
-unmerged one, and on a tie a closed state beating an open one and a draft a ready
-copy; a recorded close tied with an open hit is settled by a direct read,
-`agent.resolveTies`, whose answer, not the hit, is written: a genuine reopen
-resurfaces with the read's fields, another contributor's draft stays retired with
-that state recorded, and a closed, older, failed or unreached read keeps the close;
-at most `maxTieReads` a refresh, inside the run's time less `tieReserve`, so the
-rest of the refresh always lands) does not write its GitHub fields
+`worklist.SameGitHubItem`, so a new item at a reused number is never held back by
+the old one's state; a merged state always newer than an unmerged one, and on a tie
+a closed state beating an open one and a draft a ready copy; a recorded close tied
+with an open hit is settled by a direct read, `agent.resolveTies`, whose answer, not
+the hit, is written: a genuine reopen resurfaces with the read's fields, another
+contributor's draft stays retired with that state recorded, a closed read keeps the
+close and records any newer state it confirms (a merge since), and an older, failed
+or unreached read keeps the close; at most `maxTieReads` a refresh, inside the run's
+time less `tieReserve`, so the rest of the refresh always lands) does not write its GitHub fields
 (`agent.keepNewerState`), though it still counts as open for retirement, so an older
 ready copy can neither reopen a draft nor roll back the time a later draft result is
 judged against. Which searches matched is current even when a payload is not, so a
@@ -213,12 +213,18 @@ Wired on the web-tier side; they define what a runtime must respect:
   in between. A run's write-back is merged into the stored item
   (`worklist.MergeRunItems`): runs own the GitHub fields, signals and scoring; the
   thread, read cursor, hidden flag and creation time always come from the store.
-  That owner state belongs to one GitHub item, not its ID (`worklist/identity.go`):
-  a write-back of a later item at a reused path and number (GitHub creation time,
-  `Signals.OpenedAt`, after the stored one's: `worklist.Replaces`) archives the
-  stored item, its thread with it, retired under `worklist.ArchivedID`, and stores
-  the later one new; a write-back about an earlier one (`worklist.Predates`) is
-  dropped; and a run's reconciliation carries nothing onto a different item.
+  That owner state belongs to one GitHub item, not its ID (`worklist/identity.go`).
+  An item's identity (`worklist.Identity`) is GitHub's immutable issue ID
+  (`GitHubRef.IssueID`, a pull request's issue's, never the pull's own id), or for a
+  copy stored before that was recorded its type and creation time
+  (`Signals.OpenedAt`); both survive a hide. A write-back of another GitHub item than
+  the stored one (`worklist.SameGitHubItem`) is the item at that path now, whichever
+  was created first, and the stored item is archived, its thread and hidden flag with
+  it, retired under `worklist.ArchivedID`, the other stored new; never decide which
+  item owns a path by creation order. The one exception is a write about an item
+  already archived from that ID, not updated on GitHub since (a run that read it
+  before it was replaced): it is dropped. A run's reconciliation carries nothing
+  onto a different item.
   Hidden and closed items are off the radar
   (`WorkItem.OnRadar`), and no bulk action (Review all, the second-opinion batch)
   draws from them. A
@@ -396,7 +402,8 @@ Wired on the web-tier side; they define what a runtime must respect:
 - Hiding an item (`internal/worklist/hide.go`) is permanent until the owner unhides
   it: no run clears `Meta.HiddenAt`, whatever changes on GitHub. A hidden item
   carries no gofer judgment: `worklist.HideItem` deletes its signals (all but the
-  labels) and its scoring metadata (`worklist.StripScoring`), `MergeRunItems` strips
+  labels and the creation time, a GitHub fact that is part of its identity) and its
+  scoring metadata (`worklist.StripScoring`), `MergeRunItems` strips
   every write-back while it stays hidden (inside the store's update, so the run sends
   its fresh signals: the owner may unhide the item before they land), `SetResearch`
   drops research for it, `Rescore` leaves it unscored, and the selection a run reads
@@ -706,10 +713,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   this account still finds its results first; only it gets its comment offered
   again, never a key whose account cannot be verified (`keyUnverified`) or another
   account's. Each checkbox
-  carries its row's repository and number (`selectionValue`), and a row whose item
-  now names another is skipped, never redirected (`pinnedTargets`). A refill
-  re-checks a row only while it names the destination it was checked for
-  (`pinMatches`). An unsent comment is kept per owner (`saveDraft`) only from a
+  carries its row's item identity (`worklist.Identity`), repository and number
+  (`selectionValue`), and a row whose item is now another GitHub item (a reused ID)
+  or names another destination is skipped, never redirected (`pinnedTargets`). A
+  refill re-checks a row only while it is that item and names the destination it
+  was checked for (`pinMatches`). An unsent comment is kept per owner (`saveDraft`) only from a
   verified, unused form of that account posted without a grant (kept with its key,
   so the original tab and the restored form share one batch, `restoreDraft`) or a
   batch that posted nothing and left the grant gone (never a partial or unknown

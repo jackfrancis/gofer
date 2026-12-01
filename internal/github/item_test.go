@@ -20,14 +20,14 @@ func TestFetchItemPullRequest(t *testing.T) {
 		switch r.URL.Path {
 		case "/repos/o/r/issues/7":
 			// The issues endpoint says ready; the pull says draft and wins.
-			_, _ = w.Write([]byte(`{"number":7,"title":"Add a cache","html_url":"https://github.com/o/r/pull/7","state":"open","draft":false,
+			_, _ = w.Write([]byte(`{"id":555,"number":7,"title":"Add a cache","html_url":"https://github.com/o/r/pull/7","state":"open","draft":false,
 				"updated_at":"2026-03-04T05:06:07Z","created_at":"2026-03-01T00:00:00Z","comments":3,
 				"repository_url":"` + "http://" + r.Host + `/repos/o/r",
 				"user":{"login":"Alice","avatar_url":"https://avatars.githubusercontent.com/u/42?v=4"},
 				"assignees":[{"login":"me"}],"labels":[{"name":"bug","color":"d73a4a"}],
 				"pull_request":{"url":"x"}}`))
 		case "/repos/o/r/pulls/7":
-			_, _ = w.Write([]byte(`{"number":7,"title":"Add a cache","html_url":"https://github.com/o/r/pull/7","state":"open","draft":true,"merged_at":null,
+			_, _ = w.Write([]byte(`{"id":999,"number":7,"title":"Add a cache","html_url":"https://github.com/o/r/pull/7","state":"open","draft":true,"merged_at":null,
 				"updated_at":"2026-03-04T05:06:07Z","created_at":"2026-03-01T00:00:00Z","comments":3,
 				"user":{"login":"Alice","avatar_url":"https://avatars.githubusercontent.com/u/42?v=4"},
 				"assignees":[{"login":"me"}],"labels":[{"name":"bug","color":"d73a4a"}],
@@ -43,6 +43,9 @@ func TestFetchItemPullRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	it := got.Item
+	if it.GitHub.IssueID != 555 {
+		t.Fatalf("issue id = %d, want the issue's (555), never the pull's", it.GitHub.IssueID)
+	}
 	if it.ID != "github:o/r#7" || it.GitHub.Repo != "o/r" || it.Type != worklist.TypePullRequest {
 		t.Fatalf("item = %q %q %q", it.ID, it.GitHub.Repo, it.Type)
 	}

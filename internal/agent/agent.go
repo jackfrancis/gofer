@@ -284,7 +284,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// the item in one second, or when the search lags: only a direct read can tell,
 	// and what it reads is what is written (resolveTies).
 	now := time.Now().UTC()
-	items, reopened, tiedDrafts := resolveTies(ctx, gh, holder.Token(), items, existing, now)
+	items, reopened, tiedRetired := resolveTies(ctx, gh, holder.Token(), items, existing, now)
 	items, pinned := keepNewerState(items, existing, reopened)
 	items, carried := reconcileFetched(items, existing, fetch.ReviewRequestsComplete)
 	reviews := reviewSearch{hits: freshRequests(items, carried), complete: fetch.ReviewRequestsComplete} // before retired items join the write
@@ -310,7 +310,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 		log.Info("ingest: retired other contributors' drafts", "count", len(drafts))
 		items = append(items, drafts...)
 	}
-	items = append(items, tiedDrafts...)
+	items = append(items, tiedRetired...)
 	// An empty write-back does not mean there is nothing to enrich: a live item the
 	// search found as an older copy is left out when nothing about it changed
 	// (settlePins), yet its CI may have moved on the same commit, and a request kept
@@ -664,14 +664,16 @@ const tieReserve = enrichReserve
 //     kept, which only the search knows) and named in reopened, for keepNewerState to
 //     take whatever newerState says;
 //   - another contributor's open draft: the item stays retired, with the draft state
-//     read recorded (returned in drafts, to write);
-//   - closed, older than the recorded close, another item, or unreadable: the close
-//     stands (a stale hit must never undo a real close), and the next refresh asks
-//     again.
+//     read recorded (returned in retired, to write);
+//   - closed: the close stands, and a newer state it confirms (a merge since, a later
+//     close) is recorded with it (returned in retired), so a later search lagging it
+//     cannot undo it either;
+//   - older than the recorded close, another item, or unreadable: the close stands (a
+//     stale hit must never undo a real close), and the next refresh asks again.
 //
 // The reads run inside the run's time less tieReserve, at most maxTieReads of them;
 // a tie they do not reach stays closed. fetched is not changed.
-func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, existing []worklist.WorkItem, now time.Time) (items []worklist.WorkItem, reopened map[string]bool, drafts []worklist.WorkItem) {
+func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, existing []worklist.WorkItem, now time.Time) (items []worklist.WorkItem, reopened map[string]bool, retired []worklist.WorkItem) {
 	stored := make(map[string]worklist.WorkItem, len(existing))
 	for _, it := range existing {
 		stored[it.ID] = it
@@ -708,12 +710,20 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 		}
 		it := read.Item
 		it.ID, it.GitHub.Repo = old.ID, old.GitHub.Repo
-		if isClosed(it) || !sameItem(old, it) || it.GitHub.UpdatedAt.Before(old.GitHub.UpdatedAt) {
+		if !sameItem(old, it) || it.GitHub.UpdatedAt.Before(old.GitHub.UpdatedAt) {
+			continue
+		}
+		if isClosed(it) {
+			// Still retired, the retirement time standing; recorded only if the read
+			// holds a newer state than the store.
+			if newerState(it, old) {
+				retired = append(retired, retire(it, old.Meta.CompletedAt))
+			}
 			continue
 		}
 		if read.OthersDraft {
 			// Still retired, as retireDrafts keeps one: the retirement time stands.
-			drafts = append(drafts, retire(it, old.Meta.CompletedAt))
+			retired = append(retired, retire(it, old.Meta.CompletedAt))
 			continue
 		}
 		if slices.Contains(hit.Signals.Reasons, worklist.ReasonReviewRequested) {
@@ -725,7 +735,7 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 		items[i] = it
 		reopened[it.ID] = true
 	}
-	return items, reopened, drafts
+	return items, reopened, retired
 }
 
 // sameItem reports whether a and b, stored under one ID, are copies of the same

@@ -1,19 +1,41 @@
 package worklist
 
-import "time"
+import (
+	"strconv"
+	"time"
+)
 
 // An item's ID is its GitHub path and number ("github:owner/name#N"), and a path can
-// be reused: a repository deleted and recreated, or another one renamed onto it,
-// numbers its items afresh. GitHub's creation time (Signals.OpenedAt, created_at,
-// which never changes for an item) tells the copies apart. These rules are applied
-// wherever a fetched copy meets the stored one: the run's reconciliation, and the
-// merge that stores its write-back (MergeRunItems).
+// be reused: a repository deleted and recreated numbers its items afresh, and another
+// repository renamed onto a vacated path brings its own items, created before or after
+// the ones that left. So the ID does not name a GitHub item; its identity does
+// (Identity): GitHub's own immutable ID for the issue (GitHubRef.IssueID, a pull
+// request's issue), or, for a copy stored before that was recorded, its type and
+// creation time (Signals.OpenedAt, GitHub's created_at). Both are GitHub facts that
+// hiding keeps (StripScoring). These rules apply wherever a fetched copy meets the
+// stored one: the run's reconciliation, the merge that stores its write-back
+// (MergeRunItems), and a bulk comment's checked rows, which name the identity they
+// were checked for.
+
+// Identity is the item's GitHub identity as a string: "gh-<issue id>" when GitHub's
+// ID is recorded, else "<type>-<creation time>", else "<type>", else "" (unknown).
+func Identity(it WorkItem) string {
+	switch {
+	case it.GitHub.IssueID != 0:
+		return "gh-" + strconv.FormatInt(it.GitHub.IssueID, 10)
+	case !it.Signals.OpenedAt.IsZero():
+		return string(it.Type) + "-" + it.Signals.OpenedAt.UTC().Format(time.RFC3339)
+	}
+	return string(it.Type)
+}
 
 // SameGitHubItem reports whether a and b, stored under one ID, are copies of the same
-// GitHub item: the same type, created at the same time. A copy that does not record
-// its creation time (stored before it was, or stripped by a hide) is taken to be the
-// same item.
+// GitHub item: the same GitHub ID when both record one, else the same type, created at
+// the same time. What a copy does not record (stored before it was) is taken to match.
 func SameGitHubItem(a, b WorkItem) bool {
+	if a.GitHub.IssueID != 0 && b.GitHub.IssueID != 0 {
+		return a.GitHub.IssueID == b.GitHub.IssueID
+	}
 	if a.Type != "" && b.Type != "" && a.Type != b.Type {
 		return false
 	}
@@ -21,23 +43,9 @@ func SameGitHubItem(a, b WorkItem) bool {
 	return ao.IsZero() || bo.IsZero() || ao.Equal(bo)
 }
 
-// Replaces reports whether incoming is a later GitHub item at stored's ID: both record
-// their creation times, and incoming was created after stored. The stored item, its
-// conversation with it, is then archived under ArchivedID, and incoming stored as new
-// (MergeRunItems).
-func Replaces(incoming, stored WorkItem) bool {
-	return !stored.Signals.OpenedAt.IsZero() && incoming.Signals.OpenedAt.After(stored.Signals.OpenedAt)
-}
-
-// Predates reports whether incoming is an earlier GitHub item than the one at stored's
-// ID: a write-back about the item the ID held before a replacement (a run that read
-// it before the replacement landed). MergeRunItems drops it.
-func Predates(incoming, stored WorkItem) bool {
-	return !incoming.Signals.OpenedAt.IsZero() && incoming.Signals.OpenedAt.Before(stored.Signals.OpenedAt)
-}
-
-// ArchivedID is the ID a replaced item is kept under (MergeRunItems): its own ID with
-// its creation time, so it is the same whichever write archives it.
+// ArchivedID is the ID an item replaced at its ID by another GitHub item is kept
+// under (MergeRunItems): its own ID with its identity, so it is the same whichever
+// write archives it, and a later write about that item finds it.
 func ArchivedID(it WorkItem) string {
-	return it.ID + "@" + it.Signals.OpenedAt.UTC().Format(time.RFC3339)
+	return it.ID + "@" + Identity(it)
 }

@@ -137,7 +137,7 @@ func selections(ids ...string) []string {
 		ref := strings.TrimPrefix(id, "github:")
 		j := strings.LastIndex(ref, "#")
 		n, _ := strconv.Atoi(ref[j+1:])
-		out[i] = selectionValue(worklist.WorkItem{ID: id, GitHub: worklist.GitHubRef{Repo: ref[:j], Number: n}})
+		out[i] = selectionValue(worklist.WorkItem{ID: id, Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: ref[:j], Number: n}})
 	}
 	return out
 }
@@ -1080,5 +1080,50 @@ func TestCommentReceiptBoundsDisplayFields(t *testing.T) {
 	}
 	if size > 4<<10 {
 		t.Errorf("the receipt keeps %d bytes of display text", size)
+	}
+}
+
+// A row checked before another GitHub item was stored at its reused ID (a repository
+// recreated or renamed onto the path) never resolves to that item: the row names the
+// identity it was checked for, and the ID, repository and number alone still match.
+// (Reproduced in the PR #70 review, without sending a comment.)
+func TestCommentSelectionNeverFollowsAReplacement(t *testing.T) {
+	h := commentFixture(t, nil)
+	ctx := context.Background()
+	old, found, err := h.store.Get(ctx, commentOwner, "github:a/one#1")
+	if !found || err != nil {
+		t.Fatal(found, err)
+	}
+	old.Signals.OpenedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	old.GitHub.Title = "Previously checked PR"
+	if err := h.store.Upsert(ctx, commentOwner, old); err != nil {
+		t.Fatal(err)
+	}
+	pins, ok := parseSelections([]string{selectionValue(old)})
+	if !ok {
+		t.Fatal("bad form data")
+	}
+	next := old
+	next.GitHub.Title = "Different replacement PR"
+	next.Signals.OpenedAt = old.Signals.OpenedAt.AddDate(0, 1, 0)
+	if err := h.store.Update(ctx, commentOwner, func(current []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		return worklist.MergeRunItems(current, []worklist.WorkItem{next}), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	targets, skipped, err := h.pinnedTargets(ctx, commentOwner, pins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) > 0 {
+		t.Fatalf("the selection for %q resolved to %q", old.GitHub.Title, targets[0].Title)
+	}
+	if len(skipped) != 1 || !strings.Contains(skipped[0].Reason, "different item") {
+		t.Fatalf("skipped = %+v; want the row skipped as a different item", skipped)
+	}
+	// Nor is the row checked again on the radar for the replacement.
+	cur, _, _ := h.store.Get(ctx, commentOwner, old.ID)
+	if pinMatches(pins[0], cur) {
+		t.Fatal("the old row's pin matches the replacement")
 	}
 }

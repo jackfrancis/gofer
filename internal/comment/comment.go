@@ -61,6 +61,7 @@ type GitHub interface {
 // Target is one item a comment goes to.
 type Target struct {
 	ID     string // the worklist item id
+	Key    string // the item's GitHub identity (worklist.Identity), so a reused id is not followed to another item
 	Repo   string
 	Number int
 	Title  string

@@ -191,3 +191,83 @@ func TestRunIngestTieReadsKeepTheWriteBudget(t *testing.T) {
 		}
 	})
 }
+
+// storeRefresh runs a full refresh against store whose PR search returns hit, and
+// whose direct reads of o/r#1 answer issue and pull.
+func storeRefresh(t *testing.T, store worklist.Store, hit, issue, pull string) {
+	t.Helper()
+	var reads int
+	srv := fullRefreshServer(t, hit, issue, pull, &reads)
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(store, "owner")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Hiding keeps an item's identity (its creation time is a GitHub fact, not a
+// judgment), so a hidden predecessor is archived like any other, its conversation and
+// hidden flag with it, and the replacement starts clean. (Reproduced in the PR #70
+// review, through the real hide.)
+func TestRunIngestHiddenPredecessorIsArchived(t *testing.T) {
+	old := prItem(1, worklist.Message{ID: "p1", Role: worklist.RoleUser, Content: "notes for the original item"})
+	old.GitHub.Title = "Original"
+	old.Signals.OpenedAt = mustTime(tieOpened)
+	old.GitHub.UpdatedAt = mustTime(tieAt)
+	worklist.HideItem(&old, mustTime(tieLater))
+	mem := worklist.NewMemoryStore()
+	mem.Seed("owner", old)
+	const creation = "2026-03-01T10:00:00Z"
+	hit := tieHit(1, "Replacement PR", creation, creation, false)
+	storeRefresh(t, mem, hit, hit, tiePull(1, "Replacement PR", creation, creation, false))
+	rows, _ := mem.List(context.Background(), "owner")
+	got, _, _ := mem.Get(context.Background(), "owner", old.ID)
+	if len(rows) != 2 || got.GitHub.Title != "Replacement PR" || !got.OnRadar() || len(got.Thread) != 0 {
+		t.Fatalf("rows=%d title=%q hidden=%t onRadar=%t thread=%+v", len(rows), got.GitHub.Title, got.IsHidden(), got.OnRadar(), got.Thread)
+	}
+	archived, ok, _ := mem.Get(context.Background(), "owner", worklist.ArchivedID(old))
+	if !ok || !archived.IsHidden() || len(archived.Thread) != 1 {
+		t.Fatalf("the hidden predecessor was not archived whole: ok=%v %+v", ok, archived)
+	}
+}
+
+// A repository renamed onto a vacated path brings its own items, which may have been
+// created before the ones that left: the open PR found there is the item now, not a
+// stale write. (Reproduced in the PR #70 review.)
+func TestRunIngestEarlierCreatedItemAtThePath(t *testing.T) {
+	old := closedAtTie()
+	old.GitHub.Merged = true
+	old.GitHub.Title = "Original merged PR"
+	mem := worklist.NewMemoryStore()
+	mem.Seed("owner", old)
+	const otherCreation = "2025-02-01T09:00:00Z"
+	const freshUpdate = "2026-03-02T09:00:00Z"
+	const otherTitle = "Open PR from existing repo now at o/r"
+	hit := tieHit(1, otherTitle, otherCreation, freshUpdate, false)
+	for range 2 {
+		storeRefresh(t, mem, hit, hit, tiePull(1, otherTitle, otherCreation, freshUpdate, false))
+	}
+	got, _, _ := mem.Get(context.Background(), "owner", old.ID)
+	if !got.OnRadar() || got.GitHub.Title != otherTitle {
+		t.Fatalf("stored title=%q merged=%t onRadar=%t; want the open PR now at the path", got.GitHub.Title, got.GitHub.Merged, got.OnRadar())
+	}
+}
+
+// A tie's direct read that finds the PR merged since records the merge, so a later
+// search lagging it cannot reopen the item. (Reproduced in the PR #70 review.)
+func TestRunIngestTieRecordsAConfirmedMerge(t *testing.T) {
+	old := closedAtTie()
+	mem := worklist.NewMemoryStore()
+	mem.Seed("owner", old)
+	const mergeAt = "2026-02-01T00:00:02Z"
+	closed := strings.Replace(tieHit(1, "Merged", tieOpened, mergeAt, false), `"state":"open"`, `"state":"closed"`, 1)
+	merged := strings.Replace(tiePull(1, "Merged", tieOpened, mergeAt, false), `"state":"open"`, `"state":"closed","merged_at":"`+mergeAt+`"`, 1)
+	storeRefresh(t, mem, tieHit(1, "Open before first close", tieOpened, tieAt, false), closed, merged)
+	got, _, _ := mem.Get(context.Background(), "owner", old.ID)
+	if !got.GitHub.Merged || !got.GitHub.UpdatedAt.Equal(mustTime(mergeAt)) || got.OnRadar() {
+		t.Fatalf("the confirmed merge was not recorded: merged=%v updated=%s onRadar=%v", got.GitHub.Merged, got.GitHub.UpdatedAt, got.OnRadar())
+	}
+	storeRefresh(t, mem, tieHit(1, "Open briefly between close and merge", tieOpened, tieLater, false), closed, merged)
+	got, _, _ = mem.Get(context.Background(), "owner", old.ID)
+	if got.OnRadar() || !got.GitHub.Merged {
+		t.Fatalf("merged PR resurrected: onRadar=%t state=%s merged=%t title=%q", got.OnRadar(), got.GitHub.State, got.GitHub.Merged, got.GitHub.Title)
+	}
+}

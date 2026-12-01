@@ -64,6 +64,11 @@ const (
 
 // GitHubRef identifies the upstream GitHub item.
 type GitHubRef struct {
+	// IssueID is GitHub's own immutable ID for the issue (for a pull request, its
+	// issue's), which a reused path and number never share: the item's identity
+	// (identity.go). An item stored before it was recorded has none until the next
+	// refresh.
+	IssueID   int64     `json:"issue_id,omitempty"`
 	Number    int       `json:"number"`
 	Repo      string    `json:"repo"`
 	Title     string    `json:"title"`

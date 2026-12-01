@@ -44,11 +44,13 @@ import (
 // state: a run cannot create a thread. A field the run read cut to size (Project)
 // and returned unchanged takes its stored value again.
 //
-// The owner's state belongs to one GitHub item, not to its ID (identity.go): a
-// write-back of a later item at a reused ID (Replaces) archives the stored item, its
-// conversation and hidden flag with it, under ArchivedID, retired, and stores the
-// later one as new; a write-back about an earlier item than the stored one
-// (Predates), which the run read before a replacement landed, is dropped.
+// The owner's state belongs to one GitHub item, not to its ID (identity.go). A
+// write-back of another GitHub item than the stored one (SameGitHubItem) is the item
+// at that path now, whenever either was created, unless it is a write about an item
+// already archived from this ID (one at its ArchivedID) that GitHub has not updated
+// since: a run that read that item before it was replaced. That write is dropped.
+// Otherwise the stored item is archived, its conversation and hidden flag with it,
+// under ArchivedID, retired, and the incoming one stored as new.
 func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	stored := make(map[string]WorkItem, len(current))
 	for _, it := range current {
@@ -57,10 +59,10 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	out := make([]WorkItem, 0, len(incoming))
 	for _, it := range incoming {
 		old, ok := stored[it.ID]
-		if ok && Predates(it, old) {
-			continue
-		}
-		if ok && Replaces(it, old) {
+		if ok && !SameGitHubItem(it, old) {
+			if a, was := stored[ArchivedID(it)]; was && !it.GitHub.UpdatedAt.After(a.GitHub.UpdatedAt) {
+				continue // about the item archived from this ID, as it was then
+			}
 			out = append(out, archive(old))
 			ok = false
 		}

@@ -296,6 +296,9 @@ type searchResponse struct {
 }
 
 type searchItem struct {
+	// IssueID is GitHub's immutable ID for the issue (a pull request's issue): the
+	// item's identity (worklist.Identity). A pull's own "id" is another number.
+	IssueID       int64     `json:"id"`
 	Number        int       `json:"number"`
 	Title         string    `json:"title"`
 	HTMLURL       string    `json:"html_url"`
@@ -414,6 +417,7 @@ func (it searchItem) workItem(reasons []worklist.Reason, now time.Time) worklist
 		Source: "github",
 		Type:   itemType,
 		GitHub: worklist.GitHubRef{
+			IssueID:     it.IssueID,
 			Number:      it.Number,
 			Repo:        repo,
 			Title:       it.Title,
@@ -763,7 +767,8 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 		}
 		issue := it
 		it = pr.searchItem
-		it.StateReason = "" // an issue's close reason; a pull request has none
+		it.IssueID = issue.IssueID // the pull's own id is another number
+		it.StateReason = ""        // an issue's close reason; a pull request has none
 		it.RepositoryURL = issue.RepositoryURL
 		it.Reactions = issue.Reactions
 		it.PullRequest = issue.PullRequest
