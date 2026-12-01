@@ -288,7 +288,7 @@
       {{else if .ConvEnabled}}
       <form class="zz-chat-form" method="post" action="/items/thread">
         <input type="hidden" name="id" value="{{.Item.ID}}">
-        {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" placeholder="e.g. draft a review request for this PR" data-keep-unsent></textarea>
+        {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" placeholder="e.g. draft a review request for this PR"></textarea>
         <div class="zz-chat-actions">
           {{if gt (len .ModelOptions) 1}}
           <label class="zz-model-picker">
@@ -358,7 +358,7 @@
           {{end}}
           {{if or .Items .Waiting .HiddenItems}}
           {{/* Filters the rows already on the page by title as you type (search.js, which reveals it); a view only, so bulk actions keep the project and label filters' scope. */}}
-          {{/* data-account binds the query kept for the tab to this account, as the filter cookies are bound. */}}<form class="zz-search" role="search" data-search{{with .User}} data-account="{{.ID}}"{{end}} hidden>
+          {{/* data-account binds the query kept for the tab to this account, as the filter cookies are bound. */}}<form class="zz-search" role="search" data-search data-reload-free{{with .User}} data-account="{{.ID}}"{{end}} hidden>
             <input class="zz-search-input" type="search" placeholder="Search titles" aria-label="Search item titles" autocomplete="off" spellcheck="false" data-search-input title="Show only items whose title contains this text (press / to jump here). Bulk actions still cover every item the project and label filters select.">
           </form>
           {{end}}

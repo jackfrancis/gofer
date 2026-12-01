@@ -181,8 +181,8 @@ func TestThreadWatchesTheRefreshItAwaits(t *testing.T) {
 	if !strings.Contains(page, "Waiting for the next refresh<noscript> &middot; <a href=\"/items/thread?id=github%3Ao%2Fr%231\">Reload</a></noscript>") {
 		t.Errorf("the awaiting header offers a reload link without script:\n%s", threadHead(t, page))
 	}
-	if strings.Contains(page, "http-equiv") || !strings.Contains(page, "data-keep-unsent") {
-		t.Errorf("the thread neither meta-refreshes for the watch nor lets reload.js drop unsent text:\n%s", page)
+	if strings.Contains(page, "http-equiv") {
+		t.Errorf("the thread does not meta-refresh for the watch:\n%s", page)
 	}
 	if s := x.poll(w); s.Reload {
 		t.Fatal("nothing ran yet")
@@ -201,20 +201,38 @@ func TestThreadWatchesTheRefreshItAwaits(t *testing.T) {
 	}
 }
 
-// reload.js waits while the thread's composer holds unsent text, saves the thread's
-// place before reloading, and stops once the page starts leaving.
-func TestReloadScriptKeepsTheThread(t *testing.T) {
-	b, err := staticFS.ReadFile("static/reload.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	js := string(b)
-	for _, want := range []string{`textarea[data-keep-unsent]`, `new Event("gofer:reload")`, `addEventListener("beforeunload", leave)`, `addEventListener("submit", leave)`} {
-		if !strings.Contains(js, want) {
-			t.Errorf("reload.js lacks %s", want)
+// Both reloading scripts wait while any form control differs from what the page
+// rendered (unsent text, a draft review's unchecked Approval box), except in a form
+// marked data-reload-free (the title search, whose query is restored on load). reload.js
+// saves the thread's place before reloading, and both stop once the page starts
+// leaving, but not on a submit a form's own script cancelled (the title search's Enter).
+func TestReloadScriptsKeepChoices(t *testing.T) {
+	for _, name := range []string{"reload.js", "thread.js"} {
+		b, err := staticFS.ReadFile("static/" + name)
+		if err != nil {
+			t.Fatal(err)
 		}
+		js := string(b)
+		for _, want := range []string{
+			"return changed();", `c.form.hasAttribute("data-reload-free")`, "c.checked !== c.defaultChecked", "c.value !== c.defaultValue", "c.selectedIndex !== d",
+			`addEventListener("beforeunload", leave)`, "if (!e.defaultPrevented)",
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("%s lacks %s", name, want)
+			}
+		}
+		if strings.Contains(js, `addEventListener("submit", leave)`) {
+			t.Errorf("%s stops polling on a cancelled submit", name)
+		}
+	}
+	if b, _ := staticFS.ReadFile("static/reload.js"); !strings.Contains(string(b), `new Event("gofer:reload")`) {
+		t.Error("reload.js does not let the thread save its place")
 	}
 	if b, _ := staticFS.ReadFile("static/thread.js"); !strings.Contains(string(b), `addEventListener("gofer:reload", save)`) {
 		t.Error("thread.js does not save its place before reload.js reloads")
+	}
+	radar := renderPage(t, pageData{View: "worklist", Items: []worklist.WorkItem{pr(1, "A PR")}})
+	if !strings.Contains(radar, `<form class="zz-search" role="search" data-search data-reload-free`) {
+		t.Error("the title search's restored query must not hold the radar's reload")
 	}
 }

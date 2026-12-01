@@ -31,7 +31,7 @@ func TestRadarSearchTagsEveryRow(t *testing.T) {
 
 	for _, want := range []string{
 		`<script src="/static/search.js" defer></script>`,
-		`<form class="zz-search" role="search" data-search data-account="u1" hidden>`,
+		`<form class="zz-search" role="search" data-search data-reload-free data-account="u1" hidden>`,
 		`data-search-input`,
 		`<span data-search-total>1 item on your radar</span><span data-search-count hidden></span>`,
 		`data-search-empty hidden`,

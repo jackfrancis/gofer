@@ -14,8 +14,9 @@
 //
 // With data-refresh-secs, this script is the poll: it reloads that many seconds after
 // the load event (when the meta refresh would have), but not while the user is
-// mid-input (a form control has focus, a menu is open, or the composer holds unsent
-// text); it checks again a poll later, as reload.js does on the radar. It stops once
+// mid-input (a form control has focus, a menu is open, or a control differs from
+// what the page rendered: unsent text, a draft review's unchecked box); it checks
+// again a poll later, as reload.js does. It stops once
 // the page starts navigating away, so it never cancels a post or a followed link.
 (function () {
   "use strict";
@@ -84,6 +85,47 @@
     });
   }
 
+  // changed reports whether a form control holds a choice made since the page
+  // loaded (text typed, a box unchecked, another option picked): a reload would put
+  // back what the page rendered, such as a draft review's Approval box. A form marked
+  // data-reload-free (the radar's title search) is left out;
+  // reload.js keeps this same rule.
+  function changed() {
+    var els = document.querySelectorAll("input, textarea, select");
+    for (var i = 0; i < els.length; i++) {
+      var c = els[i];
+      if (!c.form || c.form.hasAttribute("data-reload-free")) {
+        continue;
+      }
+      var t = c.type;
+      if (t === "hidden" || t === "submit" || t === "button" || t === "reset" || t === "image" || t === "file") {
+        continue;
+      }
+      if (t === "checkbox" || t === "radio") {
+        if (c.checked !== c.defaultChecked) {
+          return true;
+        }
+      } else if (c.tagName === "SELECT") {
+        // A single select with no option marked selected shows its first.
+        var d = 0;
+        for (var j = 0; j < c.options.length; j++) {
+          var o = c.options[j];
+          if (c.multiple && o.selected !== o.defaultSelected) {
+            return true;
+          }
+          if (o.defaultSelected) {
+            d = j;
+          }
+        }
+        if (!c.multiple && c.options.length && c.selectedIndex !== d) {
+          return true;
+        }
+      } else if (c.value !== c.defaultValue) {
+        return true;
+      }
+    }
+    return false;
+  }
   document.addEventListener("submit", save);
   // reload.js reloads the thread once a refresh it awaits has ended.
   document.addEventListener("gofer:reload", save);
@@ -103,7 +145,11 @@
       leaving = true;
       clearTimeout(timer);
     };
-    document.addEventListener("submit", leave);
+    document.addEventListener("submit", function (e) {
+      if (!e.defaultPrevented) { // a submit a form's script cancelled leaves nothing
+        leave();
+      }
+    });
     window.addEventListener("beforeunload", leave);
     window.addEventListener("pageshow", function (e) {
       if (e.persisted) {
@@ -119,8 +165,7 @@
       if (a && a.form && a.matches("input, select, textarea")) {
         return true;
       }
-      var box = document.querySelector(".zz-chat-form textarea");
-      return !!(box && box.value.trim() !== "");
+      return changed();
     };
     var reload = function () {
       if (leaving) {

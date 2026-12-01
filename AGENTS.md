@@ -379,9 +379,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   leaves it out, though `Rescore` would score it). The waiting look is on the row
   (`zz-item--waiting`, `itemRow.Waiting`), never on the radar's section. While the
   item awaits its refresh (after Unhide) the thread loads `reload.js`, its version
-  read before the item; reload.js waits while a `data-keep-unsent` composer holds
-  text, fires `gofer:reload` first (thread.js saves the scroll), and stops once the
-  page starts leaving. Without script the header links a reload.
+  read before the item; it fires `gofer:reload` first (thread.js saves the scroll).
+  Without script the header links a reload. Neither reload.js nor thread.js's poll
+  reloads while any form control differs from what the page rendered (`changed`:
+  unsent text, a draft review's unchecked Approval box), outside a form marked
+  `data-reload-free` (the title search, whose query search.js restores); both stop
+  once the page starts leaving, but not on a submit a form's script cancelled
+  (`defaultPrevented`).
 - The Discuss thread keeps its scroll position across its own reloads
   (`static/thread.js`): before a form on the page submits, and before its poll for a
   pending reply reloads, it saves the offset per item in `sessionStorage` (briefly)
