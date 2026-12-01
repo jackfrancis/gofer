@@ -400,6 +400,9 @@ func TestSubmitReviewRefusals(t *testing.T) {
 		"diff":      {&reviewAPI{state: "open", head: reviewHead, pending: pending, patches: map[string]string{"a.go": reviewPatch, "dep.go": "@@ -0,0 +1 @@\n+dep"}}, approval, ErrHeadMoved},
 		"closed":    {&reviewAPI{state: "closed", head: reviewHead, pending: pending}, approval, ErrNotOpen},
 		"lost":      {&reviewAPI{state: "open", head: reviewHead, pending: pending, submitAns: http.StatusBadGateway}, approval, ErrOutcomeUnknown},
+		// A comment carrying the approval commands (the owner's own pull request) is
+		// held to their revision too.
+		"comment pushed": {&reviewAPI{state: "open", head: "f00", pending: pending}, Submission{ReviewID: 5, Body: "/lgtm\n/approve", Commit: reviewHead, BaseRef: "main", Diff: approved}, ErrHeadMoved},
 	} {
 		_, err := New(tc.api.server(t).URL, nil).SubmitReview(context.Background(), token, "org/public", 7, tc.sub)
 		if !errors.Is(err, tc.want) {
@@ -409,10 +412,20 @@ func TestSubmitReviewRefusals(t *testing.T) {
 			t.Errorf("%s: submitted %v", name, tc.api.submitted)
 		}
 	}
+	// Only a state GitHub gives a submitted review retires it; a missing or unknown
+	// one is an error that leaves the receipt retryable.
+	for _, state := range []string{"", "WEIRD"} {
+		api := &reviewAPI{state: "open", head: reviewHead, pending: map[string]string{"state": state, "body": "/lgtm\n/approve"}}
+		_, err := New(api.server(t).URL, nil).SubmitReview(context.Background(), token, "org/public", 7, approval)
+		if err == nil || errors.Is(err, ErrReviewGone) || api.submitted != nil {
+			t.Errorf("state %q: err %v, submitted %v", state, err, api.submitted)
+		}
+	}
 	for name, sub := range map[string]Submission{
-		"no id":       {Body: "x"},
-		"no body":     {ReviewID: 5, Body: " "},
-		"no revision": {ReviewID: 5, Body: "x", Approve: true},
+		"no id":         {Body: "x"},
+		"half revision": {ReviewID: 5, Body: "x", Diff: approved},
+		"no body":       {ReviewID: 5, Body: " "},
+		"no revision":   {ReviewID: 5, Body: "x", Approve: true},
 	} {
 		api := &reviewAPI{state: "open", head: reviewHead, pending: pending}
 		if _, err := New(api.server(t).URL, nil).SubmitReview(context.Background(), token, "org/public", 7, sub); err == nil || len(api.calls) != 0 {

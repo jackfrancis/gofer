@@ -163,10 +163,11 @@
                 <input type="hidden" name="id" value="{{$.Item.ID}}">
                 <input type="hidden" name="msg" value="{{$.Item.TurnKey $.Draft.Index}}">
                 <input type="hidden" name="at" value="{{.At.UnixNano}}">
+                <input type="hidden" name="event" value="{{if $.Draft.SubmitApprove}}approve{{else}}comment{{end}}">
                 <button class="btn btn-sm btn-primary" type="submit" title="Submits the pending review on GitHub as you, {{if $.Draft.SubmitApprove}}as an approval{{else}}as a comment{{end}}, with the summary below">{{if $.Draft.SubmitApprove}}Submit and approve{{else}}Submit review{{end}}</button>
                 <a class="btn btn-sm" href="{{with .URL}}{{.}}{{else}}{{$.Draft.PRURL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open pending review on GitHub</a>
               </form>
-              <p class="zz-meta">gofer submits the pending review {{if $.Draft.SubmitApprove}}as an approval{{else}}as a comment{{end}}, as you{{with userHandle $.User}} ({{.}}){{end}}, with exactly the summary below.{{if $.Draft.OwnPR}} GitHub does not let you approve your own pull request, so it goes as a comment, with the approval commands as text.{{end}} gofer submits it only while it is still pending with that summary{{if $.Draft.SubmitApprove}}, and approves only while the pull request still shows the revision the review read{{end}}. Inline comments you edited on GitHub are kept as they are.</p>
+              <p class="zz-meta">gofer submits the pending review {{if $.Draft.SubmitApprove}}as an approval{{else}}as a comment{{end}}, as you{{with userHandle $.User}} ({{.}}){{end}}, with exactly the summary below.{{if $.Draft.OwnPR}} GitHub does not let you approve your own pull request, so it goes as a comment, with the approval commands as text.{{end}} gofer submits it only while it is still pending with that summary{{if or $.Draft.SubmitApprove $.Draft.OwnPR}}, and with the approval commands only while the pull request still shows the revision the review read{{end}}. Inline comments you edited on GitHub are kept as they are.</p>
               {{else}}
               <div class="zz-actions"><a class="btn btn-sm btn-primary" href="{{with .URL}}{{.}}{{else}}{{$.Draft.PRURL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open pending review on GitHub</a></div>
               {{end}}

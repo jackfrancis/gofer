@@ -172,7 +172,7 @@ func TestSubmitReviewOutcomes(t *testing.T) {
 		"gone":     {ghcomment.ErrReviewGone, false, true, "already submitted"},
 		"unseen":   {ghcomment.ErrReviewUnseen, false, false, "did not show gofer"},
 		"edited":   {ghcomment.ErrReviewEdited, false, false, "changed on GitHub"},
-		"moved":    {ghcomment.ErrHeadMoved, false, false, "did not approve"},
+		"moved":    {ghcomment.ErrHeadMoved, false, false, "submitted nothing"},
 		"closed":   {ghcomment.ErrNotOpen, false, false, "no longer open"},
 		"rate":     {&ghcomment.RateLimitError{}, false, false, "rate-limiting"},
 		"refused":  {&ghcomment.StatusError{Status: 422, Message: "Can not submit"}, false, false, "Can not submit"},

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -289,8 +290,33 @@ func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it wo
 // (DraftReceipt.SubmitsApproval), and the owner did not open the pull request, since
 // GitHub refuses an author's approval. Otherwise it is submitted as a comment.
 func submitsApproval(it worklist.WorkItem, user *session.User, rec *worklist.DraftReceipt, d *worklist.DraftReview) bool {
-	own := user != nil && it.GitHub.Author != "" && strings.EqualFold(it.GitHub.Author, user.Login)
-	return rec.SubmitsApproval(d) && !own
+	return rec.SubmitsApproval(d) && !ownPR(it, user)
+}
+
+// ownPR reports whether the owner opened the item's pull request: its stored author
+// is their login, or, for an item stored before gofer recorded authors, its signals
+// name them the author (worklist.ReasonAuthor, as enrichment reads it).
+func ownPR(it worklist.WorkItem, user *session.User) bool {
+	if user != nil && it.GitHub.Author != "" && strings.EqualFold(it.GitHub.Author, user.Login) {
+		return true
+	}
+	return slices.Contains(it.Signals.Reasons, worklist.ReasonAuthor)
+}
+
+// Events a submit form names (form "event"): the action its button offered, which
+// the handler recomputes from the store and compares, so a form rendered for one
+// never does the other (a refresh that filled in the author, say).
+const (
+	submitApprove = "approve"
+	submitComment = "comment"
+)
+
+// submitEvent is the form value for an approval or a comment.
+func submitEvent(approve bool) string {
+	if approve {
+		return submitApprove
+	}
+	return submitComment
 }
 
 // draftable reports whether a draft-review request may be added to it now: a pull
@@ -784,8 +810,15 @@ func (h *Handler) SubmitDraftReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	approve := submitsApproval(it, user, rec, draft)
+	if r.PostForm.Get("event") != submitEvent(approve) {
+		fail(http.StatusConflict, "What this button submits changed since the page was shown (as an approval, or as a comment). Nothing was submitted; look at the thread again and confirm.")
+		return
+	}
 	sub := comment.Submission{Repo: draft.Repo, Number: draft.Number, Submission: ghcomment.Submission{ReviewID: rec.ReviewID(), Body: rec.Body, Approve: approve}}
-	if approve {
+	if rec.SubmitsApproval(draft) {
+		// The approval commands are in the body: whatever the event (a comment on the
+		// owner's own pull request), a bot acts on them, so they go only with the
+		// revision the review read.
 		sub.Commit, sub.BaseRef, sub.Diff = draft.Commit, draft.BaseRef, draft.Diff
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), draftReviewTimeout)

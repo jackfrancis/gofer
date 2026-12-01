@@ -805,11 +805,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   `ghcomment.Client.SubmitReview` reads the review still PENDING with exactly that
   body (else `ErrReviewGone` / `ErrReviewEdited`: never overwrite an edit made on
   GitHub; a 404 is `ErrReviewUnseen`, which records nothing, since it may be only the
-  access failing). An `APPROVE` (`webui.submitsApproval`: the draft approves, the
-  commands were kept, and the PR is not the owner's own, which GitHub refuses) runs
-  creation's revision check (`checkRevision`) and then reads the review again, last;
-  the moment between that read and the POST is unguarded (GitHub has no
-  precondition). A `COMMENT` skips the revision check. A submission, or a review found
+  access failing; only a known submitted state is gone, a missing or unknown one is
+  an error). The event is `APPROVE` when the draft approves, the commands were kept,
+  and the PR is not the owner's own (`webui.submitsApproval`; `webui.ownPR` falls back
+  to `ReasonAuthor` when no author is stored), else `COMMENT`; the form names the
+  event its button showed and the handler refuses a mismatch. Whenever the body keeps
+  the approval commands, whatever the event (Prow reads `/approve` in a COMMENT too),
+  it runs creation's revision check (`checkRevision`) and then reads the review again,
+  last; the moment between that read and the POST is unguarded (GitHub has no
+  precondition). A body without the commands skips the revision check. A submission, or a review found
   already submitted, is recorded (`DraftReceipt.Submitted`,
   `worklist.MarkDraftSubmitted`; a confirmed submission replaces "elsewhere", which a
   racing tab can record first) and the receipt stops offering it, on the thread and

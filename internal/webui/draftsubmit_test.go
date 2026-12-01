@@ -48,8 +48,10 @@ func postSubmit(h *Handler, form url.Values, header ...string) *httptest.Respons
 	return rec
 }
 
+// submitForm is the receipt's form for the attempt claimed at `at`, as rendered for
+// an approval.
 func submitForm(at time.Time) url.Values {
-	return url.Values{"id": {draftItemID}, "msg": {"a"}, "at": {strconv.FormatInt(at.UnixNano(), 10)}}
+	return url.Values{"id": {draftItemID}, "msg": {"a"}, "at": {strconv.FormatInt(at.UnixNano(), 10)}, "event": {submitApprove}}
 }
 
 // The receipt of a created review offers to submit it, as an approval when the owner
@@ -60,14 +62,14 @@ func TestThreadOffersSubmit(t *testing.T) {
 	submits := &fakeSubmitCommenter{fakeReviewCommenter: fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}}
 	h, _, _ := draftFixture(t, submits, createdThread(at))
 	page, _ := threadPage(t, h)
-	if !strings.Contains(page, `action="/items/draft-review/submit"`) || !strings.Contains(page, ">Submit and approve</button>") || !strings.Contains(page, `name="at" value="`+strconv.FormatInt(at.UnixNano(), 10)+`"`) {
+	if !strings.Contains(page, `action="/items/draft-review/submit"`) || !strings.Contains(page, ">Submit and approve</button>") || !strings.Contains(page, `name="at" value="`+strconv.FormatInt(at.UnixNano(), 10)+`"`) || !strings.Contains(page, `name="event" value="approve"`) {
 		t.Fatalf("no approve-and-submit form on the receipt:\n%s", page)
 	}
 
 	commentOnly := createdThread(at)
 	commentOnly[3].DraftReceipt.Body = "- Add a test."
 	h, _, _ = draftFixture(t, submits, commentOnly)
-	if page, _ := threadPage(t, h); !strings.Contains(page, ">Submit review</button>") {
+	if page, _ := threadPage(t, h); !strings.Contains(page, ">Submit review</button>") || !strings.Contains(page, `name="event" value="comment"`) {
 		t.Error("a review without the approval commands is not offered as a comment")
 	}
 
@@ -195,23 +197,45 @@ func TestSubmitRefusesAnOutdatedDraft(t *testing.T) {
 	}
 }
 
-// GitHub refuses an author's approval: on the owner's own pull request an approving
-// review is offered, and submitted, as a comment.
+// GitHub refuses an author's approval: on the owner's own pull request (by stored
+// author, or, for an item stored before authors, by the author reason) an approving
+// review is offered, and submitted, as a comment, but its approval commands still go
+// only with the revision the review read. A form rendered as "Submit and approve"
+// before the author was known submits nothing.
 func TestSubmitOwnPullRequestAsComment(t *testing.T) {
 	at := time.Now().Add(-time.Hour)
 	c := &fakeSubmitCommenter{fakeReviewCommenter: fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}, submitResult: comment.SubmitResult{Submitted: true}}
-	h, _, store := draftFixture(t, c, createdThread(at))
+	byReason := createdThread(at)
+	h, _, store := draftFixture(t, c, byReason)
+	_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		cur[0].Signals.Reasons = []worklist.Reason{worklist.ReasonAuthor}
+		return cur, nil
+	})
+	if page, _ := threadPage(t, h); !strings.Contains(page, ">Submit review</button>") {
+		t.Errorf("an own pull request known by its author reason offers an approval:\n%s", page)
+	}
+
+	h, _, store = draftFixture(t, c, createdThread(at))
+	stale := submitForm(at) // rendered as "Submit and approve" before the author was known
 	_ = store.Update(context.Background(), "github:42", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
 		cur[0].GitHub.Author = "OctoCat"
 		return cur, nil
 	})
+	if rec := postSubmit(h, stale, "Sec-Fetch-Site", "same-origin"); rec.Code != http.StatusConflict || len(c.submits) != 0 {
+		t.Fatalf("a stale approve form: status %d, submits %+v", rec.Code, c.submits)
+	}
 	page, _ := threadPage(t, h)
 	if !strings.Contains(page, ">Submit review</button>") || strings.Contains(page, "Submit and approve") || !strings.Contains(page, "does not let you approve your own pull request") {
 		t.Errorf("own pull request:\n%s", page)
 	}
-	postSubmit(h, submitForm(at), "Sec-Fetch-Site", "same-origin")
+	form := submitForm(at)
+	form.Set("event", submitComment)
+	postSubmit(h, form, "Sec-Fetch-Site", "same-origin")
 	if len(c.submits) != 1 || c.submits[0].Approve || c.submits[0].Body != worklist.ReviewBody("- Add a test.", true) {
 		t.Fatalf("submits %+v", c.submits)
+	}
+	if got := c.submits[0]; got.Commit != draftCommit || got.BaseRef != "main" || got.Diff != draftDiff {
+		t.Errorf("the approval commands went without their revision: %+v", got)
 	}
 	stored, _, _ := store.Get(context.Background(), "github:42", draftItemID)
 	if stored.Thread[3].DraftReceipt.Submitted != worklist.SubmittedCommented {

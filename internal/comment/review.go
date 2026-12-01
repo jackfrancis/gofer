@@ -160,9 +160,9 @@ func (s *Service) SubmitReview(ctx context.Context, userID string, sub Submissio
 	case errors.Is(err, ghcomment.ErrScopesUnknown):
 		return SubmitResult{Error: "Not submitted: " + scopesUnknown}, nil
 	case errors.Is(err, ghcomment.ErrHeadMoved):
-		return SubmitResult{Error: "The pull request changed since the review this approval is of (new commits, a new base branch, or a change merged into its base), so gofer did not approve it. The review is still pending on GitHub: submit or discard it there, or draft the review comments again."}, nil
+		return SubmitResult{Error: "The pull request changed since the review its approval commands are of (new commits, a new base branch, or a change merged into its base), so gofer submitted nothing. The review is still pending on GitHub: submit or discard it there, or draft the review comments again."}, nil
 	case errors.Is(err, ghcomment.ErrNotOpen):
-		return SubmitResult{Error: "The pull request is no longer open, so gofer did not approve it."}, nil
+		return SubmitResult{Error: "The pull request is no longer open, so gofer did not submit its approval commands."}, nil
 	case errors.As(err, &rl):
 		wait := "a while"
 		if rl.RetryAfter > 0 {

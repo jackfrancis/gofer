@@ -367,25 +367,33 @@ and the paste box stays for that path.
 - **The event follows what the owner kept.** `APPROVE` when the draft approves and the
   body carries the approval commands (`DraftReceipt.SubmitsApproval`), `COMMENT`
   otherwise, and `COMMENT` on the owner's own pull request (the item's author is the
-  signed-in login, `webui.submitsApproval`), since GitHub refuses an author's
-  approval; the thread says so. Requesting changes stays on GitHub.
+  signed-in login, or, for an item stored before gofer recorded authors, its signals
+  carry `ReasonAuthor`; `webui.ownPR`), since GitHub refuses an author's approval; the
+  thread says so. Requesting changes stays on GitHub. The form names the event its
+  button offered (`event`), and the handler refuses, asking to confirm again, when the
+  event it recomputes from the store differs (a refresh filled in the author since
+  the page was shown, say).
 - **Exactly the confirmed text, still pending.** `ghcomment.Client.SubmitReview` reads the
   review first (`GET …/reviews/{id}`): it must still be pending (another state is
   `ErrReviewGone`: submitted on GitHub) with exactly the body gofer created it with,
   line endings aside (`ErrReviewEdited`: the owner changed it on GitHub, so they
-  submit it there). A 404 is `ErrReviewUnseen`, never "gone": GitHub answers 404 for a
+  submit it there). Only a state GitHub gives a submitted review (`APPROVED`,
+  `COMMENTED`, `CHANGES_REQUESTED`, `DISMISSED`) is gone; a missing or unrecognized
+  state is an error that leaves the receipt retryable. A 404 is `ErrReviewUnseen`, never "gone": GitHub answers 404 for a
   discarded review and for one the current access cannot read (a pending review is
   its author's only), so nothing is recorded and the owner can try again. Inline
   comments are left as they stand on GitHub.
-- **An approval is still of the revision the reviews read.** Before an `APPROVE`, the
-  same check as creation runs (`checkRevision`: the whole diff's digest, then the pull
+- **Approval commands are still of the revision the reviews read.** Whenever the body
+  carries them (`DraftReceipt.SubmitsApproval`), whatever the event, since Prow acts on
+  `/approve` in a review body even when GitHub records a comment (the owner's own pull
+  request), the same check as creation runs (`checkRevision`: the whole diff's digest, then the pull
   request open with that head and base branch, re-read if the base commit moved). A
   push since creation refuses it; the review stays pending for the owner to handle.
   That walk can take a while, so the review is read again after it, last, right
   before the submit. GitHub offers no precondition on the submit, so an edit in the
   moment between that read and the POST can still be replaced: the check is best
-  effort, as close to the write as the API allows. A comment is submitted without the
-  revision check, as GitHub's own dialog would.
+  effort, as close to the write as the API allows. A comment without the approval
+  commands is submitted without the revision check, as GitHub's own dialog would.
 - **Recorded, never repeated.** A submission, or a review GitHub shows already
   submitted, is recorded on the receipt (`DraftReceipt.Submitted`,
   `worklist.MarkDraftSubmitted`, only on that attempt's created receipt), and the

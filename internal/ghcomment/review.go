@@ -208,11 +208,14 @@ func (c *Client) PendingReview(ctx context.Context, token, repo string, number i
 type Submission struct {
 	ReviewID int64
 	Body     string
-	// Approve submits it as an approval (event APPROVE), and only while the pull
-	// request is open with head Commit, base branch BaseRef and whole diff Diff (its
-	// DiffDigest), the revision the approval is of. Otherwise it is submitted as a
-	// comment (event COMMENT).
-	Approve               bool
+	// Approve submits it as an approval (event APPROVE); otherwise it is submitted as
+	// a comment (event COMMENT).
+	Approve bool
+	// Commit, BaseRef and Diff (a DiffDigest), when Diff is set, are the revision the
+	// body's approval commands are of: it is submitted only while the pull request is
+	// open with that head, base branch and whole diff, whatever the event, since a bot
+	// such as Prow acts on /approve in a review body whether or not GitHub records an
+	// approval. Approve requires them.
 	Commit, BaseRef, Diff string
 }
 
@@ -221,9 +224,10 @@ type Submission struct {
 // still exactly public_repo (ErrTokenScopes). Then it reads the review: it must be
 // visible (ErrReviewUnseen: discarded, or unreadable with this access) and still
 // pending (ErrReviewGone: submitted) with exactly s.Body as its body
-// (ErrReviewEdited), so gofer never replaces text the user changed on GitHub. For an
-// approval it then checks the revision as PendingReview does (ErrHeadMoved,
-// ErrNotOpen), which can page through the whole diff, and reads the review again
+// (ErrReviewEdited), so gofer never replaces text the user changed on GitHub. For a
+// body carrying approval commands (s.Diff set), whatever the event, it then checks the
+// revision as PendingReview does (ErrHeadMoved, ErrNotOpen), which can page through
+// the whole diff, and reads the review again
 // after that, right before the submit, so an edit made during the walk is not
 // overwritten. GitHub offers no precondition on the submit, so an edit in the moment
 // between that last read and the POST can still be replaced: the check is as close
@@ -237,7 +241,7 @@ func (c *Client) SubmitReview(ctx context.Context, token, repo string, number in
 	if strings.TrimSpace(s.Body) == "" || len(s.Body) > MaxBodyBytes {
 		return "", fmt.Errorf("github: a submitted review's summary must be 1 to %d bytes", MaxBodyBytes)
 	}
-	if s.Approve && (s.Commit == "" || s.BaseRef == "" || s.Diff == "") {
+	if (s.Approve || s.Diff != "") && (s.Commit == "" || s.BaseRef == "" || s.Diff == "") {
 		return "", errors.New("github: no reviewed revision to approve")
 	}
 	canon, err := c.writeRepo(ctx, token, repo)
@@ -249,8 +253,7 @@ func (c *Client) SubmitReview(ctx context.Context, token, repo string, number in
 	if err := c.checkPendingBody(ctx, token, review, s.Body); err != nil {
 		return "", err
 	}
-	event := "COMMENT"
-	if s.Approve {
+	if s.Diff != "" {
 		if err := c.checkRevision(ctx, token, pull, Review{Commit: s.Commit, BaseRef: s.BaseRef, Diff: s.Diff}, map[string]string{}); err != nil {
 			return "", err
 		}
@@ -259,6 +262,9 @@ func (c *Client) SubmitReview(ctx context.Context, token, repo string, number in
 		if err := c.checkPendingBody(ctx, token, review, s.Body); err != nil {
 			return "", err
 		}
+	}
+	event := "COMMENT"
+	if s.Approve {
 		event = "APPROVE"
 	}
 	payload, err := json.Marshal(struct {
@@ -283,7 +289,9 @@ func (c *Client) SubmitReview(ctx context.Context, token, repo string, number in
 }
 
 // checkPendingBody reads the review (its API path) and checks it is visible
-// (ErrReviewUnseen), pending (ErrReviewGone) and has body (ErrReviewEdited).
+// (ErrReviewUnseen), pending, and has body (ErrReviewEdited). Only a state GitHub
+// gives a submitted review is ErrReviewGone, which retires the receipt for good; a
+// missing or unrecognized state is an error that leaves it retryable.
 func (c *Client) checkPendingBody(ctx context.Context, token, review, body string) error {
 	raw, err := c.do(ctx, token, http.MethodGet, review, nil, http.StatusOK)
 	var se *StatusError
@@ -300,8 +308,12 @@ func (c *Client) checkPendingBody(ctx context.Context, token, review, body strin
 	if err := json.Unmarshal(raw, &cur); err != nil {
 		return errors.New("github: unreadable review")
 	}
-	if !strings.EqualFold(cur.State, "PENDING") {
+	switch strings.ToUpper(cur.State) {
+	case "PENDING":
+	case "APPROVED", "COMMENTED", "CHANGES_REQUESTED", "DISMISSED":
 		return ErrReviewGone
+	default:
+		return errors.New("github: the review's state is unknown")
 	}
 	if lf(cur.Body) != lf(body) {
 		return ErrReviewEdited
