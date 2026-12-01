@@ -22,7 +22,8 @@ const (
 // runEnrich reads the user's persisted work and augments each item with per-item
 // timeline signals (AwaitingMeSince, AwaitingOthersSince and the user's last word,
 // participants, inbound refs, other reviewers, review-requested-by), and each pull
-// request with a summary of its head commit's CI (GitHubRef.CI), fetched directly
+// request with a summary of its head commit's CI (GitHubRef.CI) and whether the
+// user's latest review covers that head (GitHubRef.MyReview), fetched directly
 // from GitHub with the vended credential.
 // It writes back only the items it changed, so a read-time rescore reflects the
 // fresher signals. Per-item enrichment is best-effort and bounded in concurrency
@@ -78,15 +79,39 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	}
 	p.logger().Info("enrich: augmenting work items", "items", len(items))
 
-	// Two passes, timeline first: the timeline feeds the score, the CI summary is
-	// display-only, so slow or failing CI reads must never cost an item its ranking
-	// signals. The CI pass spends only the time the timeline pass left.
+	// Two passes, timeline first: the timeline feeds the score, the CI summary and
+	// the review button are display-only, so slow or failing reads for them must
+	// never cost an item its ranking signals. The display pass spends only the time
+	// the timeline pass left, and the timeline pass makes no request for the button:
+	// it keeps what the timeline showed of the user's review (evidence), and the
+	// display pass reads the head for CI (display). Once both have run, every item's
+	// review mark is resolved from what they read (resolveReviewMark), preferring the
+	// display pass's head, so a mark is judged against the head the CI was, and a
+	// skipped or failed display read still leaves no mark contradicting a review and
+	// head this refresh already read.
 	// changed marks an item either pass changed; ciChanged one whose CI the CI pass
 	// read and found changed. Only those carry CI in the write-back: any other
 	// carries the summary this run read, which an overlapping enrich may have
 	// replaced since, so it sends none and worklist.KeepCI keeps the stored one.
+	// reviewChanged marks the same for the user's review mark (GitHubRef.MyReview),
+	// kept by worklist.KeepReviewMark.
 	changed := make([]bool, len(items))
 	ciChanged := make([]bool, len(items))
+	reviewChanged := make([]bool, len(items))
+	evidence := make([]github.ReviewEvidence, len(items))
+	display := make([]displayRead, len(items))
+	// ciRead records the commit of the CI summary each item had as read, sent with a
+	// CI write so the merge can tell another run stored CI for another head meanwhile
+	// (worklist.SettleCI).
+	// Its contest revision goes with it, so a contest recorded since is not cleared
+	// by a run that never saw it.
+	ciRead := make([]string, len(items))
+	ciReadRev := make([]uint64, len(items))
+	for i := range items {
+		if c := items[i].GitHub.CI; c != nil {
+			ciRead[i], ciReadRev[i] = c.SHA, c.ContestRev
+		}
+	}
 	open := func(it worklist.WorkItem) bool {
 		// Retired items (closed, merged, no longer involving the user) are off the radar:
 		// spending a call on each would grow with every item ever seen. Hidden items
@@ -117,8 +142,11 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 		act, err := gh.ItemActivityFor(actx, token, items[i].GitHub.Repo, items[i].GitHub.Number, login, opts)
 		cancel()
 		// best-effort: an unreadable timeline leaves the item's signals unchanged
-		if err == nil && applyActivity(&items[i].Signals, act, carried[items[i].ID]) {
-			changed[i] = true
+		if err == nil {
+			evidence[i] = act.MyReview
+			if applyActivity(&items[i].Signals, act, carried[items[i].ID]) {
+				changed[i] = true
+			}
 		}
 	})
 	// A worker that found the user's access gone stops the pass: its results are
@@ -129,8 +157,9 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	ciSkipped := fanOut(ctx, items, func(it worklist.WorkItem) bool {
 		return open(it) && it.Type == worklist.TypePullRequest
 	}, func(i int) {
-		ci, ok := readCI(ctx, gh, token, items[i].GitHub)
-		if !ok {
+		ci, d := readDisplay(ctx, gh, token, login, items[i].GitHub, evidence[i])
+		display[i] = d
+		if ci == nil {
 			return // best-effort: the stored summary stands
 		}
 		// A projected read holds a cut summary, so an equal fresh one may still differ
@@ -143,6 +172,14 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	if rerr := holder.Reconnect(); rerr != nil {
 		return fmt.Errorf("enrich: %w", rerr)
 	}
+	for i := range items {
+		// A submitted review cannot be withdrawn, so only a newer reading replaces
+		// the stored mark; none read leaves it standing.
+		if mark := resolveReviewMark(items[i].GitHub.MyReview, evidence[i], display[i]); mark != nil && !mark.Equal(items[i].GitHub.MyReview) {
+			items[i].GitHub.MyReview = mark
+			changed[i], reviewChanged[i] = true, true
+		}
+	}
 	var out []worklist.WorkItem
 	for i := range items {
 		if changed[i] {
@@ -150,6 +187,12 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 			clearModelSignals(&items[i].Signals)
 			if !ciChanged[i] {
 				items[i].GitHub.CI = nil
+			}
+			if !reviewChanged[i] {
+				items[i].GitHub.MyReview = nil
+			}
+			if ciChanged[i] {
+				items[i].GitHub.CIRead, items[i].GitHub.CIReadRev = &ciRead[i], ciReadRev[i]
 			}
 			out = append(out, items[i])
 		}
@@ -246,18 +289,112 @@ func applyActivity(s *worklist.Signals, act github.Activity, carried bool) bool 
 	return true
 }
 
-// readCI reads the CI on a pull request's head commit, inside the reserve-adjusted
-// deadline as the timeline read is. ok is false when it could not be read, and the
-// stored summary then stands: a failed read is not "no CI".
-func readCI(ctx context.Context, gh *github.Client, token string, ref worklist.GitHubRef) (*worklist.CISummary, bool) {
+// displayRead is what the display pass read of a pull request for its review
+// button: the head (from the CI read), and, when the timeline was cut short, the
+// user's latest review from the review list, read before that head.
+type displayRead struct {
+	Head string // the head the CI read observed; "" when not read
+	// ReviewRead says the review list was read (the timeline was cut short), and
+	// Commit/At/Known are its answer as LatestReview gives it.
+	ReviewRead bool
+	Commit     string
+	At         time.Time
+	Known      bool
+}
+
+// readDisplay reads what a pull request shows beside its ranking, inside the
+// reserve-adjusted deadline as the timeline read is: the CI on its head commit, and
+// what the review button needs (displayRead), with no request when the timeline
+// already showed the user's latest review. ci is nil when the CI could not be read,
+// and the stored summary then stands: a failed read is not "no CI".
+//
+// The review is always read before the head, so a review the user submits between
+// the two reads can only make the button say stale until the next refresh, never
+// call a review current that a push already superseded. The review list, read only
+// when the timeline was cut short, is optional: it gets its own shorter deadline
+// (reviewLookupBudget), so a stalled list never costs the CI read its time.
+func readDisplay(ctx context.Context, gh *github.Client, token, login string, ref worklist.GitHubRef, ev github.ReviewEvidence) (ci *worklist.CISummary, d displayRead) {
 	cctx, cancel := reserveContext(ctx, enrichReserve)
 	defer cancel()
-	st, err := gh.CIStatusForPR(cctx, token, ref.Repo, ref.Number)
-	if err != nil {
-		return nil, false
+	if ev.Applies && !ev.Complete {
+		// The latest review may be among the timeline events left unread.
+		rctx, rcancel := context.WithTimeout(cctx, reviewLookupBudget(cctx))
+		d.ReviewRead = true
+		d.Commit, d.At, d.Known = gh.LatestReview(rctx, token, ref.Repo, ref.Number, login)
+		rcancel()
 	}
-	sum := st.Summary()
-	return &sum, true
+	st, err := gh.CIStatusForPR(cctx, token, ref.Repo, ref.Number)
+	d.Head = st.Head
+	if err == nil {
+		sum := st.Summary()
+		ci = &sum
+	}
+	return ci, d
+}
+
+// resolveReviewMark returns the review mark one refresh's reads support for an item
+// whose stored mark is read, or nil when they support no change.
+//
+// The head is the display pass's when it read one (the head its CI describes), else
+// the one the timeline pass read for the last word (ev.Head). Either way the review
+// it is judged against must have been read before it, so a race can only say stale:
+// with the display pass's head, the review list it read just before, or else the
+// whole timeline; with the timeline pass's head, only the whole timeline, read just
+// before it (a review list read later is not used against an earlier head).
+//
+// A review confirmed that way is recorded against the head. When the head was read
+// but the latest review is unknown, the stored mark is kept as the last known review,
+// unconfirmed against the head (ReviewMark.Observe), unless it already names it.
+// When no head was read but a review of another commit than the stored mark's is
+// confirmed, the stored review is no longer the latest, so it must not stay current:
+// the new review is kept unconfirmed until a head judges it (ReviewMark.Supersede).
+// A confirmed absence of any review by the user changes nothing.
+//
+// Every mark it returns is made over read (ReviewMark.OverRead), so the store applies
+// it only while read is still the mark stored: an overlapping run may have stored a
+// reading of a head read later, and arrival order is not observation order.
+func resolveReviewMark(read *worklist.ReviewMark, ev github.ReviewEvidence, d displayRead) *worklist.ReviewMark {
+	commit, at, known := ev.Commit, ev.At, ev.Applies && ev.Complete
+	var head string
+	switch {
+	case d.Head != "":
+		head = d.Head
+		if d.ReviewRead {
+			commit, at, known = d.Commit, d.At, d.Known
+		}
+	case ev.Head != "":
+		head = ev.Head
+	default:
+		if d.ReviewRead {
+			commit, at, known = d.Commit, d.At, d.Known
+		}
+		if known && commit != "" {
+			return read.Supersede(commit, at)
+		}
+		return nil
+	}
+	switch {
+	case known && commit != "":
+		return worklist.NewReviewMark(commit, at, head).OverRead(read)
+	case known:
+		return nil // the user has submitted no review
+	default:
+		return read.Observe(head)
+	}
+}
+
+// reviewLookupMax bounds the optional review-list read before an item's CI read.
+const reviewLookupMax = 10 * time.Second
+
+// reviewLookupBudget is how long the review-list read may take: reviewLookupMax,
+// and never more than half of what remains before ctx's deadline, so the CI read
+// that follows keeps the other half.
+func reviewLookupBudget(ctx context.Context) time.Duration {
+	budget := reviewLookupMax
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)/2)
+	}
+	return budget
 }
 
 // upgradeInvolved replaces the generic ReasonInvolved with ReasonCommented, returning

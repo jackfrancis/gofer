@@ -111,6 +111,10 @@ type Activity struct {
 	// for the next refresh's Confirmed; nil otherwise. Unset, like RequestedByLogin,
 	// when the timeline is incomplete.
 	TeamConfirmed *worklist.TeamConfirmation
+	// MyReview is what the timeline showed of login's own latest submitted review,
+	// for the review button (worklist.ReviewMark). It costs no request: the head it
+	// is judged against is read later, by the display pass (see ReviewEvidence).
+	MyReview ReviewEvidence
 }
 
 // The timeline is read oldest first, a page at a time, so the latest events, which
@@ -191,6 +195,10 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	// when it was made. sawRequest records that the timeline holds any request
 	// evidence at all — a request event, or login's own review.
 	var lastActivityDecisive, personalPending, sawRequest bool
+	// myReview is login's latest submitted review naming a commit. A pending review
+	// (gofer creates them, ADR 0010) is not submitted, and only its author sees it.
+	var myReview *timelineEvent
+	var myReviewAt time.Time
 	teamRequests := make(map[string]teamRequest)
 	// answeredAt is the latest force-push or ready-for-review, which GitHub dates, on
 	// an item login did not author: the author's answer, which takes the last word from
@@ -245,6 +253,9 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 				lastActivityAt, lastActor, lastEvent = at, l, &events[i]
 				lastActivityDecisive = decisive(e.State)
 			}
+			if l == login && e.CommitID != "" && !strings.EqualFold(e.State, "pending") && !at.Before(myReviewAt) {
+				myReview, myReviewAt = &events[i], at
+			}
 			if l == login {
 				if at.After(myLastActivityAt) {
 					myLastActivityAt = at
@@ -290,6 +301,12 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	}
 	a := Activity{Participants: len(participants), InboundRefs: inbound, OtherReviewers: len(otherReviewers)}
 	a.Commented = !myLastActivityAt.IsZero()
+	if opts.PullRequest && !isAuthor {
+		a.MyReview = ReviewEvidence{Applies: true, Complete: complete}
+		if myReview != nil {
+			a.MyReview.Commit, a.MyReview.At = myReview.CommitID, myReviewAt
+		}
+	}
 	if !complete {
 		return a, nil // the latest events are unread: who is waiting is unknown
 	}
@@ -372,6 +389,9 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 			othersSince = time.Time{}
 		} else {
 			head, headErr := c.pullHead(ctx, token, repo, number)
+			if headErr == nil && a.MyReview.Applies {
+				a.MyReview.Head = head // read anyway: the display pass may need it
+			}
 			switch {
 			case lastEvent != nil && lastEvent.Event == "reviewed" && lastEvent.CommitID != "":
 				// A review names the commit it was made on; it stands while that is the

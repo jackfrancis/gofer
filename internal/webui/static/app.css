@@ -139,6 +139,17 @@ body {
 .zz-state--merged, .zz-state--done { color: var(--done); }
 .zz-state--closed { color: var(--danger); }
 .zz-title a:hover { text-decoration: underline; }
+/* The user's own review, right of the title (reviewView): green with a check at the
+   pull request's current head, yellow with an empty box once the author pushed since.
+   The icon, not only the color, tells them apart. */
+.zz-title .zz-reviewed {
+  display: inline-flex; flex: none; align-items: center; gap: 4px; align-self: center;
+  margin-left: 4px; white-space: nowrap; font-weight: 600; text-decoration: none;
+  background: var(--success); border-color: var(--success); color: #fff;
+}
+.zz-title .zz-reviewed--stale { background: #d4a72c; border-color: #bf8700; color: var(--fg); }
+.zz-title .zz-reviewed:hover { text-decoration: none; filter: brightness(0.93); }
+.zz-reviewed .zz-icon { width: 12px; height: 12px; stroke-width: 2; }
 
 .zz-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; margin-top: 6px; }
 

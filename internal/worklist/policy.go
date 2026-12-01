@@ -54,11 +54,15 @@ func (p RunPolicy) IsBot(login string) bool {
 //   - GitHub.AuthorAvatar is kept only as an avatar path (NormalizeAvatarPath).
 //     Projection does not bound it, so an oversized value stored verbatim would
 //     take an item read's whole budget; the page checks it again when it renders.
+//   - GitHub.MyReview is kept only when it names two commit SHAs (boundReviewMark),
+//     and GitHub.CIRead to a commit SHA or none (boundCIRead).
 func (p RunPolicy) Apply(items []WorkItem) {
 	for i := range items {
 		items[i].Meta.Origin = OriginAgent
 		BoundTurnSignals(&items[i].Signals)
 		items[i].GitHub.AuthorAvatar = NormalizeAvatarPath(items[i].GitHub.AuthorAvatar)
+		items[i].GitHub.MyReview = boundReviewMark(items[i].GitHub.MyReview)
+		items[i].GitHub.CIRead = boundCIRead(items[i].GitHub.CIRead)
 	}
 	p.Classify(items)
 }

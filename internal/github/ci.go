@@ -37,9 +37,13 @@ type CICheck struct {
 
 // CIStatus is the CI picture of one commit.
 type CIStatus struct {
-	Repo   string
-	Ref    string // what was asked for (a PR's head branch, or the ref given)
-	SHA    string // the commit the checks are on; "" when no response named it
+	Repo string
+	Ref  string // what was asked for (a PR's head branch, or the ref given)
+	SHA  string // the commit the checks are on; "" when no response named it
+	// Head is the pull request's head commit as CIStatusForPR read it, set whenever
+	// the pull request was read, even if its checks then could not be: the one head
+	// observation enrich judges both the CI and the user's review against.
+	Head   string
 	Checks []CICheck
 	// Partial names a part that could not be read (check runs refused, more pages than
 	// fetched); the rest of the result still stands.
@@ -69,7 +73,7 @@ func (c *Client) CIStatusForPR(ctx context.Context, token, repo string, number i
 		return CIStatus{}, fmt.Errorf("pull request %s#%d has no head commit", repo, number)
 	}
 	st, err := c.CIStatusForRef(ctx, token, repo, pr.Head.SHA)
-	st.Ref = pr.Head.Ref
+	st.Ref, st.Head = pr.Head.Ref, pr.Head.SHA
 	if st.SHA == "" {
 		st.SHA = pr.Head.SHA // asked for by SHA, so the commit is known
 	}
