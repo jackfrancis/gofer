@@ -680,13 +680,71 @@ Wired on the web-tier side; they define what a runtime must respect:
   the stored summary stands). A write-back that carries no CI keeps the stored one
   (`worklist.KeepCI`, in the merge), so every pass but enrich's CI pass (refresh,
   retire, rank, and an enrich write that changed only the timeline) sends none: never write back CI from a run's read, which may be a projection or
-  older than an enrich that landed meanwhile. CI pages after the first are pinned to
+  older than an enrich that landed meanwhile. Every enrich CI write carries the
+  commit and contest revision of the summary its run read (`GitHubRef.CIRead`,
+  `CIReadRev`, write-only, never stored), and a write that would replace CI another
+  run stored since for another head is refused: the stored summary is kept, marked
+  `Contested` under a new `ContestRev`, since which run read the later head is
+  unknown (`worklist.SettleCI`), and the page labels it as last known, with its
+  commit. Only a write whose run read that revision clears it: a contest keeps the
+  SHA, so the SHA alone cannot tell a read made before the contest from one made
+  after. The revision only rises, and `Contested`/`ContestRev` are set by `SettleCI`
+  alone, never taken from a run. CI pages after the first are pinned to
   the commit the first resolved, since a named ref can advance between pages. After
   a projected read, enrich writes the fresh summary through `WorkItem.SetCI`, which
   drops the projection marker, since a cut summary compares equal to fresh data it
   does not match. A retired or hidden item's CI (enrich reads neither) is labeled as
   the last known result; hiding keeps it, since it is a GitHub field, and unhiding
   marks it `Stale` (labeled as from before the hide) until enrich reads the head. It is display-only: nothing scores on it.
+- A pull request the user reviewed shows a button right of its title, on the radar
+  (ranked and waiting rows; not the hidden section) and on its Discuss page: green
+  with a check, "Reviewed", while the user's latest submitted review was made on the
+  current head; yellow with an empty box, "Stale review", once the author pushed
+  since; nothing otherwise (`WorkItem.ReviewState`, `webui.reviewBadge`). Its link is
+  built from `https://github.com/`, the item's repository (`ghcomment.ValidRepo`) and
+  number, and the mark's SHAs, never from the stored `GitHubRef.URL`: the pull
+  request's files, or for a stale review the repository's two-dot comparison
+  (`/compare/<reviewed>..<head>`), which still works after an amend or rebase.
+  Enrich records it (`GitHubRef.MyReview`, a `worklist.ReviewMark`: the review's
+  `commit_id`, its submission time, and the head). The timeline pass makes no
+  request for it: it keeps what the timeline showed (`github.ReviewEvidence`, with
+  the head it read anyway for the last word, `ReviewEvidence.Head`), and the
+  display pass beside CI (`agent.readDisplay`) reads the review list when the
+  timeline was cut short (`github.LatestReview`, newest pages first within the
+  timeline's page budget, at most `reviewLookupMax` and half the time left, so a
+  stalled list never costs CI its time) and the head its CI read returned
+  (`CIStatus.Head`). After both passes every item's mark is resolved from what they
+  read (`agent.resolveReviewMark`), even an item the display pass never reached:
+  against the display pass's head when it read one, so the button and the CI
+  describe one head, else the timeline pass's. A review is judged only against a
+  head read after it (the review list before the display head; the whole timeline
+  before either head), so a race can only say stale, never current. When a head was
+  read but the latest review could not be confirmed, a stored mark whose head
+  differs is kept as the last known review, `Unconfirmed`, against the new head
+  (`ReviewMark.Observe`), and the button shows nothing until a read confirms it.
+  When no head was read but a review of another commit was confirmed, the stored
+  review is no longer the latest: the new one is kept `Unconfirmed` against the old
+  head (`ReviewMark.Supersede`) and shows nothing until a head judges it. Every mark
+  enrich writes back is made over the mark the run read (`ReviewMark.OverRead`:
+  `Over`, a zero mark for none, never stored): the merge applies it, confirmed or
+  not, only while the stored mark is still exactly that one (`KeepReviewMark`, a new
+  item included), since arrival order is not observation order. `RunPolicy.Apply`
+  drops a write whose `Over` no stored mark could match rather than the condition.
+  A run sends only what changed (the mark alone, or the CI alone), so the stored
+  mark and CI can come apart in a race between overlapping runs. The button is
+  therefore judged against the stored CI on every read (`WorkItem.ReviewState`): it
+  shows nothing while the CI names another head than the mark's, or is `Contested`
+  (two runs read different heads, so the stored one may be the older, whatever mark
+  lands later), until a refresh stores both from one read. Never pair them in the
+  merge, which sees only one write's fields, and never record a CI conflict on the
+  mark, which may not exist yet. An item that is not a pull request keeps no mark.
+  A pending review (gofer creates them) is not submitted, and the user's own pull
+  request carries none (replying inline makes a review). An unreadable head leaves
+  the stored mark standing. It is kept like CI: a write-back that
+  carries none keeps the stored one (`worklist.KeepReviewMark`), and every pass but
+  enrich's sends none, never the copy it read. `RunPolicy.Apply` keeps a mark only
+  when it names two commit SHAs. Unhiding clears it until enrich reads it again.
+  Display-only: nothing scores on it.
 - The bulk comment (ADR 0009) is on only with `GITHUB_WRITE_CLIENT_ID`/`_SECRET`,
   which config requires to name a different OAuth app from sign-in (a classic grant
   accumulates scopes per user and app, which would put `public_repo` on the token runs

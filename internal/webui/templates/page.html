@@ -93,7 +93,7 @@
       <p><a href="/">&larr; Back to radar</a></p>
       <div class="zz-thread-head">
         <div class="zz-item-head">
-          <div class="zz-title">{{stateIcon .Item}}<a href="{{.Item.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.Item.GitHub.Title}}</a></div>
+          <div class="zz-title">{{stateIcon .Item}}<a href="{{.Item.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.Item.GitHub.Title}}</a>{{template "reviewed" .Item}}</div>
           {{with .ThreadRefresh}}<div class="zz-item-actions">
             {{if .Running}}<span class="zz-refresh-note" data-refreshing role="status">Refreshing from GitHub…</span>{{else if .Busy}}<span class="zz-refresh-note" data-refreshing role="status">A refresh from GitHub is running</span>{{end}}
             {{template "refreshItem" .}}
@@ -581,7 +581,7 @@
         <div class="zz-item" data-search-title="{{.GitHub.Title}}" id="{{itemAnchor .ID}}">
           <div class="zz-item-head">
             {{if $.CommentConnected}}<input class="zz-select" type="checkbox" name="item" value="{{selection .}}" form="zz-bulk-comment" data-comment-item data-repo="{{.GitHub.Repo}}"{{if $.Checked}} checked{{end}} aria-label="Select {{.GitHub.Repo}} #{{.GitHub.Number}} for a comment">{{end}}
-            <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a></div>
+            <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a>{{template "reviewed" .}}</div>
             <div class="zz-item-actions">
               {{with $.Refresh}}{{template "refreshItem" .}}{{end}}
               {{if $.ConvEnabled}}
@@ -617,9 +617,11 @@
 {{end}}{{end}}
 {{/* Who opened the item, with their avatar's URL for avatar.js (no <img> in the markup), or nothing when the author is unknown. */}}
 {{define "author"}}{{with .GitHub.Author}}<span class="zz-author" title="Opened by {{.}}"{{with authorAvatar $}} data-avatar="{{.}}"{{end}}>{{.}}</span>{{end}}{{end}}
+{{/* The user's own review of a pull request (reviewView), beside its title: green with a check at the current head, yellow with an empty box once the author pushed since; nothing when the user has not reviewed it. */}}
+{{define "reviewed"}}{{with reviewBadge .}}<a class="btn btn-sm zz-reviewed{{if .Stale}} zz-reviewed--stale{{end}}"{{with .URL}} href="{{.}}" target="_blank" rel="noopener noreferrer"{{end}} title="{{.Title}}" aria-label="{{.Label}}: {{.Title}}">{{if .Stale}}<svg class="zz-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="2.75" y="2.75" width="10.5" height="10.5" rx="2"/></svg>{{else}}<svg class="zz-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 8.5l3.25 3.25L13 5"/></svg>{{end}}{{.Label}}</a>{{end}}{{end}}
 {{/* A pull request's CI summary (ciView), or nothing for nil. */}}
 {{define "ci"}}{{with .}}<ul class="zz-ci" aria-label="CI results">
-            {{if .Historical}}<li class="zz-ci-note">Last known CI results; no longer updated since this item left your radar.</li>{{else if .Stale}}<li class="zz-ci-note">Last known CI results, from before you hid this item; the next refresh checks them again.</li>{{end}}
+            {{if .Historical}}<li class="zz-ci-note">Last known CI results; no longer updated since this item left your radar.</li>{{else if .Stale}}<li class="zz-ci-note">Last known CI results, from before you hid this item; the next refresh checks them again.</li>{{else if .Contested}}<li class="zz-ci-note">Last known CI results{{with .Commit}}, for commit {{.}}{{end}}; refreshes saw different head commits, so the next one checks them again.</li>{{end}}
             {{with .Passed}}<li class="zz-ci-pass">{{.}}</li>{{end}}
             {{with .Pending}}<li class="zz-ci-pending">{{.}}</li>{{end}}
             {{range .Failed}}<li class="zz-ci-fail">{{if .URL}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Name}}</a>{{else}}{{.Name}}{{end}}</li>{{end}}

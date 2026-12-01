@@ -2,6 +2,7 @@ package webui
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
@@ -23,6 +24,11 @@ type ciView struct {
 	// Stale marks a summary from before the owner hid the item, not yet read again
 	// since it was unhidden (CISummary.Stale), on an item back on the radar.
 	Stale bool
+	// Contested marks a summary kept while overlapping refreshes disagree about the
+	// head commit (CISummary.Contested): the results may be for an older commit, so
+	// the page labels them as last known, naming Commit (its short SHA, or "").
+	Contested bool
+	Commit    string
 }
 
 // ciSummary returns the item's CI view, or nil when there is nothing to show: no
@@ -42,6 +48,10 @@ func ciSummary(it worklist.WorkItem) *ciView {
 		Historical: !it.OnRadar(),
 	}
 	v.Stale = c.Stale && !v.Historical
+	if c.Contested && !v.Historical && !v.Stale {
+		v.Contested = true
+		v.Commit = ciCommit(c.SHA)
+	}
 	if c.FailedOmitted > 0 {
 		v.More = fmt.Sprintf("and %d more failed", c.FailedOmitted)
 	}
@@ -62,4 +72,12 @@ func ciCount(n int, what string) string {
 	default:
 		return fmt.Sprintf("%d CI jobs %s", n, what)
 	}
+}
+
+// ciCommit returns sha's short form for the page, or "" when it is not a commit ID.
+func ciCommit(sha string) string {
+	if len(sha) < 7 || strings.Trim(strings.ToLower(sha), "0123456789abcdef") != "" {
+		return ""
+	}
+	return shortCommit(strings.ToLower(sha))
 }
