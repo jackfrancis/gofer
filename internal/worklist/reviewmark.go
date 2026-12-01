@@ -26,6 +26,11 @@ type ReviewMark struct {
 	// nothing (neither current nor stale) until a read confirms the latest review;
 	// Commit and At are kept as the last known review.
 	Unconfirmed bool `json:"unconfirmed,omitempty"`
+	// Over is set only on an unconfirmed mark in a run's write-back, never stored: the
+	// mark the run read, which the observation was made over (Observe). The merge
+	// applies the observation only while the stored mark is still exactly that one
+	// (KeepReviewMark), since arrival order is not observation order.
+	Over *ReviewMark `json:"over,omitempty"`
 }
 
 // ReviewState is how the user's own review stands against a pull request's head.
@@ -57,12 +62,20 @@ func NewReviewMark(commit string, at time.Time, head string) *ReviewMark {
 // could not confirm the user's latest review, or nil when m needs no change: a head
 // that contradicts m's leaves the last known review in place, Unconfirmed, so it is
 // never shown as current against a head it was not judged with. A head m already
-// names changes nothing.
+// names changes nothing. The result names m as the mark it was made over (Over).
 func (m *ReviewMark) Observe(head string) *ReviewMark {
 	if !m.Valid() || !validSHA(head) || strings.EqualFold(m.Head, head) {
 		return nil
 	}
-	return &ReviewMark{Commit: m.Commit, At: m.At, Head: strings.ToLower(head), Unconfirmed: true}
+	over := m.version()
+	return &ReviewMark{Commit: m.Commit, At: m.At, Head: strings.ToLower(head), Unconfirmed: true, Over: &over}
+}
+
+// version is m without Over: the mark as stored.
+func (m *ReviewMark) version() ReviewMark {
+	v := *m
+	v.Over = nil
+	return v
 }
 
 // Valid reports whether m names two commit SHAs. A mark that does not is
@@ -71,8 +84,8 @@ func (m *ReviewMark) Valid() bool {
 	return m != nil && validSHA(m.Commit) && validSHA(m.Head)
 }
 
-// Equal reports whether m and o record the same review and head (nil only equals
-// nil).
+// Equal reports whether m and o record the same review and head, confirmed or not
+// (nil only equals nil). Over, which only travels in a write-back, is not compared.
 func (m *ReviewMark) Equal(o *ReviewMark) bool {
 	if m == nil || o == nil {
 		return m == o
@@ -99,10 +112,11 @@ func (w WorkItem) ReviewState() ReviewState {
 // KeepReviewMark settles a pull request's review mark in a write-back's merge,
 // inside the store's update. A write-back that carries none keeps the stored one, as
 // KeepCI does for the CI summary, and a confirmed mark the write-back carries wins.
-// An unconfirmed one is only an observation of the head (ReviewMark.Observe): it is
-// applied to the mark stored now, never taken as sent, since the run built it from
-// the copy it read and another writer may have confirmed a review since. A stored
-// mark that already names the observed head stands; none stored stays none.
+// An unconfirmed one is only an observation of the head (ReviewMark.Observe), made
+// over the mark the run read (Over): it applies only while the stored mark is still
+// exactly that one. Another writer may have stored a newer reading since (a review
+// confirmed on the same head or a newer one, or an observation of its own), and an
+// older observation that arrives later must not undo it. Nothing stored keeps Over.
 func KeepReviewMark(incoming *WorkItem, stored WorkItem) {
 	if incoming.Type != TypePullRequest {
 		return
@@ -111,17 +125,20 @@ func KeepReviewMark(incoming *WorkItem, stored WorkItem) {
 	switch {
 	case m == nil:
 	case m.Unconfirmed:
-		if o := stored.GitHub.MyReview.Observe(m.Head); o != nil {
-			incoming.GitHub.MyReview = o
+		if m.Over != nil && stored.GitHub.MyReview.Equal(m.Over) {
+			v := m.version()
+			incoming.GitHub.MyReview = &v
 			return
 		}
 	default:
+		v := m.version()
+		incoming.GitHub.MyReview = &v
 		return
 	}
 	incoming.GitHub.MyReview = nil
 	if s := stored.GitHub.MyReview; s != nil {
-		c := *s
-		incoming.GitHub.MyReview = &c
+		v := s.version()
+		incoming.GitHub.MyReview = &v
 	}
 }
 
@@ -134,6 +151,12 @@ func boundReviewMark(m *ReviewMark) *ReviewMark {
 	b := NewReviewMark(m.Commit, m.At, m.Head)
 	if b != nil {
 		b.Unconfirmed = m.Unconfirmed
+		if m.Over != nil {
+			if over := NewReviewMark(m.Over.Commit, m.Over.At, m.Over.Head); over != nil {
+				over.Unconfirmed = m.Over.Unconfirmed // bounded: no Over of its own
+				b.Over = over
+			}
+		}
 	}
 	return b
 }

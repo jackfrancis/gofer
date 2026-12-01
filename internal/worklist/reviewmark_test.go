@@ -111,16 +111,17 @@ func TestReviewMarkObserve(t *testing.T) {
 	}
 	items := []WorkItem{reviewedPR(o)}
 	NewRunPolicy(nil).Apply(items)
-	if !items[0].GitHub.MyReview.Equal(o) {
-		t.Fatalf("the policy must keep the unconfirmed mark as sent, got %+v", items[0].GitHub.MyReview)
+	if got := items[0].GitHub.MyReview; !got.Equal(o) || got.Over == nil || !got.Over.Equal(m) {
+		t.Fatalf("the policy must keep the unconfirmed mark as sent, with the mark it was made over, got %+v", got)
 	}
 	if fresh := NewReviewMark(reviewB, time.Time{}, reviewB); fresh.Equal(o) {
 		t.Fatal("a confirmed reading must replace an unconfirmed one")
 	}
 }
 
-// An unconfirmed mark in a write-back is only an observation of the head: the merge
-// applies it to the mark stored now, never takes the run's copy as sent.
+// An unconfirmed mark in a write-back is only an observation of the head, made over
+// the mark the run read: the merge applies it only while that mark is still the one
+// stored, since arrival order is not observation order.
 func TestMergeRunItemsAppliesHeadObservationToStoredMark(t *testing.T) {
 	reviewC := strings.Repeat("c", 40)
 	confirmedA := NewReviewMark(reviewA, time.Time{}, reviewA)
@@ -132,15 +133,17 @@ func TestMergeRunItemsAppliesHeadObservationToStoredMark(t *testing.T) {
 		want   *ReviewMark
 	}{
 		{"stored as read", confirmedA, observeB},
-		// Another writer confirmed the review of B since the run read A.
+		// Another writer confirmed a review since the run read A: of B, or of a newer C.
 		{"confirmed since", confirmedB, confirmedB},
+		{"confirmed on a newer head", NewReviewMark(reviewC, time.Time{}, reviewC), NewReviewMark(reviewC, time.Time{}, reviewC)},
 		{"none stored", nil, nil},
 		{"already unconfirmed at B", observeB, observeB},
-		{"another head stored", NewReviewMark(reviewA, time.Time{}, reviewC), observeB},
+		// Another writer saw the head at C after this run read A at A.
+		{"another head stored", NewReviewMark(reviewA, time.Time{}, reviewC), NewReviewMark(reviewA, time.Time{}, reviewC)},
 	} {
 		got := MergeRunItems([]WorkItem{reviewedPR(tc.stored)}, []WorkItem{reviewedPR(observeB)})
-		if m := got[0].GitHub.MyReview; !m.Equal(tc.want) {
-			t.Errorf("%s: merged mark %+v, want %+v", tc.name, m, tc.want)
+		if m := got[0].GitHub.MyReview; !m.Equal(tc.want) || (m != nil && m.Over != nil) {
+			t.Errorf("%s: merged mark %+v, want %+v, stored without Over", tc.name, m, tc.want)
 		}
 	}
 }

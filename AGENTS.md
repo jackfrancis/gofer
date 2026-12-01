@@ -608,23 +608,25 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`/compare/<reviewed>..<head>`), which still works after an amend or rebase.
   Enrich records it (`GitHubRef.MyReview`, a `worklist.ReviewMark`: the review's
   `commit_id`, its submission time, and the head). The timeline pass makes no
-  request for it: it keeps what the timeline showed (`github.ReviewEvidence`), and
-  the display pass beside CI (`agent.readDisplay`) reads the review list when the
+  request for it: it keeps what the timeline showed (`github.ReviewEvidence`, with
+  the head it read anyway for the last word, `ReviewEvidence.Head`), and the
+  display pass beside CI (`agent.readDisplay`) reads the review list when the
   timeline was cut short (`github.LatestReview`, newest pages first within the
-  timeline's page budget), then judges the review against the head its CI read
-  returned (`CIStatus.Head`), so the button and the CI always describe one head.
-  The review is read before the head, so a race can only say stale, never current.
-  The review list is optional: it gets at most `reviewLookupMax` and half the time
-  left (`reviewLookupBudget`), so a stalled list never costs the CI read its time.
-  When the head was read but the latest review could not be confirmed (the list
-  unreadable, or the timeline itself), a stored mark whose head differs is kept
-  as the last known review, `Unconfirmed`, against the new head
+  timeline's page budget, at most `reviewLookupMax` and half the time left, so a
+  stalled list never costs CI its time) and the head its CI read returned
+  (`CIStatus.Head`). After both passes every item's mark is resolved from what they
+  read (`agent.resolveReviewMark`), even an item the display pass never reached:
+  against the display pass's head when it read one, so the button and the CI
+  describe one head, else the timeline pass's. A review is judged only against a
+  head read after it (the review list before the display head; the whole timeline
+  before either head), so a race can only say stale, never current. When a head was
+  read but the latest review could not be confirmed, a stored mark whose head
+  differs is kept as the last known review, `Unconfirmed`, against the new head
   (`ReviewMark.Observe`), and the button shows nothing until a read confirms it.
-  When the display pass cannot read the head, the head the timeline pass already
-  read for the last word (`ReviewEvidence.Head`, no extra request) serves instead.
-  An unconfirmed mark in a write-back is only a head observation: the merge applies
-  it to the mark stored then (`KeepReviewMark`), so it never undoes a review another
-  writer confirmed after the run read the item.
+  Such a mark in a write-back is only a head observation made over the mark the run
+  read (`ReviewMark.Over`, never stored): the merge applies it only while the stored
+  mark is still exactly that one (`KeepReviewMark`), so an older observation never
+  undoes a newer reading another writer stored.
   A pending review (gofer creates them) is not submitted, and the user's own pull
   request carries none (replying inline makes a review). An unreadable head leaves
   the stored mark standing. It is kept like CI: a write-back that
