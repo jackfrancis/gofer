@@ -631,6 +631,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   not, only while the stored mark is still exactly that one (`KeepReviewMark`, a new
   item included), since arrival order is not observation order. `RunPolicy.Apply`
   drops a write whose `Over` no stored mark could match rather than the condition.
+  A run's CI write is not conditional, so a merge whose write-back carried CI never
+  leaves a confirmed mark for another head beside it (`PairReviewWithCI`): when the
+  mark lost a conflict to an overlapping run, the review stays `Unconfirmed` and the
+  button shows nothing until the next refresh. An item that is not a pull request
+  keeps no mark.
   A pending review (gofer creates them) is not submitted, and the user's own pull
   request carries none (replying inline makes a review). An unreadable head leaves
   the stored mark standing. It is kept like CI: a write-back that

@@ -414,7 +414,9 @@ func TestRunEnrichConfirmsReReviewFromTheRankingPass(t *testing.T) {
 }
 
 // An older observation that lands after another writer confirmed a review on a newer
-// head leaves that confirmation alone: it was made over a mark no longer stored.
+// head never replaces that review: it was made over a mark no longer stored. Its CI
+// (for B) does land, and the confirmed review of C is no verdict on the head that CI
+// describes, so the badge shows nothing until the next refresh, never green.
 func TestRunEnrichOlderObservationKeepsANewerHead(t *testing.T) {
 	markC := strings.Repeat("c", 40)
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -429,8 +431,12 @@ func TestRunEnrichOlderObservationKeepsANewerHead(t *testing.T) {
 		fakeVendor{token: "t"}, sink); err != nil {
 		t.Fatal(err)
 	}
-	if it := sink.items[0]; !it.GitHub.MyReview.Equal(newest) || it.ReviewState() != worklist.ReviewCurrent {
-		t.Fatalf("mark = %+v (%q), want the confirmed review on %s kept", it.GitHub.MyReview, it.ReviewState(), markC)
+	it := sink.items[0]
+	if it.GitHub.CI == nil || it.GitHub.CI.SHA != markB {
+		t.Fatalf("fixture: CI = %+v, want this run's for %s", it.GitHub.CI, markB)
+	}
+	if m := it.GitHub.MyReview; m == nil || m.Commit != markC || m.Head != markC || !m.Unconfirmed || it.ReviewState() != worklist.ReviewNone {
+		t.Fatalf("mark = %+v (%q), want the review of %s kept, unconfirmed beside CI for %s", m, it.ReviewState(), markC, markB)
 	}
 }
 
@@ -468,6 +474,7 @@ func TestRunEnrichSupersededReviewWithNoHead(t *testing.T) {
 
 // A confirmed reading is applied only over the mark its run read: an older run that
 // judged the review against an earlier head cannot turn a stale badge green again.
+// Its CI (for A) lands, so the stored stale verdict against B is hidden beside it.
 func TestRunEnrichConfirmedWriteKeepsALaterHead(t *testing.T) {
 	srv := displayServer(markA, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`[{"user":{"login":"me"},"state":"APPROVED","commit_id":"` + markA + `","submitted_at":"2026-01-01T00:00:00Z"}]`))
@@ -482,8 +489,79 @@ func TestRunEnrichConfirmedWriteKeepsALaterHead(t *testing.T) {
 		fakeVendor{token: "t"}, sink); err != nil {
 		t.Fatal(err)
 	}
-	if it := sink.items[0]; !it.GitHub.MyReview.Equal(later) || it.ReviewState() != worklist.ReviewStale {
-		t.Fatalf("mark = %+v (%q), want the reading against the later head %s kept", it.GitHub.MyReview, it.ReviewState(), markB)
+	it := sink.items[0]
+	if m := it.GitHub.MyReview; m == nil || m.Commit != markA || m.Head != markB || it.ReviewState() == worklist.ReviewCurrent {
+		t.Fatalf("mark = %+v (%q), want the reading against the later head %s kept, never green", m, it.ReviewState(), markB)
+	}
+	if it.ReviewState() != worklist.ReviewNone {
+		t.Fatalf("badge %q beside CI for %s, want nothing", it.ReviewState(), it.GitHub.CI.SHA)
+	}
+}
+
+// conflictBarrier holds a run's write-back until released, so two runs can both
+// read before either writes.
+type conflictBarrier struct {
+	Sink
+	ready, release chan struct{}
+}
+
+func (s *conflictBarrier) Ingest(ctx context.Context, items []worklist.WorkItem) error {
+	close(s.ready)
+	select {
+	case <-s.release:
+		return s.Sink.Ingest(ctx, items)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Two overlapping runs read the same review of A; the first sees head A, the second
+// head B, and they write in that order against a real store. The second's stale
+// verdict loses the conflict, but its CI for B lands: the badge must not stay green
+// for A beside it.
+func TestOverlappingRunsKeepBadgeAndCIConsistent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := worklist.NewMemoryStore()
+	store.Seed("me", worklist.WorkItem{ID: "pr", Source: "github", Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Author: "owner"}})
+	sink := NewStoreSink(store, "me")
+	reviews := func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"user":{"login":"me"},"state":"APPROVED","commit_id":"` + markA + `","submitted_at":"2026-01-01T00:00:00Z"}]`))
+	}
+	a, b := displayServer(markA, reviews), displayServer(markB, reviews)
+	defer a.Close()
+	defer b.Close()
+	stage := func(srv *httptest.Server) (*conflictBarrier, chan error) {
+		h := &conflictBarrier{Sink: sink, ready: make(chan struct{}), release: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(ctx, Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "t"}, h)
+		}()
+		select {
+		case <-h.ready:
+		case err := <-done:
+			t.Fatalf("fixture: run ended before writing: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("fixture: run never reached its write")
+		}
+		return h, done
+	}
+	ha, da := stage(a)
+	hb, db := stage(b) // both have read; neither has written
+	close(ha.release)
+	if err := <-da; err != nil {
+		t.Fatal(err)
+	}
+	close(hb.release)
+	if err := <-db; err != nil {
+		t.Fatal(err)
+	}
+	it, ok, err := store.Get(ctx, "me", "pr")
+	if !ok || err != nil || it.GitHub.CI == nil || it.GitHub.CI.SHA != markB {
+		t.Fatalf("fixture: want the second run's CI for %s stored: %+v, %v", markB, it.GitHub.CI, err)
+	}
+	if st := it.ReviewState(); st == worklist.ReviewCurrent {
+		t.Fatalf("badge %q for %+v beside CI for %s", st, it.GitHub.MyReview, markB)
 	}
 }
 

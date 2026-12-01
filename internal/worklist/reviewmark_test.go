@@ -206,3 +206,29 @@ func TestMergeRunItemsConditionalWrites(t *testing.T) {
 }
 
 func reviewC() string { return strings.Repeat("c", 40) }
+
+// A merge never leaves a confirmed badge for another head beside the CI its write
+// stored, and an item that is not a pull request keeps no review mark at all.
+func TestMergeRunItemsPairsReviewWithCI(t *testing.T) {
+	stored := reviewedPR(NewReviewMark(reviewA, time.Time{}, reviewA))
+	in := reviewedPR(NewReviewMark(reviewA, time.Time{}, reviewB).OverRead(nil)) // loses the conflict
+	in.GitHub.CI = &CISummary{SHA: reviewB, Passed: 1}
+	got := MergeRunItems([]WorkItem{stored}, []WorkItem{in})[0]
+	if m := got.GitHub.MyReview; m == nil || m.Commit != reviewA || !m.Unconfirmed || got.ReviewState() != ReviewNone {
+		t.Fatalf("mark = %+v (%q), want the stored review hidden beside CI for B", m, got.ReviewState())
+	}
+	// A write with no CI of its own leaves the stored pairing alone.
+	plain := reviewedPR(nil)
+	stored.GitHub.CI = &CISummary{SHA: reviewB}
+	if got := MergeRunItems([]WorkItem{stored}, []WorkItem{plain})[0]; got.ReviewState() != ReviewCurrent {
+		t.Fatalf("a write without CI changed the badge to %q", got.ReviewState())
+	}
+
+	for _, current := range [][]WorkItem{nil, {{ID: "issue", Type: TypeIssue}}} {
+		issue := []WorkItem{{ID: "issue", Type: TypeIssue, GitHub: GitHubRef{MyReview: NewReviewMark(reviewA, time.Time{}, reviewA).Observe(reviewB)}}}
+		NewRunPolicy(nil).Apply(issue)
+		if m := MergeRunItems(current, issue)[0].GitHub.MyReview; m != nil {
+			t.Fatalf("an issue kept a review mark: %+v", m)
+		}
+	}
+}

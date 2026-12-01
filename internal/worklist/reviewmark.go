@@ -154,9 +154,11 @@ func (w WorkItem) ReviewState() ReviewState {
 // have stored a newer reading since (a review confirmed, or the same review judged
 // against a head read later), and an older write that arrives later must not undo
 // it, confirmed or not. An unconfirmed mark with no Over never applies; a confirmed
-// one with no Over is taken as sent. Nothing stored keeps Over.
+// one with no Over is taken as sent. Nothing stored keeps Over, and an item that is
+// not a pull request keeps no mark.
 func KeepReviewMark(incoming *WorkItem, stored WorkItem) {
 	if incoming.Type != TypePullRequest {
+		incoming.GitHub.MyReview = nil
 		return
 	}
 	m := incoming.GitHub.MyReview
@@ -178,6 +180,24 @@ func KeepReviewMark(incoming *WorkItem, stored WorkItem) {
 		v := s.version()
 		incoming.GitHub.MyReview = &v
 	}
+}
+
+// PairReviewWithCI hides w's review mark when it is confirmed against another head
+// than the CI summary a write-back just stored: the caller applies it only to a
+// merge whose write-back carried its own CI. A run's mark and CI come from one head
+// read, so they agree whenever the mark applied; they differ only when the mark lost
+// a conflict (KeepReviewMark) to a write from an overlapping run, while the CI, which
+// is not conditional, landed. Which run saw the later head is unknown, so the badge
+// shows nothing (the review stays, Unconfirmed) rather than a verdict on a head the
+// CI beside it does not describe. The next refresh judges it again.
+func PairReviewWithCI(w *WorkItem) {
+	m, ci := w.GitHub.MyReview, w.GitHub.CI
+	if m == nil || m.Unconfirmed || !m.Valid() || ci == nil || !validSHA(ci.SHA) || strings.EqualFold(m.Head, ci.SHA) {
+		return
+	}
+	v := m.version()
+	v.Unconfirmed = true
+	w.GitHub.MyReview = &v
 }
 
 // boundReviewMark returns m normalized, or nil when it is not a valid mark: the
