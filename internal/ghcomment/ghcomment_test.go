@@ -61,6 +61,8 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 			f.postedBody.Store(b.Body)
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"html_url":"https://github.com/Org/Public/issues/7#issuecomment-1"}`))
+		case r.URL.Path == "/repos/Org/Public/issues/7" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"id":101,"number":7,"created_at":"2026-01-01T00:00:00Z","pull_request":{"url":"x"}}`))
 		case r.URL.Path == "/repos/Org/Public/assignees":
 			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 			per, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
@@ -93,7 +95,7 @@ func noToken(t *testing.T, err error) {
 // given, and the answer is the new comment's link.
 func TestCommentPostsToCanonicalRepo(t *testing.T) {
 	f := newFakeAPI(t)
-	link, err := f.client().Comment(context.Background(), token, "org/public", 7, "/assign @someone")
+	link, err := f.client().Comment(context.Background(), token, "org/public", 7, Expect{}, "/assign @someone")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,13 +120,13 @@ func TestCommentRefusesAnythingButPublic(t *testing.T) {
 		"org/../x":    ErrInvalidRepo,
 		"org":         ErrInvalidRepo,
 	} {
-		_, err := c.Comment(context.Background(), token, repo, 1, "hi")
+		_, err := c.Comment(context.Background(), token, repo, 1, Expect{}, "hi")
 		if !errors.Is(err, want) {
 			t.Errorf("%s: err = %v, want %v", repo, err, want)
 		}
 		noToken(t, err)
 	}
-	_, err := c.Comment(context.Background(), token, "org/moved", 1, "hi")
+	_, err := c.Comment(context.Background(), token, "org/moved", 1, Expect{}, "hi")
 	var se *StatusError
 	if !errors.As(err, &se) || se.Status != http.StatusMovedPermanently {
 		t.Errorf("redirect: err = %v, want a 301 StatusError (not followed)", err)
@@ -141,20 +143,20 @@ func TestCommentRefusesAnythingButPublic(t *testing.T) {
 func TestCommentErrors(t *testing.T) {
 	f := newFakeAPI(t)
 	c := f.client()
-	_, err := c.Comment(context.Background(), "gho_dead", "org/public", 7, "hi")
+	_, err := c.Comment(context.Background(), "gho_dead", "org/public", 7, Expect{}, "hi")
 	if !errors.Is(err, ErrUnauthorized) {
 		t.Errorf("dead token: %v", err)
 	}
-	_, err = c.Comment(context.Background(), token, "org/locked", 1, "hi")
+	_, err = c.Comment(context.Background(), token, "org/locked", 1, Expect{}, "hi")
 	var se *StatusError
 	if !errors.As(err, &se) || se.Status != http.StatusForbidden || !strings.Contains(se.Message, "locked") {
 		t.Errorf("locked: %v", err)
 	}
 	noToken(t, err)
-	if _, err := c.Comment(context.Background(), token, "org/public", 7, ""); err == nil {
+	if _, err := c.Comment(context.Background(), token, "org/public", 7, Expect{}, ""); err == nil {
 		t.Error("posted an empty comment")
 	}
-	if _, err := c.Comment(context.Background(), token, "org/public", 0, "hi"); err == nil {
+	if _, err := c.Comment(context.Background(), token, "org/public", 0, Expect{}, "hi"); err == nil {
 		t.Error("posted without an issue number")
 	}
 }
@@ -219,7 +221,7 @@ func TestRateLimits(t *testing.T) {
 			w.WriteHeader(tc.status)
 			_, _ = w.Write([]byte(tc.body))
 		})
-		_, err := c.Comment(context.Background(), token, "o/r", 1, "hi")
+		_, err := c.Comment(context.Background(), token, "o/r", 1, Expect{}, "hi")
 		var rl *RateLimitError
 		if errors.As(err, &rl) != tc.limited {
 			t.Errorf("%s: err = %v, rate limited = %v", name, err, tc.limited)
@@ -239,13 +241,13 @@ func TestPostOutcomes(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"html_url":`)) // then the connection closes short
 	})
-	if link, err := lostBody.Comment(context.Background(), token, "o/r", 1, "hi"); err != nil || link != "" {
+	if link, err := lostBody.Comment(context.Background(), token, "o/r", 1, Expect{}, "hi"); err != nil || link != "" {
 		t.Errorf("201 with a lost body: link %q, err %v; want posted with no link", link, err)
 	}
 
 	for _, status := range []int{http.StatusInternalServerError, http.StatusBadGateway} {
 		gateway := postServer(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
-		if _, err := gateway.Comment(context.Background(), token, "o/r", 1, "hi"); !errors.Is(err, ErrOutcomeUnknown) {
+		if _, err := gateway.Comment(context.Background(), token, "o/r", 1, Expect{}, "hi"); !errors.Is(err, ErrOutcomeUnknown) {
 			t.Errorf("%d on a POST: %v, want ErrOutcomeUnknown", status, err)
 		}
 	}
@@ -257,13 +259,13 @@ func TestPostOutcomes(t *testing.T) {
 			_ = conn.Close() // the request arrived; the answer never does
 		}
 	})
-	if _, err := dropped.Comment(context.Background(), token, "o/r", 1, "hi"); !errors.Is(err, ErrOutcomeUnknown) {
+	if _, err := dropped.Comment(context.Background(), token, "o/r", 1, Expect{}, "hi"); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Errorf("connection dropped after the POST: %v, want ErrOutcomeUnknown", err)
 	}
 
 	// Nothing sent: a definite failure, not unknown.
 	never := New("http://127.0.0.1:1", nil)
-	if _, err := never.Comment(context.Background(), token, "o/r", 1, "hi"); err == nil || errors.Is(err, ErrOutcomeUnknown) {
+	if _, err := never.Comment(context.Background(), token, "o/r", 1, Expect{}, "hi"); err == nil || errors.Is(err, ErrOutcomeUnknown) {
 		t.Errorf("unreachable host: %v, want a definite failure", err)
 	}
 }
@@ -277,7 +279,7 @@ func TestAppRestricted(t *testing.T) {
 		b, _ := json.Marshal(map[string]string{"message": msg})
 		_, _ = w.Write(b)
 	})
-	_, err := srv.Comment(context.Background(), token, "o/r", 1, "hi")
+	_, err := srv.Comment(context.Background(), token, "o/r", 1, Expect{}, "hi")
 	var ar *AppRestrictedError
 	if !errors.As(err, &ar) || ar.Org != "kubernetes" {
 		t.Fatalf("err = %v, want AppRestrictedError for kubernetes", err)
@@ -327,7 +329,7 @@ func TestWritesRefuseWidenedScopes(t *testing.T) {
 	} {
 		var posted atomic.Int32
 		c := scopeServer(t, tc.scopes, &posted)
-		_, err := c.Comment(context.Background(), token, "o/r", 1, "hi")
+		_, err := c.Comment(context.Background(), token, "o/r", 1, Expect{}, "hi")
 		// No header is unknown, never a yes: refused as ErrScopesUnknown, which says
 		// nothing against the credential.
 		want := ErrTokenScopes
@@ -344,5 +346,32 @@ func TestWritesRefuseWidenedScopes(t *testing.T) {
 		if _, _, err := c.Assignees(context.Background(), token, "o/r"); err != nil {
 			t.Errorf("%s: a read checked write scopes: %v", name, err)
 		}
+	}
+}
+
+// A comment goes only to the item the user chose: the issue at the repository and
+// number is read first, and another one there (a reused path) gets nothing written.
+// GitHub's issue ID decides when known, else the creation time and type.
+func TestCommentChecksTheItem(t *testing.T) {
+	pr, issue := true, false
+	jan := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		want Expect
+		ok   bool
+	}{
+		{"same issue id", Expect{IssueID: 101}, true},
+		{"another issue id", Expect{IssueID: 202}, false},
+		{"same creation and type", Expect{CreatedAt: jan, PullRequest: &pr}, true},
+		{"another creation time", Expect{CreatedAt: jan.AddDate(0, 1, 0), PullRequest: &pr}, false},
+		{"another type", Expect{PullRequest: &issue}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeAPI(t)
+			_, err := f.client().Comment(context.Background(), token, "org/public", 7, tc.want, "hi")
+			if posted := f.posted.Load() == 1; posted != tc.ok || (tc.ok && err != nil) || (!tc.ok && !errors.Is(err, ErrItemChanged)) {
+				t.Fatalf("posted=%v err=%v; want posted=%v", posted, err, tc.ok)
+			}
+		})
 	}
 }

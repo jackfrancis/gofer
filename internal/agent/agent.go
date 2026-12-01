@@ -473,7 +473,8 @@ func retireMissing(fetched, existing []worklist.WorkItem, drafts map[string]work
 // way, as a new row already retired: never on the radar, but there to outrank an
 // older ready copy on a later refresh. An item already recorded at least that new is
 // not written again. A stored ready PR GitHub updated strictly later than the draft
-// result stands (readyAfterDraft).
+// result stands (readyAfterDraft), but only if it is the same GitHub item: a draft
+// of another item at the path is recorded retired, displacing the stored one.
 func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkItem, now time.Time) []worklist.WorkItem {
 	stored := make(map[string]worklist.WorkItem, len(existing))
 	for _, it := range existing {
@@ -488,7 +489,17 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 			out = append(out, retire(d, now))
 			continue
 		}
-		if it.Source != "github" || readyAfterDraft(it, d) {
+		if it.Source != "github" {
+			continue
+		}
+		if !sameItem(it, d) {
+			// Another GitHub item at the path (a reused number), not an older copy of
+			// the stored one: it is the item there now, recorded retired (never on the
+			// radar), and the merge archives the stored item (worklist.MergeRunItems).
+			out = append(out, retire(d, now))
+			continue
+		}
+		if readyAfterDraft(it, d) {
 			continue
 		}
 		seen := d.GitHub.UpdatedAt

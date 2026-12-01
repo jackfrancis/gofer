@@ -215,9 +215,56 @@ func onlyPublicRepo(header string) bool {
 	return len(scopes) == 1 && scopes[0] == "public_repo"
 }
 
+// ErrItemChanged reports that the issue or pull request at a write's repository and
+// number is no longer the one the user chose (Expect): the path was reused. Nothing
+// was written.
+var ErrItemChanged = errors.New("github serves another item at that repository and number")
+
+// Expect names the GitHub item a write is for, so a reused repository path and number
+// never redirect it to another: GitHub's immutable issue ID when known, else the
+// item's creation time, and whether it is a pull request when known. The zero value
+// checks nothing.
+type Expect struct {
+	IssueID     int64
+	CreatedAt   time.Time
+	PullRequest *bool
+}
+
+func (e Expect) zero() bool { return e.IssueID == 0 && e.CreatedAt.IsZero() && e.PullRequest == nil }
+
+// checkItem reads issue number in the public repository canon and refuses
+// (ErrItemChanged) unless it is the item want names. A read that fails is returned as
+// is: nothing is written on an unconfirmed item.
+func (c *Client) checkItem(ctx context.Context, token, canon string, number int, want Expect) error {
+	if want.zero() {
+		return nil
+	}
+	raw, err := c.do(ctx, token, http.MethodGet, "/repos/"+canon+"/issues/"+strconv.Itoa(number), nil, http.StatusOK)
+	if err != nil {
+		return err
+	}
+	var got struct {
+		ID          int64           `json:"id"`
+		CreatedAt   time.Time       `json:"created_at"`
+		PullRequest json.RawMessage `json:"pull_request"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		return fmt.Errorf("github: decode issue: %w", err)
+	}
+	isPR := len(got.PullRequest) > 0 && string(got.PullRequest) != "null"
+	switch {
+	case want.IssueID != 0 && got.ID != want.IssueID,
+		want.IssueID == 0 && !want.CreatedAt.IsZero() && !got.CreatedAt.Equal(want.CreatedAt),
+		want.PullRequest != nil && *want.PullRequest != isPR:
+		return ErrItemChanged
+	}
+	return nil
+}
+
 // Comment posts body as a new comment on issue or pull request number in repo, after
-// checking repo is public, and returns the new comment's web URL.
-func (c *Client) Comment(ctx context.Context, token, repo string, number int, body string) (string, error) {
+// checking repo is public and that the item there is the one want names (checkItem),
+// and returns the new comment's web URL.
+func (c *Client) Comment(ctx context.Context, token, repo string, number int, want Expect, body string) (string, error) {
 	if number <= 0 {
 		return "", errors.New("github: no issue number")
 	}
@@ -226,6 +273,9 @@ func (c *Client) Comment(ctx context.Context, token, repo string, number int, bo
 	}
 	canon, err := c.writeRepo(ctx, token, repo)
 	if err != nil {
+		return "", err
+	}
+	if err := c.checkItem(ctx, token, canon, number, want); err != nil {
 		return "", err
 	}
 	payload, err := json.Marshal(map[string]string{"body": body})

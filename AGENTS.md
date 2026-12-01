@@ -221,10 +221,17 @@ Wired on the web-tier side; they define what a runtime must respect:
   the stored one (`worklist.SameGitHubItem`) is the item at that path now, whichever
   was created first, and the stored item is archived, its thread and hidden flag with
   it, retired under `worklist.ArchivedID`, the other stored new; never decide which
-  item owns a path by creation order. The one exception is a write about an item
-  already archived from that ID, not updated on GitHub since (a run that read it
-  before it was replaced): it is dropped. A run's reconciliation carries nothing
-  onto a different item.
+  item owns a path by creation order. Archives are found by identity comparison
+  (`worklist.findArchive`), never by exact key, so one keyed before GitHub's ID was
+  recorded still matches. A write about an archived item not updated on GitHub since
+  (a run that read it before it was replaced) is dropped; one updated since is that
+  item back at its path, and takes its thread, read cursor and hidden flag back from
+  the archive, which keeps none of them (one conversation is never in two places,
+  nor overwritten by a later archiving). A run's reconciliation carries nothing onto
+  a different item; a one-item refresh that reads another item at the path writes
+  nothing (only the full refresh's searches say whether it is the user's work); and
+  a draft of another item is recorded retired, displacing the stored one, never
+  judged as an older copy (`readyAfterDraft` compares the same item only).
   Hidden and closed items are off the radar
   (`WorkItem.OnRadar`), and no bulk action (Review all, the second-opinion batch)
   draws from them. A
@@ -773,9 +780,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   account's. Each checkbox
   carries its row's item identity (`worklist.Identity`), repository and number
   (`selectionValue`), and a row whose item is now another GitHub item (a reused ID)
-  or names another destination is skipped, never redirected (`pinnedTargets`). A
-  refill re-checks a row only while it is that item and names the destination it
-  was checked for (`pinMatches`). An unsent comment is kept per owner (`saveDraft`) only from a
+  or names another destination is skipped, never redirected (`pinnedTargets`). The
+  write is bound to it too: `ghcomment.Client.Comment` reads the issue at the
+  repository and number first and writes nothing (`ErrItemChanged`) unless it is
+  the item the row was checked for (`ghcomment.Expect`, from
+  `worklist.ParseIdentity`), so a path GitHub reused before gofer refreshed is never
+  written to. A refill re-checks a row only while it is that item and names the
+  destination it was checked for (`pinMatches`). An unsent comment is kept per owner (`saveDraft`) only from a
   verified, unused form of that account posted without a grant (kept with its key,
   so the original tab and the restored form share one batch, `restoreDraft`) or a
   batch that posted nothing and left the grant gone (never a partial or unknown

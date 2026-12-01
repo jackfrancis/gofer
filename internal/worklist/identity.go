@@ -2,6 +2,7 @@ package worklist
 
 import (
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -48,4 +49,16 @@ func SameGitHubItem(a, b WorkItem) bool {
 // write archives it, and a later write about that item finds it.
 func ArchivedID(it WorkItem) string {
 	return it.ID + "@" + Identity(it)
+}
+
+// ParseIdentity reads back what Identity wrote: GitHub's issue ID, or the type and
+// creation time, or the type alone. Whatever a key does not carry is zero.
+func ParseIdentity(key string) (issueID int64, typ ItemType, created time.Time) {
+	if n, ok := strings.CutPrefix(key, "gh-"); ok {
+		id, _ := strconv.ParseInt(n, 10, 64)
+		return id, "", time.Time{}
+	}
+	t, at, _ := strings.Cut(key, "-")
+	created, _ = time.Parse(time.RFC3339, at)
+	return 0, ItemType(t), created
 }

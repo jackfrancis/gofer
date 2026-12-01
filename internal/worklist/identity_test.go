@@ -1,6 +1,7 @@
 package worklist
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -44,11 +45,19 @@ func TestMergeRunItemsReplacement(t *testing.T) {
 		t.Fatalf("a write-back about the archived item was stored: %+v", out)
 	}
 	// The same item read from GitHub as updated since (its repository renamed back
-	// onto the path): the item there now, whenever it was created.
+	// onto the path): the item there now, whenever it was created, and its owner
+	// state comes back from its archive, which keeps none of it.
 	back := stale
 	back.GitHub.UpdatedAt = time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
-	if out := MergeRunItems([]WorkItem{archived, fresh}, []WorkItem{back}); len(out) != 2 || out[0].ID != ArchivedID(fresh) || out[1].ID != old.ID || out[1].GitHub.Title != "Old" {
-		t.Fatalf("the item now at the path was not stored: %+v", out)
+	out = MergeRunItems([]WorkItem{archived, fresh}, []WorkItem{back})
+	if len(out) != 3 || out[0].ID != ArchivedID(fresh) || out[1].ID != ArchivedID(old) || out[2].ID != old.ID {
+		t.Fatalf("writes = %+v; want the replacement archived, the old archive emptied, the item back", out)
+	}
+	if emptied := out[1]; len(emptied.Thread) != 0 || emptied.IsHidden() || emptied.Meta.CompletedAt.IsZero() {
+		t.Fatalf("the archive kept the returning item's owner state: %+v", emptied)
+	}
+	if home := out[2]; home.GitHub.Title != "Old" || len(home.Thread) != 1 || !home.Meta.HiddenAt.Equal(hidden) {
+		t.Fatalf("the returning item lost its owner state: %+v", home)
 	}
 	// Another GitHub item created BEFORE the stored one (a repository renamed onto the
 	// path) is the item there now too.
@@ -92,5 +101,80 @@ func TestSameGitHubItem(t *testing.T) {
 		if got := SameGitHubItem(pr, tc.b); got != tc.want {
 			t.Errorf("%s: SameGitHubItem = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// archiveDay is a day in January 2026.
+func archiveDay(d int) time.Time { return time.Date(2026, 1, d, 0, 0, 0, 0, time.UTC) }
+
+// pathItem is GitHub issue identity at o/r#1, created and updated on those days.
+func pathItem(identity int64, title string, created, updated int) WorkItem {
+	return WorkItem{ID: "github:o/r#1", Source: "github", Type: TypePullRequest,
+		GitHub:  GitHubRef{IssueID: identity, Repo: "o/r", Number: 1, Title: title, State: "open", UpdatedAt: archiveDay(updated)},
+		Signals: Signals{OpenedAt: archiveDay(created)}}
+}
+
+func writeRun(t *testing.T, s Store, it WorkItem) {
+	t.Helper()
+	if err := s.Update(context.Background(), "owner", func(current []WorkItem) ([]WorkItem, error) {
+		return MergeRunItems(current, []WorkItem{it}), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustGet(t *testing.T, s Store, id string) WorkItem {
+	t.Helper()
+	it, ok, err := s.Get(context.Background(), "owner", id)
+	if !ok || err != nil {
+		t.Fatalf("get %q: found=%t err=%v", id, ok, err)
+	}
+	return it
+}
+
+// An archived item returning to its path takes its own conversation, read cursor and
+// hidden flag back, and archiving it again keeps them: no copy is ever overwritten
+// by an empty one. (Reproduced in the PR #70 review.)
+func TestReturningItemKeepsItsOwnConversation(t *testing.T) {
+	a := pathItem(101, "A", 1, 2)
+	a.Thread = []Message{{ID: "turn", Role: RoleUser, Content: "Conversation belonging to A"}}
+	HideItem(&a, archiveDay(3))
+	b := pathItem(202, "B", 4, 5)
+	s := NewMemoryStore()
+	s.Seed("owner", a)
+	writeRun(t, s, b)
+	if got := mustGet(t, s, ArchivedID(a)); !got.IsHidden() || len(got.Thread) != 1 {
+		t.Fatalf("bad archive precondition: %+v", got)
+	}
+	writeRun(t, s, pathItem(101, "A has returned", 1, 6))
+	if cur := mustGet(t, s, a.ID); !cur.IsHidden() || len(cur.Thread) != 1 || cur.GitHub.Title != "A has returned" {
+		t.Fatalf("returning issue: hidden=%v thread=%d title=%q", cur.IsHidden(), len(cur.Thread), cur.GitHub.Title)
+	}
+	if arch := mustGet(t, s, ArchivedID(a)); len(arch.Thread) != 0 {
+		t.Fatal("the conversation is in two places: the archive kept a copy")
+	}
+	b.GitHub.UpdatedAt = archiveDay(7)
+	writeRun(t, s, b)
+	if again := mustGet(t, s, ArchivedID(a)); len(again.Thread) != 1 || !again.IsHidden() {
+		t.Fatalf("archiving A again lost its conversation: thread=%d hidden=%v", len(again.Thread), again.IsHidden())
+	}
+	if cur := mustGet(t, s, a.ID); cur.GitHub.IssueID != 202 || len(cur.Thread) != 0 {
+		t.Fatalf("B back at the path: id=%d thread=%d", cur.GitHub.IssueID, len(cur.Thread))
+	}
+}
+
+// An archive made before GitHub's issue ID was recorded (keyed by type and creation
+// time) still catches a stale write of that item that now carries the ID.
+// (Reproduced in the PR #70 review.)
+func TestLegacyArchiveMatchesOnceTheIDIsKnown(t *testing.T) {
+	legacy := pathItem(0, "A", 1, 2)
+	s := NewMemoryStore()
+	s.Seed("owner", legacy)
+	writeRun(t, s, pathItem(202, "B", 3, 4))
+	oldHit := legacy
+	oldHit.GitHub.IssueID = 101
+	writeRun(t, s, oldHit)
+	if cur := mustGet(t, s, legacy.ID); cur.GitHub.IssueID != 202 {
+		t.Fatalf("an unchanged stale hit with its newly supplied issue ID replaced B: id=%d title=%q", cur.GitHub.IssueID, cur.GitHub.Title)
 	}
 }

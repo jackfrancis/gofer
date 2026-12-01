@@ -271,3 +271,65 @@ func TestRunIngestTieRecordsAConfirmedMerge(t *testing.T) {
 		t.Fatalf("merged PR resurrected: onRadar=%t state=%s merged=%t title=%q", got.OnRadar(), got.GitHub.State, got.GitHub.Merged, got.GitHub.Title)
 	}
 }
+
+// withIssueID gives a JSON object fixture GitHub's "id" field.
+func withIssueID(raw string, id int64) string {
+	return fmt.Sprintf(`{"id":%d,`, id) + strings.TrimPrefix(raw, "{")
+}
+
+// A one-item refresh refreshes only the GitHub item it was asked for: when another
+// item occupies the path, it writes and ranks nothing, leaving a full refresh's
+// searches to decide whether that item is the user's work. (Reproduced in the PR #70
+// review.)
+func TestRunIngestItemStopsAtAnotherItem(t *testing.T) {
+	old := prItem(1)
+	old.GitHub.IssueID = 101
+	old.GitHub.Title = "PR the viewer authored"
+	old.GitHub.Author = "me"
+	old.Signals.OpenedAt = mustTime(tieOpened)
+	old.Signals.Reasons = []worklist.Reason{worklist.ReasonAuthor}
+	old.GitHub.UpdatedAt = mustTime(tieAt)
+	mem := worklist.NewMemoryStore()
+	mem.Seed("owner", old)
+	const replacementTime = "2026-03-02T00:00:00Z"
+	g := &itemGitHub{}
+	srv := g.server(t, withIssueID(tieHit(1, "No relationship to the viewer", replacementTime, replacementTime, false), 202),
+		withIssueID(tiePull(1, "No relationship to the viewer", replacementTime, replacementTime, false), 303), `[]`)
+	ranker := &itemIDRanker{}
+	runItemRefresh(t, srv, NewStoreSink(mem, "owner"), old.ID, ranker)
+	got, _, _ := mem.Get(context.Background(), "owner", old.ID)
+	if got.GitHub.IssueID != old.GitHub.IssueID || got.GitHub.Title != old.GitHub.Title {
+		t.Fatalf("a one-item refresh of issue %d stored issue %d (%q)", old.GitHub.IssueID, got.GitHub.IssueID, got.GitHub.Title)
+	}
+	if len(ranker.ids) > 0 || g.touched("/timeline") {
+		t.Fatalf("enriched or ranked another item: ranked %v", ranker.ids)
+	}
+}
+
+// A draft of another item at the path is not an older copy of the stored PR, whatever
+// the times say: it is recorded retired, displacing the stored PR from the radar.
+// (Reproduced in the PR #70 review.)
+func TestRunIngestAnotherItemsDraftDisplaces(t *testing.T) {
+	old := prItem(1)
+	old.GitHub.IssueID = 101
+	old.GitHub.Title = "Previous repository"
+	old.Signals.OpenedAt = mustTime(tieOpened)
+	old.GitHub.UpdatedAt = mustTime("2026-03-02T00:00:00Z")
+	mem := worklist.NewMemoryStore()
+	mem.Seed("owner", old)
+	var reads int
+	const title = "Another contributor's draft in the renamed repository"
+	hit := withIssueID(tieHit(1, title, tieOpened, tieAt, true), 202)
+	srv := fullRefreshServer(t, hit, hit, withIssueID(tiePull(1, title, tieOpened, tieAt, true), 303), &reads)
+	ctx := context.Background()
+	if err := Run(ctx, Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(mem, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := mem.Get(ctx, "owner", old.ID)
+	if got.OnRadar() || got.GitHub.IssueID != 202 || !got.GitHub.Draft {
+		t.Fatalf("stored id=%d draft=%v onRadar=%v (%q); want the other item's draft, retired", got.GitHub.IssueID, got.GitHub.Draft, got.OnRadar(), got.GitHub.Title)
+	}
+	if arch, ok, _ := mem.Get(ctx, "owner", worklist.ArchivedID(old)); !ok || arch.OnRadar() {
+		t.Fatalf("the displaced PR was not archived: ok=%v %+v", ok, arch)
+	}
+}

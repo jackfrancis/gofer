@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/jackfrancis/gofer/internal/auth"
 	"github.com/jackfrancis/gofer/internal/ghcomment"
 	"github.com/jackfrancis/gofer/internal/vault"
+	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
 // Bounds.
@@ -54,7 +56,7 @@ type Credentials interface {
 
 // GitHub is the GitHub client (ghcomment.Client).
 type GitHub interface {
-	Comment(ctx context.Context, token, repo string, number int, body string) (string, error)
+	Comment(ctx context.Context, token, repo string, number int, want ghcomment.Expect, body string) (string, error)
 	Assignees(ctx context.Context, token, repo string) ([]string, bool, error)
 }
 
@@ -207,11 +209,13 @@ func (s *Service) Post(ctx context.Context, userID string, targets []Target, bod
 			out[i].Error = stopped
 			continue
 		}
-		link, err := s.gh.Comment(ctx, cred.AccessToken, t.Repo, t.Number, body)
+		link, err := s.gh.Comment(ctx, cred.AccessToken, t.Repo, t.Number, expect(t.Key), body)
 		var rl *ghcomment.RateLimitError
 		switch {
 		case err == nil:
 			out[i].Posted, out[i].CommentURL = true, link
+		case errors.Is(err, ghcomment.ErrItemChanged):
+			out[i].Error = "Not posted: GitHub now has a different item at " + t.Repo + " #" + strconv.Itoa(t.Number) + "; not the item you checked."
 		case errors.Is(err, ghcomment.ErrOutcomeUnknown):
 			out[i].Unknown = true
 			out[i].Error = "Unknown: GitHub's answer was lost, so this may have been posted. Check the item before posting again."
@@ -241,6 +245,18 @@ func (s *Service) Post(ctx context.Context, userID string, targets []Target, bod
 		}
 	}
 	return out, nil
+}
+
+// expect is what a target's identity (Target.Key, worklist.Identity) says GitHub must
+// serve at its repository and number for the write to go ahead.
+func expect(key string) ghcomment.Expect {
+	id, typ, created := worklist.ParseIdentity(key)
+	e := ghcomment.Expect{IssueID: id, CreatedAt: created}
+	if typ != "" {
+		pr := typ == worklist.TypePullRequest
+		e.PullRequest = &pr
+	}
+	return e
 }
 
 // scopesChanged explains ghcomment.ErrTokenScopes. It says gofer's copy was deleted

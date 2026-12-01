@@ -22,6 +22,8 @@ import (
 // which one read cannot tell, so resurfacing it is left to a full refresh.
 //
 // What one read can and cannot show decides the rest, in this order:
+//   - another GitHub item at the path (a reused number): nothing is written, and the
+//     full refresh's searches decide whether it is the user's work;
 //   - older than the stored state (newerState): a stale answer. It closes nothing,
 //     and changes nothing about the item; enrich and rank go on;
 //   - closed or merged: the item is retired, with the state read (retireItem), a
@@ -96,6 +98,14 @@ func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkI
 	// The stored identity stands: a renamed repository is the full refresh's to
 	// reconcile, and a one-item write must land on the item it was asked for.
 	fresh.ID, fresh.GitHub.Repo = stored.ID, stored.GitHub.Repo
+	if !sameItem(stored, fresh) {
+		// GitHub serves another item at this path now (a repository recreated or
+		// renamed onto it). One read cannot say whether that item is the user's work
+		// at all: the direct read labels anything "involved". Only the full refresh's
+		// searches can, so this run writes nothing.
+		log.Info("ingest item: another GitHub item at this path now; leaving it to a full refresh")
+		return false, nil, nil
+	}
 	existing := []worklist.WorkItem{stored}
 	now := time.Now().UTC()
 	var items []worklist.WorkItem

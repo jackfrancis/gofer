@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -89,7 +90,7 @@ type fakeGH struct {
 	fetches   map[string]int
 }
 
-func (g *fakeGH) Comment(_ context.Context, token, repo string, number int, _ string) (string, error) {
+func (g *fakeGH) Comment(_ context.Context, token, repo string, number int, _ ghcomment.Expect, _ string) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.tokens == nil {
@@ -384,5 +385,49 @@ func TestPostStopsWhenReconnected(t *testing.T) {
 	}
 	if res[2].Posted || !strings.Contains(res[2].Error, "reconnected") {
 		t.Errorf("the post after the reconnect = %+v", res[2])
+	}
+}
+
+// roundTrip is an http.RoundTripper from a function.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A checked row names the GitHub item it was checked for (Target.Key): when GitHub now
+// serves another issue at its repository and number, before gofer has refreshed,
+// nothing is written. The transport refuses every write, so no comment can be sent.
+// (Reproduced in the PR #70 review.)
+func TestPostNeverWritesToAnotherItem(t *testing.T) {
+	var paths []string
+	wrote := false
+	transport := roundTrip(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		if r.Method != http.MethodGet {
+			wrote = true
+			return nil, errors.New("write blocked by the test transport")
+		}
+		var payload string
+		switch r.URL.Path {
+		case "/repos/o/r":
+			payload = `{"id":12,"full_name":"o/r","private":false}`
+		case "/repos/o/r/issues/1":
+			payload = `{"id":202,"number":1,"html_url":"https://github.com/o/r/pull/1","pull_request":{"url":"x"}}`
+		default:
+			return nil, fmt.Errorf("no fixture for %s", r.URL.Path)
+		}
+		h := make(http.Header)
+		h.Set("X-OAuth-Scopes", "public_repo")
+		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(payload)), Request: r}, nil
+	})
+	svc := New(&fakeCreds{}, ghcomment.New("https://fixture.invalid", transport))
+	res, err := svc.Post(context.Background(), "owner", []Target{{ID: "github:o/r#1", Key: "gh-101", Repo: "o/r", Number: 1}}, "A note for the selected item")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wrote {
+		t.Fatalf("wrote to issue 202 for a row checked as 101: %v", paths)
+	}
+	if len(res) != 1 || res[0].Posted || !strings.Contains(res[0].Error, "different item") {
+		t.Fatalf("result = %+v; want not posted, a different item", res)
 	}
 }
