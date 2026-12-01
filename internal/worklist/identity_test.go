@@ -178,3 +178,49 @@ func TestLegacyArchiveMatchesOnceTheIDIsKnown(t *testing.T) {
 		t.Fatalf("an unchanged stale hit with its newly supplied issue ID replaced B: id=%d title=%q", cur.GitHub.IssueID, cur.GitHub.Title)
 	}
 }
+
+// Owner state moves between rows only on a positive identity match: an archive with no
+// GitHub ID and no creation time (hidden before either was kept) matches nothing, not
+// every item of its type, so a new PR at the path starts clean and the archive keeps
+// its conversation. (Reproduced in the PR #70 review.)
+func TestArchiveRequiresPositiveIdentity(t *testing.T) {
+	a := pathItem(0, "A", 1, 2)
+	a.Signals = Signals{}
+	a.Meta.HiddenAt = archiveDay(2)
+	a.Thread = []Message{{ID: "A-message", Role: RoleUser, Content: "notes for A"}}
+	s := NewMemoryStore()
+	s.Seed("owner", a)
+	b := pathItem(202, "B", 3, 4)
+	b.Type = TypeIssue
+	writeRun(t, s, b)
+	if archived := mustGet(t, s, ArchivedID(a)); len(archived.Thread) != 1 {
+		t.Fatal("A was not archived")
+	}
+	writeRun(t, s, pathItem(303, "C", 5, 6))
+	cur, arch := mustGet(t, s, a.ID), mustGet(t, s, ArchivedID(a))
+	if len(cur.Thread) != 0 || cur.IsHidden() || len(arch.Thread) != 1 {
+		t.Fatalf("PR %d (%s): hidden=%v thread=%d; A's archive thread=%d", cur.GitHub.IssueID, cur.GitHub.Title, cur.IsHidden(), len(cur.Thread), len(arch.Thread))
+	}
+}
+
+// A write marked AtPath (the run read the item at its path just now) brings an
+// archived item back even though GitHub has not updated it since; the mark is never
+// stored.
+func TestAtPathBringsBackAnUnchangedItem(t *testing.T) {
+	a := pathItem(101, "A", 1, 2)
+	a.Thread = []Message{{ID: "a", Role: RoleUser, Content: "A's conversation"}}
+	s := NewMemoryStore()
+	s.Seed("owner", a)
+	writeRun(t, s, pathItem(202, "B", 3, 4))
+	stale := pathItem(101, "A", 1, 2)
+	writeRun(t, s, stale)
+	if cur := mustGet(t, s, a.ID); cur.GitHub.IssueID != 202 {
+		t.Fatal("an unmarked unchanged write of A was taken for its return")
+	}
+	stale.GitHub.AtPath = true
+	writeRun(t, s, stale)
+	cur := mustGet(t, s, a.ID)
+	if cur.GitHub.IssueID != 101 || len(cur.Thread) != 1 || cur.GitHub.AtPath {
+		t.Fatalf("A at its path: id=%d thread=%d atPath stored=%v", cur.GitHub.IssueID, len(cur.Thread), cur.GitHub.AtPath)
+	}
+}

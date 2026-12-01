@@ -285,6 +285,9 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// and what it reads is what is written (resolveTies).
 	now := time.Now().UTC()
 	items, reopened, tiedRetired := resolveTies(ctx, gh, holder.Token(), items, existing, now)
+	// An item archived from its ID can come back without GitHub updating it (its
+	// repository moved back onto the path): only a direct read can say so.
+	items = confirmReturns(ctx, gh, holder.Token(), items, existing)
 	items, pinned := keepNewerState(items, existing, reopened)
 	items, carried := reconcileFetched(items, existing, fetch.ReviewRequestsComplete)
 	reviews := reviewSearch{hits: freshRequests(items, carried), complete: fetch.ReviewRequestsComplete} // before retired items join the write
@@ -749,6 +752,53 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 		reopened[it.ID] = true
 	}
 	return items, reopened, retired
+}
+
+// confirmReturns marks each hit that the merge would otherwise drop as a stale write
+// about an archived item (worklist.MergeRunItems): another GitHub item holds the hit's
+// ID, the hit is positively an item archived from that ID (worklist.FindArchive), and
+// GitHub has not updated it since. A repository moved back onto its old path updates
+// none of its items, so the time cannot tell a return from a lagging search; a direct
+// read can. When GitHub serves that same issue ID at the path now, the hit is marked
+// GitHubRef.AtPath (write-only), and the merge brings the item back. Any other answer,
+// or none, leaves the hit unmarked. The reads share the tie reads' reserve
+// (tieReserve), at most maxTieReads of them. fetched is not changed.
+func confirmReturns(ctx context.Context, gh *github.Client, token string, fetched, existing []worklist.WorkItem) []worklist.WorkItem {
+	stored := make(map[string]worklist.WorkItem, len(existing))
+	for _, it := range existing {
+		stored[it.ID] = it
+	}
+	var candidates []int
+	for i, hit := range fetched {
+		cur, ok := stored[hit.ID]
+		if !ok || hit.GitHub.IssueID == 0 || sameItem(cur, hit) {
+			continue
+		}
+		if a, was := worklist.FindArchive(existing, hit); was && !hit.GitHub.UpdatedAt.After(a.GitHub.UpdatedAt) {
+			candidates = append(candidates, i)
+		}
+	}
+	if len(candidates) == 0 || !hasBudget(ctx, tieReserve) {
+		return fetched
+	}
+	rctx, cancel := reserveContext(ctx, tieReserve)
+	defer cancel()
+	login, err := gh.Login(rctx, token)
+	if err != nil {
+		return fetched
+	}
+	items := slices.Clone(fetched)
+	for _, i := range candidates[:min(len(candidates), maxTieReads)] {
+		if rctx.Err() != nil {
+			break
+		}
+		hit := fetched[i]
+		read, err := gh.FetchItem(rctx, token, hit.GitHub.Repo, hit.GitHub.Number, login)
+		if err == nil && read.Item.GitHub.IssueID == hit.GitHub.IssueID {
+			items[i].GitHub.AtPath = true
+		}
+	}
+	return items
 }
 
 // sameItem reports whether a and b, stored under one ID, are copies of the same

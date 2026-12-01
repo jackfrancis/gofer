@@ -44,6 +44,36 @@ func SameGitHubItem(a, b WorkItem) bool {
 	return ao.IsZero() || bo.IsZero() || ao.Equal(bo)
 }
 
+// KnownSameGitHubItem reports a positive match: both copies record GitHub's issue ID
+// and it is the same, or, when either lacks it, both record the same creation time
+// and their types agree. Unlike SameGitHubItem, what a copy does not record never
+// counts as a match: moving owner state between rows (an archive, FindArchive)
+// needs proof, not the absence of a difference.
+func KnownSameGitHubItem(a, b WorkItem) bool {
+	if a.GitHub.IssueID != 0 && b.GitHub.IssueID != 0 {
+		return a.GitHub.IssueID == b.GitHub.IssueID
+	}
+	if a.Type != "" && b.Type != "" && a.Type != b.Type {
+		return false
+	}
+	return !a.Signals.OpenedAt.IsZero() && a.Signals.OpenedAt.Equal(b.Signals.OpenedAt)
+}
+
+// FindArchive returns the item archived from it's ID that is positively the GitHub
+// item it is (KnownSameGitHubItem, so an archive keyed before GitHub's issue ID was
+// recorded still matches a copy that records it, and one that records no identity
+// matches nothing): the newest such, by GitHub update time.
+func FindArchive(items []WorkItem, it WorkItem) (WorkItem, bool) {
+	var found WorkItem
+	ok := false
+	for _, a := range items {
+		if strings.HasPrefix(a.ID, it.ID+"@") && KnownSameGitHubItem(a, it) && (!ok || a.GitHub.UpdatedAt.After(found.GitHub.UpdatedAt)) {
+			found, ok = a, true
+		}
+	}
+	return found, ok
+}
+
 // ArchivedID is the ID an item replaced at its ID by another GitHub item is kept
 // under (MergeRunItems): its own ID with its identity, so it is the same whichever
 // write archives it, and a later write about that item finds it.

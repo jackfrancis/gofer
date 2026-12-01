@@ -221,13 +221,19 @@ Wired on the web-tier side; they define what a runtime must respect:
   the stored one (`worklist.SameGitHubItem`) is the item at that path now, whichever
   was created first, and the stored item is archived, its thread and hidden flag with
   it, retired under `worklist.ArchivedID`, the other stored new; never decide which
-  item owns a path by creation order. Archives are found by identity comparison
-  (`worklist.findArchive`), never by exact key, so one keyed before GitHub's ID was
-  recorded still matches. A write about an archived item not updated on GitHub since
-  (a run that read it before it was replaced) is dropped; one updated since is that
-  item back at its path, and takes its thread, read cursor and hidden flag back from
-  the archive, which keeps none of them (one conversation is never in two places,
-  nor overwritten by a later archiving). A run's reconciliation carries nothing onto
+  item owns a path by creation order. Archives are found by a positive identity
+  match (`worklist.FindArchive`, `worklist.KnownSameGitHubItem`: the same GitHub ID,
+  or the same known creation time and type; what a copy does not record never
+  matches), never by exact key, so one keyed before GitHub's ID was recorded still
+  matches and one recording no identity matches nothing. A write about an archived
+  item not updated on GitHub since (a run that read it before it was replaced) is
+  dropped, unless the run read it directly at its path just now
+  (`GitHubRef.AtPath`, write-only, never stored, set by `agent.confirmReturns`
+  within the tie reads' reserve): a repository moved back onto a path updates none
+  of its items. One updated since, or so confirmed, is that item back at its path,
+  and takes its thread, read cursor and hidden flag back from the archive, which
+  keeps none of them (one conversation is never in two places, nor overwritten by a
+  later archiving). A run's reconciliation carries nothing onto
   a different item; a one-item refresh that reads another item at the path writes
   nothing (only the full refresh's searches say whether it is the user's work); and
   a draft of another item is recorded retired, displacing the stored one, never
@@ -785,7 +791,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   repository and number first and writes nothing (`ErrItemChanged`) unless it is
   the item the row was checked for (`ghcomment.Expect`, from
   `worklist.ParseIdentity`), so a path GitHub reused before gofer refreshed is never
-  written to. A refill re-checks a row only while it is that item and names the
+  written to; a row naming only the item's type identifies nothing and is refused
+  (`ErrItemUnknown`: refresh and select it again). The comment is then posted to
+  the item that passed the check by its node ID (GraphQL `addComment`, ADR 0009),
+  never by repository and number again; GraphQL refuses with a 200 and errors, so
+  only an answer naming the new comment is posted, and a 200 whose body is lost is
+  an unknown outcome. A refill re-checks a row only while it is that item and names the
   destination it was checked for (`pinMatches`). An unsent comment is kept per owner (`saveDraft`) only from a
   verified, unused form of that account posted without a grant (kept with its key,
   so the original tab and the restored form share one batch, `restoreDraft`) or a

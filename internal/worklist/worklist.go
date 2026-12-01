@@ -119,6 +119,11 @@ type GitHubRef struct {
 	// CIReadRev travels with CIRead, never stored: the ContestRev of the CI summary
 	// the run read, so only a run that read a contest can clear it (SettleCI).
 	CIReadRev uint64 `json:"ci_read_rev,omitempty"`
+	// AtPath travels only in a write-back, and is never stored: the run read this
+	// item directly from GitHub at its repository and number just now and found the
+	// same issue ID there (agent.confirmReturns), so the item is at that path even if
+	// GitHub has not updated it since it was archived from its ID (MergeRunItems).
+	AtPath bool `json:"at_path,omitempty"`
 }
 
 // CISummary is the CI picture of one pull request's head commit: how many jobs

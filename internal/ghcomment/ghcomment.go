@@ -220,50 +220,60 @@ func onlyPublicRepo(header string) bool {
 // was written.
 var ErrItemChanged = errors.New("github serves another item at that repository and number")
 
+// ErrItemUnknown reports a write whose item gofer cannot identify (Expect carries no
+// issue ID or creation time): a row from before identities were recorded. Nothing was
+// written; a refresh records the identity, and the user selects the item again.
+var ErrItemUnknown = errors.New("gofer cannot confirm which item the write is for")
+
 // Expect names the GitHub item a write is for, so a reused repository path and number
 // never redirect it to another: GitHub's immutable issue ID when known, else the
-// item's creation time, and whether it is a pull request when known. The zero value
-// checks nothing.
+// item's creation time, and whether it is a pull request when known. The type alone
+// identifies nothing: an Expect with neither an issue ID nor a creation time is
+// refused (ErrItemUnknown).
 type Expect struct {
 	IssueID     int64
 	CreatedAt   time.Time
 	PullRequest *bool
 }
 
-func (e Expect) zero() bool { return e.IssueID == 0 && e.CreatedAt.IsZero() && e.PullRequest == nil }
-
-// checkItem reads issue number in the public repository canon and refuses
-// (ErrItemChanged) unless it is the item want names. A read that fails is returned as
-// is: nothing is written on an unconfirmed item.
-func (c *Client) checkItem(ctx context.Context, token, canon string, number int, want Expect) error {
-	if want.zero() {
-		return nil
+// checkItem reads issue number in the public repository canon and returns its node
+// ID, the address of the write that follows (addComment), unless it is not the item
+// want names (ErrItemChanged) or want names none (ErrItemUnknown). A read that fails
+// is returned as is: nothing is written on an unconfirmed item.
+func (c *Client) checkItem(ctx context.Context, token, canon string, number int, want Expect) (string, error) {
+	if want.IssueID == 0 && want.CreatedAt.IsZero() {
+		return "", ErrItemUnknown
 	}
 	raw, err := c.do(ctx, token, http.MethodGet, "/repos/"+canon+"/issues/"+strconv.Itoa(number), nil, http.StatusOK)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var got struct {
 		ID          int64           `json:"id"`
+		NodeID      string          `json:"node_id"`
 		CreatedAt   time.Time       `json:"created_at"`
 		PullRequest json.RawMessage `json:"pull_request"`
 	}
 	if err := json.Unmarshal(raw, &got); err != nil {
-		return fmt.Errorf("github: decode issue: %w", err)
+		return "", fmt.Errorf("github: decode issue: %w", err)
 	}
 	isPR := len(got.PullRequest) > 0 && string(got.PullRequest) != "null"
 	switch {
 	case want.IssueID != 0 && got.ID != want.IssueID,
-		want.IssueID == 0 && !want.CreatedAt.IsZero() && !got.CreatedAt.Equal(want.CreatedAt),
+		want.IssueID == 0 && !got.CreatedAt.Equal(want.CreatedAt),
 		want.PullRequest != nil && *want.PullRequest != isPR:
-		return ErrItemChanged
+		return "", ErrItemChanged
+	case got.NodeID == "":
+		return "", errors.New("github: the item has no node id to address the comment to")
 	}
-	return nil
+	return got.NodeID, nil
 }
 
 // Comment posts body as a new comment on issue or pull request number in repo, after
 // checking repo is public and that the item there is the one want names (checkItem),
-// and returns the new comment's web URL.
+// and returns the new comment's web URL. The comment is addressed to the item that
+// passed the check, by its node ID (addComment), never by the repository and number
+// again, which a reuse in between could point at another item.
 func (c *Client) Comment(ctx context.Context, token, repo string, number int, want Expect, body string) (string, error) {
 	if number <= 0 {
 		return "", errors.New("github: no issue number")
@@ -275,26 +285,89 @@ func (c *Client) Comment(ctx context.Context, token, repo string, number int, wa
 	if err != nil {
 		return "", err
 	}
-	if err := c.checkItem(ctx, token, canon, number, want); err != nil {
-		return "", err
-	}
-	payload, err := json.Marshal(map[string]string{"body": body})
+	node, err := c.checkItem(ctx, token, canon, number, want)
 	if err != nil {
 		return "", err
 	}
-	resp, err := c.do(ctx, token, http.MethodPost, "/repos/"+canon+"/issues/"+strconv.Itoa(number)+"/comments", payload, http.StatusCreated)
-	if err != nil && !errors.Is(err, errBodyLost) {
+	return c.addComment(ctx, token, node, body)
+}
+
+// addCommentMutation adds a comment to the issue or pull request with node ID $id.
+const addCommentMutation = `mutation($id: ID!, $body: String!) { addComment(input: {subjectId: $id, body: $body}) { commentEdge { node { url } } } }`
+
+// addComment posts body as a comment on the issue or pull request with node ID node,
+// through GitHub's GraphQL API, and returns its web URL. GraphQL answers a refusal
+// with a 200 and an errors list, so only an answer naming the new comment is posted;
+// a 200 whose body was lost or cannot be read may or may not have posted
+// (ErrOutcomeUnknown), as any POST whose answer is lost.
+func (c *Client) addComment(ctx context.Context, token, node, body string) (string, error) {
+	payload, err := json.Marshal(map[string]any{"query": addCommentMutation, "variables": map[string]string{"id": node, "body": body}})
+	if err != nil {
 		return "", err
 	}
-	// A 201 is posted, even if its body (the link) was lost on the way.
+	resp, err := c.do(ctx, token, http.MethodPost, "/graphql", payload, http.StatusOK)
+	if errors.Is(err, errBodyLost) {
+		return "", ErrOutcomeUnknown
+	}
+	if err != nil {
+		return "", err
+	}
 	var out struct {
-		HTMLURL string `json:"html_url"`
+		Data struct {
+			AddComment *struct {
+				CommentEdge struct {
+					Node struct {
+						URL string `json:"url"`
+					} `json:"node"`
+				} `json:"commentEdge"`
+			} `json:"addComment"`
+		} `json:"data"`
+		Errors []struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"errors"`
 	}
-	_ = json.Unmarshal(resp, &out)
-	if u, perr := url.Parse(out.HTMLURL); perr != nil || u.Scheme != "https" {
-		out.HTMLURL = "" // posted, but no link worth showing
+	if err := json.Unmarshal(resp, &out); err != nil {
+		return "", ErrOutcomeUnknown
 	}
-	return out.HTMLURL, nil
+	if out.Data.AddComment == nil {
+		return "", graphQLRefusal(out.Errors)
+	}
+	link := out.Data.AddComment.CommentEdge.Node.URL
+	if u, perr := url.Parse(link); perr != nil || u.Scheme != "https" {
+		link = "" // posted, but no link worth showing
+	}
+	return link, nil
+}
+
+// graphQLRefusal words a GraphQL answer that created nothing as the REST client's
+// errors, so the caller words it the same way.
+func graphQLRefusal(errs []struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}) error {
+	if len(errs) == 0 {
+		return &StatusError{Status: http.StatusUnprocessableEntity, Message: "GitHub created no comment"}
+	}
+	e := errs[0]
+	m := e.Message
+	if len(m) > 200 {
+		m = m[:200]
+	}
+	switch e.Type {
+	case "RATE_LIMITED":
+		return &RateLimitError{}
+	case "FORBIDDEN":
+		// An organization's OAuth App restriction can arrive here as well as on a
+		// REST 403: worded the same way either way.
+		if ar := appRestricted(http.StatusForbidden, e.Message); ar != nil {
+			return ar
+		}
+		return &StatusError{Status: http.StatusForbidden, Message: m}
+	case "NOT_FOUND":
+		return &StatusError{Status: http.StatusNotFound, Message: m}
+	}
+	return &StatusError{Status: http.StatusUnprocessableEntity, Message: m}
 }
 
 // Assignees lists the logins that can be assigned in repo (public only), up to

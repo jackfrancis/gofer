@@ -333,3 +333,31 @@ func TestRunIngestAnotherItemsDraftDisplaces(t *testing.T) {
 		t.Fatalf("the displaced PR was not archived: ok=%v %+v", ok, arch)
 	}
 }
+
+// A repository moved back onto its old path updates none of its items: the search and
+// a direct read both name the original PR, unchanged since it was archived, and the
+// full refresh brings it back with its conversation. (Reproduced in the PR #70
+// review.)
+func TestRunIngestUnchangedItemReturnsToItsPath(t *testing.T) {
+	a := prItem(1, worklist.Message{ID: "a", Role: worklist.RoleUser, Content: "A conversation"})
+	a.GitHub.IssueID = 101
+	a.GitHub.Title = "A"
+	a.Signals.OpenedAt = mustTime(tieOpened)
+	a.GitHub.UpdatedAt = mustTime(tieAt)
+	s := worklist.NewMemoryStore()
+	s.Seed("owner", a)
+	refresh := func(id int64, title, created, updated string) {
+		hit := withIssueID(tieHit(1, title, created, updated, false), id)
+		storeRefresh(t, s, hit, hit, withIssueID(tiePull(1, title, created, updated, false), id+1000))
+	}
+	refresh(202, "B", tieEarlier, tieLater)
+	ctx := context.Background()
+	if prior, _, err := s.Get(ctx, "owner", a.ID); err != nil || prior.GitHub.IssueID != 202 {
+		t.Fatalf("precondition: %v %v", prior.GitHub.IssueID, err)
+	}
+	refresh(101, "A", tieOpened, tieAt)
+	got, _, err := s.Get(ctx, "owner", a.ID)
+	if err != nil || got.GitHub.IssueID != 101 || len(got.Thread) != 1 || got.GitHub.AtPath {
+		t.Fatalf("stored id=%d title=%q thread=%d atPath=%v (err=%v)", got.GitHub.IssueID, got.GitHub.Title, len(got.Thread), got.GitHub.AtPath, err)
+	}
+}

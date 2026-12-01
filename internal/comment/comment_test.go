@@ -431,3 +431,30 @@ func TestPostNeverWritesToAnotherItem(t *testing.T) {
 		t.Fatalf("result = %+v; want not posted, a different item", res)
 	}
 }
+
+// A row that names only the item's type (stored before identities were recorded)
+// identifies nothing: it is refused before anything is read, with words that say how
+// to fix it. (Reproduced in the PR #70 review.)
+func TestPostRefusesATypeOnlySelection(t *testing.T) {
+	var calls []string
+	transport := roundTrip(func(r *http.Request) (*http.Response, error) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		if r.URL.Path == "/repos/o/r" {
+			h := make(http.Header)
+			h.Set("X-OAuth-Scopes", "public_repo")
+			return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(`{"full_name":"o/r","private":false}`)), Request: r}, nil
+		}
+		return nil, errors.New("only the public check may be made")
+	})
+	svc := New(&fakeCreds{}, ghcomment.New("https://fixture.invalid", transport))
+	res, err := svc.Post(context.Background(), "owner", []Target{{ID: "github:o/r#1", Key: "pull_request", Repo: "o/r", Number: 1}}, "hi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 1 || res[0].Posted || !strings.Contains(res[0].Error, "select it again") {
+		t.Fatalf("result = %+v", res)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("calls = %v; want only the public check", calls)
+	}
+}

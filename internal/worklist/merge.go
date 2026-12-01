@@ -53,8 +53,10 @@ import (
 // The owner's state belongs to one GitHub item, not to its ID (identity.go). A
 // write-back of another GitHub item than the stored one (SameGitHubItem) is the item
 // at that path now, whenever either was created, unless it is a write about an item
-// already archived from this ID (findArchive) that GitHub has not updated since: a run
-// that read that item before it was replaced. That write is dropped. Otherwise the
+// already archived from this ID (FindArchive) that GitHub has not updated since: a run
+// that read that item before it was replaced. That write is dropped, unless the run
+// read the item directly at its path just now (GitHubRef.AtPath): a repository moved
+// back onto a path updates none of its items. Otherwise the
 // stored item is archived, its conversation and hidden flag with it, under
 // ArchivedID, retired, and the incoming one takes the ID: as new, or, when it is an
 // archived item returning (updated since), with its own owner state moved back from
@@ -67,10 +69,12 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	}
 	out := make([]WorkItem, 0, len(incoming))
 	for _, it := range incoming {
+		atPath := it.GitHub.AtPath
+		it.GitHub.AtPath = false // write-only: never stored
 		old, ok := stored[it.ID]
 		if ok && !SameGitHubItem(it, old) {
-			a, was := findArchive(current, it)
-			if was && !it.GitHub.UpdatedAt.After(a.GitHub.UpdatedAt) {
+			a, was := FindArchive(current, it)
+			if was && !atPath && !it.GitHub.UpdatedAt.After(a.GitHub.UpdatedAt) {
 				continue // about the item archived from this ID, as it was then
 			}
 			out = append(out, archive(old))
@@ -119,20 +123,6 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		out = append(out, it)
 	}
 	return out
-}
-
-// findArchive returns the item archived from it's ID that is the GitHub item it is
-// (SameGitHubItem, so an archive keyed before GitHub's issue ID was recorded still
-// matches a copy that records it): the newest such, by GitHub update time.
-func findArchive(current []WorkItem, it WorkItem) (WorkItem, bool) {
-	var found WorkItem
-	ok := false
-	for _, a := range current {
-		if strings.HasPrefix(a.ID, it.ID+"@") && SameGitHubItem(a, it) && (!ok || a.GitHub.UpdatedAt.After(found.GitHub.UpdatedAt)) {
-			found, ok = a, true
-		}
-	}
-	return found, ok
 }
 
 // emptyArchive returns the archive a after its item returned to its path and took its

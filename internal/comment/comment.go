@@ -214,6 +214,8 @@ func (s *Service) Post(ctx context.Context, userID string, targets []Target, bod
 		switch {
 		case err == nil:
 			out[i].Posted, out[i].CommentURL = true, link
+		case errors.Is(err, ghcomment.ErrItemUnknown):
+			out[i].Error = "Not posted: gofer cannot confirm which item " + t.Repo + " #" + strconv.Itoa(t.Number) + " is. Refresh the radar and select it again."
 		case errors.Is(err, ghcomment.ErrItemChanged):
 			out[i].Error = "Not posted: GitHub now has a different item at " + t.Repo + " #" + strconv.Itoa(t.Number) + "; not the item you checked."
 		case errors.Is(err, ghcomment.ErrOutcomeUnknown):
