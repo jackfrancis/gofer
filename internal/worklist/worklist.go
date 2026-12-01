@@ -115,6 +115,9 @@ type GitHubRef struct {
 	// CIReadRev travels with CIRead, never stored: the ContestRev of the CI summary
 	// the run read, so only a run that read a contest can clear it (SettleCI).
 	CIReadRev uint64 `json:"ci_read_rev,omitempty"`
+	// CIReadBase travels with CIRead, never stored: the base branch of the CI
+	// summary the run read, so a retarget is a conflict like a push (SettleCI).
+	CIReadBase string `json:"ci_read_base,omitempty"`
 }
 
 // CISummary is the CI picture of one pull request's head commit: how many jobs

@@ -200,7 +200,9 @@ type approvable func(Target) error
 
 // run is the batch's writes under cred: for each target in order, the comment and,
 // when check is set (Approve PR), first that check, then, once the comment certainly
-// posted, an APPROVE review pinned to the target's Head. Every write waits out the
+// posted and after the pause, that check again (a push or retarget during the pause
+// would otherwise reach the approval, whose commit_id pins the head but not the
+// base), and an APPROVE review pinned to the target's Head. Every write waits out the
 // spacing after the first (pause) and, right before it is sent, reads the grant
 // again (granted): after the target's check, which pages through GitHub, and for the
 // first write of an Approve PR batch too, since its checks ran after the grant was
@@ -301,10 +303,20 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 			out[i].ApproveError = "Not approved: the comment was not posted."
 			continue
 		}
-		if halt = pause(); halt == "" {
-			halt = granted()
+		if halt = pause(); halt != "" {
+			out[i].ApproveError = "Not approved: " + halt
+			continue
 		}
-		if halt != "" {
+		if err := check(t); err != nil {
+			// The comment stands; only the approval is skipped.
+			if msg := refusal(err); msg != "" {
+				out[i].ApproveError = "Not approved: " + msg
+			} else {
+				out[i].ApproveError, halt = s.failure(ctx, userID, cred, "Not approved", err)
+			}
+			continue
+		}
+		if halt = granted(); halt != "" {
 			out[i].ApproveError = "Not approved: " + halt
 			continue
 		}

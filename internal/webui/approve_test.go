@@ -275,14 +275,40 @@ func TestRefillLeavesChangedRevisionUnchecked(t *testing.T) {
 	if !strings.Contains(page, `checked aria-label="Select d/issue #6`) {
 		t.Error("the unchanged row did not come back checked, so the refill was not exercised")
 	}
-	pin := comment.Target{ID: "github:a/one#1", Repo: "a/one", Number: 1, Head: webHead, Base: "main"}
-	it := worklist.WorkItem{ID: pin.ID, Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: "a/one", Number: 1, CI: &worklist.CISummary{SHA: webHead, Base: "main"}}}
-	if !pinMatches(pin, it) {
-		t.Error("an unchanged row is not re-checked")
+	if !strings.Contains(page, "Not checked again") || !strings.Contains(page, "a/one #1") {
+		t.Error("the box does not say which row was left unchecked")
 	}
-	it.GitHub.CI.Base = "release-1.0"
-	if pinMatches(pin, it) {
-		t.Error("a retargeted row is re-checked")
+}
+
+// Review P2 (third round): a plain Post's refill keeps its rows by destination, so a
+// new commit never silently drops a row from a comment; only Approve PR's refill
+// holds rows to their revision, and names the ones it leaves unchecked.
+func TestRefillRows(t *testing.T) {
+	pin := comment.Target{ID: "github:a/one#1", Repo: "a/one", Number: 1, Head: webHead, Base: "main"}
+	at := func(sha, base string) []worklist.WorkItem {
+		return []worklist.WorkItem{{ID: pin.ID, Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: "a/one", Number: 1, CI: &worklist.CISummary{SHA: sha, Base: base}}}}
+	}
+	moved := "fedcba9876543210fedcba9876543210fedcba98"
+	for name, tc := range map[string]struct {
+		approve bool
+		items   []worklist.WorkItem
+		checked bool
+	}{
+		"post, unchanged":         {false, at(webHead, "main"), true},
+		"post, pushed":            {false, at(moved, "main"), true},
+		"post, retargeted":        {false, at(webHead, "release-1.0"), true},
+		"approve, unchanged":      {true, at(webHead, "main"), true},
+		"approve, pushed":         {true, at(moved, "main"), false},
+		"approve, retargeted":     {true, at(webHead, "release-1.0"), false},
+		"approve, item elsewhere": {true, nil, true}, // not on the radar: no row to check
+	} {
+		checked, unchecked := refillRows(&commentView{Selected: []comment.Target{pin}, Approve: tc.approve}, tc.items)
+		if _, ok := checked[pin.ID]; ok != tc.checked {
+			t.Errorf("%s: checked = %v, want %v", name, ok, tc.checked)
+		}
+		if named := len(unchecked) == 1 && unchecked[0] == "a/one #1"; named == tc.checked {
+			t.Errorf("%s: unchecked = %q", name, unchecked)
+		}
 	}
 }
 

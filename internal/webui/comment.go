@@ -445,7 +445,7 @@ func (h *Handler) Comment(w http.ResponseWriter, r *http.Request) {
 		// key: the radar offers them again once commenting is connected, under that
 		// same key, so this form and the restored one post at most once between them.
 		// Only a form verified as this account's, and unused, is kept.
-		h.batches.saveDraft(user.ID, draft{body: body, pins: capPins(pins), key: strings.Clone(key)}, now)
+		h.batches.saveDraft(user.ID, draft{body: body, pins: capPins(pins), key: strings.Clone(key), approve: r.PostForm.Get("action") == "approve"}, now)
 		http.Redirect(w, r, "/?commenting=connect", http.StatusSeeOther)
 		return
 	}
@@ -638,7 +638,7 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 		// comment box, so keep the comment for after reconnecting. Its form's key is
 		// used, so the restored form gets a fresh one. A partial or unknown batch is
 		// never kept: posting it again could post twice.
-		h.batches.saveDraft(userID, draft{body: body, pins: capPins(pins)}, h.now())
+		h.batches.saveDraft(userID, draft{body: body, pins: capPins(pins), approve: approve}, h.now())
 	}
 	slog.InfoContext(ctx, "bulk comment", "user", userID, "targets", len(targets), "posted", view.Posted, "unknown", view.Unknown,
 		"approve", approve, "approved", view.Approved, "approve_unknown", view.ApproveUnknown)
@@ -812,14 +812,41 @@ func capPins(pins []comment.Target) []comment.Target {
 	return pins
 }
 
-// pinMatches reports whether it still names the destination pin was checked for, at
-// the revision it showed then: a refill never re-checks a row whose head or base has
-// changed since, which would put a revision the user never saw in the form Approve PR
-// reads.
+// pinMatches reports whether it still names the destination pin was checked for.
+// That is all a comment goes by; refillRows also holds an Approve PR's rows to the
+// revision they showed.
 func pinMatches(pin comment.Target, it worklist.WorkItem) bool {
-	head, base := approvalRevision(it)
-	return pin.ID == it.ID && strings.EqualFold(pin.Repo, it.GitHub.Repo) && pin.Number == it.GitHub.Number &&
-		pin.Head == head && pin.Base == base
+	return pin.ID == it.ID && strings.EqualFold(pin.Repo, it.GitHub.Repo) && pin.Number == it.GitHub.Number
+}
+
+// refillRows is the rows a refilled comment box shows checked again (by item id),
+// from the selection it was refused or kept with. A Post's rows come back by
+// destination (pinMatches): a new commit changes nothing a comment goes to, and the
+// row shows its current revision. An Approve PR's rows come back only at the revision
+// they were checked at: a row whose head or base changed since is left unchecked,
+// and named in unchecked, since checking it would carry a revision the user never
+// confirmed into the form Approve PR reads.
+func refillRows(view *commentView, lists ...[]worklist.WorkItem) (checked map[string]comment.Target, unchecked []string) {
+	checked = make(map[string]comment.Target, len(view.Selected))
+	for _, p := range view.Selected {
+		checked[p.ID] = p
+	}
+	if !view.Approve {
+		return checked, nil
+	}
+	for _, items := range lists {
+		for _, it := range items {
+			p, ok := checked[it.ID]
+			if !ok || !pinMatches(p, it) {
+				continue
+			}
+			if head, base := approvalRevision(it); p.Head != head || p.Base != base {
+				delete(checked, it.ID)
+				unchecked = append(unchecked, it.GitHub.Repo+" #"+itoa(it.GitHub.Number))
+			}
+		}
+	}
+	return checked, unchecked
 }
 
 // pinnedTargets resolves the checked rows against the owner's stored items now. A
@@ -856,10 +883,11 @@ func (h *Handler) pinnedTargets(ctx context.Context, ownerID string, pins []comm
 
 // draft is an unsent comment kept through reconnecting commenting.
 type draft struct {
-	body  string
-	pins  []comment.Target // the rows it was for (item, repo, number)
-	key   string           // its form's key, still unused when kept; "" for a used one
-	saved time.Time
+	body    string
+	pins    []comment.Target // the rows it was for (item, repo, number, revision)
+	key     string           // its form's key, still unused when kept; "" for a used one
+	approve bool             // it was an Approve PR (refillRows re-checks by revision)
+	saved   time.Time
 }
 
 // draftTTL is how long an unsent comment is kept for the owner to reconnect.
@@ -931,7 +959,7 @@ func (h *Handler) restoreDraft(owner string, now time.Time) (view *commentView, 
 	if key == "" {
 		key = h.newCommentKey(owner, now)
 	}
-	return &commentView{Body: d.body, Selected: d.pins, Error: draftRestored}, key, true
+	return &commentView{Body: d.body, Selected: d.pins, Error: draftRestored, Approve: d.approve}, key, true
 }
 
 // commentTargets resolves the selected ids against the owner's stored items. Only

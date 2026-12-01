@@ -35,12 +35,15 @@ review of each pull request, as the user, with the same write grant.
    (`webui.approvalRevision`: the commit its CI summary was read on and the base
    branch enrich read with it, `CISummary.Base`, unless that summary is contested or
    from before a hide, or the review mark read another head). A row without both
-   cannot be approved: gofer has not read what the user would approve. A refill of the
-   box (after a refusal, or after reconnecting) re-checks a row only at the same
-   revision. The revision is checked on GitHub before the batch and again right before
-   each comment, since the comment is a Prow command that names no commit; a pull
-   request found pushed to or retargeted then gets neither the comment nor the
-   approval.
+   cannot be approved: gofer has not read what the user would approve. A refill of an
+   Approve PR's box (after a refusal, or after reconnecting) re-checks a row only at
+   the same revision and names the rows it left unchecked; a Post's refill keeps its
+   rows by destination, since a comment does not depend on the commit. The revision is
+   checked on GitHub before the batch, again right before each comment, since the
+   comment is a Prow command that names no commit, and once more right before the
+   approval, whose `commit_id` pins the head but not the base branch. A pull request
+   found pushed to or retargeted before its comment gets neither write; one found so
+   between the comment and the approval keeps the comment and is not approved.
 3. **Every target must be someone else's pull request, or nothing is posted.** The web
    tier checks the items as stored (`webui.approveRefusal`: a pull request, with a
    revision). It does not judge the stored author: that is a login, which a rename or
@@ -89,6 +92,8 @@ review of each pull request, as the user, with the same write grant.
   batch) or skipped (during it), and the user refreshes to see the new commits. A push
   between the last read of the pull request and the comment, a fraction of a second,
   is not caught for the comment; the approval still names the checked commit.
-- The base branch is recorded with the CI summary (`CISummary.Base`), so the web and
-  runtime images ship together: CI stored by an older runtime has no base, and
+- The base branch is recorded with the CI summary (`CISummary.Base`, bounded on every
+  write-back), and a CI write's conflict check covers it with the head (`SettleCI`),
+  so two refreshes on either side of a retarget mark the summary contested rather
+  than let the older base win. The web and runtime images ship together: CI stored by an older runtime has no base, and
   Approve PR refuses those rows until the next refresh reads it.

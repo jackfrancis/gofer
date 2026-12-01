@@ -74,7 +74,8 @@ func (s *Service) CanApprove() bool {
 // is posted, each such target says why and the others say that another could not be
 // approved. Otherwise each target in turn is checked again (its comment, a Prow
 // command, carries no commit), gets the comment as Post posts it, and then, only if
-// it certainly posted, an APPROVE review pinned to that head. Every write is spaced
+// it certainly posted, is checked once more (the approval's commit_id pins the head,
+// not the base branch) and gets an APPROVE review pinned to that head. Every write is spaced
 // and preceded by the grant check Post makes, made after that target's check (which
 // takes time), the first write included; a stop (401, rate limit, scopes, time) leaves the rest unattempted. An
 // approval whose answer was lost is ApproveUnknown, never reported as not approved.

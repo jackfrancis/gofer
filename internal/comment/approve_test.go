@@ -30,6 +30,7 @@ type approveGH struct {
 	ops         []string         // "check repo" / "comment repo" / "approve repo@head", in order
 	notApprove  map[string]error // repo -> Approvable's refusal
 	recheckFail map[string]error // repo -> Approvable's refusal from its second check on
+	postedFail  map[string]error // repo -> Approvable's refusal once its comment posted
 	approveFail map[string]error // repo -> Approve's error
 	checked     []string         // repos Approvable read
 	accounts    map[int64]bool   // accounts Approvable compared against
@@ -64,6 +65,11 @@ func (g *approveGH) Approvable(_ context.Context, _, repo string, _ int, account
 	}
 	if err := g.recheckFail[repo]; err != nil && again {
 		return err
+	}
+	for _, op := range g.ops {
+		if err := g.postedFail[repo]; err != nil && op == "comment "+repo {
+			return err
+		}
 	}
 	return nil
 }
@@ -120,8 +126,8 @@ func TestPostAndApproveCommentsThenApproves(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"check a/one", "check b/two",
-		"check a/one", "comment a/one", "approve a/one@" + testHead,
-		"check b/two", "comment b/two", "approve b/two@" + testHead}
+		"check a/one", "comment a/one", "check a/one", "approve a/one@" + testHead,
+		"check b/two", "comment b/two", "check b/two", "approve b/two@" + testHead}
 	if !reflect.DeepEqual(gh.ops, want) {
 		t.Fatalf("ops = %v, want %v", gh.ops, want)
 	}
@@ -350,11 +356,32 @@ func TestPostAndApproveRereadsGrantAfterCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"check a/one", "check b/two", "check a/one", "comment a/one", "approve a/one@" + testHead, "check b/two"}
+	want := []string{"check a/one", "check b/two", "check a/one", "comment a/one", "check a/one", "approve a/one@" + testHead, "check b/two"}
 	if !reflect.DeepEqual(gh.ops, want) {
 		t.Fatalf("ops = %v, want %v", gh.ops, want)
 	}
 	if res[1].Posted || !strings.Contains(res[1].Error, "disconnected") || !strings.Contains(res[1].ApproveError, "disconnected") {
+		t.Fatalf("second: %+v", res[1])
+	}
+}
+
+// Review P1 (third round): a retarget (or push) between a pull request's comment and
+// its approval skips the approval, whose commit_id pins only the head; the comment's
+// receipt stands and the batch goes on.
+func TestPostAndApproveRechecksBeforeApproval(t *testing.T) {
+	gh := &approveGH{postedFail: map[string]error{"a/one": ghcomment.ErrHeadMoved}}
+	s := newTestService(&fakeCreds{}, gh)
+	res, err := s.PostAndApprove(context.Background(), "u", me, approveTargets("a/one", "b/two"), "/lgtm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"comment a/one", "comment b/two", "approve b/two@" + testHead}; !reflect.DeepEqual(writes(gh.ops), want) {
+		t.Fatalf("writes = %v, want %v", gh.ops, want)
+	}
+	if !res[0].Posted || res[0].CommentURL == "" || res[0].Approved || res[0].ApproveUnknown || !strings.Contains(res[0].ApproveError, "new base branch") {
+		t.Fatalf("retargeted after its comment: %+v", res[0])
+	}
+	if !res[1].Approved {
 		t.Fatalf("second: %+v", res[1])
 	}
 }
