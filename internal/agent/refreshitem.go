@@ -21,10 +21,13 @@ import (
 // and a retired one may have left the radar because it no longer involves the user,
 // which one read cannot tell, so resurfacing it is left to a full refresh.
 //
-// What one read can and cannot show decides the rest:
-//   - closed or merged: the item is retired, with the state read (retireItem);
-//   - another contributor's draft: retired as a full refresh retires one
-//     (retireDrafts);
+// What one read can and cannot show decides the rest, in this order:
+//   - older than the stored state (newerState): a stale answer. It closes nothing,
+//     and changes nothing about the item; enrich and rank go on;
+//   - closed or merged: the item is retired, with the state read (retireItem), a
+//     draft another contributor closed included, so its closure is recorded;
+//   - another contributor's open draft: retired as a full refresh retires one
+//     (retireDrafts), unless the store holds a ready state GitHub updated later;
 //   - open: reconciled as a hit of a refresh whose review-request search was partial
 //     (none ran), so a stored request is kept and the chained enrich drops it only
 //     if the timeline shows it ended (carryPendingRequest), and no team request is
@@ -96,13 +99,23 @@ func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkI
 	existing := []worklist.WorkItem{stored}
 	now := time.Now().UTC()
 	var items []worklist.WorkItem
+	closed := !strings.EqualFold(fresh.GitHub.State, "open")
 	switch {
-	case read.OthersDraft:
-		items = retireDrafts(map[string]worklist.WorkItem{fresh.ID: fresh}, existing, now)
-		log.Info("ingest item: another contributor's draft; retiring it", "written", len(items))
-	case !strings.EqualFold(fresh.GitHub.State, "open"):
+	case closed && newerState(stored, fresh):
+		// The store saw a later state (reopened since, say): this closed answer is
+		// stale, and must not take the item off the radar. Nothing is written; enrich
+		// reads its timeline and CI afresh.
+		log.Info("ingest item: closed answer older than the stored state; keeping the item")
+		open = true
+	case closed:
 		items = []worklist.WorkItem{retireItem(fresh, stored, now)}
 		log.Info("ingest item: closed on GitHub; retiring it")
+	case read.OthersDraft:
+		items = retireDrafts(map[string]worklist.WorkItem{fresh.ID: fresh}, existing, now)
+		// Nothing to write only when the store holds a ready state GitHub updated
+		// later (readyAfterDraft): the item stays on the radar.
+		open = len(items) == 0
+		log.Info("ingest item: another contributor's draft", "retired", !open)
 	default:
 		// No review search ran: reconcile as after a partial one, which keeps a stored
 		// request (carried) for the timeline to confirm.
@@ -120,13 +133,10 @@ func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkI
 }
 
 // retireItem returns the write-back retiring stored, which a direct read found closed
-// or merged (fresh). The state read is recorded with it, unless the store holds a
-// newer one (newerState): unlike an absence from the searches, the read says what
-// happened, so the thread page's state icon shows it.
+// or merged (fresh), no older than the stored state (the caller checks newerState).
+// The state read is recorded with it: unlike an absence from the searches, the read
+// says what happened, so the thread page's state icon shows it.
 func retireItem(fresh, stored worklist.WorkItem, now time.Time) worklist.WorkItem {
-	if newerState(stored, fresh) {
-		return retire(stored, now)
-	}
 	// A closed item awaits no review: nothing pending is carried over.
 	items, _ := reconcileFetched([]worklist.WorkItem{fresh}, []worklist.WorkItem{stored}, true)
 	return retire(items[0], now)

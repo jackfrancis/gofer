@@ -122,13 +122,13 @@ func TestRadarItemRefresh(t *testing.T) {
 	for _, want := range []string{
 		`<input type="hidden" name="id" value="` + one.ID + `">`,
 		`id="` + itemAnchor(one.ID) + `"`,
-		`title="Refresh this item from GitHub" aria-label="Refresh this item from GitHub"><svg class="zz-sync-icon"`,
+		`type="submit" data-refresh-item title="Refresh this item from GitHub" aria-label="Refresh this item from GitHub"><svg class="zz-sync-icon"`,
 	} {
 		if !strings.Contains(idle, want) {
 			t.Errorf("idle radar lacks %q", want)
 		}
 	}
-	if strings.Contains(idle, "zz-refresh--running") || strings.Contains(idle, `type="submit" disabled`) {
+	if strings.Contains(idle, "zz-refresh--running") || strings.Contains(idle, `data-refresh-item disabled`) {
 		t.Fatal("an idle radar shows a refresh running")
 	}
 
@@ -143,7 +143,7 @@ func TestRadarItemRefresh(t *testing.T) {
 	if n := strings.Count(running, "zz-refresh--running"); n != 1 {
 		t.Fatalf("%d spinning buttons, want the refreshed item's alone", n)
 	}
-	if n := strings.Count(running, `type="submit" disabled title=`); n != 2 {
+	if n := strings.Count(running, `type="submit" data-refresh-item disabled title=`); n != 2 {
 		t.Fatalf("%d disabled refresh buttons, want both while a refresh runs:\n%s", n, running)
 	}
 	if !strings.Contains(running, `title="Refreshing this item from GitHub…"`) || !strings.Contains(running, `title="A refresh from GitHub is already running"`) {
@@ -160,7 +160,7 @@ func TestRadarItemRefresh(t *testing.T) {
 	if s := (&harness{t: t, h: x.h}).poll(w); !s.Reload {
 		t.Fatalf("the radar does not reload once the item refresh ended: %+v", s)
 	}
-	if after := x.radar(); strings.Contains(after, "zz-refresh--running") || strings.Contains(after, `type="submit" disabled`) {
+	if after := x.radar(); strings.Contains(after, "zz-refresh--running") || strings.Contains(after, `data-refresh-item disabled`) {
 		t.Fatal("the buttons stay busy after the refresh ended")
 	}
 }
@@ -266,5 +266,56 @@ func TestThreadItemRefreshWithAPendingReply(t *testing.T) {
 	}
 	if !strings.Contains(out, `<script src="/static/thread.js" data-refresh-secs="3" defer></script>`) || !strings.Contains(out, `<script src="/static/reload.js"`) {
 		t.Fatal("the thread must poll for its reply and watch its refresh")
+	}
+}
+
+// afterList is a store whose List, once armed, runs then after reading: what lands
+// between a page's read of its items and the rest of its render.
+type afterList struct {
+	worklist.Store
+	then func()
+}
+
+func (s *afterList) List(ctx context.Context, owner string) ([]worklist.WorkItem, error) {
+	items, err := s.Store.List(ctx, owner)
+	if f := s.then; f != nil {
+		s.then = nil
+		f()
+	}
+	return items, err
+}
+
+// The thread reads the refresh state before its item, as the radar does: when the
+// refresh's write lands and the run ends just after the item was read, the page shows
+// the old item still watching, so it reloads; it never shows the old item as final.
+// Shown with the no-script fallback, which asks the backend.
+func TestThreadReadsRefreshStateBeforeTheItem(t *testing.T) {
+	ctx := context.Background()
+	one := ghItem(1, "Old title")
+	mem := worklist.NewMemoryStore()
+	mem.Seed(owner, one)
+	store := &afterList{Store: mem}
+	d := &specDispatcher{phase: "Running"}
+	ig := ingest.New(d, "", "", nil, "", "")
+	h := New(fakeSessions{&session.User{ID: owner}}, store, ig, nil, true, nil)
+	if err := ig.RefreshItem(ctx, owner, one.ID); err != nil {
+		t.Fatal(err)
+	}
+	store.then = func() {
+		fresh := one
+		fresh.GitHub.Title = "New title"
+		if err := mem.Upsert(ctx, owner, fresh); err != nil {
+			t.Error(err)
+		}
+		d.set("Succeeded")
+	}
+	rec := httptest.NewRecorder()
+	h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?id="+url.QueryEscape(one.ID)+"&refresh=1", nil))
+	out := rec.Body.String()
+	if !strings.Contains(out, "Old title") {
+		t.Fatalf("the render read the item after the write:\n%s", out)
+	}
+	if !strings.Contains(out, `<script src="/static/reload.js"`) || !strings.Contains(out, `refresh=1"></noscript>`) {
+		t.Fatalf("the old item renders without a watch, so it never reloads:\n%s", out)
 	}
 }

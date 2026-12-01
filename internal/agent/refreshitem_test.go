@@ -80,7 +80,7 @@ func runItemRefresh(t *testing.T, srv *httptest.Server, sink Sink, id string, ra
 const openPR1 = `{"number":1,"title":"Fresh title","html_url":"https://github.com/o/r/pull/1","state":"open",
 	"updated_at":"2026-02-01T00:00:00Z","labels":[{"name":"bug","color":"d73a4a"}],"pull_request":{"url":"x"}}`
 
-const readyPull1 = `{"number":1,"draft":false,"head":{"ref":"b","sha":"sha1"},"base":{"repo":{"full_name":"o/r"}}}`
+const readyPull1 = `{"number":1,"state":"open","draft":false,"head":{"ref":"b","sha":"sha1"},"base":{"repo":{"full_name":"o/r"}}}`
 
 // A one-item refresh reads that item directly, with no search, and takes its fresh
 // GitHub fields, timeline and CI, keeping the thread; enrich and rank touch it alone.
@@ -135,7 +135,7 @@ func TestRunIngestItemRetiresClosed(t *testing.T) {
 	g := &itemGitHub{}
 	srv := g.server(t,
 		`{"number":1,"title":"Done","state":"closed","updated_at":"2026-02-01T00:00:00Z","pull_request":{"url":"x"}}`,
-		`{"number":1,"draft":false,"merged_at":"2026-02-01T00:00:00Z","base":{"repo":{"full_name":"o/r"}}}`, `[]`)
+		`{"number":1,"state":"closed","draft":false,"merged_at":"2026-02-01T00:00:00Z","base":{"repo":{"full_name":"o/r"}}}`, `[]`)
 	one := prItem(1, worklist.Message{ID: "m1", Role: worklist.RoleUser, Content: "hi"})
 	sink := &memSink{items: []worklist.WorkItem{one}}
 	ranker := &itemIDRanker{}
@@ -159,7 +159,7 @@ func TestRunIngestItemRetiresOthersDraft(t *testing.T) {
 	g := &itemGitHub{}
 	srv := g.server(t,
 		`{"number":1,"title":"WIP","state":"open","updated_at":"2026-02-01T00:00:00Z","user":{"login":"alice"},"pull_request":{"url":"x"}}`,
-		`{"number":1,"draft":true,"base":{"repo":{"full_name":"o/r"}}}`, `[]`)
+		`{"number":1,"state":"open","draft":true,"base":{"repo":{"full_name":"o/r"}}}`, `[]`)
 	sink := &memSink{items: []worklist.WorkItem{prItem(1)}}
 
 	runItemRefresh(t, srv, sink, "github:o/r#1", nil)
@@ -216,5 +216,60 @@ func TestRunIngestItemCarriedReviewRequest(t *testing.T) {
 				t.Fatalf("review requested = %v, want %v (reasons %v)", got, tc.want, sink.items[0].Signals.Reasons)
 			}
 		})
+	}
+}
+
+// A closed answer older than the stored state (the store saw the PR reopened since)
+// is stale: it neither retires the item nor rolls its state back.
+func TestRunIngestItemStaleClosedKeepsNewerOpen(t *testing.T) {
+	g := &itemGitHub{}
+	srv := g.server(t,
+		`{"number":1,"title":"T","state":"closed","updated_at":"2026-02-01T00:00:00Z","pull_request":{"url":"x"}}`,
+		`{"number":1,"state":"closed","updated_at":"2026-02-01T00:00:00Z","base":{"repo":{"full_name":"o/r"}}}`, `[]`)
+	stored := prItem(1)
+	stored.GitHub.UpdatedAt = time.Date(2026, 2, 2, 0, 0, 0, 0, time.UTC)
+	sink := &memSink{items: []worklist.WorkItem{stored}}
+
+	runItemRefresh(t, srv, sink, stored.ID, nil)
+
+	got := sink.items[0]
+	if !got.Meta.CompletedAt.IsZero() || got.GitHub.State != "open" || !got.GitHub.UpdatedAt.Equal(stored.GitHub.UpdatedAt) {
+		t.Fatalf("a stale closed answer changed the item: completed %v state %q updated %v", got.Meta.CompletedAt, got.GitHub.State, got.GitHub.UpdatedAt)
+	}
+}
+
+// A draft another contributor closed without marking it ready is retired with its
+// closure recorded, so the thread page shows it closed, not unknown.
+func TestRunIngestItemClosedDraftRecordsClosure(t *testing.T) {
+	g := &itemGitHub{}
+	srv := g.server(t,
+		`{"number":1,"title":"WIP","state":"closed","updated_at":"2026-02-01T00:00:00Z","user":{"login":"alice"},"pull_request":{"url":"x"}}`,
+		`{"number":1,"state":"closed","draft":true,"updated_at":"2026-02-01T00:00:00Z","base":{"repo":{"full_name":"o/r"}}}`, `[]`)
+	sink := &memSink{items: []worklist.WorkItem{prItem(1)}}
+
+	runItemRefresh(t, srv, sink, "github:o/r#1", nil)
+
+	got := sink.items[0]
+	if got.Meta.CompletedAt.IsZero() || got.GitHub.State != "closed" {
+		t.Fatalf("closed draft: completed %v state %q; want retired as closed", got.Meta.CompletedAt, got.GitHub.State)
+	}
+}
+
+// A review newly requested of the user by name, which the pull names, is recorded on
+// the refreshed item.
+func TestRunIngestItemNewPersonalRequest(t *testing.T) {
+	g := &itemGitHub{}
+	srv := g.server(t, openPR1,
+		`{"number":1,"state":"open","requested_reviewers":[{"login":"me"}],"head":{"ref":"b","sha":"sha1"},"base":{"repo":{"full_name":"o/r"}}}`,
+		`[{"event":"review_requested","created_at":"2026-01-02T00:00:00Z","requested_reviewer":{"login":"me"},"actor":{"login":"bob"}}]`)
+	stored := prItem(1)
+	stored.Signals.Reasons = []worklist.Reason{worklist.ReasonInvolved}
+	sink := &memSink{items: []worklist.WorkItem{stored}}
+
+	runItemRefresh(t, srv, sink, stored.ID, nil)
+
+	s := sink.items[0].Signals
+	if !slices.Contains(s.Reasons, worklist.ReasonReviewRequested) || s.ReviewRequestedBy != "bob" {
+		t.Fatalf("reasons %v requester %q; want the personal request and its requester", s.Reasons, s.ReviewRequestedBy)
 	}
 }

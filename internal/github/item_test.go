@@ -27,7 +27,7 @@ func TestFetchItemPullRequest(t *testing.T) {
 				"assignees":[{"login":"me"}],"labels":[{"name":"bug","color":"d73a4a"}],
 				"pull_request":{"url":"x"}}`))
 		case "/repos/o/r/pulls/7":
-			_, _ = w.Write([]byte(`{"number":7,"draft":true,"merged_at":null,"base":{"repo":{"full_name":"o/r"}}}`))
+			_, _ = w.Write([]byte(`{"number":7,"state":"open","draft":true,"merged_at":null,"base":{"repo":{"full_name":"o/r"}}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -114,4 +114,63 @@ func TestFetchItemRefusals(t *testing.T) {
 			t.Fatal("FetchItem succeeded with the pull unreadable")
 		}
 	})
+}
+
+// The pull, read after the issue, decides a pull request's lifecycle: one that merged
+// between the two reads is recorded closed and merged, at the pull's update time,
+// never merged yet open.
+func TestFetchItemPullDecidesLifecycle(t *testing.T) {
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/issues/7":
+			_, _ = w.Write([]byte(`{"number":7,"state":"open","updated_at":"2026-03-01T00:00:00Z","pull_request":{"url":"x"}}`))
+		case "/repos/o/r/pulls/7":
+			_, _ = w.Write([]byte(`{"number":7,"state":"closed","merged_at":"2026-03-01T00:00:05Z","updated_at":"2026-03-01T00:00:05Z","base":{"repo":{"full_name":"o/r"}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	got, err := newTestClient(srv).FetchItem(context.Background(), "tok", "o/r", 7, "me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := got.Item.GitHub
+	if g.State != "closed" || !g.Merged || !g.UpdatedAt.Equal(time.Date(2026, 3, 1, 0, 0, 5, 0, time.UTC)) {
+		t.Fatalf("state %q merged %v updated %v; want the pull's", g.State, g.Merged, g.UpdatedAt)
+	}
+}
+
+// A review requested of the viewer by name is recorded; a team request, or a request
+// of someone else, is not.
+func TestFetchItemPersonalReviewRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name, reviewers string
+		want            bool
+	}{
+		{"viewer", `"requested_reviewers":[{"login":"bob"},{"login":"ME"}]`, true},
+		{"others", `"requested_reviewers":[{"login":"bob"}],"requested_teams":[{"slug":"my-team"}]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/o/r/issues/7":
+					_, _ = w.Write([]byte(`{"number":7,"state":"open","user":{"login":"alice"},"pull_request":{"url":"x"}}`))
+				case "/repos/o/r/pulls/7":
+					_, _ = w.Write([]byte(`{"number":7,"state":"open",` + tc.reviewers + `,"base":{"repo":{"full_name":"o/r"}}}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			got, err := newTestClient(srv).FetchItem(context.Background(), "tok", "o/r", 7, "me")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rs := got.Item.Signals.Reasons
+			if slices.Contains(rs, worklist.ReasonReviewRequested) != tc.want || (tc.want && slices.Contains(rs, worklist.ReasonInvolved)) {
+				t.Fatalf("reasons = %v, want review requested %v", rs, tc.want)
+			}
+		})
+	}
 }

@@ -704,9 +704,10 @@ func fitsBudget(ctx context.Context, d time.Duration) bool {
 // ItemRead is FetchItem's result: the item as GitHub reports it now.
 type ItemRead struct {
 	// Item is the issue or pull request mapped as a search hit is (searchItem.workItem),
-	// under the repository's canonical name. Its reasons are what the payload proves
-	// (author, assignee), else the generic ReasonInvolved: one read cannot say whether
-	// a review is requested of the viewer, so ReasonReviewRequested is never set.
+	// under the repository's canonical name. Its reasons are what the payload proves:
+	// author, assignee, and for a pull request a review requested of the viewer by
+	// name (requested_reviewers), else the generic ReasonInvolved. A team request is
+	// never attributed to the viewer: the read does not say who is on the team.
 	Item worklist.WorkItem
 	// OthersDraft reports another contributor's draft pull request
 	// (searchItem.othersDraft), which does not belong on the worklist.
@@ -716,8 +717,11 @@ type ItemRead struct {
 // FetchItem reads one issue or pull request directly, rather than through search, so
 // a one-item refresh sees its current state whatever the search index says. The
 // repository must pass the public-only gate first. For a pull request the pull
-// itself is read too, for its draft and merge state, which the issues endpoint may
-// lag or omit; a failed read of either fails the whole read rather than guess.
+// itself is read after the issue and decides its lifecycle: state, merge, draft and
+// update time all come from that one later answer, so a pull request that merges,
+// closes or reopens between the two reads is never recorded half in each. The issue
+// still supplies what the pull does not carry (labels, comments, reactions). A
+// failed read of either fails the whole read rather than guess.
 func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, viewer string) (ItemRead, error) {
 	repo, err := c.gate(ctx, token, repo)
 	if err != nil {
@@ -734,21 +738,43 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 	if it.Number != number {
 		return ItemRead{}, fmt.Errorf("github answered with item %d for %d", it.Number, number)
 	}
+	from := worklist.ReasonInvolved
 	if it.PullRequest != nil {
 		pbody, err := c.getPull(ctx, token, repo, number)
 		if err != nil {
 			return ItemRead{}, err
 		}
 		var pr struct {
-			Draft    bool       `json:"draft"`
-			MergedAt *time.Time `json:"merged_at"`
+			Number             int        `json:"number"`
+			State              string     `json:"state"`
+			Draft              bool       `json:"draft"`
+			MergedAt           *time.Time `json:"merged_at"`
+			UpdatedAt          time.Time  `json:"updated_at"`
+			RequestedReviewers []struct {
+				Login string `json:"login"`
+			} `json:"requested_reviewers"`
 		}
 		if err := json.Unmarshal(pbody, &pr); err != nil {
 			return ItemRead{}, fmt.Errorf("decode pull request: %w", err)
 		}
-		it.Draft, it.PullRequest.MergedAt = pr.Draft, pr.MergedAt
+		if pr.Number != number || pr.State == "" {
+			return ItemRead{}, fmt.Errorf("github answered with pull request %d (state %q) for %d", pr.Number, pr.State, number)
+		}
+		it.State, it.Draft, it.PullRequest.MergedAt = pr.State, pr.Draft, pr.MergedAt
+		if !pr.UpdatedAt.IsZero() {
+			it.UpdatedAt = pr.UpdatedAt
+		}
+		if pr.State != "closed" {
+			it.StateReason = "" // an issue's close reason; a pull request has none
+		}
+		for _, r := range pr.RequestedReviewers {
+			if strings.EqualFold(r.Login, viewer) {
+				from = worklist.ReasonReviewRequested
+				break
+			}
+		}
 	}
-	wi := it.workItem(reasonsFor(worklist.ReasonInvolved, it, viewer), time.Now().UTC())
+	wi := it.workItem(reasonsFor(from, it, viewer), time.Now().UTC())
 	// The canonical name the gate confirmed, not repository_url, which names the API
 	// host it was served from.
 	wi.ID = "github:" + repo + "#" + strconv.Itoa(number)

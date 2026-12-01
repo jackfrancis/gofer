@@ -380,6 +380,10 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.URL.Query().Get("id")
+	// Before the item, as the radar does: a run writes before it ends, so a refresh
+	// seen ending after this read wrote nothing this page misses, and one still
+	// running here gets the watch that reloads the page once it ends.
+	rr := h.readRefresh(r, user)
 	items, err := h.store.List(r.Context(), user.ID)
 	if err != nil {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -448,7 +452,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			}
 			// After the reply poll's fallback is set: while a refresh runs, the
 			// no-script refresh also asks the backend whether it ended (refreshCheck).
-			h.threadRefreshState(r, user, &data)
+			threadRefreshState(r, rr, &data)
 			if !it.IsHidden() {
 				data.Draft = h.draftThreadView(r.Context(), user, it, now)
 				if data.Draft != nil {
@@ -497,36 +501,61 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// threadRefreshState sets the thread page's refresh button and, while a refresh of
-// the owner's is in flight, the watch that reloads the page once it ends (reload.js),
-// so a click on the item's refresh lands without another. Unlike the radar, the
-// thread watches only while a refresh runs: a reload would discard a message being
-// written, and reload.js waits while one is. The no-script fallback's reload
-// (refreshCheck) asks the backend, as the radar's does; it replaces the reply poll's
-// fallback, which it covers (the same thread, re-rendered).
-func (h *Handler) threadRefreshState(r *http.Request, user *session.User, data *pageData) {
-	ir, ok := h.pipeline.(ItemRefresher)
-	if !ok || !refreshable(data.Item) {
+// refreshRead is the owner's refresh state as a page reads it, BEFORE its items: the
+// refresh version and whether a refresh is in flight (RefreshProber; watch says the
+// pipeline reports them), and whether the pipeline refreshes one item
+// (ItemRefresher), with the item an in-flight one-item refresh covers.
+type refreshRead struct {
+	watch       bool
+	done        uint64
+	active      bool
+	itemRefresh bool
+	item        string
+}
+
+// readRefresh reads the refresh state from what gofer already knows (no backend
+// call), except for the no-script fallback's reload (refreshCheck): there is no
+// status poll to find out the run ended, so it asks the backend, bounded like the
+// poll.
+func (h *Handler) readRefresh(r *http.Request, user *session.User) refreshRead {
+	var rr refreshRead
+	if p, ok := h.pipeline.(RefreshProber); ok {
+		rr.watch = true
+		if r.URL.Query().Get(refreshCheck) != "" {
+			ctx, cancel := context.WithTimeout(r.Context(), statusTimeout)
+			rr.done, rr.active, _ = p.RefreshState(ctx, user.ID)
+			cancel()
+		} else {
+			rr.done, rr.active = p.LocalRefreshState(user.ID)
+		}
+	}
+	if ir, ok := h.pipeline.(ItemRefresher); ok {
+		rr.itemRefresh = true
+		if rr.active {
+			rr.item = ir.LocalItemRefresh(user.ID)
+		}
+	}
+	return rr
+}
+
+// threadRefreshState sets the thread page's refresh button from rr, read before the
+// item, and, while a refresh of the owner's is in flight, the watch that reloads the
+// page once it ends (reload.js), so a click on the item's refresh lands without
+// another. Unlike the radar, the thread watches only while a refresh runs: a reload
+// would discard a message being written, and reload.js waits while one is. The
+// no-script fallback's reload (refreshCheck) asks the backend, as the radar's does;
+// it replaces the reply poll's fallback, which it covers (the same thread,
+// re-rendered).
+func threadRefreshState(r *http.Request, rr refreshRead, data *pageData) {
+	if !rr.itemRefresh || !refreshable(data.Item) {
 		return
 	}
 	data.ItemRefresh = true
-	p, ok := h.pipeline.(RefreshProber)
-	if !ok {
+	if !rr.watch || !rr.active {
 		return
 	}
-	var done uint64
-	if r.URL.Query().Get(refreshCheck) != "" {
-		ctx, cancel := context.WithTimeout(r.Context(), statusTimeout)
-		done, data.Refreshing, _ = p.RefreshState(ctx, user.ID)
-		cancel()
-	} else {
-		done, data.Refreshing = p.LocalRefreshState(user.ID)
-	}
-	if !data.Refreshing {
-		return
-	}
-	data.RefreshingItem = ir.LocalItemRefresh(user.ID)
-	data.WatchRefresh, data.RefreshDone = true, done
+	data.Refreshing, data.RefreshingItem = true, rr.item
+	data.WatchRefresh, data.RefreshDone = true, rr.done
 	data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
 	// The thread itself, without threadEnd (see the reply poll's fallback), keeping
 	// the query's other parameters.
@@ -1326,22 +1355,8 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 	// backend call): a run writes its results before it ends, so the read below holds
 	// everything every run up to done wrote, and the page reloads when a later one
 	// ends (RefreshStatus).
-	var (
-		done              uint64
-		refreshing, watch bool
-	)
-	if p, ok := h.pipeline.(RefreshProber); ok {
-		if r.URL.Query().Get(refreshCheck) != "" {
-			// The no-script fallback's reload: there is no status poll to find out
-			// the run ended, so ask the backend here, bounded like the poll.
-			ctx, cancel := context.WithTimeout(r.Context(), statusTimeout)
-			done, refreshing, _ = p.RefreshState(ctx, user.ID)
-			cancel()
-		} else {
-			done, refreshing = p.LocalRefreshState(user.ID)
-		}
-		watch = true
-	}
+	rr := h.readRefresh(r, user)
+	done, refreshing, watch := rr.done, rr.active, rr.watch
 	res, err := worklist.Resolve(r.Context(), h.store, h.pipeline, h.now(), user.ID, worklist.DefaultSort, true)
 	if err != nil {
 		// Try again keeps a bulk comment's results, and its comment and selection to
@@ -1473,12 +1488,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		if data.SecondOpinionEnabled && secondCount > 0 {
 			data.SecondOpinionMode, data.SecondOpinionMenuOptions = h.secondOpinionMenu(firstModels)
 		}
-		if ir, ok := h.pipeline.(ItemRefresher); ok {
-			data.ItemRefresh = true
-			if refreshing {
-				data.RefreshingItem = ir.LocalItemRefresh(user.ID)
-			}
-		}
+		data.ItemRefresh, data.RefreshingItem = rr.itemRefresh, rr.item
 		if watch {
 			data.WatchRefresh, data.RefreshDone, data.Refreshing = true, done, refreshing
 			data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
