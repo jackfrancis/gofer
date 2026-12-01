@@ -92,3 +92,88 @@ func (s *Service) PendingReview(ctx context.Context, userID string, rv Review) (
 	}
 	return ReviewResult{Error: describeAs("Not created", err)}, nil
 }
+
+// Submitter is the GitHub client's call submitting a pending review
+// (ghcomment.Client).
+type Submitter interface {
+	SubmitReview(ctx context.Context, token, repo string, number int, s ghcomment.Submission) (string, error)
+}
+
+// Submission is the owner's click to submit a pending review gofer created from a
+// draft (ADR 0010): the pull request, and the review (its ID, the body it was
+// created with, and for an approval the revision approved).
+type Submission struct {
+	Repo   string
+	Number int
+	ghcomment.Submission
+}
+
+// SubmitResult is what happened: Submitted, Unknown (the request reached GitHub but
+// its answer was lost, so it may have been submitted), Gone (it was no longer
+// pending: submitted or discarded on GitHub), or none of them, with Error saying
+// why, for the user.
+type SubmitResult struct {
+	Submitted bool
+	Unknown   bool
+	Gone      bool
+	URL       string
+	Error     string
+}
+
+// SubmitReview submits the pending review sub names with the user's write grant,
+// with the body it was created with, which GitHub's own submit dialog can replace
+// with an empty one. ErrNotConnected means nothing was attempted. A resubmit is
+// harmless: GitHub submits a review once, and the review is read first.
+func (s *Service) SubmitReview(ctx context.Context, userID string, sub Submission) (SubmitResult, error) {
+	gh, ok := s.gh.(Submitter)
+	if !ok {
+		return SubmitResult{}, errors.New("comment: the GitHub client cannot submit reviews")
+	}
+	cred, err := s.creds.WriteCredential(ctx, userID)
+	if errors.Is(err, vault.ErrSignInRequired) || errors.Is(err, vault.ErrNotFound) {
+		return SubmitResult{}, ErrNotConnected
+	}
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	link, err := gh.SubmitReview(ctx, cred.AccessToken, sub.Repo, sub.Number, sub.Submission)
+	var rl *ghcomment.RateLimitError
+	var se *ghcomment.StatusError
+	switch {
+	case err == nil:
+		return SubmitResult{Submitted: true, URL: link}, nil
+	case errors.Is(err, ghcomment.ErrOutcomeUnknown):
+		return SubmitResult{Unknown: true, Error: "GitHub's answer was lost, so the review may have been submitted. Check the pull request on GitHub."}, nil
+	case errors.Is(err, ghcomment.ErrReviewGone):
+		return SubmitResult{Gone: true, Error: "This review is no longer pending on GitHub: it was submitted or discarded there. gofer submitted nothing."}, nil
+	case errors.Is(err, ghcomment.ErrReviewEdited):
+		return SubmitResult{Error: "The pending review's summary was changed on GitHub, so gofer submitted nothing: it sends only the text you confirmed here. Submit it on GitHub instead."}, nil
+	case errors.Is(err, ghcomment.ErrUnauthorized):
+		s.creds.WriteRejected(context.WithoutCancel(ctx), userID, cred.Version)
+		return SubmitResult{Error: "GitHub rejected gofer's access. Connect commenting again, then try again."}, nil
+	case errors.Is(err, ghcomment.ErrTokenScopes):
+		return SubmitResult{Error: "Not submitted: " + scopesChanged(s.creds.WriteScopesChanged(context.WithoutCancel(ctx), userID, cred.Version))}, nil
+	case errors.Is(err, ghcomment.ErrScopesUnknown):
+		return SubmitResult{Error: "Not submitted: " + scopesUnknown}, nil
+	case errors.Is(err, ghcomment.ErrHeadMoved):
+		return SubmitResult{Error: "The pull request changed since the review this approval is of (new commits, a new base branch, or a change merged into its base), so gofer did not approve it. The review is still pending on GitHub: submit or discard it there, or draft the review comments again."}, nil
+	case errors.Is(err, ghcomment.ErrNotOpen):
+		return SubmitResult{Error: "The pull request is no longer open, so gofer did not approve it."}, nil
+	case errors.As(err, &rl):
+		wait := "a while"
+		if rl.RetryAfter > 0 {
+			wait = rl.RetryAfter.Round(time.Minute).String()
+			if rl.RetryAfter < time.Minute {
+				wait = "a minute"
+			}
+		}
+		return SubmitResult{Error: "GitHub is rate-limiting gofer. Try again in " + wait + "."}, nil
+	case errors.As(err, &se) && se.Status == http.StatusUnprocessableEntity:
+		msg := "GitHub refused to submit the review"
+		if se.Message != "" {
+			msg += ": " + se.Message
+		}
+		return SubmitResult{Error: msg + ". Nothing was submitted; check the pull request on GitHub."}, nil
+	}
+	return SubmitResult{Error: describeAs("Not submitted", err)}, nil
+}

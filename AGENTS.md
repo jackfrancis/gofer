@@ -158,7 +158,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   never leaves the web tier: `auth.Handler.Credential` and the broker each refuse it,
   independently. It posts only what the user confirmed: their own comment, with no
   model involved, or the comments they kept from a draft review, created as a
-  PENDING review that only they see until they submit it on GitHub (ADR 0010).
+  PENDING review that only they see until they submit it, on GitHub or with the
+  receipt's own Submit button, which resends the text they confirmed (ADR 0010).
   Where the deployment allows it (`GITHUB_WRITE_TOKENS`, ADR 0011), the user may
   connect with a classic personal access token instead, in the same vault slot:
   exactly `public_repo` (checked at connection and again before every write), an
@@ -793,7 +794,20 @@ Wired on the web-tier side; they define what a runtime must respect:
   related merge into the base can move the merge base without moving head or base
   branch), and, checked last, the pull request is open with the draft's head and base
   branch; the POST has no `event`, so GitHub keeps it pending. Any 5xx on a ghcomment
-  POST is an unknown outcome, never "not posted". gofer never submits a review.
+  POST is an unknown outcome, never "not posted". gofer submits a review only on the
+  owner's click on its receipt ("Submit review", "Submit and approve" when the kept
+  body carries the approval commands; `webui.SubmitDraftReview`), since GitHub's
+  "Finish your review" dialog can open empty and replace the body: it sends the
+  receipt's `Body` again (`POST …/reviews/{id}/events`, the ID read from the receipt's
+  link, `DraftReceipt.ReviewID`), offered only for the receipt the thread shows, with
+  a summary (`DraftReceipt.Submittable`), and everything sent comes from the store.
+  `ghcomment.Client.SubmitReview` first reads the review still PENDING with exactly
+  that body (else `ErrReviewGone` / `ErrReviewEdited`: never overwrite an edit made on
+  GitHub), and an `APPROVE` (`DraftReceipt.SubmitsApproval`) runs creation's revision
+  check (`checkRevision`) first; a `COMMENT` does not. A submission, or a review found
+  no longer pending, is recorded (`DraftReceipt.Submitted`,
+  `worklist.MarkDraftSubmitted`) and the receipt stops offering it; a lost answer
+  records nothing, and the next click reads the review again.
 - Commenting with a personal access token (ADR 0011, `internal/auth/token.go`) is
   opt-in (`GITHUB_WRITE_TOKENS=true`, which config refuses without the write
   client or without an https `BASE_URL`, loopback excepted; a bad value is never

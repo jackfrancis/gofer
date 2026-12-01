@@ -15,15 +15,19 @@ import (
 )
 
 // This file is the pending review (ADR 0010): gofer creates a review with no event,
-// which GitHub keeps PENDING, visible only to its author until they submit it on
-// GitHub. It adds four calls to the client, on a public repository only:
+// which GitHub keeps PENDING, visible only to its author until they submit it, on
+// GitHub or, on their explicit click, through gofer (SubmitReview). It adds six calls
+// to the client, on a public repository only:
 //
 //   - GET /repos/{repo}/pulls/{n}/reviews, to find a pending review already there;
 //   - GET /repos/{repo}/pulls/{n}/files, to check the commented files' patches are
 //     still the ones the comments were anchored to;
 //   - GET /repos/{repo}/pulls/{n}, for its state, head commit and base branch, read
 //     last, right before the write;
-//   - POST /repos/{repo}/pulls/{n}/reviews, with no event.
+//   - POST /repos/{repo}/pulls/{n}/reviews, with no event;
+//   - GET /repos/{repo}/pulls/{n}/reviews/{id}, to find the review gofer created
+//     still pending, with the body it was created with;
+//   - POST /repos/{repo}/pulls/{n}/reviews/{id}/events, to submit it with that body.
 
 // Bounds on a pending review.
 const (
@@ -52,6 +56,13 @@ var (
 	// ErrPendingExists means the user already has a pending review on the pull
 	// request; GitHub allows one, and its REST API cannot add to it.
 	ErrPendingExists = errors.New("a pending review already exists")
+	// ErrReviewGone means the review gofer created is no longer pending: it was
+	// submitted or discarded (on GitHub), so there is nothing to submit.
+	ErrReviewGone = errors.New("the review is no longer pending")
+	// ErrReviewEdited means the pending review's summary is no longer the text gofer
+	// created it with: it was edited on GitHub, and gofer submits only the text the
+	// user confirmed here.
+	ErrReviewEdited = errors.New("the pending review's summary was edited")
 )
 
 // ReviewComment is one inline comment of a pending review.
@@ -156,40 +167,8 @@ func (c *Client) PendingReview(ctx context.Context, token, repo string, number i
 	if pending {
 		return "", ErrPendingExists
 	}
-	for attempt := 1; ; attempt++ {
-		read, baseSHA := -1, "" // for an approval: files read and the base commit they were read against
-		if rv.Diff != "" {
-			// An approval: the whole diff must still be the one reviewed, and that read
-			// covers the commented files' patches too.
-			if read, baseSHA, err = c.checkDiff(ctx, token, pull, rv.Diff, want); err != nil {
-				return "", err
-			}
-		} else if err := c.checkPatches(ctx, token, pull, want); err != nil {
-			return "", err
-		}
-		// The pull request is read after the lists are paged, right before the POST, so
-		// its state, head and base are as fresh as the API lets gofer check. A push since
-		// the files were read shows here as a new head.
-		pr, err := c.readPull(ctx, token, pull)
-		if err != nil {
-			return "", err
-		}
-		if !strings.EqualFold(pr.State, "open") {
-			return "", ErrNotOpen
-		}
-		if !strings.EqualFold(pr.Head.SHA, rv.Commit) || pr.Base.Ref != rv.BaseRef || (read >= 0 && pr.ChangedFiles != read) {
-			return "", ErrHeadMoved
-		}
-		// For an approval, the base commit must not have moved since the files were
-		// read: a stacked dependency merged in between changes a patch without moving
-		// the head, the base's name or the file count. If it moved, read the diff again
-		// against the new base: an unrelated advance leaves the digest as it was.
-		if rv.Diff == "" || strings.EqualFold(pr.Base.SHA, baseSHA) {
-			break
-		}
-		if attempt == maxDiffAttempts {
-			return "", errors.New("github: the base branch kept moving while gofer checked the approved diff; nothing was created, try again in a moment")
-		}
+	if err := c.checkRevision(ctx, token, pull, rv, want); err != nil {
+		return "", err
 	}
 	// No "event": GitHub creates the review PENDING.
 	payload, err := json.Marshal(struct {
@@ -217,6 +196,145 @@ func (c *Client) PendingReview(ctx context.Context, token, repo string, number i
 		return out.HTMLURL, fmt.Errorf("github: the review was created %s, not pending", strings.ToLower(out.State))
 	}
 	return out.HTMLURL, nil
+}
+
+// Submission submits a pending review gofer created (ADR 0010). GitHub's submit
+// sets the review's body to the one it is sent, and its own "Finish your review"
+// dialog can send an empty one, so gofer sends the body the review was created with.
+type Submission struct {
+	ReviewID int64
+	Body     string
+	// Approve submits it as an approval (event APPROVE), and only while the pull
+	// request is open with head Commit, base branch BaseRef and whole diff Diff (its
+	// DiffDigest), the revision the approval is of. Otherwise it is submitted as a
+	// comment (event COMMENT).
+	Approve               bool
+	Commit, BaseRef, Diff string
+}
+
+// SubmitReview submits the pending review s.ReviewID on repo's pull request number,
+// with s.Body. First it checks the repository is public and the token's scopes are
+// still exactly public_repo (ErrTokenScopes). Then it reads the review: it must still
+// be pending (ErrReviewGone: submitted or discarded on GitHub, which lists a pending
+// review to its author only) with exactly s.Body as its body (ErrReviewEdited), so
+// gofer never replaces text the user changed on GitHub. For an approval it then
+// checks the revision as PendingReview does (ErrHeadMoved, ErrNotOpen). Inline
+// comments are left as they stand on GitHub. It returns the review's web URL when
+// GitHub gave one. A POST whose answer was lost, or that got a server error, is
+// ErrOutcomeUnknown.
+func (c *Client) SubmitReview(ctx context.Context, token, repo string, number int, s Submission) (string, error) {
+	if number <= 0 || s.ReviewID <= 0 {
+		return "", errors.New("github: no pull request and review to submit")
+	}
+	if strings.TrimSpace(s.Body) == "" || len(s.Body) > MaxBodyBytes {
+		return "", fmt.Errorf("github: a submitted review's summary must be 1 to %d bytes", MaxBodyBytes)
+	}
+	if s.Approve && (s.Commit == "" || s.BaseRef == "" || s.Diff == "") {
+		return "", errors.New("github: no reviewed revision to approve")
+	}
+	canon, err := c.writeRepo(ctx, token, repo)
+	if err != nil {
+		return "", err
+	}
+	pull := "/repos/" + canon + "/pulls/" + strconv.Itoa(number)
+	review := pull + "/reviews/" + strconv.FormatInt(s.ReviewID, 10)
+	raw, err := c.do(ctx, token, http.MethodGet, review, nil, http.StatusOK)
+	var se *StatusError
+	if errors.As(err, &se) && se.Status == http.StatusNotFound {
+		return "", ErrReviewGone // discarded (or never this pull request's)
+	}
+	if err != nil {
+		return "", err
+	}
+	var cur struct {
+		State string `json:"state"`
+		Body  string `json:"body"`
+	}
+	if err := json.Unmarshal(raw, &cur); err != nil {
+		return "", errors.New("github: unreadable review")
+	}
+	if !strings.EqualFold(cur.State, "PENDING") {
+		return "", ErrReviewGone
+	}
+	if lf(cur.Body) != lf(s.Body) {
+		return "", ErrReviewEdited
+	}
+	event := "COMMENT"
+	if s.Approve {
+		if err := c.checkRevision(ctx, token, pull, Review{Commit: s.Commit, BaseRef: s.BaseRef, Diff: s.Diff}, map[string]string{}); err != nil {
+			return "", err
+		}
+		event = "APPROVE"
+	}
+	payload, err := json.Marshal(struct {
+		Body  string `json:"body"`
+		Event string `json:"event"`
+	}{s.Body, event})
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.do(ctx, token, http.MethodPost, review+"/events", payload, http.StatusOK)
+	if err != nil && !errors.Is(err, errBodyLost) {
+		return "", err
+	}
+	var out struct {
+		HTMLURL string `json:"html_url"`
+	}
+	_ = json.Unmarshal(resp, &out)
+	if u, perr := url.Parse(out.HTMLURL); perr != nil || u.Scheme != "https" {
+		out.HTMLURL = ""
+	}
+	return out.HTMLURL, nil
+}
+
+// lf normalizes line endings, so a body GitHub returns with CRLF compares equal to
+// the LF text gofer sent.
+func lf(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+
+// checkRevision checks the pull request still stands where rv is anchored: every
+// path in want still has the patch of that PatchDigest (for an approval, rv.Diff, the
+// whole diff is still the one approved, which covers them), and, read after the
+// files, the pull request is open with head rv.Commit and base branch rv.BaseRef (for
+// an approval, with the base commit unmoved since the files were read, re-read if it
+// moved). ErrHeadMoved or ErrNotOpen when it does not.
+func (c *Client) checkRevision(ctx context.Context, token, pull string, rv Review, want map[string]string) error {
+	for attempt := 1; ; attempt++ {
+		read, baseSHA := -1, "" // for an approval: files read and the base commit they were read against
+		var err error
+		if rv.Diff != "" {
+			// An approval: the whole diff must still be the one reviewed, and that read
+			// covers the commented files' patches too.
+			if read, baseSHA, err = c.checkDiff(ctx, token, pull, rv.Diff, want); err != nil {
+				return err
+			}
+		} else if err := c.checkPatches(ctx, token, pull, want); err != nil {
+			return err
+		}
+		// The pull request is read after the lists are paged, right before the POST, so
+		// its state, head and base are as fresh as the API lets gofer check. A push since
+		// the files were read shows here as a new head.
+		pr, err := c.readPull(ctx, token, pull)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(pr.State, "open") {
+			return ErrNotOpen
+		}
+		if !strings.EqualFold(pr.Head.SHA, rv.Commit) || pr.Base.Ref != rv.BaseRef || (read >= 0 && pr.ChangedFiles != read) {
+			return ErrHeadMoved
+		}
+		// For an approval, the base commit must not have moved since the files were
+		// read: a stacked dependency merged in between changes a patch without moving
+		// the head, the base's name or the file count. If it moved, read the diff again
+		// against the new base: an unrelated advance leaves the digest as it was.
+		if rv.Diff == "" || strings.EqualFold(pr.Base.SHA, baseSHA) {
+			break
+		}
+		if attempt == maxDiffAttempts {
+			return errors.New("github: the base branch kept moving while gofer checked the approved diff; nothing was sent, try again in a moment")
+		}
+	}
+	return nil
 }
 
 // checkPatches pages the pull request's files until every path in want is found,

@@ -322,6 +322,60 @@ func TestClaimAndSettleDraft(t *testing.T) {
 	}
 }
 
+// A created review is submittable from its receipt only with a review ID in its link,
+// a summary to send, and nothing recorded since; it approves only when the draft
+// approves and the owner kept the commands. Recording what became of it lands only on
+// that attempt's created receipt, once.
+func TestDraftReceiptSubmission(t *testing.T) {
+	link := "https://github.com/o/r/pull/1#pullrequestreview-77"
+	r := &DraftReceipt{State: DraftCreated, URL: link, Body: "- Add a test.\n\n" + ApprovalCommands}
+	if r.ReviewID() != 77 || !r.Submittable() {
+		t.Fatalf("id %d, submittable %v", r.ReviewID(), r.Submittable())
+	}
+	for name, bad := range map[string]DraftReceipt{
+		"unknown":   {State: DraftUnknown, URL: link, Body: "x"},
+		"no link":   {State: DraftCreated, Body: "x"},
+		"no id":     {State: DraftCreated, URL: "https://github.com/o/r/pull/1", Body: "x"},
+		"odd id":    {State: DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-007", Body: "x"},
+		"no body":   {State: DraftCreated, URL: link, Body: "  "},
+		"submitted": {State: DraftCreated, URL: link, Body: "x", Submitted: SubmittedElsewhere},
+	} {
+		if bad.Submittable() {
+			t.Errorf("%s: submittable", name)
+		}
+	}
+	approving := &DraftReview{Approve: true}
+	if !r.SubmitsApproval(approving) || r.SubmitsApproval(&DraftReview{}) || (&DraftReceipt{Body: "- Add a test."}).SubmitsApproval(approving) {
+		t.Error("an approval is submitted only for an approving draft whose commands were kept")
+	}
+
+	ctx := context.Background()
+	store := NewMemoryStore()
+	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	created := *r
+	created.At = t1
+	store.Seed("o", draftPR(
+		Message{ID: "d", Role: RoleUser, Kind: KindDraftReviewRequest, Content: "draft"},
+		Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "drafted", Draft: pinned("x"), DraftReceipt: &created},
+	))
+	if _, err := MarkDraftSubmitted(ctx, store, "o", "github:o/r#1", "a", t1, "bogus"); err == nil {
+		t.Error("an unknown submission was accepted")
+	}
+	if ok, err := MarkDraftSubmitted(ctx, store, "o", "github:o/r#1", "a", t1.Add(time.Second), SubmittedApproved); ok || err != nil {
+		t.Errorf("another attempt's receipt was marked: %v %v", ok, err)
+	}
+	if ok, err := MarkDraftSubmitted(ctx, store, "o", "github:o/r#1", "a", t1, SubmittedApproved); !ok || err != nil {
+		t.Fatalf("mark: %v %v", ok, err)
+	}
+	if ok, _ := MarkDraftSubmitted(ctx, store, "o", "github:o/r#1", "a", t1, SubmittedElsewhere); ok {
+		t.Error("a marked receipt was marked again")
+	}
+	it, _, _ := store.Get(ctx, "o", "github:o/r#1")
+	if rec := it.Thread[1].DraftReceipt; rec.Submitted != SubmittedApproved || rec.Body != created.Body || rec.URL != link || rec.Submittable() {
+		t.Errorf("stored receipt %+v", rec)
+	}
+}
+
 // A run never reads a stored draft or receipt back: the window and the full-list
 // read carry the reply's content only, and the store's copy is untouched.
 func TestRunReadsLeaveDraftsOut(t *testing.T) {

@@ -15,6 +15,7 @@ type fakeReviewGH struct {
 	err   error
 	token string
 	got   []ghcomment.ReviewComment
+	sub   ghcomment.Submission
 }
 
 func (g *fakeReviewGH) PendingReview(_ context.Context, token, _ string, _ int, rv ghcomment.Review) (string, error) {
@@ -141,5 +142,45 @@ func TestUnknownScopesStopTheWrite(t *testing.T) {
 	}
 	if len(creds.widened) != 0 || len(creds.rejected) != 0 {
 		t.Errorf("an unknown answer touched the credential: widened %v rejected %v", creds.widened, creds.rejected)
+	}
+}
+
+func (g *fakeReviewGH) SubmitReview(_ context.Context, token, _ string, _ int, s ghcomment.Submission) (string, error) {
+	g.token, g.sub = token, s
+	if g.err != nil {
+		return "", g.err
+	}
+	return "https://github.com/o/r/pull/1#pullrequestreview-9", nil
+}
+
+// The review is submitted with the write grant, and each GitHub outcome becomes words
+// for the user; a review no longer pending is Gone, a lost answer Unknown.
+func TestSubmitReviewOutcomes(t *testing.T) {
+	gh := &fakeReviewGH{}
+	s := New(&fakeCreds{}, gh)
+	sub := Submission{Repo: "o/r", Number: 1, Submission: ghcomment.Submission{ReviewID: 9, Body: "/lgtm\n/approve"}}
+	res, err := s.SubmitReview(context.Background(), "u", sub)
+	if err != nil || !res.Submitted || res.URL == "" || gh.token != "write-token" || gh.sub.ReviewID != 9 {
+		t.Fatalf("res %+v, err %v, token %q", res, err, gh.token)
+	}
+	for name, tc := range map[string]struct {
+		err           error
+		unknown, gone bool
+		want          string
+	}{
+		"unknown":  {ghcomment.ErrOutcomeUnknown, true, false, "may have been submitted"},
+		"gone":     {ghcomment.ErrReviewGone, false, true, "no longer pending"},
+		"edited":   {ghcomment.ErrReviewEdited, false, false, "changed on GitHub"},
+		"moved":    {ghcomment.ErrHeadMoved, false, false, "did not approve"},
+		"closed":   {ghcomment.ErrNotOpen, false, false, "no longer open"},
+		"rate":     {&ghcomment.RateLimitError{}, false, false, "rate-limiting"},
+		"refused":  {&ghcomment.StatusError{Status: 422, Message: "Can not submit"}, false, false, "Can not submit"},
+		"rejected": {ghcomment.ErrUnauthorized, false, false, "Connect commenting again"},
+	} {
+		gh.err = tc.err
+		res, err := s.SubmitReview(context.Background(), "u", sub)
+		if err != nil || res.Submitted || res.Unknown != tc.unknown || res.Gone != tc.gone || !strings.Contains(res.Error, tc.want) {
+			t.Errorf("%s: res %+v, err %v", name, res, err)
+		}
 	}
 }

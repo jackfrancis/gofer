@@ -151,14 +151,35 @@
             <div class="zz-draft-receipt"{{if not $.ReceiptNote}} id="pending-review"{{end}}>
               {{if $.Draft.Replay}}<p class="zz-meta" role="status">This draft was already confirmed, so gofer sent nothing to GitHub now: the selection you just submitted was not used. This is what the earlier confirmation did.</p>{{end}}
               {{if eq .State "created"}}
-              <p role="status">Pending review created on GitHub. It is a draft only you can see until you submit it: open it on GitHub to edit, submit or discard it. To start over, draft the comments again.</p>
+              {{if eq .Submitted "approved" "commented"}}
+              <p role="status">gofer submitted this review on GitHub {{if eq .Submitted "approved"}}as an approval{{else}}as a comment{{end}}, with the summary below.</p>
+              <div class="zz-actions"><a class="btn btn-sm" href="{{with .URL}}{{.}}{{else}}{{$.Draft.PRURL}}{{end}}" target="_blank" rel="noopener noreferrer">Open review on GitHub</a></div>
+              <pre class="zz-draft-text">{{.Body}}</pre>
+              {{else if .Submitted}}
+              <p role="status">This review is no longer pending on GitHub: it was submitted or discarded there. To start over, draft the comments again.</p>
+              <div class="zz-actions"><a class="btn btn-sm" href="{{$.Draft.PRURL}}" target="_blank" rel="noopener noreferrer">Open pull request on GitHub</a></div>
+              {{else}}
+              <p role="status">Pending review created on GitHub. It is a draft only you can see until you submit it{{if $.Draft.Submit}}: submit it from here, or open it on GitHub to edit, submit or discard it{{else}}: open it on GitHub to edit, submit or discard it{{end}}. To start over, draft the comments again.</p>
+              {{if $.Draft.Submit}}
+              {{/* Sends the body the review was created with, which GitHub's own submit dialog can drop. The server reads everything it sends from the store; the form only names the attempt. */}}
+              <form class="zz-actions" method="post" action="/items/draft-review/submit">
+                <input type="hidden" name="id" value="{{$.Item.ID}}">
+                <input type="hidden" name="msg" value="{{$.Item.TurnKey $.Draft.Index}}">
+                <input type="hidden" name="at" value="{{.At.UnixNano}}">
+                <button class="btn btn-sm btn-primary" type="submit" title="Submits the pending review on GitHub as you, {{if $.Draft.SubmitApprove}}as an approval{{else}}as a comment{{end}}, with the summary below">{{if $.Draft.SubmitApprove}}Submit and approve{{else}}Submit review{{end}}</button>
+                <a class="btn btn-sm" href="{{with .URL}}{{.}}{{else}}{{$.Draft.PRURL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open pending review on GitHub</a>
+              </form>
+              <p class="zz-meta">gofer submits the pending review {{if $.Draft.SubmitApprove}}as an approval{{else}}as a comment{{end}}, as you{{with userHandle $.User}} ({{.}}){{end}}, with exactly the summary below. gofer submits it only while it is still pending with that summary{{if $.Draft.SubmitApprove}}, and approves only while the pull request still shows the revision the review read{{end}}. Inline comments you edited on GitHub are kept as they are.</p>
+              {{else}}
               <div class="zz-actions"><a class="btn btn-sm btn-primary" href="{{with .URL}}{{.}}{{else}}{{$.Draft.PRURL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open pending review on GitHub</a></div>
+              {{end}}
+              {{end}}
               {{else}}
               <p role="alert">{{if and (eq .State "creating") (not $.Draft.Interrupted)}}gofer is creating this pending review; reload in a moment.{{else}}gofer may have created this pending review (its answer was lost, or the request was interrupted). Check the pull request on GitHub; gofer will not create another from this draft. To start over, draft the comments again.{{end}}</p>
               {{/* Not "Open pending review": gofer does not know one exists. */}}
               <div class="zz-actions"><a class="btn btn-sm" href="{{$.Draft.PRURL}}/files" target="_blank" rel="noopener noreferrer">Check pull request on GitHub</a></div>
               {{end}}
-              {{template "reviewBody" .Body}}
+              {{if not .Submitted}}{{template "reviewBody" .Body}}{{end}}
             </div>
             {{else}}
             {{/* The offered draft: choose what goes into the pending review. Each checkbox shows the exact text it sends. The server reads the draft itself from the store; the form only names it (msg, digest) and what to leave out. */}}
