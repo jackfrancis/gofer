@@ -295,7 +295,7 @@ type pageData struct {
 	RefreshDone              uint64                    // worklist: the refresh version read before the items were (every run up to it had ended)
 	Refreshing               bool                      // worklist: a refresh was in flight before the items were read
 	PollSecs, IdlePollSecs   int                       // worklist: how often reload.js polls while a refresh runs, and while none does
-	FallbackURL              string                    // worklist, no script: where the <noscript> refresh goes while a refresh runs (refreshCheck)
+	FallbackURL              string                    // no script: where the <noscript> refresh goes (worklist: while a refresh runs, refreshCheck; thread: the thread itself, without threadEnd)
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
 	ReplyStalled             bool                      // a pending reply has not arrived within reviewStaleAfter (thread view)
 	StalledTurn              string                    // the stalled turn's key, which the Retry form names; "" offers no Retry (thread view)
@@ -383,6 +383,11 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 				data.ItemHidden = true
 			} else if it.ReplyPending(now, reviewStaleAfter) {
 				data.RefreshSecs = 3 // a reply is plausibly in flight — poll for it
+				// The <noscript> refresh names this page without the redirect's
+				// threadEnd: a refresh to the URL shown, #end included, is an in-page
+				// navigation and fetches nothing. Re-encoded, so the query keeps its
+				// parameters (retry=refused, …) and carries no quote into the attribute.
+				data.FallbackURL = "/items/thread?" + r.URL.Query().Encode()
 				data.ReplyPending = true
 			} else if it.ReplyStalled(now, reviewStaleAfter) {
 				// No reply within the window: stop spinning and offer to retry the turn,

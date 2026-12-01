@@ -370,8 +370,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   pending reply reloads, it saves the offset per item in `sessionStorage` (briefly)
   and restores it once on the next load. With script it is the poll (its meta refresh
   is only in `<noscript>`), and it waits while the composer holds unsent text or a
-  control has focus. Every redirect back to a thread ends in `threadEnd` (`#end`, the
-  page's bottom anchor), the fallback without script or a saved offset.
+  control has focus. The poll stops for good once the page starts leaving
+  (`beforeunload`, `submit`): a reload would cancel a post or link still waiting on
+  the server. Every redirect back to a thread ends in `threadEnd` (`#end`, the page's
+  bottom anchor), the fallback without script or a saved offset; the `<noscript>`
+  refresh names the thread without it (`FallbackURL`), since a refresh to the
+  address shown, fragment included, is an in-page navigation that fetches nothing.
 - Hiding an item (`internal/worklist/hide.go`) is permanent until the owner unhides
   it: no run clears `Meta.HiddenAt`, whatever changes on GitHub. A hidden item
   carries no gofer judgment: `worklist.HideItem` deletes its signals (all but the

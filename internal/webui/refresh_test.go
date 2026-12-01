@@ -478,8 +478,8 @@ func TestNoScriptFallbackStopsWhenTheRunEnds(t *testing.T) {
 // meta refresh and get no thread.js.
 func TestThreadPageKeepsScrollPosition(t *testing.T) {
 	item := worklist.WorkItem{ID: "pr1", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Title: "PR"}}
-	pending := renderPage(t, pageData{View: "thread", Item: item, ConvEnabled: true, RefreshSecs: 3})
-	if !strings.Contains(pending, `<noscript><meta http-equiv="refresh" content="3"></noscript>`) ||
+	pending := renderPage(t, pageData{View: "thread", Item: item, ConvEnabled: true, RefreshSecs: 3, FallbackURL: "/items/thread?id=pr1"})
+	if !strings.Contains(pending, `<noscript><meta http-equiv="refresh" content="3; url=/items/thread?id=pr1"></noscript>`) ||
 		!strings.Contains(pending, `<script src="/static/thread.js" data-refresh-secs="3" defer></script>`) ||
 		!strings.Contains(pending, `<div id="end"></div>`) || "#end" != threadEnd {
 		t.Fatalf("a pending thread must poll through thread.js, meta refresh only without script, and carry the bottom anchor:\n%s", pending)
@@ -493,5 +493,24 @@ func TestThreadPageKeepsScrollPosition(t *testing.T) {
 	}
 	if _, err := staticFS.ReadFile("static/thread.js"); err != nil {
 		t.Fatalf("thread.js is not embedded: %v", err)
+	}
+}
+
+// Without script, a pending thread's refresh names the thread without threadEnd: the
+// redirect left #end in the address, and a refresh to that same URL is an in-page
+// navigation that fetches nothing, so the reply would never show. The query keeps its
+// parameters, re-encoded.
+func TestThreadNoscriptRefreshFetchesThePage(t *testing.T) {
+	store := worklist.NewMemoryStore()
+	store.Seed("u1", worklist.WorkItem{ID: "pr 1", Type: worklist.TypePullRequest, Thread: []worklist.Message{
+		{ID: "q", Role: worklist.RoleUser, Content: "hi", At: time.Now()},
+	}})
+	h := New(fakeSessions{&session.User{ID: "u1"}}, store, &recordPipeline{}, nil, true, nil)
+	rec := httptest.NewRecorder()
+	// What a browser requests after the redirect to /items/thread?id=pr+1&retry=refused#end.
+	h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?id=pr+1&retry=refused", nil))
+	want := `<noscript><meta http-equiv="refresh" content="3; url=/items/thread?id=pr&#43;1&amp;retry=refused"></noscript>`
+	if out := rec.Body.String(); !strings.Contains(out, want) || strings.Contains(out, "url=/items/thread?id=pr&#43;1&amp;retry=refused#") {
+		t.Fatalf("the no-script refresh must name the thread without its fragment, want %s in:\n%s", want, out)
 	}
 }

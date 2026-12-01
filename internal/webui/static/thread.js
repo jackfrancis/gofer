@@ -14,7 +14,8 @@
 // With data-refresh-secs, this script is the poll: it reloads that many seconds after
 // the load event (when the meta refresh would have), but not while the user is
 // mid-input (a form control has focus, a menu is open, or the composer holds unsent
-// text); it checks again a poll later, as reload.js does on the radar.
+// text); it checks again a poll later, as reload.js does on the radar. It stops once
+// the page starts navigating away, so it never cancels a post or a followed link.
 (function () {
   "use strict";
   var el = document.currentScript;
@@ -78,6 +79,27 @@
 
   var secs = el ? parseInt(el.getAttribute("data-refresh-secs"), 10) : 0;
   if (secs > 0) {
+    // Once the page starts leaving (a form posts, a link is followed, Back), the poll
+    // stops for good: a reload would cancel a navigation still waiting on the server,
+    // so the user would never see where it went (a pending review created on GitHub
+    // with no confirmation shown). beforeunload fires as any same-tab navigation
+    // starts; submit is caught too, in case it does not. A navigation the user stops
+    // leaves the page without its poll; a reload starts it again. A page restored from
+    // the back-forward cache polls afresh.
+    var leaving = false;
+    var timer = 0;
+    var leave = function () {
+      leaving = true;
+      clearTimeout(timer);
+    };
+    document.addEventListener("submit", leave);
+    window.addEventListener("beforeunload", leave);
+    window.addEventListener("pageshow", function (e) {
+      if (e.persisted) {
+        leaving = false;
+        start();
+      }
+    });
     var busy = function () {
       if (document.querySelector("details[open]")) {
         return true;
@@ -90,14 +112,20 @@
       return !!(box && box.value.trim() !== "");
     };
     var reload = function () {
+      if (leaving) {
+        return;
+      }
       if (busy()) {
-        setTimeout(reload, secs * 1000);
+        start();
         return;
       }
       save();
       window.location.reload();
     };
-    var start = function () { setTimeout(reload, secs * 1000); };
+    var start = function () {
+      clearTimeout(timer);
+      timer = setTimeout(reload, secs * 1000);
+    };
     if (document.readyState === "complete") {
       start();
     } else {

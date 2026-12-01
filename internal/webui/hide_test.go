@@ -374,8 +374,8 @@ func TestHideItemReportsFailedWrite(t *testing.T) {
 	mem.Seed("u1", worklist.WorkItem{ID: "pr1", Type: worklist.TypePullRequest})
 	h := New(fakeSessions{&session.User{ID: "u1"}}, failingStore{mem}, &recordPipeline{}, reconnectProviders{}, true, nil)
 	for _, tc := range []struct{ body, verb, retry string }{
-		{"id=pr1", "hide", `href="/"`},                                               // the radar row still offers Hide
-		{"id=pr1&hidden=false", "unhide", `href="/"`},                                // the radar's hidden section
+		{"id=pr1", "hide", `href="/"`},                                                   // the radar row still offers Hide
+		{"id=pr1&hidden=false", "unhide", `href="/"`},                                    // the radar's hidden section
 		{"id=pr1&hidden=false&back=thread", "unhide", `href="/items/thread?id=pr1#end"`}, // the thread's Unhide
 	} {
 		body, verb := tc.body, tc.verb

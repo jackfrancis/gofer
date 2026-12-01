@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>gofer</title>
-  {{if .RefreshSecs}}{{if eq .View "thread"}}<noscript><meta http-equiv="refresh" content="{{.RefreshSecs}}"></noscript>{{else}}<meta http-equiv="refresh" content="{{.RefreshSecs}}">{{end}}{{end}}
+  {{if .RefreshSecs}}{{if eq .View "thread"}}<noscript><meta http-equiv="refresh" content="{{.RefreshSecs}}; url={{.FallbackURL}}"></noscript>{{else}}<meta http-equiv="refresh" content="{{.RefreshSecs}}">{{end}}{{end}}
   <link rel="stylesheet" href="/static/app.css">
   {{with .LabelCSS}}<link rel="stylesheet" href="{{.}}">{{end}}
   {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script>{{end}}
