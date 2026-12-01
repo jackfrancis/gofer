@@ -199,8 +199,9 @@ body {
 .zz-section-head { font-size: 16px; margin: 0; display: flex; align-items: center; gap: 8px; }
 .zz-section-count { color: var(--muted); font-weight: 500; font-size: 13px; }
 .zz-waiting > .zz-meta { margin: 2px 0 12px; }
-.zz-waiting .zz-item { background: var(--bg-subtle); }
-.zz-waiting .zz-bar span { background: var(--muted); }
+/* A waiting item's row (zz-item--waiting), on the radar and atop its thread. */
+.zz-item--waiting { background: var(--bg-subtle); }
+.zz-item--waiting .zz-bar span { background: var(--muted); }
 .zz-waiting-badge { color: var(--attention); border-color: var(--attention); white-space: nowrap; }
 
 .zz-bar { height: 6px; background: var(--bg-subtle); border-radius: 3px; overflow: hidden; margin: 12px 0 8px; }

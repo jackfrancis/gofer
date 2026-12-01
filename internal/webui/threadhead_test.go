@@ -1,10 +1,14 @@
 package webui
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackfrancis/gofer/internal/ingest"
 	"github.com/jackfrancis/gofer/internal/session"
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
@@ -107,5 +111,110 @@ func TestThreadScoresLikeTheRadar(t *testing.T) {
 	}
 	if body := openThread(t, h, high.ID); !strings.Contains(body, `<link rel="stylesheet" href="/labels.css?c=d73a4a">`) {
 		t.Error("thread page should link its labels' colors")
+	}
+}
+
+// A retired item's thread stays reachable. Its header keeps the GitHub details but
+// shows no gofer judgment: the radar leaves the item out, so it has no priority,
+// waiting badge or score there, whatever Rescore would compute.
+func TestThreadHeaderRetiredItemIsUnranked(t *testing.T) {
+	closed := waitingPR("github:o/r#9", time.Now().Add(-48*time.Hour))
+	closed.GitHub.State = "closed"
+	closed.GitHub.LabelColors = map[string]string{"kind/bug": "d73a4a"}
+	closed.Signals.Labels = []string{"kind/bug"}
+	closed.Meta = worklist.Metadata{Priority: "medium", Rank: 0.5, Rationale: "Old reason.", CompletedAt: time.Now()}
+	head := threadHead(t, renderPage(t, pageData{View: "thread", Item: closed, ConvEnabled: true}))
+	for _, want := range []string{">Waiting PR</a>", "<span>o/r #9</span>", `ghl-d73a4a">kind/bug`, "No longer on your radar, so not ranked", ">Hide</button>"} {
+		if !strings.Contains(head, want) {
+			t.Errorf("retired thread header lacks %s:\n%s", want, head)
+		}
+	}
+	for _, not := range []string{"zz-priority", "zz-waiting-badge", "zz-item--waiting", "zz-bar", "zz-axes", "Old reason."} {
+		if strings.Contains(head, not) {
+			t.Errorf("retired thread header shows %s:\n%s", not, head)
+		}
+	}
+}
+
+// A waiting item's row is drawn muted wherever it appears: the state is on the row,
+// not on the radar's section around it.
+func TestThreadHeaderWaitingItemIsMuted(t *testing.T) {
+	item := waitingPR("github:o/r#9", time.Now().Add(-48*time.Hour))
+	head := threadHead(t, renderPage(t, pageData{View: "thread", Item: item, ConvEnabled: true}))
+	if !strings.Contains(head, `class="zz-item zz-item--waiting"`) || !strings.Contains(head, "zz-waiting-badge") {
+		t.Errorf("a waiting item's thread header is drawn as the radar's waiting row:\n%s", head)
+	}
+	css, err := staticFS.ReadFile("static/app.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{".zz-item--waiting { background:", ".zz-item--waiting .zz-bar span {"} {
+		if !strings.Contains(string(css), want) {
+			t.Errorf("app.css lacks %q", want)
+		}
+	}
+	if strings.Contains(string(css), ".zz-waiting .zz-item") {
+		t.Error("the waiting look must not depend on the radar's section")
+	}
+}
+
+// After Unhide the thread shows "Waiting for the next refresh". It watches the
+// refresh as the radar does (reload.js, version read before the item), so the open
+// page reloads once a run ends, and offers a reload link without script. An item not
+// awaiting a refresh does not watch.
+func TestThreadWatchesTheRefreshItAwaits(t *testing.T) {
+	ctx := context.Background()
+	item := pr(1, "Unhidden PR")
+	item.Meta.AwaitingRefresh = true
+	mem := worklist.NewMemoryStore()
+	mem.Seed(owner, item, pr(2, "Plain PR"))
+	x := newHarness(t, mem)
+	x.h.convEnabled = true
+	thread := func(id string) string {
+		rec := httptest.NewRecorder()
+		x.h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?id="+id, nil))
+		return rec.Body.String()
+	}
+
+	page := thread(item.ID)
+	w := x.watcherOf(page)
+	if !strings.Contains(page, "Waiting for the next refresh<noscript> &middot; <a href=\"/items/thread?id=github%3Ao%2Fr%231\">Reload</a></noscript>") {
+		t.Errorf("the awaiting header offers a reload link without script:\n%s", threadHead(t, page))
+	}
+	if strings.Contains(page, "http-equiv") || !strings.Contains(page, "data-keep-unsent") {
+		t.Errorf("the thread neither meta-refreshes for the watch nor lets reload.js drop unsent text:\n%s", page)
+	}
+	if s := x.poll(w); s.Reload {
+		t.Fatal("nothing ran yet")
+	}
+	x.d.set("Running")
+	if n := ingest.NewRefresher(mem, x.ig, nil, time.Hour, nil).RefreshOnce(ctx); n != 1 {
+		t.Fatalf("the tick dispatched %d runs", n)
+	}
+	x.d.set("Succeeded")
+	if s := x.poll(w); !s.Reload {
+		t.Fatalf("the open thread must reload once the refresh ends: %+v", s)
+	}
+
+	if plain := thread(pr(2, "").ID); strings.Contains(plain, "reload.js") {
+		t.Error("a thread whose item awaits no refresh does not watch")
+	}
+}
+
+// reload.js waits while the thread's composer holds unsent text, saves the thread's
+// place before reloading, and stops once the page starts leaving.
+func TestReloadScriptKeepsTheThread(t *testing.T) {
+	b, err := staticFS.ReadFile("static/reload.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(b)
+	for _, want := range []string{`textarea[data-keep-unsent]`, `new Event("gofer:reload")`, `addEventListener("beforeunload", leave)`, `addEventListener("submit", leave)`} {
+		if !strings.Contains(js, want) {
+			t.Errorf("reload.js lacks %s", want)
+		}
+	}
+	if b, _ := staticFS.ReadFile("static/thread.js"); !strings.Contains(string(b), `addEventListener("gofer:reload", save)`) {
+		t.Error("thread.js does not save its place before reload.js reloads")
 	}
 }

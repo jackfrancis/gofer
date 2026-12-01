@@ -85,6 +85,8 @@
   }
 
   document.addEventListener("submit", save);
+  // reload.js reloads the thread once a refresh it awaits has ended.
+  document.addEventListener("gofer:reload", save);
 
   var secs = el ? parseInt(el.getAttribute("data-refresh-secs"), 10) : 0;
   if (secs > 0) {

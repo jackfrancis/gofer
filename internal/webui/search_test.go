@@ -37,7 +37,7 @@ func TestRadarSearchTagsEveryRow(t *testing.T) {
 		`data-search-empty hidden`,
 		// The title is attribute-escaped, never raw markup.
 		`<div class="zz-item" data-search-title="Fix &#34;quotes&#34; &amp; &lt;tags&gt;">`,
-		`<div class="zz-item" data-search-title="Waiting PR">`,
+		`<div class="zz-item zz-item--waiting" data-search-title="Waiting PR">`,
 		`<div class="zz-item zz-item--hidden" data-search-title="Hidden PR">`,
 		`<span class="zz-section-count" data-search-section-count>1</span>`,
 		`<h2 class="zz-hidden-head" id="zz-hidden-head" data-search-section-count>Hidden (1)</h2>`,

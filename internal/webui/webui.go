@@ -291,7 +291,7 @@ type pageData struct {
 	SecondOpinionMenuOptions []ModelOption             // menu-mode models (every model except the single first-review model)
 	ResetCount               int                       // stored items carrying a conversation (hidden and closed too: Reset clears them all); gates/labels "Reset Conversations"
 	RefreshSecs              int                       // when > 0, the page auto-refreshes after this many seconds
-	WatchRefresh             bool                      // worklist: watch the refresh state (reload.js) and reload once a pass that started after this render has ended
+	WatchRefresh             bool                      // worklist, or a thread awaiting its refresh: watch the refresh state (reload.js) and reload once a pass that started after this render has ended
 	RefreshDone              uint64                    // worklist: the refresh version read before the items were (every run up to it had ended)
 	Refreshing               bool                      // worklist: a refresh was in flight before the items were read
 	PollSecs, IdlePollSecs   int                       // worklist: how often reload.js polls while a refresh runs, and while none does
@@ -368,6 +368,16 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.URL.Query().Get("id")
+	// The refresh version is read BEFORE the item, as the radar reads it
+	// (signedInView), from local state only: an item awaiting its refresh watches it.
+	var (
+		done              uint64
+		refreshing, watch bool
+	)
+	if p, ok := h.pipeline.(RefreshProber); ok {
+		done, refreshing = p.LocalRefreshState(user.ID)
+		watch = true
+	}
 	items, err := h.store.List(r.Context(), user.ID)
 	if err != nil {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -381,6 +391,13 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			data.Item.Meta = worklist.Rescore(it, h.now())
 			if !it.IsHidden() { // a hidden item's labels are drawn without color
 				data.LabelCSS = labelStylesheet([]worklist.WorkItem{it})
+			}
+			if watch && it.Meta.AwaitingRefresh && it.OnRadar() {
+				// Unhide asked for a refresh and came back here: reload.js reloads once a
+				// run ends, so the header gets its score without a click. Without script,
+				// the header offers a reload link instead.
+				data.WatchRefresh, data.RefreshDone, data.Refreshing = true, done, refreshing
+				data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
 			}
 			data.SecondOpinionEnabled = h.secondOpinionEnabled() && len(data.SecondOpinionOptions) > 0
 			data.SignInRequired = h.signInRequired(r, user)
@@ -1649,6 +1666,18 @@ type itemRow struct {
 	CommentConnected bool
 	Checked          bool // selected for a bulk comment (one that posted nothing, offered again)
 	Thread           bool
+}
+
+// Ranked reports whether the row shows gofer's judgment (priority, waiting badge,
+// score): only an item on the radar has one. A retired item's thread stays
+// reachable, and Rescore would still compute a score the radar never shows.
+func (r itemRow) Ranked() bool { return r.Item.OnRadar() }
+
+// Waiting reports whether the row belongs to the radar's Waiting on others section
+// (as worklist.Resolve sorts it), which draws it muted, on the radar and its thread.
+func (r itemRow) Waiting() bool {
+	_, ok := r.Item.Waiting()
+	return ok && r.Item.OnRadar()
 }
 
 // threadRow is the item's row as its Discuss page shows it.

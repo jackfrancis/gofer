@@ -374,7 +374,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   handler scores it as `worklist.Resolve` scores the radar (`worklist.Rescore`) and
   links its label colors. The radar's own controls (comment checkbox, revision,
   Discuss) are left out, and Hide/Unhide return to the thread (`back=thread`). Add a
-  row detail to that template, never to the thread page alone.
+  row detail to that template, never to the thread page alone. A retired item's
+  thread shows no priority, waiting badge or score (`itemRow.Ranked`: the radar
+  leaves it out, though `Rescore` would score it). The waiting look is on the row
+  (`zz-item--waiting`, `itemRow.Waiting`), never on the radar's section. While the
+  item awaits its refresh (after Unhide) the thread loads `reload.js`, its version
+  read before the item; reload.js waits while a `data-keep-unsent` composer holds
+  text, fires `gofer:reload` first (thread.js saves the scroll), and stops once the
+  page starts leaving. Without script the header links a reload.
 - The Discuss thread keeps its scroll position across its own reloads
   (`static/thread.js`): before a form on the page submits, and before its poll for a
   pending reply reloads, it saves the offset per item in `sessionStorage` (briefly)

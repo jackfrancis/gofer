@@ -9,7 +9,7 @@
   {{with .LabelCSS}}<link rel="stylesheet" href="{{.}}">{{end}}
   {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script><script src="/static/search.js" defer></script>{{end}}
   {{if and (eq .View "worklist") .CommentConnected}}<script src="/static/comment.js" defer></script>{{end}}
-  {{if .WatchRefresh}}{{if .Refreshing}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}" defer></script>{{end}}
+  {{if .WatchRefresh}}{{if and .Refreshing (eq .View "worklist")}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}" defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
@@ -288,7 +288,7 @@
       {{else if .ConvEnabled}}
       <form class="zz-chat-form" method="post" action="/items/thread">
         <input type="hidden" name="id" value="{{.Item.ID}}">
-        {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" placeholder="e.g. draft a review request for this PR"></textarea>
+        {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" placeholder="e.g. draft a review request for this PR" data-keep-unsent></textarea>
         <div class="zz-chat-actions">
           {{if gt (len .ModelOptions) 1}}
           <label class="zz-model-picker">
@@ -561,7 +561,7 @@
 {{define "filterScope"}}{{if and .ProjectsFiltered .LabelsFiltered}} in the selected projects with the selected labels{{else if .ProjectsFiltered}} in the selected projects{{else if .LabelsFiltered}} with the selected labels{{end}}{{end}}
 {{/* An item's row on the radar, and the same row atop its thread (Thread), where the radar's own controls (the comment checkbox, Discuss) are left out. */}}
 {{define "item"}}{{with .Item}}
-        <div class="zz-item"{{if not $.Thread}} data-search-title="{{.GitHub.Title}}"{{end}}>
+        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}"{{if not $.Thread}} data-search-title="{{.GitHub.Title}}"{{end}}>
           <div class="zz-item-head">
             {{if $.CommentConnected}}<input class="zz-select" type="checkbox" name="item" value="{{selection .}}" form="zz-bulk-comment" data-comment-item data-repo="{{.GitHub.Repo}}"{{if $.Checked}} checked{{end}} aria-label="Select {{.GitHub.Repo}} #{{.GitHub.Number}} for a comment">{{end}}
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a>{{template "reviewed" .}}</div>
@@ -579,14 +579,16 @@
           <div class="zz-meta">
             <span>{{.GitHub.Repo}}{{if .GitHub.Number}} #{{.GitHub.Number}}{{end}}</span>{{if $.CommentConnected}}{{with revision .}}
             <span class="zz-rev" title="The head commit gofer last read ({{.Head}}) and the branch it merges into: what Approve PR would approve">{{.Short}} &rarr; {{.Base}}</span>{{end}}{{end}}
-            {{template "author" .}}
-            <span class="Label zz-priority {{priorityClass .Meta.Priority}}">{{with .Meta.Priority}}{{.}}{{else}}unranked{{end}}</span>{{with waitingBadge .}}
-            <span class="Label zz-waiting-badge" title="{{waitingTitle $.Item}}">{{.}}</span>{{end}}
+            {{template "author" .}}{{if $.Ranked}}
+            <span class="Label zz-priority {{priorityClass .Meta.Priority}}">{{with .Meta.Priority}}{{.}}{{else}}unranked{{end}}</span>{{if $.Waiting}}{{with waitingBadge .}}
+            <span class="Label zz-waiting-badge" title="{{waitingTitle $.Item}}">{{.}}</span>{{end}}{{end}}{{end}}
             {{with ghLabels .}}<span class="zz-labels">{{range .}}<span class="Label zz-ghlabel{{with .Class}} {{.}}{{end}}">{{.Name}}</span>{{end}}</span>{{end}}
           </div>
           {{template "ci" ciSummary .}}
-          {{if .Meta.AwaitingRefresh}}
-          <div class="zz-rationale zz-awaiting">Waiting for the next refresh</div>
+          {{if not $.Ranked}}
+          <div class="zz-rationale">No longer on your radar, so not ranked</div>
+          {{else if .Meta.AwaitingRefresh}}
+          <div class="zz-rationale zz-awaiting">Waiting for the next refresh{{if $.Thread}}<noscript> &middot; <a href="/items/thread?id={{.ID | urlquery}}">Reload</a></noscript>{{end}}</div>
           {{else}}
           <div class="zz-bar"><span class="zz-w-{{pctBucket .Meta.Rank}}"></span></div>
           <div class="zz-axes">
