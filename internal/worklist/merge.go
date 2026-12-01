@@ -58,6 +58,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.ThreadReadThrough = ""
 			it.Meta.HiddenAt = time.Time{}
 			it.Projected = nil
+			KeepReviewMark(&it, WorkItem{}) // a mark made over one never stored is dropped
 			out = append(out, it)
 			continue
 		}

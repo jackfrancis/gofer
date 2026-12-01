@@ -623,10 +623,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   read but the latest review could not be confirmed, a stored mark whose head
   differs is kept as the last known review, `Unconfirmed`, against the new head
   (`ReviewMark.Observe`), and the button shows nothing until a read confirms it.
-  Such a mark in a write-back is only a head observation made over the mark the run
-  read (`ReviewMark.Over`, never stored): the merge applies it only while the stored
-  mark is still exactly that one (`KeepReviewMark`), so an older observation never
-  undoes a newer reading another writer stored.
+  When no head was read but a review of another commit was confirmed, the stored
+  review is no longer the latest: the new one is kept `Unconfirmed` against the old
+  head (`ReviewMark.Supersede`) and shows nothing until a head judges it. Every mark
+  enrich writes back is made over the mark the run read (`ReviewMark.OverRead`:
+  `Over`, a zero mark for none, never stored): the merge applies it, confirmed or
+  not, only while the stored mark is still exactly that one (`KeepReviewMark`, a new
+  item included), since arrival order is not observation order. `RunPolicy.Apply`
+  drops a write whose `Over` no stored mark could match rather than the condition.
   A pending review (gofer creates them) is not submitted, and the user's own pull
   request carries none (replying inline makes a review). An unreadable head leaves
   the stored mark standing. It is kept like CI: a write-back that

@@ -329,24 +329,38 @@ func readDisplay(ctx context.Context, gh *github.Client, token, login string, re
 //
 // A review confirmed that way is recorded against the head. When the head was read
 // but the latest review is unknown, the stored mark is kept as the last known review,
-// unconfirmed against the head (ReviewMark.Observe), unless it already names it. No
-// head read, or a confirmed absence of any review by the user, changes nothing.
+// unconfirmed against the head (ReviewMark.Observe), unless it already names it.
+// When no head was read but a review of another commit than the stored mark's is
+// confirmed, the stored review is no longer the latest, so it must not stay current:
+// the new review is kept unconfirmed until a head judges it (ReviewMark.Supersede).
+// A confirmed absence of any review by the user changes nothing.
+//
+// Every mark it returns is made over read (ReviewMark.OverRead), so the store applies
+// it only while read is still the mark stored: an overlapping run may have stored a
+// reading of a head read later, and arrival order is not observation order.
 func resolveReviewMark(read *worklist.ReviewMark, ev github.ReviewEvidence, d displayRead) *worklist.ReviewMark {
-	head := d.Head
 	commit, at, known := ev.Commit, ev.At, ev.Applies && ev.Complete
+	var head string
 	switch {
-	case head != "":
+	case d.Head != "":
+		head = d.Head
 		if d.ReviewRead {
 			commit, at, known = d.Commit, d.At, d.Known
 		}
 	case ev.Head != "":
 		head = ev.Head
 	default:
+		if d.ReviewRead {
+			commit, at, known = d.Commit, d.At, d.Known
+		}
+		if known && commit != "" {
+			return read.Supersede(commit, at)
+		}
 		return nil
 	}
 	switch {
 	case known && commit != "":
-		return worklist.NewReviewMark(commit, at, head)
+		return worklist.NewReviewMark(commit, at, head).OverRead(read)
 	case known:
 		return nil // the user has submitted no review
 	default:

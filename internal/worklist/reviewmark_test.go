@@ -147,3 +147,62 @@ func TestMergeRunItemsAppliesHeadObservationToStoredMark(t *testing.T) {
 		}
 	}
 }
+
+// A review of another commit confirmed with no head read means the stored review is
+// no longer the latest: the new one is kept unconfirmed until a head judges it.
+func TestReviewMarkSupersede(t *testing.T) {
+	m := NewReviewMark(reviewA, time.Time{}, reviewA)
+	if m.Supersede(reviewA, time.Now()) != nil || (*ReviewMark)(nil).Supersede(reviewB, time.Time{}) != nil || m.Supersede("main", time.Time{}) != nil {
+		t.Fatal("the same review, no stored mark, or no commit changes nothing")
+	}
+	at := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	s := m.Supersede(reviewB, at)
+	if s == nil || !s.Unconfirmed || s.Commit != reviewB || !s.At.Equal(at) || s.Head != reviewA || s.Over == nil || !s.Over.Equal(m) {
+		t.Fatalf("Supersede = %+v, want the review of B unconfirmed, made over the stored mark", s)
+	}
+	if st := reviewedPR(s).ReviewState(); st != ReviewNone {
+		t.Fatalf("a superseded review shows %q, want nothing", st)
+	}
+}
+
+// Every write made over a read mark, confirmed or not, applies only while that mark
+// is still stored; one made over none applies only while none is stored, a new item
+// included. Nothing stored keeps Over.
+func TestMergeRunItemsConditionalWrites(t *testing.T) {
+	read := NewReviewMark(reviewA, time.Time{}, reviewA)
+	staleLater := NewReviewMark(reviewA, time.Time{}, reviewB) // another run judged A against a later head
+	merged := func(stored *ReviewMark, in *ReviewMark) *ReviewMark {
+		return MergeRunItems([]WorkItem{reviewedPR(stored)}, []WorkItem{reviewedPR(in)})[0].GitHub.MyReview
+	}
+	if got := merged(staleLater, NewReviewMark(reviewA, time.Time{}, reviewC()).OverRead(read)); !got.Equal(staleLater) {
+		t.Fatalf("a confirmed write over a mark no longer stored must not apply, got %+v", got)
+	}
+	fresh := NewReviewMark(reviewB, time.Time{}, reviewB).OverRead(read)
+	if got := merged(read, fresh); !got.Equal(fresh) || got.Over != nil {
+		t.Fatalf("a confirmed write over the stored mark applies, stored without Over: %+v", got)
+	}
+	overNone := NewReviewMark(reviewA, time.Time{}, reviewA).OverRead(nil)
+	if got := merged(staleLater, overNone); !got.Equal(staleLater) {
+		t.Fatalf("a write made over no mark must not replace one stored since, got %+v", got)
+	}
+	if got := merged(nil, overNone); !got.Equal(overNone) || got.Over != nil {
+		t.Fatalf("a write made over no mark applies while none is stored: %+v", got)
+	}
+
+	newItem := func(m *ReviewMark) *ReviewMark {
+		in := []WorkItem{reviewedPR(m)}
+		NewRunPolicy(nil).Apply(in)
+		return MergeRunItems(nil, in)[0].GitHub.MyReview
+	}
+	if got := newItem(read.Observe(reviewB)); got != nil {
+		t.Fatalf("a new item keeps no mark made over one never stored, got %+v", got)
+	}
+	if got := newItem(overNone); !got.Equal(overNone) || got.Over != nil {
+		t.Fatalf("a new item keeps a mark made over none, without Over: %+v", got)
+	}
+	if got := newItem(&ReviewMark{Commit: reviewA, Head: reviewA, Over: &ReviewMark{Commit: "x", Head: "y"}}); got != nil {
+		t.Fatalf("a precondition no mark can meet drops the write, never the precondition: %+v", got)
+	}
+}
+
+func reviewC() string { return strings.Repeat("c", 40) }
