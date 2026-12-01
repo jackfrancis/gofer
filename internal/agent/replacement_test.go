@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -536,14 +537,17 @@ func TestRunIngestRedirectIsNotAReturn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var repos []string
+	// Every row on the radar, not only the returning item's: the displaced item at
+	// the old path is retired too, since the path's only evidence of use was the
+	// redirected hit. (Reproduced in the PR #70 review.)
+	var active []string
 	for _, it := range items {
-		if it.GitHub.IssueID == 101 && it.OnRadar() {
-			repos = append(repos, it.GitHub.Repo)
+		if it.OnRadar() {
+			active = append(active, fmt.Sprintf("%s (%d)", it.ID, it.GitHub.IssueID))
 		}
 	}
-	if len(repos) != 1 || repos[0] != "o/new" {
-		t.Fatalf("the same PR is on the radar under %v; only o/new is canonical", repos)
+	if len(active) != 1 || active[0] != "github:o/new#1 (101)" {
+		t.Fatalf("o/r redirects to o/new, where issue 101 is; rows on the radar: %v", active)
 	}
 }
 
@@ -559,5 +563,83 @@ func TestRunIngestItemStopsAtARedirect(t *testing.T) {
 	runItemRefresh(t, srv, NewStoreSink(s, "owner"), a.ID, nil)
 	if got := getItem(s, a.ID); got.GitHub.Title != "A, before the rename" || got.GitHub.Repo != "o/r" {
 		t.Fatalf("wrote under the old name: %+v", got.GitHub)
+	}
+}
+
+// An archived version restored because it is newer than the direct read is retired by
+// its own state: another contributor's draft stays off the radar. (Reproduced in the
+// PR #70 review.)
+func TestRunIngestReturningArchivedDraftStaysOff(t *testing.T) {
+	s, a := returnFixture(t, true)
+	hit := withIssueID(tieHit(1, "A as draft", tieOpened, tieAt, true), 101)
+	issue := withIssueID(tieHit(1, "Slightly older A, still a draft", tieOpened, tieEarlier, true), 101)
+	storeRefresh(t, s, hit, issue, withIssueID(tiePull(1, "Slightly older A, still a draft", tieOpened, tieEarlier, true), 1101))
+	if got := getItem(s, a.ID); got.GitHub.IssueID != 101 || got.OnRadar() || !got.GitHub.Draft {
+		t.Fatalf("id=%d author=%q draft=%v onRadar=%v; want alice's draft, retired", got.GitHub.IssueID, got.GitHub.Author, got.GitHub.Draft, got.OnRadar())
+	}
+}
+
+// A newer merge a direct read shows for the item at the path is recorded even when
+// that item was already retired as closed, so a lagging open hit cannot reopen it.
+// (Reproduced in the PR #70 review.)
+func TestRunIngestMergeAfterTheOccupantWasRetired(t *testing.T) {
+	s, a := returnFixture(t, false)
+	const t0, t1, t2 = "2026-03-01T10:00:00Z", "2026-03-01T10:00:01Z", "2026-03-01T10:00:02Z"
+	closed := func(s string) string { return strings.Replace(s, `"state":"open"`, `"state":"closed"`, 1) }
+	runItemRefresh(t, (&itemGitHub{}).server(t, closed(withIssueID(tieHit(1, "B initially closed", tieEarlier, t0, false), 202)),
+		closed(withIssueID(tiePull(1, "B initially closed", tieEarlier, t0, false), 1202)), `[]`), NewStoreSink(s, "owner"), a.ID, nil)
+	if b := getItem(s, a.ID); b.GitHub.IssueID != 202 || b.OnRadar() || b.GitHub.Merged {
+		t.Fatal("bad precondition: B was not retired as closed-but-unmerged")
+	}
+	retiredAt := getItem(s, a.ID).Meta.CompletedAt
+	mergedIssue := closed(withIssueID(tieHit(1, "Merged B", tieEarlier, t2, false), 202))
+	mergedPull := strings.Replace(withIssueID(tiePull(1, "Merged B", tieEarlier, t2, false), 1202), `"state":"open"`, `"state":"closed","merged_at":"`+t2+`"`, 1)
+	storeRefresh(t, s, withIssueID(tieHit(1, "Stale A", tieOpened, tieAt, false), 101), mergedIssue, mergedPull)
+	if b := getItem(s, a.ID); !b.GitHub.Merged || !b.Meta.CompletedAt.Equal(retiredAt) {
+		t.Fatalf("merged=%t completed=%s; want the merge recorded, the retirement time kept (%s)", b.GitHub.Merged, b.Meta.CompletedAt, retiredAt)
+	}
+	storeRefresh(t, s, withIssueID(tieHit(1, "B briefly open", tieEarlier, t1, false), 202), mergedIssue, mergedPull)
+	if b := getItem(s, a.ID); b.OnRadar() || !b.GitHub.Merged {
+		t.Fatalf("a lagging hit undid the recorded merge: onRadar=%v state=%q", b.OnRadar(), b.GitHub.State)
+	}
+}
+
+// A restored item's review request is decided from current evidence (the search's
+// membership, the pull's requested reviewers), never from the archived snapshot that
+// supplies its other fields; only a partial review search keeps the archived request,
+// as a refresh carries any. (Reproduced in the PR #70 review.)
+func TestReturningReviewMembership(t *testing.T) {
+	arch := prItem(1)
+	arch.GitHub.IssueID, arch.GitHub.Author = 101, "alice"
+	arch.GitHub.UpdatedAt = mustTime(tieAt)
+	arch.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested}
+	arch.Signals.ReviewRequestedBy = "bob"
+	arch.Meta.CompletedAt = mustTime(tieAt)
+	read := prItem(1)
+	read.GitHub.IssueID, read.GitHub.Author = 101, "alice"
+	read.GitHub.UpdatedAt = mustTime(tieEarlier) // older: the archive's fields are written
+	read.Signals.Reasons = []worklist.Reason{worklist.ReasonInvolved}
+	obs := read
+	for _, tc := range []struct {
+		name            string
+		obsRequested    bool
+		reviewsComplete bool
+		want            bool
+	}{
+		{"complete search, no request now", false, true, false},
+		{"the search shows a request", true, true, true},
+		{"partial search: the archived request is carried", false, false, true},
+	} {
+		o := obs
+		if tc.obsRequested {
+			o.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested}
+		}
+		got := returning(read, arch, o, false, "me", tc.reviewsComplete, time.Now())
+		if has := slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested); has != tc.want || (!has && got.Signals.ReviewRequestedBy != "") {
+			t.Errorf("%s: reasons %v requester %q; want requested=%v", tc.name, got.Signals.Reasons, got.Signals.ReviewRequestedBy, tc.want)
+		}
+		if !got.GitHub.AtPath || !got.OnRadar() {
+			t.Errorf("%s: atPath=%v onRadar=%v; want an open item back at its path", tc.name, got.GitHub.AtPath, got.OnRadar())
+		}
 	}
 }

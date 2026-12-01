@@ -234,12 +234,18 @@ Wired on the web-tier side; they define what a runtime must respect:
   reserve), matched by issue ID to the history of the item it names, with the usual
   state rules (`newerState`: a merge is final, an older answer never rolls a
   recorded state back): naming the archived item, it is written back with AtPath in
-  the newer of the read's and the archive's states, retired if closed, merged or
-  another contributor's draft; naming the current item, the observation is dropped
-  and a newer closed or draft state the read shows for that item is recorded; a read
-  from another repository (the path redirects: the item moved) restores nothing
-  under the old name, and neither do tie reads (`resolveTies`) or a one-item refresh,
-  which writes nothing then. A confirmed item is that item back at its
+  the newer of the read's and the archive's states (`agent.returning`), retired if
+  that version is closed, merged or another contributor's draft (judged against the
+  viewer's login), with its review request decided from current evidence alone (the
+  search's membership, the pull's requested reviewers; the archived request kept only
+  after a partial review search); naming the current item, the observation is
+  dropped and a newer closed or draft state the read shows for that item is
+  recorded, even if it is retired already (its retirement time kept); a read from
+  another repository (the path redirects: the item moved) restores nothing under the
+  old name, and that observation is no evidence the old path is in use, so the
+  "missing from a complete fetch" retirement retires the item displaced there; tie
+  reads (`resolveTies`) and a one-item refresh restore nothing under the old name
+  either, and the latter writes nothing then. A confirmed item is that item back at its
   path, and takes its thread, read cursor and hidden flag back from the archive,
   which keeps none of them (one conversation is never in two places, nor overwritten
   by a later archiving). The "missing from a complete fetch" retirement takes the
