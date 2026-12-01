@@ -10,16 +10,33 @@
 // shown as unknown, never as assignable. Approve PR (ADR 0012), when gofer offers
 // it, shows only while the comment asks for an approval (approvalWords, mirroring
 // comment.ApprovalWords, which the server checks again).
+//
+// On a thread page the same script drives the composer's comment mode
+// (#zz-thread-comment): its mode picker (Review, the default, or Comment) decides what
+// Send does. In Comment mode the model picker is hidden, the hint and @ suggestions
+// (for the item's repository) show, and Approve PR shows while the comment asks for
+// an approval; in Review mode the form is the plain question for the assistant and
+// this script leaves its submit alone. The server reads the mode itself, so without
+// this script the picker still works (the model picker just stays in view).
 (function () {
   "use strict";
-  var form = document.getElementById("zz-bulk-comment");
+  var form = document.getElementById("zz-bulk-comment") || document.getElementById("zz-thread-comment");
   if (!form) {
     return;
   }
+  // getAttribute, not form.id: the thread's form has a field named "id", which
+  // form.id returns instead.
+  var thread = form.getAttribute("id") === "zz-thread-comment";
+  var modeSel = form.querySelector("[data-compose-mode]");
   var box = form.querySelector("textarea[data-mentions]");
-  var count = document.querySelector("[data-selected-count]");
+  var count = thread ? null : document.querySelector("[data-selected-count]");
   var maxShown = 8;
 
+  // commenting reports whether the form posts a comment now: always on the radar, and
+  // in Comment mode on a thread.
+  function commenting() {
+    return !thread || !modeSel || modeSel.value === "comment";
+  }
   function checked() {
     return Array.prototype.slice.call(document.querySelectorAll("[data-comment-item]:checked"));
   }
@@ -38,6 +55,7 @@
   updateCount();
 
   var post = form.querySelector("[data-comment-post]");
+  var postLabel = post ? post.textContent : "Post";
   var approve = form.querySelector("[data-comment-approve]");
   var approveHint = form.querySelector("[data-approve-hint]");
   var postNote = null;
@@ -66,7 +84,7 @@
     if (!approve) {
       return;
     }
-    var show = !!box && approvalWords(box.value);
+    var show = commenting() && !!box && approvalWords(box.value);
     approve.hidden = !show;
     if (approveHint) {
       approveHint.hidden = !show;
@@ -75,7 +93,34 @@
   if (box) {
     box.addEventListener("input", updateApprove);
   }
-  updateApprove();
+  // applyMode shows what the thread composer's mode uses and hides the rest.
+  function applyMode() {
+    if (!thread) {
+      return;
+    }
+    var on = commenting();
+    form.querySelectorAll("[data-review-only]").forEach(function (el) { el.hidden = on; });
+    form.querySelectorAll("[data-comment-only]").forEach(function (el) { el.hidden = !on; });
+    if (box) {
+      var ph = box.getAttribute(on ? "data-comment-placeholder" : "data-review-placeholder");
+      if (ph !== null) {
+        box.placeholder = ph;
+      }
+    }
+    if (postNote) {
+      postNote.textContent = "";
+    }
+    updateApprove();
+  }
+  if (modeSel) {
+    modeSel.addEventListener("change", function () {
+      applyMode();
+      if (!commenting()) {
+        close();
+      }
+    });
+  }
+  applyMode();
   function say(text) {
     if (!post) {
       return;
@@ -89,7 +134,15 @@
     postNote.textContent = text;
   }
   form.addEventListener("submit", function (e) {
-    if (!checked().length) {
+    if (!commenting()) {
+      return; // a question for the assistant: the thread's own post
+    }
+    if (thread && box && box.value.trim() === "") {
+      e.preventDefault();
+      say("Write a comment first.");
+      return;
+    }
+    if (!thread && !checked().length) {
       e.preventDefault();
       say("Check at least one item to comment on.");
       return;
@@ -123,16 +176,18 @@
     }
     if (post) {
       post.disabled = false;
-      post.textContent = "Post";
+      post.textContent = postLabel;
     }
     if (approve) {
       approve.disabled = false;
       approve.textContent = "Approve PR";
     }
+    applyMode();
     updateApprove();
   });
 
   if (!box || !window.fetch) {
+    close = function () {};
     return;
   }
 
@@ -154,6 +209,10 @@
   var seq = 0;        // drops answers to stale lookups
 
   function repos() {
+    if (thread) {
+      var r = form.getAttribute("data-repo");
+      return r ? [r] : [];
+    }
     var seen = {};
     var out = [];
     checked().forEach(function (c) {
@@ -258,6 +317,10 @@
     highlight(0);
   }
   function suggest() {
+    if (!commenting()) {
+      close();
+      return;
+    }
     token = currentToken();
     if (!token) {
       close();

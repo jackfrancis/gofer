@@ -62,7 +62,7 @@ internal/checkout/   unpack a repo tarball safely; search/list/read it (workload
 internal/prow/       read a Prow job's public logs/artifacts from GCS, allowlisted (workload-only)
 internal/llm/        LLM ranking / converse (workload-only)
 internal/markdown/   render + sanitize assistant Markdown
-internal/comment/    bulk comment: post the user's comment with the write grant, and approve after it (Approve PR); @ suggestions; create a pending review from a confirmed draft (web tier, ADR 0009, ADR 0010, ADR 0012)
+internal/comment/    bulk comment (from the radar, or one item's thread): post the user's comment with the write grant, and approve after it (Approve PR); @ suggestions; create a pending review from a confirmed draft (web tier, ADR 0009, ADR 0010, ADR 0012, ADR 0013)
 internal/ghcomment/  the web tier's only GitHub client: public check, post a comment, list assignees, create a pending review, approve a pull request
 internal/metrics/    Prometheus metrics
 Dockerfile           web-tier image
@@ -915,6 +915,25 @@ Wired on the web-tier side; they define what a runtime must respect:
   `webui.CommentApprover` (`CanApprove`; `comment` asserts `ghcomment.Client` is an
   `Approver` at compile time). Enrich must ship with the web tier: CI stored by an
   older runtime has no base, so Approve PR refuses those rows until a refresh.
+- The thread composer's comment mode (ADR 0013, `internal/webui/threadcomment.go`): a
+  picker above the box (Review, the default, or Comment; shown only while commenting
+  is connected and the item is on the radar) makes Send post the box as the owner's
+  comment on the thread's item, and Approve PR shows beside it while the comment asks
+  for an approval, on a pull request whose revision gofer vouches for (shown beside
+  it). The server reads the mode (`ThreadPost`, form `mode=comment`), so it works
+  without script; `static/comment.js` drives both the radar's box and this one. It is
+  the bulk comment for one item (`postComment`, `runBatch` with a thread): same key,
+  same-origin and URL-encoded checks, pinned selection, and a form naming any other
+  item, or more than one, posts nothing. Its outcome shows on that thread only
+  (`commentView.Thread`); a comment that posted nothing comes back in the composer,
+  and nothing is kept for after reconnecting. A comment that posted, or may have, is
+  recorded as a `worklist.RoleComment` turn (`worklist.AppendComment`, web tier only;
+  `AppendReply` clears `Message.Comment` on any reply) with what became of it and of
+  the approval. That role is neither question nor answer: rules about pending,
+  stalled, retried or answered turns read only `RoleUser`/`RoleAgent`, so never treat
+  "not a user turn" as "an agent turn" (`Unpaired` skips it explicitly). Models read
+  it as the user's words said on GitHub (`worklist.PostedCommentText`, in converse,
+  research and the drafter); the runtime must ship with the web tier.
 - Commenting with a personal access token (ADR 0011, `internal/auth/token.go`) is
   opt-in (`GITHUB_WRITE_TOKENS=true`, which config refuses without the write
   client or without an https `BASE_URL`, loopback excepted; a bad value is never

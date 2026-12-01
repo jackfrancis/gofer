@@ -110,11 +110,15 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 	msgs := make([]chatMessage, 0, len(history)+2)
 	msgs = append(msgs, chatMessage{Role: "system", Content: system})
 	for _, m := range history {
-		role := "assistant"
-		if m.Role == worklist.RoleUser {
-			role = "user"
+		switch m.Role {
+		case worklist.RoleUser:
+			msgs = append(msgs, chatMessage{Role: "user", Content: m.Content})
+		case worklist.RoleComment:
+			// The user's own words, posted on GitHub: theirs, never the assistant's.
+			msgs = append(msgs, chatMessage{Role: "user", Content: worklist.PostedCommentText(m)})
+		default:
+			msgs = append(msgs, chatMessage{Role: "assistant", Content: m.Content})
 		}
-		msgs = append(msgs, chatMessage{Role: role, Content: m.Content})
 	}
 	msgs = append(msgs, chatMessage{Role: "user", Content: userText})
 

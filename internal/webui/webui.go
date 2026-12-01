@@ -341,6 +341,7 @@ type pageData struct {
 	DraftResult              *draftResult              // draft-review-result view
 	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
 	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
+	ThreadComment            *threadCommentData        // thread: the composer's comment mode and the last comment's outcome (threadcomment.go); nil when commenting is not configured
 }
 
 // Index handles GET /. It renders the sign-in view for anonymous visitors, the
@@ -447,6 +448,14 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("Referrer-Policy", "same-origin")
 				}
 			}
+			// The composer's comment mode (threadcomment.go), and the outcome of a comment
+			// posted from this thread.
+			data.ThreadComment = h.threadCommentView(r.Context(), r, user, it, data.ConvEnabled, now)
+			if tc := data.ThreadComment; tc != nil && tc.Offered {
+				// The comment posts same-origin only; this lets it send its real Origin on a
+				// browser without fetch metadata (see sameOrigin).
+				w.Header().Set("Referrer-Policy", "same-origin")
+			}
 			// After a confirmation, show the receipt it recorded: on this thread when the
 			// thread still offers that draft, else on the result page (an item hidden
 			// since included), never whatever draft the thread offers now.
@@ -491,8 +500,9 @@ const maxMessageBytes = 16 << 10
 var messageTooLong = fmt.Sprintf("message too long: the limit is %d KiB", maxMessageBytes>>10)
 
 // maxThreadForm bounds the whole POST /items/thread body: the message (URL-encoded,
-// so up to three bytes per byte) plus the item ID and model choice.
-const maxThreadForm = 3*maxMessageBytes + 4<<10
+// so up to three bytes per byte) plus the item ID and model choice, or, in comment
+// mode, the item's selection and the form's key.
+const maxThreadForm = 3*maxMessageBytes + maxSelectionBytes + 4<<10
 
 // parseThreadForm parses a URL-encoded or multipart (FormData) thread post, under
 // the body limit the caller set. ParseForm alone would leave a multipart body
@@ -508,9 +518,13 @@ func parseThreadForm(r *http.Request) error {
 // item's thread and schedules an assistant turn, then redirects back to the thread
 // (Post/Redirect/Get). SameSite=Lax cookies give baseline CSRF protection. A message
 // over maxMessageBytes is refused with 413 and nothing is stored.
+//
+// In comment mode (form mode=comment, the composer's mode picker), the message is
+// instead posted on GitHub as the owner's comment on the item (threadComment), and
+// no run is dispatched.
 func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 	user := h.sessions.CurrentUser(r)
-	if user == nil || !h.convEnabled {
+	if user == nil {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
@@ -522,6 +536,14 @@ func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	if r.PostFormValue("mode") == composeComment {
+		h.threadComment(w, r, user)
+		return
+	}
+	if !h.convEnabled {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
 	id := r.FormValue("id")
@@ -1326,7 +1348,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 				data.CommentKey = h.newCommentKey(user.ID, h.now())
 				_, data.CommentApprove = h.approver()
 			}
-			data.Comment = h.commentOutcome(r, user)
+			data.Comment = h.commentOutcome(r, user, "")
 			if data.CommentConnected && data.Comment == nil {
 				// An unsent comment kept through reconnecting comes back once, to post
 				// with an explicit Post. A page showing an outcome leaves it kept.

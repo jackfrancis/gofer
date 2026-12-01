@@ -149,6 +149,9 @@ func draftPrompt(in worklist.DraftInput) string {
 		switch {
 		case m.Role == worklist.RoleUser:
 			fmt.Fprintf(&b, "[user]: %s\n\n", m.Content)
+		case m.Role == worklist.RoleComment:
+			// The user's own word, said publicly: it counts as theirs.
+			fmt.Fprintf(&b, "[user, posted on GitHub]: %s\n\n", worklist.PostedCommentText(m))
 		case m.Model != "":
 			fmt.Fprintf(&b, "[assistant, model %s%s]: %s\n\n", m.Model, readCommit(m.Head, m.Base), m.Content)
 		default:

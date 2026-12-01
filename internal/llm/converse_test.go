@@ -399,3 +399,32 @@ func TestConverserReplyNoBudgetNoteWithoutTools(t *testing.T) {
 		t.Errorf("tool-less system prompt mentions a tool budget: %q", system)
 	}
 }
+
+// A comment the user posted on GitHub from the thread reaches the model as the
+// user's own words, framed as a comment that asks nothing, never as the assistant's.
+func TestConverserReplyPostedComment(t *testing.T) {
+	type msg struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+	var got []msg
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []msg `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		got = req.Messages
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+
+	c := NewConverser(Config{Endpoint: srv.URL, Token: "t", Client: srv.Client()})
+	history := []worklist.Message{{Role: worklist.RoleComment, Content: "/lgtm", Comment: &worklist.PostedComment{Approve: true, Approved: true, Commit: "abc"}}}
+	if _, err := c.Reply(context.Background(), worklist.WorkItem{}, "", "", history, "anything left?", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[1].Role != "user" || !strings.Contains(got[1].Content, "I posted this comment") ||
+		!strings.Contains(got[1].Content, "/lgtm") || !strings.Contains(got[1].Content, "approved the pull request at commit abc") {
+		t.Fatalf("messages = %+v", got)
+	}
+}

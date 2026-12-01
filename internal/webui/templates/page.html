@@ -9,6 +9,7 @@
   {{with .LabelCSS}}<link rel="stylesheet" href="{{.}}">{{end}}
   {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script><script src="/static/search.js" defer></script>{{end}}
   {{if and (eq .View "worklist") .CommentConnected}}<script src="/static/comment.js" defer></script>{{end}}
+  {{if and (eq .View "thread") .ThreadComment}}{{if .ThreadComment.Offered}}<script src="/static/comment.js" defer></script>{{end}}{{end}}
   {{if .WatchRefresh}}{{if .Refreshing}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}" defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
@@ -134,7 +135,7 @@
           <div class="zz-notice">{{$m.Content}}</div>
           {{else if $m.Hidden}}
           <div class="zz-hidden">
-            <span>Hidden {{if eq $m.Role "agent"}}reply{{else}}message{{end}}</span>
+            <span>Hidden {{if eq $m.Role "agent"}}reply{{else if eq $m.Role "comment"}}comment (still on GitHub){{else}}message{{end}}</span>
             {{if not $.ItemHidden}}
             <form method="post" action="/items/thread/hide">
               <input type="hidden" name="id" value="{{$.Item.ID}}">
@@ -146,7 +147,7 @@
           </div>
           {{else}}
           <div class="zz-msg zz-msg--{{$m.Role}}">
-            {{if eq $m.Role "agent"}}{{markdown $m.Content}}{{else}}{{$m.Content}}{{end}}
+            {{if eq $m.Role "agent"}}{{markdown $m.Content}}{{else if eq $m.Role "comment"}}{{template "postedComment" $m}}{{else}}{{$m.Content}}{{end}}
             {{if and $.Draft $m.Draft (eq $i $.Draft.Index)}}
             {{with $.Draft.Receipt}}
             {{/* Already confirmed: say what happened; never offer to create it again. */}}
@@ -226,7 +227,7 @@
           </div>
           {{end}}
         {{else}}
-          <p class="zz-meta">Ask the assistant about this item &mdash; it can summarize the discussion, draft a review request, or suggest reviewers. It is read-only and never posts to GitHub.</p>
+          <p class="zz-meta">Ask the assistant about this item &mdash; it can summarize the discussion, draft a review request, or suggest reviewers. It is read-only and never posts to GitHub.{{with .ThreadComment}}{{if .Offered}} To post your own comment on GitHub, switch the box below to Comment.{{end}}{{end}}</p>
         {{end}}
         {{if .ReplyPending}}
         <div class="zz-msg zz-msg--agent zz-pending" role="status"><span class="zz-pending-dot" aria-hidden="true"></span>Working on a reply &mdash; this page updates when it lands.</div>
@@ -308,20 +309,41 @@
       {{if .ItemHidden}}
       <p class="zz-meta">This item is hidden.{{if .Assistant}} Unhide it to discuss it.{{end}}</p>
       {{else if .ConvEnabled}}
-      <form class="zz-chat-form" method="post" action="/items/thread">
+      {{with .ThreadComment}}{{template "threadCommentOutcome" .}}{{end}}
+      {{/* Comment mode (threadcomment.go): the mode picker sends the box as the owner's comment on GitHub instead of a question for the assistant. The server reads the mode, so it works without script; comment.js hides what the other mode does not use. */}}
+      <form class="zz-chat-form" method="post" action="/items/thread"{{with .ThreadComment}}{{if .Offered}} id="zz-thread-comment" data-repo="{{.Repo}}"{{end}}{{end}}>
         <input type="hidden" name="id" value="{{.Item.ID}}">
-        {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" placeholder="e.g. draft a review request for this PR"></textarea>
+        {{with .ThreadComment}}{{if .Offered}}
+        <label class="zz-model-picker zz-compose-mode">
+          <span class="zz-model-picker-label">Send as</span>
+          <select name="mode" data-compose-mode>
+            <option value="review"{{if ne .Mode "comment"}} selected{{end}}>Review</option>
+            <option value="comment"{{if eq .Mode "comment"}} selected{{end}}>Comment</option>
+          </select>
+        </label>
+        {{/* The key makes this comment post at most once (comment.go); the item names its destination and the revision Approve PR approves. */}}<input type="hidden" name="key" value="{{.Key}}">
+        <input type="hidden" name="item" value="{{.Item}}">
+        {{end}}{{end}}
+        <div class="zz-mention-wrap">
+          {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" placeholder="e.g. draft a review request for this PR" aria-label="Message"{{with .ThreadComment}}{{if .Offered}} data-mentions data-review-placeholder="e.g. draft a review request for this PR" data-comment-placeholder="Your comment, posted on GitHub as you"{{end}}{{end}}>{{with .ThreadComment}}{{.Body}}{{end}}</textarea>
+        </div>
         <div class="zz-chat-actions">
           {{if gt (len .ModelOptions) 1}}
-          <label class="zz-model-picker">
+          <label class="zz-model-picker" data-review-only>
             <span class="zz-model-picker-label">Model</span>
             <select name="choice">
               {{range .ModelOptions}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
             </select>
           </label>
           {{end}}
-          <button class="btn btn-primary" type="submit">Send</button>
+          <button class="btn btn-primary" type="submit" data-comment-post>Send</button>
+          {{with .ThreadComment}}{{if and .Offered .Approve}}{{/* Approve PR (ADR 0012): shown in comment mode while the comment asks for an approval (comment.ApprovalWords; comment.js mirrors it as the user types). */}}<button class="btn" type="submit" name="action" value="approve" data-comment-approve{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}} title="Posts this comment on the pull request, then approves it as you">Approve PR</button>{{end}}{{end}}
         </div>
+        {{with .ThreadComment}}{{if .Offered}}
+        <p class="zz-compose-hint" data-comment-only{{if ne .Mode "comment"}} hidden{{end}}>Send posts this on GitHub as you{{with userHandle $.User}} ({{.}}){{end}}, as a comment on this {{if eq $.Item.Type "pull_request"}}pull request{{else}}issue{{end}}, and records it in this conversation; no model is asked. gofer cannot take it back once it is posted.</p>
+        {{if .Approve}}<p class="zz-compose-hint" data-approve-hint{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}}>Approve PR posts this comment, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code> (what gofer last read). Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since; one found pushed to right before the approval keeps the comment and skips the approval. Neither can be taken back from gofer.</p>{{end}}
+        {{if .RevisionChanged}}<p class="zz-stalled" role="alert">The pull request has a new commit or base branch since you asked to approve it. Look at the changes before approving the revision shown now.</p>{{end}}
+        {{end}}{{end}}
       </form>
       {{if and .SecondOpinionEnabled (not .ReplyPending)}}
       <form class="zz-so-form" method="post" action="/items/second-opinion">
@@ -665,6 +687,31 @@
         {{end}}
         <p class="zz-comment-dismiss"><a href="/">Dismiss</a></p>
       </section>
+{{end}}
+{{/* A comment posted from a thread page (threadcomment.go), on that thread: shown only when there is something to say beyond the turn it recorded. The template's dot is threadCommentData. */}}
+{{define "threadCommentOutcome"}}{{$tc := .}}{{with .Outcome}}{{if .ThreadNote}}
+      <section class="zz-comment-outcome" role="status" aria-label="Comment result">
+        {{if .Running}}
+        <p>gofer is still posting your comment. Reload in a moment; it shows in this conversation once it has posted.</p>
+        {{else}}
+        {{if .Repeat}}<p class="zz-meta">This comment was already sent, so nothing was posted again.</p>{{end}}
+        {{if .Unrecorded}}<p class="zz-stalled" role="alert">Your comment {{if .Posted}}was posted{{else}}may have been posted{{end}} on GitHub, but gofer could not record it in this conversation.</p>{{template "commentResults" .Results}}
+        {{else if .Retry}}
+        <p class="zz-stalled" role="alert">{{with .Error}}{{.}}{{else}}Nothing was posted.{{end}}</p>
+        {{template "commentResults" .Results}}{{template "skipped" .Skipped}}
+        {{if not $tc.Offered}}<pre class="zz-comment-body">{{.Body}}</pre>{{end}}
+        {{else}}{{with .Error}}<p class="zz-stalled" role="alert">{{.}}</p>{{end}}
+        {{end}}
+        {{end}}
+      </section>
+{{end}}{{end}}{{end}}
+{{/* A RoleComment turn: the owner's comment as posted on GitHub, and its approval's outcome. */}}
+{{define "postedComment"}}
+            <div class="zz-posted-body">{{.Content}}</div>
+            {{with .Comment}}
+            <p class="zz-posted">{{if .Unknown}}<span class="zz-posted-unknown">Sent to GitHub, but gofer lost the answer: it may not have posted. Check the item on GitHub.</span>{{else}}Commented on GitHub{{with .URL}} &middot; <a href="{{.}}" target="_blank" rel="noopener noreferrer">view comment</a>{{end}}{{end}}</p>
+            {{if .Approve}}<p class="zz-posted">{{if .Approved}}<span class="zz-posted-ok">Approved{{with .Commit}} at <code>{{shortSHA .}}</code>{{end}}</span>{{with .ReviewURL}} &middot; <a href="{{.}}" target="_blank" rel="noopener noreferrer">view review</a>{{end}}{{else if .ApproveUnknown}}<span class="zz-posted-unknown">Approval sent, but gofer lost the answer: it may or may not be approved. Check the pull request on GitHub.</span>{{else}}<span class="zz-posted-fail">{{with .ApproveNote}}{{.}}{{else}}Not approved.{{end}}</span>{{end}}</p>{{end}}
+            {{end}}
 {{end}}
 {{/* Each target of a batch: posted (with its comment), unknown, or not posted and why. */}}
 {{define "commentResults"}}{{with .}}
