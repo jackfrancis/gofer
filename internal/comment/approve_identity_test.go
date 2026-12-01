@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackfrancis/gofer/internal/ghcomment"
 )
@@ -109,5 +110,93 @@ func TestPostAndApprovePreflightChecksEveryIdentity(t *testing.T) {
 	}
 	if len(writes) > 0 {
 		t.Fatalf("preflight let batch start despite second PR id 303 != selected 202: attempted %v (blocked)", writes)
+	}
+}
+
+// Canned responses and the existing fake service only. No transport in this test opens a socket.
+func TestPostAndApproveUnknownRateLimitedApprovalStopsTheBatch(t *testing.T) {
+	ctx := context.Background()
+	rt := stubTransport(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/repos/a/one":
+			return stubResponse(r, `{"full_name":"a/one","private":false}`), nil
+		case r.Method == "POST" && r.URL.Path == "/graphql":
+			resp := stubResponse(r, `{"data":{"addPullRequestReview":{"pullRequestReview":null}},"errors":[{"type":"RATE_LIMITED","path":["addPullRequestReview","pullRequestReview"],"message":"secondary rate limit"}]}`)
+			resp.Header.Set("Retry-After", "75")
+			return resp, nil
+		default:
+			return nil, fmt.Errorf("no fixture for %s %s", r.Method, r.URL.Path)
+		}
+	})
+	_, approvalErr := ghcomment.New("https://fixture.invalid", rt).Approve(ctx, "test", "a/one", "node-a", testHead)
+	var rl *ghcomment.RateLimitError
+	if !errors.Is(approvalErr, ghcomment.ErrOutcomeUnknown) || !errors.As(approvalErr, &rl) || rl.RetryAfter != 75*time.Second {
+		t.Fatalf("receipt fixture did not produce both unknown and rate-limited: %v", approvalErr)
+	}
+	gh := &approveGH{approveFail: map[string]error{"a/one": approvalErr}}
+	s := newTestService(&fakeCreds{}, gh)
+	out, err := s.PostAndApprove(ctx, "u", me, approveTargets("a/one", "b/two"), "LGTM")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out[0].ApproveUnknown {
+		t.Fatal("first receipt lost its unknown status")
+	}
+	if out[1].Posted || out[1].Approved || !strings.HasPrefix(out[1].Error, "Not attempted:") {
+		t.Fatalf("after the first approval returned unknown + Retry-After: 75, second target posted=%v approved=%v error=%q; operations=%v", out[1].Posted, out[1].Approved, out[1].Error, gh.ops)
+	}
+}
+
+// The first preflight and the comment agree on a node. A later eligible PR has
+// another node but matches the legacy selection tuple. The in-memory transport
+// gives the simulated comment a receipt and blocks all review write attempts.
+func TestPostAndApproveHoldsALegacyRowToItsVerifiedNode(t *testing.T) {
+	const created = "2025-01-01T10:00:00Z"
+	live := 101
+	commentNode := ""
+	reviewNode := ""
+	rt := stubTransport(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/repos/o/r":
+			return stubResponse(r, `{"full_name":"o/r","private":false}`), nil
+		case r.Method == "GET" && r.URL.Path == "/repos/o/r/pulls/1/reviews":
+			return stubResponse(r, `[]`), nil
+		case r.Method == "GET" && r.URL.Path == "/repos/o/r/issues/1":
+			return stubResponse(r, fmt.Sprintf(`{"id":%d,"node_id":"PR%d","number":1,"created_at":%q,"pull_request":{}}`, live, live, created)), nil
+		case r.Method == "GET" && r.URL.Path == "/repos/o/r/pulls/1":
+			return stubResponse(r, fmt.Sprintf(`{"id":%d,"node_id":"PR%d","number":1,"state":"open","head":{"sha":%q},"base":{"ref":"main"},"user":{"id":7}}`, 1000+live, live, testHead)), nil
+		case r.Method == "POST" && r.URL.Path == "/graphql":
+			var q struct {
+				Query     string
+				Variables map[string]string
+			}
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+				return nil, err
+			}
+			if strings.Contains(q.Query, "addComment") {
+				commentNode = q.Variables["id"]
+				live = 202
+				return stubResponse(r, `{"data":{"addComment":{"commentEdge":{"node":{"url":"https://github.com/o/r/pull/1#issuecomment-1"}}}}}`), nil
+			}
+			if strings.Contains(q.Query, "addPullRequestReview") {
+				reviewNode = q.Variables["id"]
+				return nil, errors.New("review not executed by local test transport")
+			}
+			fallthrough
+		default:
+			return nil, fmt.Errorf("no fixture for %s %s", r.Method, r.URL.Path)
+		}
+	})
+	svc := newTestService(&fakeCreds{}, ghcomment.New("https://fixture.invalid", rt))
+	target := Target{ID: "github:o/r#1", Key: "pull_request-" + created, Repo: "o/r", Number: 1, PullRequest: true, Head: testHead, Base: "main"}
+	_, err := svc.PostAndApprove(context.Background(), "u", me, []Target{target}, "LGTM")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if commentNode != "PR101" {
+		t.Fatalf("precondition: comment node=%q", commentNode)
+	}
+	if reviewNode != "" && reviewNode != commentNode {
+		t.Fatalf("legacy row originally verified and commented on %s; approval addressed to %s", commentNode, reviewNode)
 	}
 }

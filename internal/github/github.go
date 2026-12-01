@@ -163,12 +163,19 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 	// Hits are reconciled by item ID before anything is decided about them: the same
 	// item can come back from two queries walked at different moments, and the copy
 	// GitHub updated last is its current state (a pull request marked draft, or ready,
-	// between the two walks). Reasons are merged across every copy.
+	// between the two walks). Reasons are merged across every copy of the same GitHub
+	// item (its immutable issue ID), never across two items seen at one path (a
+	// reused path, walked at different moments): the copy kept carries only its own
+	// item's relationships.
 	type hit struct {
 		item    searchItem
-		reasons []worklist.Reason
+		reasons map[int64][]worklist.Reason // by issue ID
 	}
 	seen := make(map[string]*hit)
+	// reviewIDs are the issue IDs the review-requested search returned, whatever path
+	// it returned them under: a repository renamed between the walks shows one item
+	// at two paths, and its membership belongs to the item, at the path it is kept.
+	reviewIDs := make(map[int64]bool)
 	complete, reviewsComplete := true, true
 	for _, s := range signals {
 		found, whole, err := c.searchIssues(ctx, token, s.query)
@@ -180,19 +187,33 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 			reviewsComplete = reviewsComplete && whole
 		}
 		for _, it := range found {
+			if s.reason == worklist.ReasonReviewRequested && it.IssueID != 0 {
+				reviewIDs[it.IssueID] = true
+			}
 			id, rs := it.id(), reasonsFor(s.reason, it, viewer)
 			h, dup := seen[id]
 			if !dup {
-				seen[id] = &hit{item: it, reasons: rs}
+				seen[id] = &hit{item: it, reasons: map[int64][]worklist.Reason{it.IssueID: rs}}
 				continue
 			}
 			for _, r := range rs {
-				h.reasons = appendReason(h.reasons, r)
+				h.reasons[it.IssueID] = appendReason(h.reasons[it.IssueID], r)
 			}
 			if newerState(it, h.item) {
 				h.item = it
 			}
 		}
+	}
+	// reasons is the kept copy's own item's relationships, with the review search's
+	// membership by issue ID.
+	reasons := func(h *hit) []worklist.Reason {
+		rs := h.reasons[h.item.IssueID]
+		if reviewIDs[h.item.IssueID] && !slices.Contains(rs, worklist.ReasonReviewRequested) {
+			rs = append([]worklist.Reason{worklist.ReasonReviewRequested}, slices.DeleteFunc(slices.Clone(rs), func(r worklist.Reason) bool {
+				return r == worklist.ReasonInvolved // kept only when nothing else applies (reasonsFor)
+			})...)
+		}
+		return rs
 	}
 	out := make([]worklist.WorkItem, 0, len(seen))
 	var draftHits []*hit
@@ -201,7 +222,7 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 			draftHits = append(draftHits, h)
 			continue
 		}
-		out = append(out, h.item.workItem(h.reasons, now))
+		out = append(out, h.item.workItem(reasons(h), now))
 	}
 	// A draft observation passes the same public-only gate as a hit: one from a
 	// repository not confirmed public is evidence of nothing (a definite private
@@ -220,7 +241,7 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		if drafts == nil {
 			drafts = make(map[string]worklist.WorkItem)
 		}
-		drafts[d.item.id()] = d.item.workItem(d.reasons, now)
+		drafts[d.item.id()] = d.item.workItem(reasons(d), now)
 	}
 	// Deduplication runs through a map, so without this the result order is Go's
 	// randomized map iteration — and every downstream "first N" (the rank cap, any

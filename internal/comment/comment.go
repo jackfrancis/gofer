@@ -77,6 +77,10 @@ type Target struct {
 	// GitHub still has both.
 	Head string
 	Base string
+	// node is the pull request node Approve PR's first check verified for this
+	// target, which every later check, the comment and the approval are held to
+	// (expect): never stored, never taken from a form.
+	node string
 }
 
 // Result is what happened to one target: Posted, Unknown (the request reached
@@ -288,7 +292,7 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 			continue
 		}
 		writes++
-		link, err := s.gh.Comment(ctx, cred.AccessToken, t.Repo, t.Number, expect(t.Key), body)
+		link, err := s.gh.Comment(ctx, cred.AccessToken, t.Repo, t.Number, expect(t), body)
 		switch {
 		case err == nil:
 			out[i].Posted, out[i].CommentURL = true, link
@@ -347,6 +351,12 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 		case errors.Is(err, ghcomment.ErrOutcomeUnknown):
 			out[i].ApproveUnknown = true
 			out[i].ApproveError = "Unknown: GitHub's answer was lost, so this pull request may have been approved. Check it on GitHub."
+			var rl *ghcomment.RateLimitError
+			if errors.As(err, &rl) {
+				// The approval may exist, and GitHub also asked gofer to wait: the
+				// rest of the batch waits too, as after an unknown comment.
+				halt = "GitHub is rate-limiting gofer. Try again in " + waitFor(rl) + "."
+			}
 		default:
 			out[i].ApproveError, halt = s.failure(ctx, userID, cred, "Not approved", err)
 		}
@@ -387,11 +397,12 @@ func waitFor(rl *ghcomment.RateLimitError) string {
 	return rl.RetryAfter.Round(time.Minute).String()
 }
 
-// expect is what a target's identity (Target.Key, worklist.Identity) says GitHub must
-// serve at its repository and number for the write to go ahead.
-func expect(key string) ghcomment.Expect {
-	id, typ, created := worklist.ParseIdentity(key)
-	e := ghcomment.Expect{IssueID: id, CreatedAt: created}
+// expect is what a target's identity (Target.Key, worklist.Identity), and the node an
+// earlier check of the batch verified for it, say GitHub must serve at its repository
+// and number for the write to go ahead.
+func expect(t Target) ghcomment.Expect {
+	id, typ, created := worklist.ParseIdentity(t.Key)
+	e := ghcomment.Expect{IssueID: id, CreatedAt: created, NodeID: t.node}
 	if typ != "" {
 		pr := typ == worklist.TypePullRequest
 		e.PullRequest = &pr

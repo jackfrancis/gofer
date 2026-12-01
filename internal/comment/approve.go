@@ -3,6 +3,7 @@ package comment
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/jackfrancis/gofer/internal/ghcomment"
@@ -96,6 +97,7 @@ func (s *Service) PostAndApprove(ctx context.Context, userID string, account int
 	}
 	out := make([]Result, len(targets))
 	refused, stopped := false, ""
+	targets = slices.Clone(targets) // each gets the node its first check verified
 	for i, t := range targets {
 		out[i].Target, out[i].Approve = t, true
 		if stopped == "" && ctx.Err() != nil {
@@ -105,8 +107,12 @@ func (s *Service) PostAndApprove(ctx context.Context, userID string, account int
 			out[i].Error = "Not attempted: " + stopped
 			continue
 		}
-		_, err := ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, expect(t.Key), account, t.Head, t.Base)
+		node, err := ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, expect(t), account, t.Head, t.Base)
 		if err == nil {
+			// Every later check, the comment and the approval are held to this node:
+			// a row identified only by its creation time could otherwise match a
+			// replacement created in the same second.
+			targets[i].node = node
 			continue
 		}
 		refused = true
@@ -127,7 +133,7 @@ func (s *Service) PostAndApprove(ctx context.Context, userID string, account int
 		return out, nil
 	}
 	return s.run(ctx, userID, cred, targets, body, func(t Target) (string, error) {
-		return ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, expect(t.Key), account, t.Head, t.Base)
+		return ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, expect(t), account, t.Head, t.Base)
 	}), nil
 }
 

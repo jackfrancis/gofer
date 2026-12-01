@@ -236,11 +236,14 @@ var ErrItemUnknown = errors.New("gofer cannot confirm which item the write is fo
 // never redirect it to another: GitHub's immutable issue ID when known, else the
 // item's creation time, and whether it is a pull request when known. The type alone
 // identifies nothing: an Expect with neither an issue ID nor a creation time is
-// refused (ErrItemUnknown).
+// refused (ErrItemUnknown). NodeID, when set, is the node an earlier check of this
+// write's batch verified (Approvable), which the item must still have: a creation
+// time can be shared by a replacement, a node ID never.
 type Expect struct {
 	IssueID     int64
 	CreatedAt   time.Time
 	PullRequest *bool
+	NodeID      string
 }
 
 // checkItem reads issue number in the public repository canon and returns its node
@@ -268,7 +271,8 @@ func (c *Client) checkItem(ctx context.Context, token, canon string, number int,
 	switch {
 	case want.IssueID != 0 && got.ID != want.IssueID,
 		want.IssueID == 0 && !got.CreatedAt.Equal(want.CreatedAt),
-		want.PullRequest != nil && *want.PullRequest != isPR:
+		want.PullRequest != nil && *want.PullRequest != isPR,
+		want.NodeID != "" && got.NodeID != want.NodeID:
 		return "", ErrItemChanged
 	case got.NodeID == "":
 		return "", errors.New("github: the item has no node id to address the comment to")

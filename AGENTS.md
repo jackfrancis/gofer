@@ -109,7 +109,11 @@ Ingest leaves out another contributor's draft pull request, whatever the user's
 relationship to it (`github.searchItem.othersDraft`); the user's own drafts stay.
 Hits are reconciled by ID first, and the copy with the newest `updated_at` decides
 the state, since the searches are walked at different moments; GitHub's timestamps
-are to the second, so on a tie the draft wins (`github.newerState`). The fetch still
+are to the second, so on a tie the draft wins (`github.newerState`). Reasons are
+merged only across copies of the same GitHub item (issue ID), never across two items
+seen at one reused path, and the review search's membership is recorded by issue ID,
+so it follows its item to whichever path it is kept at (a rename) and never lands on
+another item at the same path. The fetch still
 counts as complete, and it names the drafts it saw with their `updated_at`
 (`github.Fetch.OthersDrafts`), so a stored PR converted back to draft is retired
 (thread kept) even by a partial refresh (`agent.retireDrafts`), and resurfaces once
@@ -1031,7 +1035,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   those reads is seen, the same pull request (its node ID is the issue's), open,
   still at that head and base, and not opened by the user's numeric account id (from
   `github:<id>`), before anything is written, for every target; if one fails,
-  nothing posts and the box reopens. Then, per target, `Approvable` runs again
+  nothing posts and the box reopens. The node that first check verified is kept for
+  the batch (`Target.node`, never stored), and every later check, the comment and
+  the approval are held to it (`Expect.NodeID`): a row identified only by type and
+  creation time could otherwise match a replacement created in the same second. Then, per target, `Approvable` runs again
   right before the comment (a Prow command carries no commit, so a change found then
   skips that target), the grant is re-read after it, the comment posts as Post posts
   it, and only after a certain 201, the pause, and `Approvable` once more (the
@@ -1039,10 +1046,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   approval, and the comment's receipt stands), an APPROVE review with no body, pinned
   to that head and addressed to the pull request node that last check verified
   (GraphQL `addPullRequestReview`, never by repository and number: two pull requests
-  can share a head and base, and the number can be reused between the reads). Approvals are writes like posts: spaced, the grant
-  re-read right before each, stopped by a 401, rate limit or widened scopes, and a
-  lost answer, or an answer that does not say `APPROVED` (read as the comment's is,
-  `graphQLOutcome`), is `ApproveUnknown`, never "approved" or "not approved". The commenter offers it only through
+  can share a head and base, and the number can be reused between the reads).
+  Approvals are writes like posts: spaced, the grant re-read right before each,
+  stopped by a 401, rate limit or widened scopes, and a lost answer, or an answer that
+  does not say `APPROVED` (read as the comment's is, `graphQLOutcome`), is
+  `ApproveUnknown`, never "approved" or "not approved"; an unknown answer that also
+  carries a rate limit stops the rest of the batch, as an unknown comment's does. The commenter offers it only through
   `webui.CommentApprover` (`CanApprove`; `comment` asserts `ghcomment.Client` is an
   `Approver` at compile time). Enrich must ship with the web tier: CI stored by an
   older runtime has no base, so Approve PR refuses those rows until a refresh.

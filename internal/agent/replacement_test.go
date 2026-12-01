@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/jackfrancis/gofer/internal/github/githubtest"
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
@@ -892,5 +893,65 @@ func TestRunIngestTiedReopenIsNoReviewSearchHit(t *testing.T) {
 	}
 	if got.Signals.TeamConfirmed != nil {
 		t.Fatalf("complete review search returned no matches and only the direct read named the viewer; confirmed team=%+v requester=%q", got.Signals.TeamConfirmed, got.Signals.ReviewRequestedBy)
+	}
+}
+
+// The two searches are separate snapshots. Only the old PR (101) appeared in
+// the review search. The newer replacement at the same path (202) is on the
+// radar for its assignment, not a request for a review.
+func TestRunIngestReviewMembershipStaysWithItsIssue(t *testing.T) {
+	a := withIssueID(tieHit(1, "Old A", tieOpened, tieAt, false), 101)
+	b := withIssueID(tieHit(1, "Current B", tieEarlier, tieLater, false), 202)
+	b = strings.Replace(b, `"number":1`, `"number":1,"assignees":[{"login":"me"}]`, 1)
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+			fmt.Fprintf(w, `{"total_count":1,"items":[%s]}`, a)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "is:pr") && strings.Contains(q, "involves:@me"):
+			fmt.Fprintf(w, `{"total_count":1,"items":[%s]}`, b)
+		case r.URL.Path == "/search/issues":
+			fmt.Fprint(w, `{"total_count":0,"items":[]}`)
+		case r.URL.Path == "/repos/o/r/issues/1":
+			fmt.Fprint(w, b)
+		case r.URL.Path == "/repos/o/r/pulls/1":
+			fmt.Fprint(w, withIssueID(tiePull(1, "Current B", tieEarlier, tieLater, false), 1202))
+		case r.URL.Path == "/repos/o/r/issues/1/timeline":
+			fmt.Fprint(w, `[{"event":"review_requested","created_at":"2026-02-01T00:00:00Z","requested_team":{"slug":"unconfirmed"},"actor":{"login":"carol"}}]`)
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	s := worklist.NewMemoryStore()
+	ctx := context.Background()
+	if err := Run(ctx, Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	got := getItem(s, "github:o/r#1")
+	if got.GitHub.IssueID != 202 || !got.OnRadar() {
+		t.Fatal("B was not materialized")
+	}
+	if slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested) || got.Signals.TeamConfirmed != nil {
+		t.Fatalf("only issue 101 matched review-requested:@me; issue 202 has reasons=%v requester=%q team=%+v", got.Signals.Reasons, got.Signals.ReviewRequestedBy, got.Signals.TeamConfirmed)
+	}
+}
+
+// The same immutable PR can also be present under both paths during a rename.
+func TestRunIngestReviewMembershipFollowsARename(t *testing.T) {
+	s, _ := returnFixture(t, false)
+	srv := redirectServer(t)
+	ctx := context.Background()
+	if err := Run(ctx, Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	got := getItem(s, "github:o/new#1")
+	if !got.OnRadar() || got.GitHub.IssueID != 101 {
+		t.Fatal("canonical PR was not materialized")
+	}
+	if !slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested) {
+		t.Fatalf("the review search actually returned immutable issue 101 under its old name; canonical issue %d reasons=%v", got.GitHub.IssueID, got.Signals.Reasons)
 	}
 }

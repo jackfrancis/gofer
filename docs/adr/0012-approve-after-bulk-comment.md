@@ -56,7 +56,11 @@ review of each pull request, as the user, with the same write grant.
    and then, read last so a push, retarget or replacement while those were read is
    seen, the pull request the same item (its node ID is the issue's), open, still at
    the head and base branch the row showed, and not opened by the user (GitHub refuses self-approval; compared
-   by numeric account id, from the session's `github:<id>`). If any fails,
+   by numeric account id, from the session's `github:<id>`). The pull request node
+   that first check verified is what the rest of the batch is held to: every later
+   check, the comment and the approval require it, since a row stored before GitHub's
+   issue ID was recorded is identified by type and creation time, which a
+   replacement can share. If any fails,
    the batch posts nothing, each failing target says why and the rest say another
    could not be approved, and the comment box reopens with the comment and selection.
    Selected items the bulk comment would skip anyway (gone, hidden, closed) are
@@ -76,7 +80,9 @@ review of each pull request, as the user, with the same write grant.
    reconnect stops the batch), a 401, a rate limit or
    widened scopes stops the rest, and an approval whose answer was lost, got a 5xx, or
    does not say `APPROVED` (GraphQL answers 200 whatever happened, so the body is read
-   as a comment's is, ADR 0009) is reported unknown, never "approved" or "not approved". The form's
+   as a comment's is, ADR 0009) is reported unknown, never "approved" or "not approved";
+   an unknown answer that also carries a rate limit stops the rest, as an unknown
+   comment's does. The form's
    one-time key covers the whole batch, so a resubmit approves nothing twice.
 5. **The radar shows both outcomes.** Each target shows whether the comment posted and
    whether the pull request was approved (or why no approval was attempted), with links
