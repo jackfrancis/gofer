@@ -204,7 +204,7 @@ func TestThreadItemRefresh(t *testing.T) {
 		t.Fatal("an idle thread watches for a refresh")
 	}
 
-	if loc := x.refresh(url.Values{"id": {one.ID}, "back": {"thread"}}); loc != "/items/thread?id="+url.QueryEscape(one.ID) {
+	if loc := x.refresh(url.Values{"id": {one.ID}, "back": {"thread"}}); loc != "/items/thread?id="+url.QueryEscape(one.ID)+threadEnd {
 		t.Fatalf("redirect = %q, want the thread", loc)
 	}
 	running := x.thread(one.ID)
@@ -245,5 +245,26 @@ func TestItemRefreshNotOffered(t *testing.T) {
 	h.Index(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if strings.Contains(rec.Body.String(), "/items/refresh-item") {
 		t.Fatal("a pipeline without ItemRefresher offers a refresh")
+	}
+}
+
+// A thread with a reply pending and its item's refresh running has one no-script
+// fallback for both: the thread itself, its query kept, without threadEnd, asking the
+// backend whether the refresh ended (refreshCheck).
+func TestThreadItemRefreshWithAPendingReply(t *testing.T) {
+	one := ghItem(1, "First PR")
+	one.Thread = []worklist.Message{{ID: "q", Role: worklist.RoleUser, Content: "hi", At: time.Now()}}
+	x := newItemHarness(t, one)
+	x.refresh(url.Values{"id": {one.ID}, "back": {"thread"}})
+
+	rec := httptest.NewRecorder()
+	x.h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?id="+url.QueryEscape(one.ID)+"&retry=refused", nil))
+	out := rec.Body.String()
+	fallback := `url=/items/thread?id=` + url.QueryEscape(one.ID) + `&amp;refresh=1&amp;retry=refused"`
+	if n := strings.Count(out, fallback); n != 2 {
+		t.Fatalf("%d no-script refreshes name %s, want both (reply poll, refresh watch):\n%s", n, fallback, out)
+	}
+	if !strings.Contains(out, `<script src="/static/thread.js" data-refresh-secs="3" defer></script>`) || !strings.Contains(out, `<script src="/static/reload.js"`) {
+		t.Fatal("the thread must poll for its reply and watch its refresh")
 	}
 }

@@ -365,6 +365,19 @@ Wired on the web-tier side; they define what a runtime must respect:
   `http.ResponseWriter` must implement `Unwrap` (as `statusRecorder` does), or the
   flush fails and no thread is ever marked read. The
   cursor only moves forward; a re-render of an already-read thread skips the store.
+- The Discuss thread keeps its scroll position across its own reloads
+  (`static/thread.js`): before a form on the page submits, and before its poll for a
+  pending reply reloads, it saves the offset per item in `sessionStorage` (briefly)
+  and restores it once on the next load. With script it is the poll (its meta refresh
+  is only in `<noscript>`), and it waits while the composer holds unsent text or a
+  control has focus. The poll stops for good once the page starts leaving
+  (`beforeunload`, `submit`): a reload would cancel a post or link still waiting on
+  the server. Every redirect back to a thread ends in `threadEnd` (`#end`, the page's
+  bottom anchor), the fallback without script or a saved offset; the `<noscript>`
+  refresh names the thread without it (`FallbackURL`), since a refresh to the
+  address shown, fragment included, is an in-page navigation that fetches nothing.
+  A redirect naming any other anchor (`draftReceiptURL`'s `#pending-review`) lands
+  on it: the saved offset gives way to every fragment but `#end`.
 - Hiding an item (`internal/worklist/hide.go`) is permanent until the owner unhides
   it: no run clears `Meta.HiddenAt`, whatever changes on GitHub. A hidden item
   carries no gofer judgment: `worklist.HideItem` deletes its signals (all but the
@@ -586,8 +599,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   reading and rank then read that item alone (`agent.readTargets`, scoped by
   `Params.ItemID`). While any refresh runs the buttons are disabled and the item's
   own spins (`Ingestor.LocalItemRefresh`, in memory, so a run restored after a
-  restart counts as a whole refresh); the thread page loads `reload.js` only while a
-  refresh runs, and `reload.js` never reloads over text typed into a text box.
+  restart counts as a whole refresh). The radar's redirect names the clicked row
+  (`#item-<hex id>`, `webui.itemAnchor`); the thread's ends in `threadEnd`, like every
+  redirect back to a thread. The thread page loads `reload.js` only while a refresh
+  runs, its `<noscript>` fallback then the thread with `refreshCheck` (replacing the
+  reply poll's, which it covers), and `reload.js` never reloads over text typed into
+  a text box.
 - The page's CSP admits one third-party origin, GitHub's avatar host, for images
   only, for the header's avatar and each item's author's (`webui.AvatarOrigin`).
   Rendered Markdown never emits an `<img>` (`internal/markdown` renders images as
@@ -783,6 +800,20 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`worklist.ClaimDraft`) before calling GitHub, and settles or releases it
   (`SettleDraft`, under its own deadline, never the request's): a draft creates at
   most one review, and a replayed confirmation shows the receipt and sends nothing.
+  A recorded outcome and a replay redirect to the thread's receipt of one attempt
+  (`draftReceiptURL`: `receipt=<turn key>`, `at=<claim time>`, `replay=1` for a
+  replay, which the receipt then says sent nothing, `#pending-review`), which links
+  to the review; the GET shows that attempt's receipt, or the result page for it
+  (naming the draft's pinned pull request, `draftResult.pin`) when the thread no
+  longer offers that draft (`threadReceipt`), never whichever draft or attempt is
+  current, and when the turn no longer carries that attempt's receipt says its
+  outcome is unavailable and to check GitHub (`ReceiptNote`, which then holds the
+  anchor, and links the pull request only while the turn's draft names it), never
+  that it created nothing: no refusal is recorded. Every fallback link
+  is built from the draft's repository and number (`draftPRURL`), never the item's
+  stored URL. The POST redirects only when `SettleDraft` reports it wrote; a
+  claim gone meanwhile (a reset) gets the result page, writing nothing back. The
+  result page is otherwise only for a refusal or an outcome gofer could not record.
   `comment.Service.PendingReview` creates it with the write grant only while the user
   has no pending review there, every commented file's patch still has its digest (a
   related merge into the base can move the merge base without moving head or base

@@ -580,9 +580,13 @@ func ClaimDraft(ctx context.Context, store Store, ownerID, itemID, key, digest, 
 // SettleDraft records what happened to a claim ClaimDraft made at claimedAt:
 // receipt (DraftCreated or DraftUnknown), or nil to release the claim when GitHub
 // certainly created nothing. It changes nothing unless the turn still carries that
-// very claim, so it never overwrites another confirmation's receipt.
-func SettleDraft(ctx context.Context, store Store, ownerID, itemID, key string, claimedAt time.Time, receipt *DraftReceipt) error {
-	return store.Update(ctx, ownerID, func(current []WorkItem) ([]WorkItem, error) {
+// very claim, so it never overwrites another confirmation's receipt. It reports
+// whether it wrote: false, with no error, when the claim is gone (the conversation
+// was reset or the turn removed meanwhile), so the caller knows the store holds no
+// record of the outcome and must show it itself.
+func SettleDraft(ctx context.Context, store Store, ownerID, itemID, key string, claimedAt time.Time, receipt *DraftReceipt) (settled bool, err error) {
+	err = store.Update(ctx, ownerID, func(current []WorkItem) ([]WorkItem, error) {
+		settled = false
 		for n := range current {
 			if current[n].ID != itemID {
 				continue
@@ -596,10 +600,12 @@ func SettleDraft(ctx context.Context, store Store, ownerID, itemID, key string, 
 				return nil, nil
 			}
 			current[n].Thread[i].DraftReceipt = receipt
+			settled = true
 			return current[n : n+1], nil
 		}
 		return nil, nil
 	})
+	return settled && err == nil, err
 }
 
 // RedactDrafts returns items with every turn's draft and receipt removed, for a

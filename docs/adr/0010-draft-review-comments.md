@@ -161,7 +161,33 @@ review's text is written by a model, so this feature needs that rule amended.
    GitHub calls may have used up: a release must land even when nothing was sent
    because time ran out. A confirmation of a draft that already has a receipt sends
    nothing to GitHub and shows what the earlier one did; the thread shows the receipt
-   instead of the form. A POST answered with any server error (5xx) is `unknown`, never
+   instead of the form. A recorded outcome (`created` or `unknown`) and a replay
+   redirect back to the thread, scrolled to that receipt (`#pending-review`), which
+   links to the review on GitHub (the pull request's files when GitHub gave no link),
+   or, for an unknown outcome, to the pull request's files to check; there is no
+   separate "created" page. The redirect names one confirmation attempt: the turn
+   (`receipt=<key>`) and the claim's time (`at`, `DraftReceipt.At`, which settling
+   keeps), with `replay=1` for a replay, whose receipt then says nothing was sent this
+   time, so of two tabs the user knows which selection took effect. The GET shows that
+   attempt's receipt, never whichever draft the thread offers by then, and renders the
+   result page for it when the thread no longer offers that draft (commenting
+   disconnected, a newer draft from another tab, the item hidden). Both name and link
+   the pull request the draft was pinned to, built from its repository and number,
+   never the item's stored URL (`DraftReview.For` does not compare it). When the turn
+   no longer carries that attempt's receipt, the thread says the outcome is not known
+   here and to check the pull request on GitHub before confirming again, linking it
+   only while the turn's draft still names it (once the draft is gone nothing verifies
+   which pull request the confirmation was for, and the item's URL may have changed),
+   and never shows another attempt's receipt as its result. It never says the attempt
+   created nothing: gofer records no refusal, and a release, a cleared conversation and
+   a store restored from before the claim all leave the same absence. That note holds
+   the redirect's anchor, so the browser lands on it, not on a later attempt's receipt
+   further down. The POST redirects only when
+   settling wrote the outcome (`SettleDraft` reports it): if the conversation was reset
+   while GitHub worked, the claim is gone and the result page shows what GitHub
+   answered, writing nothing back. A result page is otherwise rendered only for a
+   refusal, with its reason (and, when out of date, the offer to draft again), or an
+   outcome gofer could not record, so the link is never lost. A POST answered with any server error (5xx) is `unknown`, never
    released: a 500 does not say the write was rolled back.
 8. **Create.** `comment.Service.PendingReview` creates the review with the write grant
    through `internal/ghcomment` (four new calls, public repositories only, no
@@ -307,8 +333,8 @@ open with an empty summary, and submitting it replaces the body gofer created, w
 inline comments survive: the review looks submitted, and the approval commands never
 reach Prow. gofer keeps the review pending, records the body it is about to send on
 the receipt (`DraftReceipt.Body`) in the claim itself, before it contacts GitHub, and
-shows it, with a copy button and that warning, on the result page, on a replay, and in
-the thread's receipt, to paste into the dialog's summary before submitting. Saving it
+shows it, with a copy button and that warning, in the thread's receipt (where a
+confirmation and a replay land) and on the result page when one is rendered, to paste into the dialog's summary before submitting. Saving it
 in the claim means a confirmation cut off after GitHub created the review (still
 `creating`) shows it too. The same applies to any summary.
 

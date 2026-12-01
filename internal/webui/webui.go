@@ -270,6 +270,12 @@ func (h *Handler) secondOpinionMenu(firstModels map[string]struct{}) (mode strin
 	return "menu", opts
 }
 
+// threadEnd ends every redirect back to a Discuss thread after an action on it: the
+// page's bottom anchor, where the newest turn and the composer are. It is the
+// fallback; static/thread.js puts the page back where the user was when it can, and
+// drops the fragment.
+const threadEnd = "#end"
+
 // Static serves the embedded assets at /static/.
 func (h *Handler) Static() http.Handler {
 	return http.FileServer(http.FS(staticFS))
@@ -301,7 +307,7 @@ type pageData struct {
 	RefreshDone              uint64                    // worklist: the refresh version read before the items were (every run up to it had ended)
 	Refreshing               bool                      // worklist: a refresh was in flight before the items were read
 	PollSecs, IdlePollSecs   int                       // worklist: how often reload.js polls while a refresh runs, and while none does
-	FallbackURL              string                    // worklist, no script: where the <noscript> refresh goes while a refresh runs (refreshCheck)
+	FallbackURL              string                    // no script: where the <noscript> refresh goes (worklist: while a refresh runs, refreshCheck; thread: the thread itself, without threadEnd, with refreshCheck while a refresh runs)
 	ItemRefresh              bool                      // each item on the radar offers its own refresh (ItemRefresher)
 	RefreshingItem           string                    // the item an in-flight one-item refresh covers, if any (ItemRefresher.LocalItemRefresh)
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
@@ -345,6 +351,8 @@ type pageData struct {
 	CommentChecked           map[string]comment.Target // worklist: rows to show checked again, by item, with the destination each was checked for
 	Draft                    *draftThread              // thread: the draft review's button and newest draft (draftreview.go); nil shows neither
 	DraftResult              *draftResult              // draft-review-result view
+	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
+	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
 }
 
 // Index handles GET /. It renders the sign-in view for anonymous visitors, the
@@ -382,7 +390,6 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			data := pageData{View: "thread", User: user, Item: it, ConvEnabled: h.convEnabled, Assistant: h.convEnabled, ModelOptions: h.options, SecondOpinionOptions: h.panelChoices(it)}
 			data.SecondOpinionEnabled = h.secondOpinionEnabled() && len(data.SecondOpinionOptions) > 0
 			data.SignInRequired = h.signInRequired(r, user)
-			h.threadRefreshState(r, user, &data)
 			now := h.now().UTC()
 			if it.IsHidden() {
 				// A hidden item is read-only: no new turn, retry, review panel or turn
@@ -392,6 +399,11 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 				data.ItemHidden = true
 			} else if it.ReplyPending(now, reviewStaleAfter) {
 				data.RefreshSecs = 3 // a reply is plausibly in flight — poll for it
+				// The <noscript> refresh names this page without the redirect's
+				// threadEnd: a refresh to the URL shown, #end included, is an in-page
+				// navigation and fetches nothing. Re-encoded, so the query keeps its
+				// parameters (retry=refused, …) and carries no quote into the attribute.
+				data.FallbackURL = "/items/thread?" + r.URL.Query().Encode()
 				data.ReplyPending = true
 			} else if it.ReplyStalled(now, reviewStaleAfter) {
 				// No reply within the window: stop spinning and offer to retry the turn,
@@ -434,6 +446,9 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 					data.SynthesisTooLarge = it.SynthesisReady(key) && !it.SynthesisFits(key)
 				}
 			}
+			// After the reply poll's fallback is set: while a refresh runs, the
+			// no-script refresh also asks the backend whether it ended (refreshCheck).
+			h.threadRefreshState(r, user, &data)
 			if !it.IsHidden() {
 				data.Draft = h.draftThreadView(r.Context(), user, it, now)
 				if data.Draft != nil {
@@ -446,6 +461,12 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 					// its real Origin on a browser without fetch metadata (see sameOrigin).
 					w.Header().Set("Referrer-Policy", "same-origin")
 				}
+			}
+			// After a confirmation, show the receipt it recorded: on this thread when the
+			// thread still offers that draft, else on the result page (an item hidden
+			// since included), never whatever draft the thread offers now.
+			if h.threadReceipt(w, r, user, &data, now) {
+				return
 			}
 			// Delivering the thread is the read receipt (the UI has no script to send
 			// one). The key is the newest reply on this page, taken from the snapshot
@@ -481,7 +502,8 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 // so a click on the item's refresh lands without another. Unlike the radar, the
 // thread watches only while a refresh runs: a reload would discard a message being
 // written, and reload.js waits while one is. The no-script fallback's reload
-// (refreshCheck) asks the backend, as the radar's does.
+// (refreshCheck) asks the backend, as the radar's does; it replaces the reply poll's
+// fallback, which it covers (the same thread, re-rendered).
 func (h *Handler) threadRefreshState(r *http.Request, user *session.User, data *pageData) {
 	ir, ok := h.pipeline.(ItemRefresher)
 	if !ok || !refreshable(data.Item) {
@@ -506,7 +528,11 @@ func (h *Handler) threadRefreshState(r *http.Request, user *session.User, data *
 	data.RefreshingItem = ir.LocalItemRefresh(user.ID)
 	data.WatchRefresh, data.RefreshDone = true, done
 	data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
-	data.FallbackURL = "/items/thread?" + url.Values{"id": {data.Item.ID}, refreshCheck: {"1"}}.Encode()
+	// The thread itself, without threadEnd (see the reply poll's fallback), keeping
+	// the query's other parameters.
+	q := r.URL.Query()
+	q.Set(refreshCheck, "1")
+	data.FallbackURL = "/items/thread?" + q.Encode()
 }
 
 // maxMessageBytes bounds one user message in a thread, as ZZ did. Every turn is
@@ -558,7 +584,7 @@ func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if id == "" || content == "" {
-		http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id), http.StatusSeeOther)
+		http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 		return
 	}
 	// The thread's model picker selects which configured connection+model answers this
@@ -571,7 +597,7 @@ func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 	if h.appendTurn(r.Context(), user.ID, id, msg) {
 		_ = h.pipeline.Converse(r.Context(), user.ID, worklist.TurnRef{Item: id, Turn: msg.ID}, opt.Endpoint, opt.Model)
 	}
-	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id), http.StatusSeeOther)
+	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 }
 
 // ThreadRetry handles POST /items/thread/retry, the thread view's Retry. It
@@ -598,7 +624,7 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 	want := r.FormValue("turn")
 	back := "/items/thread?id=" + url.QueryEscape(id)
 	if id == "" || want == "" {
-		http.Redirect(w, r, back, http.StatusSeeOther)
+		http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 		return
 	}
 	at := h.now().UTC()
@@ -644,7 +670,7 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 		return nil, nil
 	})
 	if err != nil || turn == "" {
-		http.Redirect(w, r, back, http.StatusSeeOther)
+		http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 		return
 	}
 	ref := worklist.TurnRef{Item: id, Turn: turn, Attempt: stamp.Attempt}
@@ -669,7 +695,7 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 			back += "&retry=refused"
 		}
 	}
-	http.Redirect(w, r, back, http.StatusSeeOther)
+	http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 }
 
 // markRefused records on each turn in refs that the backend certainly refused the
@@ -797,7 +823,7 @@ func (h *Handler) RefreshItem(w http.ResponseWriter, r *http.Request) {
 	if id != "" {
 		back = "/#" + itemAnchor(id)
 		if r.FormValue("back") == "thread" {
-			back = "/items/thread?id=" + url.QueryEscape(id)
+			back = "/items/thread?id=" + url.QueryEscape(id) + threadEnd
 		}
 	}
 	if ir, ok := h.pipeline.(ItemRefresher); ok && id != "" {
@@ -886,7 +912,7 @@ func (h *Handler) HideMessage(w http.ResponseWriter, r *http.Request) {
 	key := r.FormValue("msg")
 	hidden := r.FormValue("hidden") == "true"
 	if id == "" || key == "" {
-		http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id), http.StatusSeeOther)
+		http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 		return
 	}
 	// The turn is named by its key, not its index, so a page rendered before newer
@@ -909,7 +935,7 @@ func (h *Handler) HideMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil, nil
 	})
-	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id), http.StatusSeeOther)
+	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 }
 
 // HideItem handles POST /items/hide. It hides one whole item ("hidden", default
@@ -933,7 +959,7 @@ func (h *Handler) HideItem(w http.ResponseWriter, r *http.Request) {
 	hidden := r.FormValue("hidden") != "false"
 	back := "/"
 	if r.FormValue("back") == "thread" && id != "" {
-		back = "/items/thread?id=" + url.QueryEscape(id)
+		back = "/items/thread?id=" + url.QueryEscape(id) + threadEnd
 	}
 	if id == "" {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -1158,7 +1184,7 @@ func (h *Handler) SecondOpinion(w http.ResponseWriter, r *http.Request) {
 			h.markRefused(r.Context(), user.ID, []worklist.TurnRef{ref})
 		}
 	}
-	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id), http.StatusSeeOther)
+	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 }
 
 // SecondOpinionAllPRs handles POST /items/second-opinion-all. For every pull request
