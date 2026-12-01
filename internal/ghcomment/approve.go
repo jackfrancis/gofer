@@ -19,9 +19,10 @@ var shaPattern = regexp.MustCompile(`^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$`)
 // posted on a pull request, gofer submits an APPROVE review of it, with no body, as
 // the user. It adds two calls to the client, on a public repository only:
 //
-//   - Approvable reads the pull request (GET /repos/{repo}/pulls/{n}) and the user's
-//     reviews (GET .../reviews), before any comment of the batch is posted and again
-//     right before each, and confirms the head is still the commit the user saw;
+//   - Approvable reads the user's reviews (GET .../reviews) and then, last, the pull
+//     request (GET /repos/{repo}/pulls/{n}), before any comment of the batch is posted
+//     and again right before each, and confirms the head and base branch are still
+//     the ones the user saw;
 //   - Approve submits the review (POST .../reviews with event APPROVE and that
 //     commit_id).
 
@@ -38,43 +39,58 @@ type approvalState struct {
 	Head  struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
+	Base struct {
+		Ref string `json:"ref"`
+	} `json:"base"`
 	User struct {
 		ID int64 `json:"id"`
 	} `json:"user"`
 }
 
 // Approvable checks that repo's pull request number can take the user's approval of
-// head, the commit they saw when they confirmed: the repository is public and the
-// token's scopes are still exactly public_repo (the check every write makes, done
-// here so a batch is refused before anything posts), the pull request is open, its
-// head is still head (ErrHeadMoved), it was not opened by the GitHub account account
-// (the numeric id, which a rename does not change: ErrOwnPullRequest), and the user
-// has no pending review there (GitHub refuses a new review while one is pending).
-func (c *Client) Approvable(ctx context.Context, token, repo string, number int, account int64, head string) error {
+// head against base, the commit and base branch they saw when they confirmed: the
+// repository is public and the token's scopes are still exactly public_repo (the
+// check every write makes, done here so a batch is refused before anything posts),
+// the user has no pending review there (GitHub refuses a new review while one is
+// pending), and then, read last so a push or retarget during the review pages is
+// seen, the pull request is open, its head is still head and its base branch still
+// base (ErrHeadMoved), and it was not opened by the GitHub account account (the
+// numeric id, which a rename does not change: ErrOwnPullRequest).
+func (c *Client) Approvable(ctx context.Context, token, repo string, number int, account int64, head, base string) error {
 	if number <= 0 {
 		return errors.New("github: no pull request number")
 	}
 	if account <= 0 {
 		return errors.New("github: the user's GitHub account is unknown")
 	}
-	if !shaPattern.MatchString(head) {
-		return errors.New("github: no commit to approve")
+	if !shaPattern.MatchString(head) || base == "" {
+		return errors.New("github: no commit and base branch to approve")
 	}
 	canon, err := c.writeRepo(ctx, token, repo)
 	if err != nil {
 		return err
 	}
 	pull := "/repos/" + canon + "/pulls/" + strconv.Itoa(number)
-	raw, err := c.do(ctx, token, http.MethodGet, pull, nil, http.StatusOK)
-	if err != nil {
+	notPull := func(err error) error {
 		var se *StatusError
 		if errors.As(err, &se) && se.Status == http.StatusNotFound {
 			return ErrNotPullRequest
 		}
 		return err
 	}
+	pending, err := c.hasPendingReview(ctx, token, pull)
+	if err != nil {
+		return notPull(err)
+	}
+	if pending {
+		return ErrPendingExists
+	}
+	raw, err := c.do(ctx, token, http.MethodGet, pull, nil, http.StatusOK)
+	if err != nil {
+		return notPull(err)
+	}
 	var pr approvalState
-	if err := json.Unmarshal(raw, &pr); err != nil || !shaPattern.MatchString(pr.Head.SHA) || pr.User.ID <= 0 {
+	if err := json.Unmarshal(raw, &pr); err != nil || !shaPattern.MatchString(pr.Head.SHA) || pr.Base.Ref == "" || pr.User.ID <= 0 {
 		return errors.New("github: unreadable pull request")
 	}
 	switch {
@@ -82,15 +98,8 @@ func (c *Client) Approvable(ctx context.Context, token, repo string, number int,
 		return ErrNotOpen
 	case pr.User.ID == account:
 		return ErrOwnPullRequest
-	case !strings.EqualFold(pr.Head.SHA, head):
+	case !strings.EqualFold(pr.Head.SHA, head) || pr.Base.Ref != base:
 		return ErrHeadMoved
-	}
-	pending, err := c.hasPendingReview(ctx, token, pull)
-	if err != nil {
-		return err
-	}
-	if pending {
-		return ErrPendingExists
 	}
 	return nil
 }

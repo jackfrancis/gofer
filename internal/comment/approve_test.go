@@ -15,11 +15,11 @@ const testHead = "0123456789abcdef0123456789abcdef01234567"
 // me is the signed-in user's GitHub account id in these tests.
 const me = 42
 
-// approveTargets is targets, each at testHead as the radar showed it.
+// approveTargets is targets, each at testHead against main as the radar showed it.
 func approveTargets(repos ...string) []Target {
 	out := targets(repos...)
 	for i := range out {
-		out[i].Head = testHead
+		out[i].Head, out[i].Base = testHead, "main"
 	}
 	return out
 }
@@ -33,7 +33,7 @@ type approveGH struct {
 	approveFail map[string]error // repo -> Approve's error
 	checked     []string         // repos Approvable read
 	accounts    map[int64]bool   // accounts Approvable compared against
-	heads       map[string]bool  // heads Approvable was asked to confirm
+	heads       map[string]bool  // head@base pairs Approvable was asked to confirm
 }
 
 func (g *approveGH) Comment(ctx context.Context, token, repo string, number int, body string) (string, error) {
@@ -46,7 +46,7 @@ func (g *approveGH) Comment(ctx context.Context, token, repo string, number int,
 	return link, err
 }
 
-func (g *approveGH) Approvable(_ context.Context, _, repo string, _ int, account int64, head string) error {
+func (g *approveGH) Approvable(_ context.Context, _, repo string, _ int, account int64, head, base string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	again := false
@@ -58,7 +58,7 @@ func (g *approveGH) Approvable(_ context.Context, _, repo string, _ int, account
 	if g.accounts == nil {
 		g.accounts, g.heads = map[int64]bool{}, map[string]bool{}
 	}
-	g.accounts[account], g.heads[head] = true, true
+	g.accounts[account], g.heads[head+"@"+base] = true, true
 	if err := g.notApprove[repo]; err != nil {
 		return err
 	}
@@ -125,7 +125,7 @@ func TestPostAndApproveCommentsThenApproves(t *testing.T) {
 	if !reflect.DeepEqual(gh.ops, want) {
 		t.Fatalf("ops = %v, want %v", gh.ops, want)
 	}
-	if !gh.accounts[me] || len(gh.accounts) != 1 || !gh.heads[testHead] || len(gh.heads) != 1 {
+	if !gh.accounts[me] || len(gh.accounts) != 1 || !gh.heads[testHead+"@main"] || len(gh.heads) != 1 {
 		t.Fatalf("Approvable compared against accounts %v and heads %v, want %d at %s", gh.accounts, gh.heads, me, testHead)
 	}
 	for _, r := range res {
@@ -335,5 +335,26 @@ func TestPostAndApproveRechecksHeadBeforeComment(t *testing.T) {
 	}
 	if !res[0].Approved || !res[2].Approved {
 		t.Fatalf("others: %+v / %+v", res[0], res[2])
+	}
+}
+
+// Review P1 (second round): a disconnect while a pull request's own check pages
+// through GitHub stops the batch before that pull request's comment: the grant is
+// read after the check, right before the write.
+func TestPostAndApproveRereadsGrantAfterCheck(t *testing.T) {
+	gh := &approveGH{}
+	// Call 1 starts the batch; 2 and 3 precede a/one's comment and approval; 4
+	// follows b/two's check.
+	s := newTestService(&fakeCreds{disconnectAfter: 3}, gh)
+	res, err := s.PostAndApprove(context.Background(), "u", me, approveTargets("a/one", "b/two"), "/lgtm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"check a/one", "check b/two", "check a/one", "comment a/one", "approve a/one@" + testHead, "check b/two"}
+	if !reflect.DeepEqual(gh.ops, want) {
+		t.Fatalf("ops = %v, want %v", gh.ops, want)
+	}
+	if res[1].Posted || !strings.Contains(res[1].Error, "disconnected") || !strings.Contains(res[1].ApproveError, "disconnected") {
+		t.Fatalf("second: %+v", res[1])
 	}
 }

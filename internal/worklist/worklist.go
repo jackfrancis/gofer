@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Priority is a coarse, gofer-assigned importance band.
@@ -119,7 +120,11 @@ type GitHubRef struct {
 // CISummary is the CI picture of one pull request's head commit: how many jobs
 // succeeded and are still running, and every failed job, by name and link.
 type CISummary struct {
-	SHA     string `json:"sha,omitempty"` // the commit the jobs ran on
+	SHA string `json:"sha,omitempty"` // the commit the jobs ran on
+	// Base is the pull request's base branch, read with SHA as its head ("" when
+	// unknown, or the checks were not on the head read). Approve PR approves the
+	// commit against this base and refuses if the pull request was retargeted.
+	Base    string `json:"base,omitempty"`
 	Passed  int    `json:"passed"`
 	Pending int    `json:"pending"`
 	// Failed names each failed job, in the order GitHub's checks were read (by name).
@@ -172,7 +177,24 @@ const (
 	MaxCIFailedNames = 50
 	MaxCINameBytes   = 256
 	MaxCIURLBytes    = 2048
+	// MaxCIBaseBytes bounds a stored base branch name (git allows longer, GitHub's
+	// interface not).
+	MaxCIBaseBytes = 255
 )
+
+// BoundCIBase returns branch if it can be a stored base branch (at most
+// MaxCIBaseBytes, no control characters or spaces), and "" otherwise.
+func BoundCIBase(branch string) string {
+	if len(branch) > MaxCIBaseBytes {
+		return ""
+	}
+	for _, r := range branch {
+		if r <= ' ' || r == 0x7f || r == utf8.RuneError {
+			return ""
+		}
+	}
+	return branch
+}
 
 // AddFailed records a failed job's name and link within the bounds. A link that is
 // not an absolute http(s) URL, or is longer than MaxCIURLBytes, is stored as none.
@@ -217,7 +239,7 @@ func (c *CISummary) Equal(o *CISummary) bool {
 	if c == nil || o == nil {
 		return c == o
 	}
-	return c.SHA == o.SHA && c.Passed == o.Passed && c.Pending == o.Pending &&
+	return c.SHA == o.SHA && c.Base == o.Base && c.Passed == o.Passed && c.Pending == o.Pending &&
 		c.FailedOmitted == o.FailedOmitted && c.Partial == o.Partial && c.Stale == o.Stale && c.Contested == o.Contested &&
 		slices.Equal(c.Failed, o.Failed) && slices.Equal(c.FailedURLs, o.FailedURLs)
 }

@@ -18,9 +18,13 @@ import (
 
 // Approver is the GitHub client's approval side (ghcomment.Client).
 type Approver interface {
-	Approvable(ctx context.Context, token, repo string, number int, account int64, head string) error
+	Approvable(ctx context.Context, token, repo string, number int, account int64, head, base string) error
 	Approve(ctx context.Context, token, repo string, number int, commit string) (string, error)
 }
+
+// The GitHub client must stay an Approver: CanApprove finds it by type assertion, so
+// a signature drift would silently withdraw Approve PR.
+var _ Approver = (*ghcomment.Client)(nil)
 
 // ErrNoApproval means the comment does not ask for an approval (ApprovalWords), so
 // Approve PR is refused and nothing is attempted.
@@ -63,16 +67,16 @@ func (s *Service) CanApprove() bool {
 }
 
 // PostAndApprove is Approve PR: body must ask for an approval (ErrNoApproval
-// otherwise), and each target names the head commit the radar showed (Target.Head),
-// which is what the user confirmed. First every target is checked on GitHub
-// (Approvable: open, head unmoved, not opened by the GitHub account account, no
-// pending review of the user's, and the write grant's scopes); if any fails, nothing
+// otherwise), and each target names the head commit and base branch the radar showed
+// (Target.Head, Target.Base), which is what the user confirmed. First every target is checked on GitHub
+// (Approvable: open, head and base unmoved, not opened by the GitHub account account,
+// no pending review of the user's, and the write grant's scopes); if any fails, nothing
 // is posted, each such target says why and the others say that another could not be
 // approved. Otherwise each target in turn is checked again (its comment, a Prow
 // command, carries no commit), gets the comment as Post posts it, and then, only if
 // it certainly posted, an APPROVE review pinned to that head. Every write is spaced
-// and preceded by the grant check Post makes, the first included (the checks take
-// time); a stop (401, rate limit, scopes, time) leaves the rest unattempted. An
+// and preceded by the grant check Post makes, made after that target's check (which
+// takes time), the first write included; a stop (401, rate limit, scopes, time) leaves the rest unattempted. An
 // approval whose answer was lost is ApproveUnknown, never reported as not approved.
 func (s *Service) PostAndApprove(ctx context.Context, userID string, account int64, targets []Target, body string) ([]Result, error) {
 	ap, ok := s.gh.(Approver)
@@ -100,7 +104,7 @@ func (s *Service) PostAndApprove(ctx context.Context, userID string, account int
 			out[i].Error = "Not attempted: " + stopped
 			continue
 		}
-		err := ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, account, t.Head)
+		err := ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, account, t.Head, t.Base)
 		if err == nil {
 			continue
 		}
@@ -122,7 +126,7 @@ func (s *Service) PostAndApprove(ctx context.Context, userID string, account int
 		return out, nil
 	}
 	return s.run(ctx, userID, cred, targets, body, func(t Target) error {
-		return ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, account, t.Head)
+		return ap.Approvable(ctx, cred.AccessToken, t.Repo, t.Number, account, t.Head, t.Base)
 	}), nil
 }
 
@@ -136,7 +140,7 @@ func refusal(err error) string {
 	case errors.Is(err, ghcomment.ErrNotOpen):
 		return "the pull request is no longer open."
 	case errors.Is(err, ghcomment.ErrHeadMoved):
-		return "the pull request has new commits since the radar showed it, so gofer did not approve a commit you have not seen. Refresh, look at the changes, and try again."
+		return "the pull request has new commits, or a new base branch, since the radar showed it, so gofer did not approve a change you have not seen. Refresh, look at it again, and try again."
 	case errors.Is(err, ghcomment.ErrPendingExists):
 		return "you have a pending review on this pull request, and GitHub takes no other review from you until you submit or discard it there."
 	}

@@ -1460,6 +1460,7 @@ var funcs = template.FuncMap{
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,
 	"selection":              selectionValue,
+	"revision":               revision,
 	"approvalWords":          comment.ApprovalWords,
 	"waitingBadge":           waitingBadge,
 	"waitingTitle":           waitingTitle,

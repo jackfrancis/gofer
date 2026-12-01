@@ -69,9 +69,11 @@ type Target struct {
 	// Approve PR; GitHub's answer (Approvable) is what decides.
 	PullRequest bool
 	Author      string
-	// Head is the pull request's head commit as the radar row showed it ("" when
-	// unknown): the commit Approve PR approves, and only while GitHub still has it.
+	// Head and Base are the pull request's head commit and base branch as the radar
+	// row showed them ("" when unknown): what Approve PR approves, and only while
+	// GitHub still has both.
 	Head string
+	Base string
 }
 
 // Result is what happened to one target: Posted, Unknown (the request reached
@@ -199,23 +201,32 @@ type approvable func(Target) error
 // run is the batch's writes under cred: for each target in order, the comment and,
 // when check is set (Approve PR), first that check, then, once the comment certainly
 // posted, an APPROVE review pinned to the target's Head. Every write waits out the
-// spacing after the first and reads the grant again first (gate), the first write of
-// an Approve PR batch included, since its checks ran after the grant was read; a stop
-// leaves every later write unattempted.
+// spacing after the first (pause) and, right before it is sent, reads the grant
+// again (granted): after the target's check, which pages through GitHub, and for the
+// first write of an Approve PR batch too, since its checks ran after the grant was
+// read. A stop leaves every later write unattempted.
 func (s *Service) run(ctx context.Context, userID string, cred vault.Credential, targets []Target, body string, check approvable) []Result {
 	approve := check != nil
 	ap, _ := s.gh.(Approver)
 	out := make([]Result, len(targets))
 	halt := "" // why the rest of the batch is not attempted
 	writes := 0
-	// gate is the check before a write: it returns why the batch must stop, or "".
-	gate := func() string {
+	// pause waits out the spacing before a write: it returns why the batch must
+	// stop, or "".
+	pause := func() string {
 		if writes > 0 && s.spacing > 0 {
 			select {
 			case <-time.After(s.spacing):
 			case <-ctx.Done():
 			}
 		}
+		if ctx.Err() != nil {
+			return "gofer ran out of time."
+		}
+		return ""
+	}
+	// granted is the grant check right before a write: why the batch must stop, or "".
+	granted := func() string {
 		if ctx.Err() != nil {
 			return "gofer ran out of time."
 		}
@@ -236,16 +247,19 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 		}
 		return ""
 	}
+	notAttempted := func(i int) {
+		out[i].Error = "Not attempted: " + halt
+		if approve {
+			out[i].ApproveError = "Not approved: " + halt
+		}
+	}
 	for i, t := range targets {
 		out[i].Target, out[i].Approve = t, approve
 		if halt == "" {
-			halt = gate()
+			halt = pause()
 		}
 		if halt != "" {
-			out[i].Error = "Not attempted: " + halt
-			if approve {
-				out[i].ApproveError = "Not approved: " + halt
-			}
+			notAttempted(i)
 			continue
 		}
 		if approve {
@@ -260,6 +274,10 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 				out[i].ApproveError = "Not approved: the comment was not posted."
 				continue
 			}
+		}
+		if halt = granted(); halt != "" {
+			notAttempted(i)
+			continue
 		}
 		writes++
 		link, err := s.gh.Comment(ctx, cred.AccessToken, t.Repo, t.Number, body)
@@ -283,7 +301,10 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 			out[i].ApproveError = "Not approved: the comment was not posted."
 			continue
 		}
-		if halt = gate(); halt != "" {
+		if halt = pause(); halt == "" {
+			halt = granted()
+		}
+		if halt != "" {
 			out[i].ApproveError = "Not approved: " + halt
 			continue
 		}

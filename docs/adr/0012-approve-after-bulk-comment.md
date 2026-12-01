@@ -30,23 +30,28 @@ review of each pull request, as the user, with the same write grant.
    on a form the radar offers again with a matching comment. Post with such a comment
    still only posts. Plain substring matching is deliberate: "disapprove" also offers
    the button, which only offers; nothing is approved unless the user presses it.
-2. **Only the commit the user saw.** Each radar checkbox carries the pull request's
-   head as the row shows it (`webui.approvalHead`: the commit its CI summary was read
-   on, unless that summary is contested or from before a hide, or the review mark read
-   another head). A row with no such head cannot be approved: gofer has not read which
-   commit the user would approve. The head is checked on GitHub before the batch and
-   again right before each comment, since the comment is a Prow command that names no
-   commit; a pull request pushed to since gets neither the comment nor the approval.
+2. **Only the revision the user saw.** Each radar checkbox carries the pull request's
+   head commit and base branch as the row shows them beside its number
+   (`webui.approvalRevision`: the commit its CI summary was read on and the base
+   branch enrich read with it, `CISummary.Base`, unless that summary is contested or
+   from before a hide, or the review mark read another head). A row without both
+   cannot be approved: gofer has not read what the user would approve. A refill of the
+   box (after a refusal, or after reconnecting) re-checks a row only at the same
+   revision. The revision is checked on GitHub before the batch and again right before
+   each comment, since the comment is a Prow command that names no commit; a pull
+   request found pushed to or retargeted then gets neither the comment nor the
+   approval.
 3. **Every target must be someone else's pull request, or nothing is posted.** The web
-   tier checks the items as stored (`webui.approveRefusal`: a pull request, not opened
-   by the signed-in login, with a head; an item stored before its author was recorded
-   passes to the next check). Then, before anything is written, `comment.PostAndApprove`
-   checks each on GitHub (`ghcomment.Approvable`): the repository public and the grant's
-   scopes exactly `public_repo` (the check every write makes), the pull request open,
-   still at the head the row showed, and not opened by the user (GitHub refuses
-   self-approval; compared by numeric account id, from the session's `github:<id>`,
-   since a session can outlive a rename of its login), and no pending review of the
-   user's there (GitHub takes no other review while one is pending). If any fails,
+   tier checks the items as stored (`webui.approveRefusal`: a pull request, with a
+   revision). It does not judge the stored author: that is a login, which a rename or
+   a reused handle can make name someone else. Then, before anything is written,
+   `comment.PostAndApprove` checks each on GitHub (`ghcomment.Approvable`): the
+   repository public and the grant's scopes exactly `public_repo` (the check every
+   write makes), no pending review of the user's there (GitHub takes no other review
+   while one is pending), and then, read last so a push or retarget while the review
+   pages were read is seen, the pull request open, still at the head and base branch
+   the row showed, and not opened by the user (GitHub refuses self-approval; compared
+   by numeric account id, from the session's `github:<id>`). If any fails,
    the batch posts nothing, each failing target says why and the rest say another
    could not be approved, and the comment box reopens with the comment and selection.
    Selected items the bulk comment would skip anyway (gone, hidden, closed) are
@@ -59,8 +64,9 @@ review of each pull request, as the user, with the same write grant.
    the user saw, never one pushed meanwhile (GitHub then shows it as an approval of an
    earlier commit). A comment whose answer was lost is not followed by
    an approval. Every write, approvals included, keeps the bulk comment's rules: a
-   second apart, the grant read again before each, the first comment included since the
-   checks take time (a disconnect or reconnect stops the batch), a 401, a rate limit or
+   second apart, the grant read again right before each is sent (after that target's
+   check, which pages through GitHub; the first comment included) (a disconnect or
+   reconnect stops the batch), a 401, a rate limit or
    widened scopes stops the rest, and an approval whose answer was lost, got a 5xx, or
    does not say `APPROVED` is reported unknown, never "approved" or "not approved". The form's
    one-time key covers the whole batch, so a resubmit approves nothing twice.
@@ -81,5 +87,8 @@ review of each pull request, as the user, with the same write grant.
 - The approval names the head the radar showed, which may be older than GitHub's by
   the time the user presses the button; then that pull request is refused (before the
   batch) or skipped (during it), and the user refreshes to see the new commits. A push
-  between the last check and the comment, a fraction of a second, is not caught for
-  the comment; the approval still names the checked commit.
+  between the last read of the pull request and the comment, a fraction of a second,
+  is not caught for the comment; the approval still names the checked commit.
+- The base branch is recorded with the CI summary (`CISummary.Base`), so the web and
+  runtime images ship together: CI stored by an older runtime has no base, and
+  Approve PR refuses those rows until the next refresh reads it.

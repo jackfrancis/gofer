@@ -172,6 +172,7 @@ body {
    wrapping inside it; only when less than 240px is left (a narrow screen) does it
    move to a line of its own. */
 .zz-labels { display: flex; flex: 1 1 240px; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.zz-rev { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .zz-item .zz-meta { align-items: flex-start; } /* the repo line meets the labels' first row */
 .zz-ghlabel {
   color: var(--muted); border-color: var(--border);

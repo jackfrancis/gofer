@@ -861,22 +861,29 @@ Wired on the web-tier side; they define what a runtime must respect:
   cancelling one as Prow's approve plugin reads it: `/lgtm` or `/approve` with
   "cancel" anywhere in its arguments, or `/remove-lgtm`, `/remove-approve`;
   `static/comment.js` mirrors it, and the server checks it again for form
-  `action=approve`). It approves only the head commit the radar row showed: each
-  checkbox carries it (`selectionValue`, `head`, from `webui.approvalHead`: the CI
-  summary's commit, unless contested, stale, or not the review mark's head), and a
-  row without one cannot be approved (`Target.Head`). Every target must be someone
-  else's open pull request still at that head with no pending review of the user's,
-  checked as stored (`webui.approveRefusal`) and then on GitHub (`Approvable`, the
-  author compared by numeric account id from `github:<id>`, never by login, which a
-  rename changes) before anything is written; if one fails, nothing posts and the box
-  reopens. Then, per target, `Approvable` runs again right before the comment (a Prow
-  command carries no commit, so a push since skips that target), the comment posts as
-  Post posts it, and only after a certain 201 an APPROVE review with no body, pinned
+  `action=approve`). It approves only the revision the radar row showed: each
+  checkbox carries the head commit and base branch (`selectionValue`, `head`/`base`,
+  from `webui.approvalRevision`: the CI summary's commit and the base enrich read
+  with it, `CISummary.Base`, unless contested, stale, or not the review mark's head),
+  the row shows them (`revision`), a row without them cannot be approved
+  (`Target.Head`/`Base`), and a refill re-checks a row only at the same revision
+  (`pinMatches`). Every target must be a pull request, checked as stored
+  (`webui.approveRefusal`; the stored author's login is not judged, since a rename
+  or reused handle can change whom it names) and then on GitHub (`Approvable`): no
+  pending review of the user's, and then, read last so a push or retarget during the
+  review pages is seen, open, still at that head and base, and not opened by the
+  user's numeric account id (from `github:<id>`), before anything is written; if one
+  fails, nothing posts and the box reopens. Then, per target, `Approvable` runs again
+  right before the comment (a Prow command carries no commit, so a change found then
+  skips that target), the grant is re-read after it, the comment posts as Post posts
+  it, and only after a certain 201 an APPROVE review with no body, pinned
   (`commit_id`) to that head. Approvals are writes like posts: spaced, the grant
-  re-read before each (and before the first comment, since the checks took time),
-  stopped by a 401, rate limit or widened scopes, and a lost answer, or a 200 that
-  does not say `APPROVED`, is `ApproveUnknown`, never "approved" or "not approved".
-  The commenter offers it only through `webui.CommentApprover` (`CanApprove`).
+  re-read right before each, stopped by a 401, rate limit or widened scopes, and a
+  lost answer, or a 200 that does not say `APPROVED`, is `ApproveUnknown`, never
+  "approved" or "not approved". The commenter offers it only through
+  `webui.CommentApprover` (`CanApprove`; `comment` asserts `ghcomment.Client` is an
+  `Approver` at compile time). Enrich must ship with the web tier: CI stored by an
+  older runtime has no base, so Approve PR refuses those rows until a refresh.
 - Commenting with a personal access token (ADR 0011, `internal/auth/token.go`) is
   opt-in (`GITHUB_WRITE_TOKENS=true`, which config refuses without the write
   client or without an https `BASE_URL`, loopback excepted; a bad value is never

@@ -21,6 +21,7 @@ type approveAPI struct {
 	state   string
 	author  int64
 	head    string
+	base    string // "" = main
 	reviews []map[string]string
 	scopes  string // X-OAuth-Scopes; "" = public_repo, "-" = none sent
 	answer  int    // the POST's status; 0 = 200
@@ -48,7 +49,11 @@ func (a *approveAPI) server(t *testing.T) *httptest.Server {
 		case r.URL.Path == "/repos/org/public":
 			_, _ = w.Write([]byte(`{"full_name":"Org/Public","private":false}`))
 		case r.URL.Path == "/repos/Org/Public/pulls/7" && r.Method == http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]any{"state": a.state, "head": map[string]any{"sha": a.head}, "user": map[string]any{"login": "renamed", "id": a.author}})
+			base := a.base
+			if base == "" {
+				base = "main"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": a.state, "head": map[string]any{"sha": a.head}, "base": map[string]any{"ref": base}, "user": map[string]any{"login": "renamed", "id": a.author}})
 		case r.URL.Path == "/repos/Org/Public/pulls/7/reviews" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode(a.reviews)
 		case r.URL.Path == "/repos/Org/Public/pulls/7/reviews" && r.Method == http.MethodPost:
@@ -75,8 +80,13 @@ func (a *approveAPI) server(t *testing.T) *httptest.Server {
 // head the user saw, on which the user has no pending review.
 func TestApprovableAccepts(t *testing.T) {
 	api := &approveAPI{state: "open", author: 2, head: reviewHead, reviews: []map[string]string{{"state": "COMMENTED"}}}
-	if err := New(api.server(t).URL, nil).Approvable(context.Background(), token, "org/public", 7, me, reviewHead); err != nil {
+	if err := New(api.server(t).URL, nil).Approvable(context.Background(), token, "org/public", 7, me, reviewHead, "main"); err != nil {
 		t.Fatalf("Approvable = %v; want nil", err)
+	}
+	// The pull request is read last, after the review pages, so a push or retarget
+	// while they are read is seen.
+	if n := len(api.calls); n < 2 || api.calls[n-1] != "GET /repos/Org/Public/pulls/7" || api.calls[n-2] != "GET /repos/Org/Public/pulls/7/reviews" {
+		t.Fatalf("calls = %v; want the reviews, then the pull request last", api.calls)
 	}
 }
 
@@ -89,17 +99,18 @@ func TestApprovableRefuses(t *testing.T) {
 		repo string
 		want error
 	}{
-		"own":       {approveAPI{state: "open", author: me, head: reviewHead}, "org/public", ErrOwnPullRequest},
-		"closed":    {approveAPI{state: "closed", author: 2, head: reviewHead}, "org/public", ErrNotOpen},
-		"moved":     {approveAPI{state: "open", author: 2, head: movedHead}, "org/public", ErrHeadMoved},
-		"pending":   {approveAPI{state: "open", author: 2, head: reviewHead, reviews: []map[string]string{{"state": "PENDING"}}}, "org/public", ErrPendingExists},
-		"scopes":    {approveAPI{state: "open", author: 2, head: reviewHead, scopes: "public_repo, repo"}, "org/public", ErrTokenScopes},
-		"no scopes": {approveAPI{state: "open", author: 2, head: reviewHead, scopes: "-"}, "org/public", ErrScopesUnknown},
-		"issue":     {approveAPI{state: "open", author: 2, head: reviewHead}, "org/public#issue", ErrInvalidRepo},
+		"own":        {approveAPI{state: "open", author: me, head: reviewHead}, "org/public", ErrOwnPullRequest},
+		"closed":     {approveAPI{state: "closed", author: 2, head: reviewHead}, "org/public", ErrNotOpen},
+		"moved":      {approveAPI{state: "open", author: 2, head: movedHead}, "org/public", ErrHeadMoved},
+		"retargeted": {approveAPI{state: "open", author: 2, head: reviewHead, base: "release-1.0"}, "org/public", ErrHeadMoved},
+		"pending":    {approveAPI{state: "open", author: 2, head: reviewHead, reviews: []map[string]string{{"state": "PENDING"}}}, "org/public", ErrPendingExists},
+		"scopes":     {approveAPI{state: "open", author: 2, head: reviewHead, scopes: "public_repo, repo"}, "org/public", ErrTokenScopes},
+		"no scopes":  {approveAPI{state: "open", author: 2, head: reviewHead, scopes: "-"}, "org/public", ErrScopesUnknown},
+		"issue":      {approveAPI{state: "open", author: 2, head: reviewHead}, "org/public#issue", ErrInvalidRepo},
 	} {
 		t.Run(name, func(t *testing.T) {
 			api := tc.api
-			err := New(api.server(t).URL, nil).Approvable(context.Background(), token, tc.repo, 7, me, reviewHead)
+			err := New(api.server(t).URL, nil).Approvable(context.Background(), token, tc.repo, 7, me, reviewHead, "main")
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("Approvable err = %v, want %v", err, tc.want)
 			}
@@ -112,21 +123,24 @@ func TestApprovableRefuses(t *testing.T) {
 func TestApprovableNotPullRequest(t *testing.T) {
 	api := &approveAPI{state: "open", author: 2, head: reviewHead}
 	c := New(api.server(t).URL, nil)
-	if err := c.Approvable(context.Background(), token, "org/public", 8, me, reviewHead); !errors.Is(err, ErrNotPullRequest) {
+	if err := c.Approvable(context.Background(), token, "org/public", 8, me, reviewHead, "main"); !errors.Is(err, ErrNotPullRequest) {
 		t.Fatalf("Approvable on #8 err = %v, want ErrNotPullRequest", err)
 	}
-	if err := c.Approvable(context.Background(), token, "org/public", 7, 0, reviewHead); err == nil {
+	if err := c.Approvable(context.Background(), token, "org/public", 7, 0, reviewHead, "main"); err == nil {
 		t.Fatal("Approvable ran with no account to compare the author against")
 	}
-	if err := c.Approvable(context.Background(), token, "org/public", 7, me, ""); err == nil {
+	if err := c.Approvable(context.Background(), token, "org/public", 7, me, "", "main"); err == nil {
 		t.Fatal("Approvable ran with no confirmed head")
 	}
+	if err := c.Approvable(context.Background(), token, "org/public", 7, me, reviewHead, ""); err == nil {
+		t.Fatal("Approvable ran with no confirmed base branch")
+	}
 	api.author = 0
-	if err := c.Approvable(context.Background(), token, "org/public", 7, me, reviewHead); err == nil {
+	if err := c.Approvable(context.Background(), token, "org/public", 7, me, reviewHead, "main"); err == nil {
 		t.Fatal("Approvable accepted a pull request with no author id")
 	}
 	api.author, api.head = 2, "main"
-	if err := c.Approvable(context.Background(), token, "org/public", 7, me, reviewHead); err == nil {
+	if err := c.Approvable(context.Background(), token, "org/public", 7, me, reviewHead, "main"); err == nil {
 		t.Fatal("Approvable accepted a head that is not a commit SHA")
 	}
 }

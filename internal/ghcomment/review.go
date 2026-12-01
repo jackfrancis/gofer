@@ -45,8 +45,8 @@ var (
 	// longer the commit the comments are anchored to, its base branch is not the one
 	// they were drafted against, or a commented file's patch is not the one they were
 	// anchored to (a related change merged into the base moved the merge base). The
-	// lines may mean something else now. For Approve PR (Approvable), its head is
-	// no longer the commit the user saw when they confirmed.
+	// lines may mean something else now. For Approve PR (Approvable), its head or
+	// base branch is no longer the one the user saw when they confirmed.
 	ErrHeadMoved = errors.New("the pull request changed since the draft")
 	// ErrNotOpen means the pull request is closed or merged.
 	ErrNotOpen = errors.New("the pull request is not open")

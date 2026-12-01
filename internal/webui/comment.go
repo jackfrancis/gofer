@@ -599,9 +599,9 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 	}
 	var results []comment.Result
 	if approve {
-		if refused := approveRefusal(targets, user.Login); refused != nil {
+		if refused := approveRefusal(targets); refused != nil {
 			view.Results = refused
-			view.Error = "Approve PR needs every checked item to be someone else's pull request whose commits gofer has read; nothing was posted."
+			view.Error = "Approve PR needs every checked item to be a pull request whose latest commit gofer has read; nothing was posted."
 			return
 		}
 		results, err = ap.PostAndApprove(ctx, userID, account, targets, body)
@@ -648,14 +648,14 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 // approval (comment.ApprovalWords).
 const approveNeedsWords = "Approve PR is offered only for a comment that says lgtm or approve and cancels neither; nothing was posted."
 
-// approveRefusal checks Approve PR's targets as stored: each must be a pull request,
-// not one login opened (GitHub does not let a user approve their own), whose row
-// named the head commit it showed (Target.Head, the commit the approval is pinned
-// to). If any fails, it returns every target's result, saying why for those and that
-// nothing was posted for the rest; otherwise nil. An item stored before its author
-// was recorded passes here: GitHub's check before anything posts
-// (comment.PostAndApprove), by account id, decides.
-func approveRefusal(targets []comment.Target, login string) []comment.Result {
+// approveRefusal checks Approve PR's targets as stored: each must be a pull request
+// whose row named the head commit and base branch it showed (Target.Head and Base,
+// what the approval is of). If any fails, it returns every target's result, saying
+// why for those and that nothing was posted for the rest; otherwise nil. Whether the
+// user opened it is not judged here: the stored author is a login, which a rename or
+// a reused handle can make name someone else, so GitHub's check before anything posts
+// (comment.PostAndApprove), by numeric account id, decides.
+func approveRefusal(targets []comment.Target) []comment.Result {
 	out := make([]comment.Result, len(targets))
 	refused := false
 	for i, t := range targets {
@@ -664,10 +664,7 @@ func approveRefusal(targets []comment.Target, login string) []comment.Result {
 		case !t.PullRequest:
 			out[i].Error = "Not posted: an issue, not a pull request, so it cannot be approved."
 			refused = true
-		case t.Author != "" && strings.EqualFold(t.Author, login):
-			out[i].Error = "Not posted: your own pull request, which GitHub does not let you approve."
-			refused = true
-		case t.Head == "":
+		case t.Head == "" || t.Base == "":
 			out[i].Error = "Not posted: gofer has not read this pull request's latest commit yet, so it cannot tell which commit you would approve. Refresh the radar and try again."
 			refused = true
 		}
@@ -692,28 +689,50 @@ func (h *Handler) connectedNow(ctx context.Context, userID string) bool {
 // selectionValue is a radar checkbox's value: the item and the destination the row
 // showed, so a write-back that changes the item's repository or number under the
 // same ID is caught, never followed (pinnedTargets), and, for a pull request whose
-// head gofer knows (approvalHead), that head: the commit Approve PR may approve.
+// revision gofer knows (approvalRevision), that revision: the head commit and base
+// branch Approve PR may approve, which the row shows beside it (revision).
 func selectionValue(it worklist.WorkItem) string {
 	v := url.Values{"id": {it.ID}, "repo": {it.GitHub.Repo}, "n": {strconv.Itoa(it.GitHub.Number)}}
-	if head := approvalHead(it); head != "" {
+	if head, base := approvalRevision(it); head != "" {
 		v.Set("head", head)
+		v.Set("base", base)
 	}
 	return v.Encode()
 }
 
-// approvalHead is the pull request's head commit as the radar shows it, or "" when
-// gofer cannot vouch for one: the commit its CI summary was read on, unless that
-// summary is contested or from before a hide, or the review mark read another head
-// (WorkItem.ReviewState shows nothing then either).
-func approvalHead(it worklist.WorkItem) string {
+// approvalRevision is the pull request's head commit and base branch as the radar
+// shows them, or "", "" when gofer cannot vouch for them: the commit its CI summary
+// was read on and the base read with it, unless that summary is contested or from
+// before a hide, or the review mark read another head (WorkItem.ReviewState shows
+// nothing then either).
+func approvalRevision(it worklist.WorkItem) (head, base string) {
 	ci := it.GitHub.CI
 	if it.Type != worklist.TypePullRequest || ci == nil || ci.Contested || ci.Stale || !commitSHA(ci.SHA) {
-		return ""
+		return "", ""
+	}
+	base = worklist.BoundCIBase(ci.Base)
+	if base == "" {
+		return "", ""
 	}
 	if m := it.GitHub.MyReview; m != nil && m.Head != "" && !strings.EqualFold(m.Head, ci.SHA) {
-		return ""
+		return "", ""
 	}
-	return strings.ToLower(ci.SHA)
+	return strings.ToLower(ci.SHA), base
+}
+
+// shownRevision is what a row shows of its revision (approvalRevision): the head's
+// short SHA and the base branch.
+type shownRevision struct {
+	Short, Head, Base string
+}
+
+// revision is the row's revision to show, or nil when gofer cannot vouch for one.
+func revision(it worklist.WorkItem) *shownRevision {
+	head, base := approvalRevision(it)
+	if head == "" {
+		return nil
+	}
+	return &shownRevision{Short: head[:7], Head: head, Base: base}
 }
 
 // commitSHA reports whether s is a full commit SHA (SHA-1 or SHA-256).
@@ -756,8 +775,9 @@ func parseSelections(values []string) (pins []comment.Target, ok bool) {
 	for _, v := range values {
 		q, err := url.ParseQuery(v)
 		n, nerr := strconv.Atoi(q.Get("n"))
-		id, repo, head := q.Get("id"), q.Get("repo"), q.Get("head")
-		if err != nil || nerr != nil || id == "" || len(id) > maxPinIDBytes || len(repo) > maxPinRepoBytes || (head != "" && !commitSHA(head)) {
+		id, repo, head, base := q.Get("id"), q.Get("repo"), q.Get("head"), q.Get("base")
+		badRev := head == "" && base != "" || head != "" && (!commitSHA(head) || worklist.BoundCIBase(base) == "")
+		if err != nil || nerr != nil || id == "" || len(id) > maxPinIDBytes || len(repo) > maxPinRepoBytes || badRev {
 			ok = false
 			continue
 		}
@@ -769,7 +789,8 @@ func parseSelections(values []string) (pins []comment.Target, ok bool) {
 			break
 		}
 		// Copied, like the comment: these are kept in receipts and drafts.
-		pins = append(pins, comment.Target{ID: strings.Clone(id), Repo: strings.Clone(repo), Number: n, Head: strings.Clone(strings.ToLower(head))})
+		pins = append(pins, comment.Target{ID: strings.Clone(id), Repo: strings.Clone(repo), Number: n,
+			Head: strings.Clone(strings.ToLower(head)), Base: strings.Clone(base)})
 	}
 	return pins, ok
 }
@@ -791,9 +812,14 @@ func capPins(pins []comment.Target) []comment.Target {
 	return pins
 }
 
-// pinMatches reports whether it still names the destination pin was checked for.
+// pinMatches reports whether it still names the destination pin was checked for, at
+// the revision it showed then: a refill never re-checks a row whose head or base has
+// changed since, which would put a revision the user never saw in the form Approve PR
+// reads.
 func pinMatches(pin comment.Target, it worklist.WorkItem) bool {
-	return pin.ID == it.ID && strings.EqualFold(pin.Repo, it.GitHub.Repo) && pin.Number == it.GitHub.Number
+	head, base := approvalRevision(it)
+	return pin.ID == it.ID && strings.EqualFold(pin.Repo, it.GitHub.Repo) && pin.Number == it.GitHub.Number &&
+		pin.Head == head && pin.Base == base
 }
 
 // pinnedTargets resolves the checked rows against the owner's stored items now. A
@@ -821,7 +847,7 @@ func (h *Handler) pinnedTargets(ctx context.Context, ownerID string, pins []comm
 				Reason: "now points at " + t.Repo + " #" + itoa(t.Number) + "; not the item you checked",
 			})
 		default:
-			t.Head = p.Head // the head the row showed, which the user confirmed
+			t.Head, t.Base = p.Head, p.Base // the revision the row showed, which the user confirmed
 			targets = append(targets, t)
 		}
 	}

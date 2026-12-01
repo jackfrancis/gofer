@@ -51,8 +51,8 @@ func (f *approvingCommenter) approvalCount() int {
 const webHead = "0123456789abcdef0123456789abcdef01234567"
 
 // approveFixture is a radar of someone else's pull requests a/one#1 and b/two#2,
-// the user's own pull request c/mine#5, and an issue d/issue#6, for octocat
-// (account 42); the pull requests' CI was read at webHead.
+// the user's own pull request c/mine#5 (by login), and an issue d/issue#6, for
+// octocat (account 42); the pull requests' CI was read at webHead against main.
 func approveFixture(t *testing.T, c Commenter) *Handler {
 	t.Helper()
 	store := worklist.NewMemoryStore()
@@ -63,7 +63,7 @@ func approveFixture(t *testing.T, c Commenter) *Handler {
 			Meta:   worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.5},
 		}
 		if typ == worklist.TypePullRequest {
-			it.GitHub.CI = &worklist.CISummary{SHA: webHead, Passed: 1}
+			it.GitHub.CI = &worklist.CISummary{SHA: webHead, Base: "main", Passed: 1}
 		}
 		return it
 	}
@@ -79,7 +79,7 @@ func approveFixture(t *testing.T, c Commenter) *Handler {
 }
 
 // approveForm is Approve PR's form for the rows ids name, as the radar renders them
-// for pull requests read at webHead.
+// for pull requests read at webHead against main.
 func approveForm(h *Handler, body string, ids ...string) url.Values {
 	form := commentForm(h, body, ids...)
 	form["item"] = nil
@@ -88,7 +88,7 @@ func approveForm(h *Handler, body string, ids ...string) url.Values {
 		j := strings.LastIndex(ref, "#")
 		n, _ := strconv.Atoi(ref[j+1:])
 		form.Add("item", selectionValue(worklist.WorkItem{ID: id, Type: worklist.TypePullRequest,
-			GitHub: worklist.GitHubRef{Repo: ref[:j], Number: n, CI: &worklist.CISummary{SHA: webHead}}}))
+			GitHub: worklist.GitHubRef{Repo: ref[:j], Number: n, CI: &worklist.CISummary{SHA: webHead, Base: "main"}}}))
 	}
 	form.Set("action", "approve")
 	return form
@@ -126,8 +126,8 @@ func TestApprovePostsAndApproves(t *testing.T) {
 		t.Fatalf("account = %d, want 42 (from github:42)", c.accounts[0])
 	}
 	for _, tg := range c.approvals[0] {
-		if tg.Head != webHead {
-			t.Fatalf("target %s carries head %q, want the row's %s", tg.ID, tg.Head, webHead)
+		if tg.Head != webHead || tg.Base != "main" {
+			t.Fatalf("target %s carries %q against %q, want the row's %s against main", tg.ID, tg.Head, tg.Base, webHead)
 		}
 	}
 	for _, want := range []string{"Posted 2 of 2, approved 2", "view comment", "Approved", "view review"} {
@@ -159,7 +159,6 @@ func TestApproveRefusals(t *testing.T) {
 	}{
 		"no words":        {nil, "/assign @x", []string{"github:a/one#1"}, []string{approveNeedsWords}},
 		"cancelled":       {nil, "/lgtm cancel", []string{"github:a/one#1"}, []string{approveNeedsWords}},
-		"own":             {nil, "/lgtm", []string{"github:a/one#1", "github:c/mine#5"}, []string{"your own pull request", "another checked item cannot be approved"}},
 		"issue":           {nil, "/lgtm", []string{"github:d/issue#6", "github:a/one#1"}, []string{"an issue, not a pull request"}},
 		"cannot":          {&fakeCommenter{enabled: true, connected: true}, "/lgtm", []string{"github:a/one#1"}, []string{"cannot approve pull requests"}},
 		"no-issue cancel": {nil, "/approve no-issue cancel", []string{"github:a/one#1"}, []string{approveNeedsWords}},
@@ -192,7 +191,7 @@ func TestApproveRefusals(t *testing.T) {
 func TestApproveRetryShowsButton(t *testing.T) {
 	c := &approvingCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
 	h := approveFixture(t, c)
-	page := posted(t, h, approveForm(h, "LGTM", "github:c/mine#5"))
+	page := posted(t, h, approveForm(h, "LGTM", "github:d/issue#6"))
 	if !strings.Contains(page, `value="approve" data-comment-approve title=`) || strings.Contains(page, "data-approve-hint hidden") {
 		t.Errorf("the retried form hides Approve PR:\n%s", page)
 	}
@@ -214,9 +213,9 @@ func TestApproveNeedsShownHead(t *testing.T) {
 	}
 }
 
-// The radar's checkbox carries the head its CI was read on, and only one gofer can
-// vouch for.
-func TestApprovalHead(t *testing.T) {
+// The radar's checkbox carries the head its CI was read on and the base read with
+// it, only when gofer can vouch for both, and the row shows them.
+func TestApprovalRevision(t *testing.T) {
 	pr := func(ci *worklist.CISummary, mark *worklist.ReviewMark) worklist.WorkItem {
 		return worklist.WorkItem{Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{CI: ci, MyReview: mark}}
 	}
@@ -225,26 +224,76 @@ func TestApprovalHead(t *testing.T) {
 		it   worklist.WorkItem
 		want string
 	}{
-		"ci":         {pr(&worklist.CISummary{SHA: upper}, nil), webHead},
-		"mark agree": {pr(&worklist.CISummary{SHA: webHead}, &worklist.ReviewMark{Head: webHead}), webHead},
-		"no ci":      {pr(nil, nil), ""},
-		"contested":  {pr(&worklist.CISummary{SHA: webHead, Contested: true}, nil), ""},
-		"stale":      {pr(&worklist.CISummary{SHA: webHead, Stale: true}, nil), ""},
-		"not a sha":  {pr(&worklist.CISummary{SHA: "main"}, nil), ""},
-		"mark other": {pr(&worklist.CISummary{SHA: webHead}, &worklist.ReviewMark{Head: "fedcba9876543210fedcba9876543210fedcba98"}), ""},
-		"issue":      {worklist.WorkItem{Type: worklist.TypeIssue, GitHub: worklist.GitHubRef{CI: &worklist.CISummary{SHA: webHead}}}, ""},
+		"ci":         {pr(&worklist.CISummary{SHA: upper, Base: "main"}, nil), webHead + " main"},
+		"mark agree": {pr(&worklist.CISummary{SHA: webHead, Base: "main"}, &worklist.ReviewMark{Head: webHead}), webHead + " main"},
+		"no base":    {pr(&worklist.CISummary{SHA: webHead}, nil), " "},
+		"bad base":   {pr(&worklist.CISummary{SHA: webHead, Base: "a b"}, nil), " "},
+		"no ci":      {pr(nil, nil), " "},
+		"contested":  {pr(&worklist.CISummary{SHA: webHead, Base: "main", Contested: true}, nil), " "},
+		"stale":      {pr(&worklist.CISummary{SHA: webHead, Base: "main", Stale: true}, nil), " "},
+		"not a sha":  {pr(&worklist.CISummary{SHA: "main", Base: "main"}, nil), " "},
+		"mark other": {pr(&worklist.CISummary{SHA: webHead, Base: "main"}, &worklist.ReviewMark{Head: "fedcba9876543210fedcba9876543210fedcba98"}), " "},
+		"issue":      {worklist.WorkItem{Type: worklist.TypeIssue, GitHub: worklist.GitHubRef{CI: &worklist.CISummary{SHA: webHead, Base: "main"}}}, " "},
 	} {
-		if got := approvalHead(tc.it); got != tc.want {
-			t.Errorf("%s: approvalHead = %q, want %q", name, got, tc.want)
+		head, base := approvalRevision(tc.it)
+		if got := head + " " + base; got != tc.want {
+			t.Errorf("%s: approvalRevision = %q, want %q", name, got, tc.want)
 		}
 	}
 	rec := httptest.NewRecorder()
 	approveFixture(t, &approvingCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}).Index(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if !strings.Contains(rec.Body.String(), "head="+webHead) {
-		t.Error("the radar's checkboxes do not carry the head")
+	body := rec.Body.String()
+	if !strings.Contains(body, "head="+webHead) || !strings.Contains(body, "base=main") {
+		t.Error("the radar's checkboxes do not carry the revision")
 	}
-	if pins, ok := parseSelections([]string{"id=x&repo=a%2Fb&n=1&head=main"}); ok || len(pins) != 0 {
-		t.Errorf("a malformed head was accepted: %+v", pins)
+	if !strings.Contains(body, webHead[:7]+" &rarr; main") {
+		t.Error("the radar does not show the revision Approve PR would approve")
+	}
+	for _, v := range []string{"id=x&repo=a%2Fb&n=1&head=main&base=main", "id=x&repo=a%2Fb&n=1&head=" + webHead, "id=x&repo=a%2Fb&n=1&base=main"} {
+		if pins, ok := parseSelections([]string{v}); ok || len(pins) != 0 {
+			t.Errorf("a malformed revision %q was accepted: %+v", v, pins)
+		}
+	}
+}
+
+// Review P2 (second round): a refill never re-checks a row whose revision changed
+// since it was checked, so Approve PR cannot carry a commit the user did not see.
+func TestRefillLeavesChangedRevisionUnchecked(t *testing.T) {
+	c := &approvingCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	h := approveFixture(t, c)
+	form := commentForm(h, "/lgtm", "github:d/issue#6") // refused: an issue (no revision)
+	form.Set("action", "approve")
+	form.Add("item", selectionValue(worklist.WorkItem{ID: "github:a/one#1", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Repo: "a/one", Number: 1, CI: &worklist.CISummary{SHA: "fedcba9876543210fedcba9876543210fedcba98", Base: "main"}}}))
+	page := posted(t, h, form)
+	if c.approvalCount() != 0 {
+		t.Fatal("something was approved")
+	}
+	if strings.Contains(page, `checked aria-label="Select a/one #1`) {
+		t.Error("a row checked at another commit came back checked")
+	}
+	if !strings.Contains(page, `checked aria-label="Select d/issue #6`) {
+		t.Error("the unchanged row did not come back checked, so the refill was not exercised")
+	}
+	pin := comment.Target{ID: "github:a/one#1", Repo: "a/one", Number: 1, Head: webHead, Base: "main"}
+	it := worklist.WorkItem{ID: pin.ID, Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: "a/one", Number: 1, CI: &worklist.CISummary{SHA: webHead, Base: "main"}}}
+	if !pinMatches(pin, it) {
+		t.Error("an unchanged row is not re-checked")
+	}
+	it.GitHub.CI.Base = "release-1.0"
+	if pinMatches(pin, it) {
+		t.Error("a retargeted row is re-checked")
+	}
+}
+
+// Review P3 (second round): the stored author's login does not refuse Approve PR; a
+// login can be renamed or reused, so GitHub's check by account id decides.
+func TestApproveLoginMatchIsAdvisory(t *testing.T) {
+	c := &approvingCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	h := approveFixture(t, c)
+	posted(t, h, approveForm(h, "/lgtm", "github:a/one#1", "github:c/mine#5"))
+	if c.approvalCount() != 1 || len(c.approvals[0]) != 2 {
+		t.Fatalf("approvals %+v; want both sent on to GitHub's check", c.approvals)
 	}
 }
 

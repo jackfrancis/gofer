@@ -20,7 +20,7 @@ func ciServer(t *testing.T, checkRunsStatus int) *httptest.Server {
 		}
 		switch r.URL.Path {
 		case "/repos/o/r/pulls/42":
-			_, _ = w.Write([]byte(`{"head":{"ref":"fix/x","sha":"abc123"}}`))
+			_, _ = w.Write([]byte(`{"head":{"ref":"fix/x","sha":"abc123"},"base":{"ref":"main"}}`))
 		case "/repos/o/r/commits/abc123/status":
 			_, _ = w.Write([]byte(`{"sha":"abc123","total_count":3,"statuses":[
 				{"context":"pull-o-r-unit","state":"success","target_url":"https://prow.k8s.io/view/gs/kubernetes-ci-logs/pr-logs/pull/o_r/42/pull-o-r-unit/1"},
@@ -99,6 +99,12 @@ func TestCIStatusSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := st.Summary()
+	if sum.Base != "main" {
+		t.Errorf("summary base = %q, want the base read with the head", sum.Base)
+	}
+	if other := (CIStatus{SHA: "def456", Head: "abc123", Base: "main"}).Summary(); other.Base != "" {
+		t.Errorf("checks on another commit than the head kept the base %q", other.Base)
+	}
 	if sum.SHA != "abc123" || sum.Passed != 2 || sum.Pending != 2 || sum.Partial ||
 		strings.Join(sum.Failed, ",") != "build,pull-o-r-e2e" || sum.FailedOmitted != 0 {
 		t.Errorf("summary = %+v", sum)

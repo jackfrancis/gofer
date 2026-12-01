@@ -458,7 +458,7 @@
             <button class="btn btn-primary btn-sm" type="submit" data-comment-post>Post</button>
             {{/* Approve PR (ADR 0012): shown while the comment asks for an approval (comment.ApprovalWords; comment.js mirrors it as the user types). */}}{{if .CommentApprove}}<button class="btn btn-sm" type="submit" name="action" value="approve" data-comment-approve{{if not (and .Comment .Comment.Retry (approvalWords .Comment.Body))}} hidden{{end}} title="Posts this comment on each checked pull request, then approves it as you">Approve PR</button>{{end}}
           </div>
-          {{if .CommentApprove}}<p class="zz-compose-hint" data-approve-hint{{if not (and .Comment .Comment.Retry (approvalWords .Comment.Body))}} hidden{{end}}>Approve PR posts this comment on each checked pull request, one at a time, and once it has posted, submits a review approving it as you{{with userHandle .User}} ({{.}}){{end}}, at the commit the radar shows. Checked items that are gone, hidden or closed by then are skipped, as Post skips them; every other one must be someone else's open pull request still at the commit the radar shows, or nothing is posted. A pull request pushed to while the batch runs gets neither the comment nor the approval. Neither can be taken back from gofer.</p>{{end}}
+          {{if .CommentApprove}}<p class="zz-compose-hint" data-approve-hint{{if not (and .Comment .Comment.Retry (approvalWords .Comment.Body))}} hidden{{end}}>Approve PR posts this comment on each checked pull request, one at a time, and once it has posted, submits a review approving it as you{{with userHandle .User}} ({{.}}){{end}}, at the commit the row shows (beside its number, with the branch it merges into). Checked items that are gone, hidden or closed by then are skipped, as Post skips them; every other one must be someone else's open pull request still at that commit and branch, or nothing is posted. A pull request found pushed to or retargeted right before its comment is skipped. Neither can be taken back from gofer.</p>{{end}}
         </form>
         {{if .CommentToken}}<p class="zz-compose-hint">Commenting uses your personal access token, which expires {{.CommentTokenExpires.Format "January 2, 2006"}}. Connect again with a new one after that.</p>{{end}}
         <form class="zz-compose-disconnect" method="post" action="/auth/github-write/disconnect">
@@ -582,7 +582,8 @@
             </div>
           </div>
           <div class="zz-meta">
-            <span>{{.GitHub.Repo}} #{{.GitHub.Number}}</span>
+            <span>{{.GitHub.Repo}} #{{.GitHub.Number}}</span>{{if $.CommentConnected}}{{with revision .}}
+            <span class="zz-rev" title="The head commit gofer last read ({{.Head}}) and the branch it merges into: what Approve PR would approve">{{.Short}} &rarr; {{.Base}}</span>{{end}}{{end}}
             {{template "author" .}}
             <span class="Label zz-priority {{priorityClass .Meta.Priority}}">{{with .Meta.Priority}}{{.}}{{else}}unranked{{end}}</span>{{with waitingBadge .}}
             <span class="Label zz-waiting-badge" title="{{waitingTitle $.Item}}">{{.}}</span>{{end}}
