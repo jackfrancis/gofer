@@ -7,6 +7,7 @@
 // forgets it. The page grows or shrinks as turns land or hide, so the same offset
 // keeps what was on screen there; a page now shorter ends at its bottom.
 //
+// A redirect that names another anchor (a draft review's receipt) lands there instead.
 // Without this script, or without a saved position, the redirects' #end fragment
 // opens the thread at its bottom, where the newest turn and the composer are, and a
 // <noscript> meta refresh polls for a pending reply.
@@ -47,7 +48,15 @@
     return null;
   }
 
+  // Taken whatever the address says, so a saved offset never outlives this load.
   var y = take();
+  // An address naming another anchor is sent to a place on purpose (a confirmed draft
+  // review lands on its receipt, #pending-review): the browser goes there, never to
+  // the saved offset. Only #end, the fallback, gives way to it.
+  var hash = window.location.hash;
+  if (hash && hash !== "#" && hash !== "#end") {
+    y = null;
+  }
   function restore() {
     if (y !== null) {
       window.scrollTo(0, y);

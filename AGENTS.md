@@ -376,6 +376,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   bottom anchor), the fallback without script or a saved offset; the `<noscript>`
   refresh names the thread without it (`FallbackURL`), since a refresh to the
   address shown, fragment included, is an in-page navigation that fetches nothing.
+  A redirect naming any other anchor (`draftReceiptURL`'s `#pending-review`) lands
+  on it: the saved offset gives way to every fragment but `#end`.
 - Hiding an item (`internal/worklist/hide.go`) is permanent until the owner unhides
   it: no run clears `Meta.HiddenAt`, whatever changes on GitHub. A hidden item
   carries no gofer judgment: `worklist.HideItem` deletes its signals (all but the
