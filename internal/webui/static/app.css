@@ -125,6 +125,15 @@ body {
 .zz-selected-labels li { border: 0; padding: 0; background: none; }
 /* Apply comes first in the markup (the form's default button) but sits on the right. */
 .zz-filter-actions { display: flex; flex-direction: row-reverse; justify-content: flex-start; gap: 6px; margin-top: 4px; }
+/* On narrow screens a filter menu opening under the second or third button would run
+   past the right edge (its Apply off-screen), so every filter menu is anchored to the
+   toolbar's lead group instead: it opens below the group, from its left edge, no wider
+   than the group. */
+@media (max-width: 760px) {
+  .zz-toolbar-lead { position: relative; }
+  .zz-toolbar-lead > .zz-filter { position: static; }
+  .zz-toolbar-lead > .zz-filter > .zz-filter-list { left: 0; right: auto; min-width: 0; width: min(420px, 100%); max-width: none; }
+}
 
 .zz-item {
   border: 1px solid var(--border); border-radius: 8px;

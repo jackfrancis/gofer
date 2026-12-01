@@ -346,7 +346,7 @@
             <summary class="btn btn-sm" title="Choose which projects to show">Projects: {{if .ProjectsFiltered}}{{.SelectedProjects}} of {{len .Projects}}{{else}}All{{end}} &#9662;</summary>
             <form class="zz-menu-list zz-filter-list" method="post" action="/items/projects">
               <input type="hidden" name="offered" value="{{.ProjectsOffered}}">
-              <label class="zz-filter-opt zz-filter-all" hidden><input type="checkbox" name="all" value="1" data-filter-all disabled{{if not .ProjectsFiltered}} checked{{end}}> Select all</label>
+              <label class="zz-filter-opt zz-filter-all" hidden><input type="checkbox" name="all" value="1" data-filter-all disabled{{if and .Projects (eq .SelectedProjects (len .Projects))}} checked{{end}}> Select all</label>
               <div class="zz-filter-options">
                 {{range .Projects}}
                 <label class="zz-filter-opt"><input type="checkbox" name="project" value="{{.Name}}" data-filter-project{{if .Selected}} checked{{end}}> <span class="zz-filter-name">{{.Name}}</span> <span class="zz-filter-count">{{.Count}}</span></label>
@@ -364,7 +364,7 @@
             <summary class="btn btn-sm" title="Choose which labels to show, within the selected projects">Labels: {{if .LabelsFiltered}}{{.SelectedLabels}} of {{len .Labels}}{{else}}All{{end}} &#9662;</summary>
             <form class="zz-menu-list zz-filter-list" method="post" action="/items/labels">
               <input type="hidden" name="offered" value="{{.LabelsOffered}}">
-              <label class="zz-filter-opt zz-filter-all" hidden><input type="checkbox" name="all" value="1" data-filter-all disabled{{if not .LabelsFiltered}} checked{{end}}> Select all</label>
+              <label class="zz-filter-opt zz-filter-all" hidden><input type="checkbox" name="all" value="1" data-filter-all disabled{{if and .Labels (eq .SelectedLabels (len .Labels))}} checked{{end}}> Select all</label>
               <div class="zz-filter-options">
                 {{range .Labels}}
                 {{if .None}}<label class="zz-filter-opt"><input type="checkbox" name="nolabel" value="1" data-filter-label{{if .Selected}} checked{{end}}> <span class="zz-filter-name zz-filter-none">{{.Name}}</span> <span class="zz-filter-count">{{.Count}}</span></label>
@@ -383,7 +383,7 @@
             <summary class="btn btn-sm" title="Choose whose items to show, within the selected projects and labels">Authors: {{if .AuthorsFiltered}}{{.SelectedAuthors}} of {{len .Authors}}{{else}}All{{end}} &#9662;</summary>
             <form class="zz-menu-list zz-filter-list" method="post" action="/items/authors">
               <input type="hidden" name="offered" value="{{.AuthorsOffered}}">
-              <label class="zz-filter-opt zz-filter-all" hidden><input type="checkbox" name="all" value="1" data-filter-all disabled{{if not .AuthorsFiltered}} checked{{end}}> Select all</label>
+              <label class="zz-filter-opt zz-filter-all" hidden><input type="checkbox" name="all" value="1" data-filter-all disabled{{if and .Authors (eq .SelectedAuthors (len .Authors))}} checked{{end}}> Select all</label>
               <div class="zz-filter-options">
                 {{range .Authors}}
                 {{if .None}}<label class="zz-filter-opt"><input type="checkbox" name="noauthor" value="1" data-filter-author{{if .Selected}} checked{{end}}> <span class="zz-filter-name zz-filter-none">{{.Login}}</span> <span class="zz-filter-count">{{.Count}}</span></label>

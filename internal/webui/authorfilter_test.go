@@ -369,3 +369,41 @@ func TestMatchedFilters(t *testing.T) {
 		}
 	}
 }
+
+// authorMenu is the author filter's form in page, or "" when the page has none.
+func authorMenu(page string) string {
+	i := strings.Index(page, `action="/items/authors"`)
+	if i < 0 {
+		return ""
+	}
+	j := strings.Index(page[i:], "</form>")
+	return page[i : i+j]
+}
+
+// "Select all" starts from the options the checklist renders, not from whether a filter
+// is saved: once a deselected author's last item leaves the radar, every remaining
+// option is checked, and so is "Select all". With an option unchecked, or no option at
+// all, it is not.
+func TestAuthorFilterSelectAllFollowsRenderedOptions(t *testing.T) {
+	mk := func(n int, author string) worklist.WorkItem {
+		return worklist.WorkItem{ID: "i" + strconv.Itoa(n), GitHub: worklist.GitHubRef{Repo: "o/r", Number: n, Title: "t-" + strconv.Itoa(n), Author: author}}
+	}
+	store := worklist.NewMemoryStore()
+	store.Seed("u1", mk(1, "alice"), mk(2, "carol"))
+	h := New(fakeSessions{&session.User{ID: "u1"}}, store, &recordPipeline{}, reconnectProviders{false}, false, nil)
+	const checked = "data-filter-all disabled checked"
+
+	// bob was deselected, and his last item has since left the radar.
+	page := getIndexWith(t, h, authorCookie("alice", "carol"))
+	if !strings.Contains(page, "Authors: 2 of 2") || !strings.Contains(authorMenu(page), checked) {
+		t.Error(`with every rendered author checked, "Select all" must start checked`)
+	}
+	page = getIndexWith(t, h, authorCookie("alice"))
+	if !strings.Contains(page, "Authors: 1 of 2") || strings.Contains(authorMenu(page), checked) {
+		t.Error(`with an author unchecked, "Select all" must start unchecked`)
+	}
+	out := renderPage(t, pageData{View: "worklist", AuthorsFiltered: true})
+	if menu := authorMenu(out); menu == "" || strings.Contains(menu, checked) {
+		t.Error(`with no options the menu stays reachable and "Select all" must not start checked`)
+	}
+}

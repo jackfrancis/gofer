@@ -13,6 +13,13 @@
         return;
       }
       var boxes = Array.prototype.slice.call(form.querySelectorAll("[data-filter-project], [data-filter-label], [data-filter-author]"));
+      var allChecked = function () {
+        return boxes.length > 0 && boxes.every(function (x) { return x.checked; });
+      };
+      // Start from the boxes as rendered (or as the browser restored them), not from
+      // whether a filter is saved: a deselected option that left the radar leaves
+      // every remaining one checked.
+      all.checked = allChecked();
       all.disabled = false;
       all.closest("label").hidden = false;
       all.addEventListener("change", function () {
@@ -20,7 +27,7 @@
       });
       boxes.forEach(function (b) {
         b.addEventListener("change", function () {
-          all.checked = boxes.every(function (x) { return x.checked; });
+          all.checked = allChecked();
         });
       });
     });
