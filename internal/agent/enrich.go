@@ -103,10 +103,13 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	// ciRead records the commit of the CI summary each item had as read, sent with a
 	// CI write so the merge can tell another run stored CI for another head meanwhile
 	// (worklist.SettleCI).
+	// Its contest revision goes with it, so a contest recorded since is not cleared
+	// by a run that never saw it.
 	ciRead := make([]string, len(items))
+	ciReadRev := make([]uint64, len(items))
 	for i := range items {
 		if c := items[i].GitHub.CI; c != nil {
-			ciRead[i] = c.SHA
+			ciRead[i], ciReadRev[i] = c.SHA, c.ContestRev
 		}
 	}
 	open := func(it worklist.WorkItem) bool {
@@ -189,7 +192,7 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 				items[i].GitHub.MyReview = nil
 			}
 			if ciChanged[i] {
-				items[i].GitHub.CIRead = &ciRead[i]
+				items[i].GitHub.CIRead, items[i].GitHub.CIReadRev = &ciRead[i], ciReadRev[i]
 			}
 			out = append(out, items[i])
 		}

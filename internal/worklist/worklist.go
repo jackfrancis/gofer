@@ -111,6 +111,9 @@ type GitHubRef struct {
 	// stored: the commit of the CI summary the run read ("" for none), so the merge
 	// can tell when another run stored CI for another head since (SettleCI).
 	CIRead *string `json:"ci_read,omitempty"`
+	// CIReadRev travels with CIRead, never stored: the ContestRev of the CI summary
+	// the run read, so only a run that read a contest can clear it (SettleCI).
+	CIReadRev uint64 `json:"ci_read_rev,omitempty"`
 }
 
 // CISummary is the CI picture of one pull request's head commit: how many jobs
@@ -143,11 +146,19 @@ type CISummary struct {
 	// for another head than the CI stored after its run read it (GitHubRef.CIRead),
 	// so overlapping runs read different heads and which is the later is unknown.
 	// The stored summary was kept, since a write never rolls the CI back to a head it
-	// cannot show is later, and the review badge shows nothing beside it
-	// (WorkItem.ReviewState), whatever mark lands later. The next enrich write made
-	// over it (its run read this summary) clears it (SettleCI); Equal tells it apart,
-	// so an unchanged read is still written.
+	// cannot show is later, the review badge shows nothing beside it
+	// (WorkItem.ReviewState), whatever mark lands later, and the page labels it as
+	// the last known result. The next enrich write made over it (its run read this
+	// summary, contest included: CIRead and CIReadRev) clears it (SettleCI); Equal
+	// tells it apart, so an unchanged read is still written.
 	Contested bool `json:"contested,omitempty"`
+	// ContestRev counts the contests recorded on this pull request's CI: SettleCI
+	// raises it with each one and carries it across every other write, so it never
+	// moves back. A write clears a contest only if its run read this revision
+	// (GitHubRef.CIReadRev): a contest leaves the SHA as it was, so a run that read
+	// the same summary before the contest would otherwise look as if it had read
+	// it. Equal ignores it, since a fresh read never carries it.
+	ContestRev uint64 `json:"contest_rev,omitempty"`
 }
 
 // CIJob is one failed job as FailedJobs returns it.

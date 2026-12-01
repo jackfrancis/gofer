@@ -591,11 +591,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`worklist.KeepCI`, in the merge), so every pass but enrich's CI pass (refresh,
   retire, rank, and an enrich write that changed only the timeline) sends none: never write back CI from a run's read, which may be a projection or
   older than an enrich that landed meanwhile. Every enrich CI write carries the
-  commit of the summary its run read (`GitHubRef.CIRead`, write-only, never stored),
-  and a write that would replace CI another run stored since for another head is
-  refused: the stored summary is kept, marked `Contested`, since which run read the
-  later head is unknown (`worklist.SettleCI`); only a write made over the contested
-  summary clears it. CI pages after the first are pinned to
+  commit and contest revision of the summary its run read (`GitHubRef.CIRead`,
+  `CIReadRev`, write-only, never stored), and a write that would replace CI another
+  run stored since for another head is refused: the stored summary is kept, marked
+  `Contested` under a new `ContestRev`, since which run read the later head is
+  unknown (`worklist.SettleCI`), and the page labels it as last known, with its
+  commit. Only a write whose run read that revision clears it: a contest keeps the
+  SHA, so the SHA alone cannot tell a read made before the contest from one made
+  after. The revision only rises, and `Contested`/`ContestRev` are set by `SettleCI`
+  alone, never taken from a run. CI pages after the first are pinned to
   the commit the first resolved, since a named ref can advance between pages. After
   a projected read, enrich writes the fresh summary through `WorkItem.SetCI`, which
   drops the projection marker, since a cut summary compares equal to fresh data it

@@ -276,8 +276,15 @@ func TestSettleCIKeepsAContestedSummary(t *testing.T) {
 		it := reviewedPR(nil)
 		if s != "" {
 			it.GitHub.CI = &CISummary{SHA: s, Passed: 1, Contested: contested}
+			if contested {
+				it.GitHub.CI.ContestRev = 1
+			}
 		}
 		return it
+	}
+	readRev := func(in WorkItem, rev uint64) WorkItem {
+		in.GitHub.CIReadRev = rev
+		return in
 	}
 	for _, tc := range []struct {
 		name          string
@@ -290,7 +297,11 @@ func TestSettleCIKeepsAContestedSummary(t *testing.T) {
 		{"would roll CI back from B", []WorkItem{storedCI(reviewB, false)}, write(sha("")), reviewB, true, ReviewNone},
 		{"would roll CI back from B, read another", []WorkItem{storedCI(reviewB, false)}, write(sha(strings.ToUpper(reviewC()))), reviewB, true, ReviewNone},
 		{"CI unchanged since read", []WorkItem{storedCI(reviewB, false)}, write(sha(reviewB)), reviewA, false, ReviewCurrent},
-		{"made over a contested summary", []WorkItem{storedCI(reviewB, true)}, write(sha(reviewB)), reviewA, false, ReviewCurrent},
+		{"made over a contested summary", []WorkItem{storedCI(reviewB, true)}, readRev(write(sha(reviewB)), 1), reviewA, false, ReviewCurrent},
+		// Read the same summary before the contest: the SHA matches, the revision does not.
+		{"read before the contest, other head", []WorkItem{storedCI(reviewB, true)}, write(sha(reviewB)), reviewB, true, ReviewNone},
+		{"read before the contest, same head", []WorkItem{storedCI(reviewA, true)}, write(sha(reviewA)), reviewA, true, ReviewNone},
+		{"no CIRead sent, contest stands", []WorkItem{storedCI(reviewA, true)}, write(nil), reviewA, true, ReviewNone},
 		{"CI stored meanwhile for the same head", []WorkItem{storedCI(reviewA, false)}, write(sha("")), reviewA, false, ReviewCurrent},
 		{"same head, contest stands", []WorkItem{storedCI(reviewA, true)}, write(sha("")), reviewA, true, ReviewNone},
 		{"nothing stored since", []WorkItem{storedCI("", false)}, write(sha("")), reviewA, false, ReviewCurrent},
@@ -320,8 +331,9 @@ func TestSettleCIKeepsAContestedSummary(t *testing.T) {
 
 // Three runs start with no CI and no mark. Whichever of the two CI writes lands
 // first, the other is refused and the contest is remembered on the CI, so a
-// delayed mark-only write confirming the review of A never shows green; a later
-// write made over the contested summary settles it.
+// delayed mark-only write confirming the review of A never shows green, nor does a
+// delayed write whose run read the same summary before the contest; a later write
+// made over the contested summary, contest revision included, settles it.
 func TestContestedCIOutlivesLaterMarkWrites(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, order := range [][]string{{reviewB, reviewA}, {reviewA, reviewB}} {
@@ -344,9 +356,27 @@ func TestContestedCIOutlivesLaterMarkWrites(t *testing.T) {
 		if st := state[0].ReviewState(); st != ReviewNone {
 			t.Fatalf("%s then %s: badge %q beside contested CI for %s", order[0][:1], order[1][:1], st, state[0].GitHub.CI.SHA[:1])
 		}
-		// The next refresh reads the contested summary and writes over it.
-		readNow := state[0].GitHub.CI.SHA
-		merge(&CISummary{SHA: reviewA, Passed: 3}, &readNow, NewReviewMark(reviewA, at, reviewA).OverRead(state[0].GitHub.MyReview))
+		readNow, revNow := state[0].GitHub.CI.SHA, state[0].GitHub.CI.ContestRev
+		// A delayed write whose run read the same summary before the contest leaves
+		// it standing: the SHA it read matches, the contest revision does not.
+		stale := state[0].GitHub.CI.SHA
+		merge(&CISummary{SHA: stale, Passed: 9}, &stale, NewReviewMark(reviewA, at, reviewA).OverRead(state[0].GitHub.MyReview))
+		if ci := state[0].GitHub.CI; !ci.Contested || ci.ContestRev != revNow || state[0].ReviewState() != ReviewNone {
+			t.Fatalf("%s then %s: a write that never saw the contest cleared it: CI %+v", order[0][:1], order[1][:1], ci)
+		}
+		// The next refresh reads the contested summary, contest revision included, and
+		// writes over it.
+		in := reviewedPR(NewReviewMark(reviewA, at, reviewA).OverRead(state[0].GitHub.MyReview))
+		in.GitHub.CI, in.GitHub.CIRead, in.GitHub.CIReadRev = &CISummary{SHA: reviewA, Passed: 3}, &readNow, revNow
+		batch := []WorkItem{in}
+		NewRunPolicy(nil).Apply(batch)
+		state = MergeRunItems(state, batch)
+		if state[0].GitHub.CIReadRev != 0 || state[0].GitHub.CIRead != nil {
+			t.Fatal("CIRead or CIReadRev stored")
+		}
+		if state[0].GitHub.CI.ContestRev != revNow {
+			t.Fatalf("contest revision moved on a clear: %d, want %d", state[0].GitHub.CI.ContestRev, revNow)
+		}
 		if st := state[0].ReviewState(); st != ReviewCurrent || state[0].GitHub.CI.Contested {
 			t.Fatalf("%s then %s: after a write over the contested CI, badge %q, CI %+v", order[0][:1], order[1][:1], st, state[0].GitHub.CI)
 		}

@@ -790,3 +790,31 @@ func TestReviewMarkSurvivesOtherWriteBacks(t *testing.T) {
 		t.Fatalf("rank reverted the mark to %+v", sink.items[0].GitHub.MyReview)
 	}
 }
+
+// A refresh that reads a contested summary sends its contest revision with the
+// commit it read, so its write settles the contest it saw.
+func TestRunEnrichSettlesTheContestItRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), enrichReserve+time.Minute)
+	defer cancel()
+	store := worklist.NewMemoryStore()
+	store.Seed("me", worklist.WorkItem{ID: "pr", Source: "github", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Author: "owner",
+			CI: &worklist.CISummary{SHA: markB, Passed: 1, Contested: true, ContestRev: 3}}})
+	srv := displayServer(markA, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"user":{"login":"me"},"state":"APPROVED","submitted_at":"2026-01-01T00:00:00Z","commit_id":"` + markA + `"}]`))
+	})
+	defer srv.Close()
+	if err := Run(ctx, Params{JobType: JobEnrich, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "t"}, NewStoreSink(store, "me")); err != nil {
+		t.Fatal(err)
+	}
+	it, _, err := store.Get(ctx, "me", "pr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ci := it.GitHub.CI; ci == nil || ci.SHA != markA || ci.Contested || ci.ContestRev != 3 {
+		t.Fatalf("CI = %+v, want the fresh read of %s, contest settled, revision kept", ci, markA)
+	}
+	if st := it.ReviewState(); st != worklist.ReviewCurrent {
+		t.Fatalf("badge %q, want Reviewed once the contest is settled", st)
+	}
+}

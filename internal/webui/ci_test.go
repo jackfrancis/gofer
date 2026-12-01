@@ -119,3 +119,38 @@ func TestThreadLabelsRetiredItemCI(t *testing.T) {
 		t.Fatalf("a retired item's CI must be labeled as last known:\n%s", out)
 	}
 }
+
+// A contested summary (refreshes disagreed about the head) is labeled as the last
+// known result for its commit, on the radar and the Discuss page; the label names
+// only a commit ID.
+func TestContestedCILabeledLastKnown(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	pr := worklist.WorkItem{ID: "github:o/r#1", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Number: 1, Repo: "o/r", Title: "A PR", CI: &worklist.CISummary{SHA: sha, Passed: 1}}}
+	ciOf := func(out string) string {
+		i := strings.Index(out, `class="zz-ci"`)
+		if i < 0 {
+			t.Fatalf("no CI section:\n%s", out)
+		}
+		s := out[i:]
+		return s[:strings.Index(s, "</ul>")]
+	}
+	const note = "Last known CI results, for commit aaaaaaa; refreshes saw different head commits"
+	for _, view := range []string{"worklist", "thread"} {
+		data := pageData{View: view, Item: pr, Items: []worklist.WorkItem{pr}, ConvEnabled: true}
+		if strings.Contains(ciOf(renderPage(t, data)), "Last known") {
+			t.Fatalf("%s: uncontested CI labeled last known", view)
+		}
+		c := pr
+		ci := *pr.GitHub.CI
+		ci.Contested = true
+		c.GitHub.CI = &ci
+		data.Item, data.Items = c, []worklist.WorkItem{c}
+		if got := ciOf(renderPage(t, data)); !strings.Contains(got, note) || !strings.Contains(got, "1 CI job successful") {
+			t.Fatalf("%s: contested CI not labeled:\n%s", view, got)
+		}
+	}
+	if ciCommit("main") != "" || ciCommit("abc") != "" || ciCommit(strings.ToUpper(sha)) != "aaaaaaa" {
+		t.Fatal("ciCommit admits only commit IDs")
+	}
+}
