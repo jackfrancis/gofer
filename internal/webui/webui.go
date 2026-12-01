@@ -538,7 +538,9 @@ func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid form", http.StatusBadRequest)
 		return
 	}
-	if r.PostFormValue("mode") == composeComment {
+	// Approve PR always posts a comment: without script it is offered whatever the
+	// picker says.
+	if r.PostFormValue("mode") == composeComment || r.PostFormValue("action") == "approve" {
 		h.threadComment(w, r, user)
 		return
 	}
@@ -846,7 +848,9 @@ func (h *Handler) HideMessage(w http.ResponseWriter, r *http.Request) {
 				return nil, nil
 			}
 			j, ok := current[i].TurnIndex(key)
-			if !ok || !current[i].SetHidden(j, hidden) {
+			// A comment whose post may still be running is not hidden yet: its post
+			// removes it if GitHub took nothing, which a toggled turn forbids.
+			if !ok || current[i].CommentInFlight(j, h.now(), commentFlightWindow) || !current[i].SetHidden(j, hidden) {
 				return nil, nil
 			}
 			return current[i : i+1], nil
@@ -1487,6 +1491,8 @@ var funcs = template.FuncMap{
 	"isSecondOpinionRequest": isSecondOpinionRequest,
 	"isSynthesisRequest":     isSynthesisRequest,
 	"isDraftReviewRequest":   isDraftReviewRequest,
+	"commentPosting":         commentPosting,
+	"commentInterrupted":     commentInterrupted,
 	"approvalCommands":       func() string { return worklist.ApprovalCommands },
 	"approvalIn":             func(body string) bool { return strings.HasSuffix(body, worklist.ApprovalCommands) },
 	"submittedView": func(submitted, link, body, prURL string) submittedView {

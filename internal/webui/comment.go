@@ -662,6 +662,19 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 			view.Error = "Approve PR needs every checked item to be a pull request whose latest commit gofer has read; nothing was posted."
 			return
 		}
+	}
+	// A thread's comment is recorded before it goes to GitHub (markThreadComment), so
+	// a pod that exits mid-post leaves a record that it may have posted. If that write
+	// fails, nothing is posted.
+	var marker string
+	if thread != "" {
+		var ok bool
+		if marker, ok = h.markThreadComment(ctx, userID, thread, targets[0], body, approve); !ok {
+			view.Error = "gofer could not note this comment in the conversation before posting it, so nothing was posted. Try again in a moment."
+			return
+		}
+	}
+	if approve {
 		results, err = ap.PostAndApprove(ctx, userID, account, targets, body)
 	} else {
 		results, err = h.commenter.Post(ctx, userID, targets, body)
@@ -693,7 +706,7 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 	if thread != "" {
 		// A thread's comment is its item's alone (postComment): one that reached
 		// GitHub, or may have, is recorded in the conversation.
-		view.Unrecorded = !h.recordThreadComment(ctx, userID, thread, body, results)
+		view.Unrecorded = !h.settleThreadComment(ctx, userID, thread, marker, targets[0], results)
 	} else if view.Posted == 0 && view.Unknown == 0 && (errors.Is(err, comment.ErrNotConnected) || !h.connectedNow(ctx, userID)) {
 		// Nothing reached GitHub and the grant is gone (missing, or a 401 GitHub
 		// confirmed, which deletes it): the radar shows the connect prompt, not the
@@ -706,32 +719,66 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 		"approve", approve, "approved", view.Approved, "approve_unknown", view.ApproveUnknown, "thread", thread != "")
 }
 
-// recordWriteTimeout bounds recording a thread's comment, which runs after the
-// batch's own deadline may have passed.
+// recordWriteTimeout bounds each write of a thread's comment record, which may run
+// after the batch's own deadline has passed.
 const recordWriteTimeout = 10 * time.Second
 
-// recordThreadComment records, as a RoleComment turn on the item's thread, a
-// thread's comment that reached GitHub or may have (Posted or Unknown), with what
-// became of its approval, and reports whether nothing was left unrecorded: true when
-// there was nothing to record. Each display field is bounded as a receipt's is.
-func (h *Handler) recordThreadComment(ctx context.Context, userID, thread, body string, results []comment.Result) bool {
+// commentFlightWindow is how long a thread's comment may stay pending while its post
+// still runs (the batch's deadline, then its settling write, and a margin): until
+// then the owner cannot hide the turn, and after it a turn still pending was
+// interrupted, which the thread says.
+const commentFlightWindow = postTimeout + recordWriteTimeout + time.Minute
+
+// markThreadComment records a thread's comment, about to go to target, as a pending
+// RoleComment turn (worklist.AppendComment, which checks the item still names
+// target), and returns the turn's key, or ok=false when it could not be recorded.
+func (h *Handler) markThreadComment(ctx context.Context, userID, thread string, target comment.Target, body string, approve bool) (key string, ok bool) {
+	pc := &worklist.PostedComment{Pending: true, Approve: approve}
+	if approve {
+		pc.Commit = target.Head
+	}
+	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleComment, Content: body, Comment: pc, At: h.now().UTC()}
+	wctx, cancel := context.WithTimeout(ctx, recordWriteTimeout)
+	defer cancel()
+	stored, err := worklist.AppendComment(wctx, h.store, userID, thread, commentDestination(target), msg)
+	if !stored {
+		slog.WarnContext(ctx, "thread comment: could not record it before posting; not posted", "user", userID, "err", err)
+	}
+	return msg.ID, stored
+}
+
+// commentDestination is the GitHub item target names.
+func commentDestination(t comment.Target) worklist.CommentDestination {
+	return worklist.CommentDestination{Repo: t.Repo, Number: t.Number}
+}
+
+// settleThreadComment settles the pending turn key once the post returned, and
+// reports whether nothing was left unrecorded. A comment that reached GitHub, or may
+// have (Posted or Unknown), is recorded with what became of its approval, each
+// display field bounded as a receipt's is, but only while the item still names the
+// pull request it went to (worklist.SettleComment); one GitHub certainly did not
+// take is removed (worklist.DropPendingComment). A turn left pending by a failed
+// write says, once its post's window has passed, that the comment may have posted.
+func (h *Handler) settleThreadComment(ctx context.Context, userID, thread, key string, target comment.Target, results []comment.Result) bool {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordWriteTimeout)
+	defer cancel()
 	if len(results) != 1 || !(results[0].Posted || results[0].Unknown) {
+		if dropped, err := worklist.DropPendingComment(wctx, h.store, userID, thread, key); !dropped {
+			slog.WarnContext(ctx, "thread comment: not posted, but its pending record stays", "user", userID, "err", err)
+		}
 		return true
 	}
 	res := results[0]
-	pc := &worklist.PostedComment{URL: receiptURL(res.CommentURL), Unknown: !res.Posted}
+	pc := worklist.PostedComment{URL: receiptURL(res.CommentURL), Unknown: !res.Posted}
 	if res.Approve {
 		pc.Approve, pc.Approved, pc.ApproveUnknown = true, res.Approved, res.ApproveUnknown
 		pc.ReviewURL = receiptURL(res.ReviewURL)
-		pc.Commit = res.Head
+		pc.Commit = target.Head
 		if !res.Approved && !res.ApproveUnknown {
 			pc.ApproveNote = receiptText(res.ApproveError, maxReceiptText)
 		}
 	}
-	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleComment, Content: body, Comment: pc, At: h.now().UTC()}
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordWriteTimeout)
-	defer cancel()
-	stored, err := worklist.AppendComment(wctx, h.store, userID, thread, msg)
+	stored, err := worklist.SettleComment(wctx, h.store, userID, thread, key, commentDestination(target), pc)
 	if !stored {
 		slog.WarnContext(ctx, "thread comment posted, but not recorded in the thread", "user", userID, "err", err)
 	}

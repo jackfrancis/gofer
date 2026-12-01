@@ -28,6 +28,7 @@ type fakeCommenter struct {
 	refuseAll          string // targets refused with this reason, and no batch error
 	refuseAfter        int    // with refuseAll: how many targets post before the refusals
 	dropGrant          bool   // with refuseAll: the refusal is a confirmed 401, which deletes the grant
+	onPost             func() // when set, Post calls it first (a write landing while GitHub is asked)
 
 	mu       sync.Mutex
 	posts    [][]comment.Target
@@ -42,6 +43,9 @@ func (f *fakeCommenter) State(context.Context, string) (bool, bool) {
 }
 
 func (f *fakeCommenter) Post(_ context.Context, _ string, targets []comment.Target, body string) ([]comment.Result, error) {
+	if f.onPost != nil {
+		f.onPost()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.postErr != nil {

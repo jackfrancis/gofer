@@ -925,11 +925,21 @@ Wired on the web-tier side; they define what a runtime must respect:
   the bulk comment for one item (`postComment`, `runBatch` with a thread): same key,
   same-origin and URL-encoded checks, pinned selection, and a form naming any other
   item, or more than one, posts nothing. Its outcome shows on that thread only
-  (`commentView.Thread`); a comment that posted nothing comes back in the composer,
-  and nothing is kept for after reconnecting. A comment that posted, or may have, is
-  recorded as a `worklist.RoleComment` turn (`worklist.AppendComment`, web tier only;
-  `AppendReply` clears `Message.Comment` on any reply) with what became of it and of
-  the approval. That role is neither question nor answer: rules about pending,
+  (`commentView.Thread`), hidden item included; a comment that posted nothing comes
+  back in the composer only while the item still names its destination
+  (`pinMatches`; otherwise it is shown to copy), and nothing is kept for after
+  reconnecting. Without script a `<noscript>` block explains Comment and offers Approve
+  PR (`action=approve` always posts a comment). The comment is recorded as a
+  `worklist.RoleComment` turn BEFORE it is posted, `Pending` (`worklist.AppendComment`;
+  if that fails nothing is posted), then settled (`SettleComment`) or, when GitHub
+  certainly took nothing, removed (`DropPendingComment`); each write checks the item
+  still names the repository and number (`CommentDestination`), and a mismatch
+  removes the pending turn. Removal is the one single-turn removal from a thread, only
+  of a turn never toggled (it would move `VisibilityRev` back), so a comment in flight
+  cannot be hidden (`CommentInFlight`, `commentFlightWindow`); one still pending after
+  it reads as interrupted. Web tier only: `AppendReply` clears `Message.Comment` on any
+  reply. Hiding a comment turn withholds gofer's copy only: Discuss still reads the
+  item's GitHub comments as live context. That role is neither question nor answer: rules about pending,
   stalled, retried or answered turns read only `RoleUser`/`RoleAgent`, so never treat
   "not a user turn" as "an agent turn" (`Unpaired` skips it explicitly). Models read
   it as the user's words said on GitHub (`worklist.PostedCommentText`, in converse,

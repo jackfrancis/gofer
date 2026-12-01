@@ -116,6 +116,7 @@
     modeSel.addEventListener("change", function () {
       applyMode();
       if (!commenting()) {
+        seq++; // drop any lookup still in flight
         close();
       }
     });
@@ -334,7 +335,9 @@
     var mine = ++seq;
     var t = token;
     lookup(rs).then(function (answer) {
-      if (mine !== seq) {
+      // A lookup that ends after the thread composer left Comment mode is dropped:
+      // its list would open over the review box and take its Enter or Tab.
+      if (mine !== seq || !commenting()) {
         return;
       }
       var users = answer.users || [];
@@ -351,7 +354,7 @@
       shown = starts.concat(contains).slice(0, maxShown);
       render(answer, answer.selected || rs.length);
     }, function () {
-      if (mine === seq) {
+      if (mine === seq && commenting()) {
         note("Suggestions are unavailable right now");
       }
     });

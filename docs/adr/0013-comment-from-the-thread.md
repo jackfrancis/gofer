@@ -20,7 +20,9 @@ GitHub, so a later question, review or draft is asked without it.
    the model picker is hidden and Send posts the box on GitHub as the owner's comment
    on the thread's item. The server reads the mode (`POST /items/thread`, form
    `mode=comment`), so the picker works without script; the script only hides what the
-   other mode does not use. The picker shows only while commenting is connected and the
+   other mode does not use. Without script a `<noscript>` block says what Comment does
+   and offers Approve PR outright (`action=approve` always posts a comment; the server
+   checks the words). The picker shows only while commenting is connected and the
    item is on the radar (open, not hidden); connecting stays on the radar.
 2. **It is the bulk comment, for one item.** The post goes through the same code
    (`postComment`, `runBatch`): the radar's one-time form key minted with the page, the
@@ -28,26 +30,43 @@ GitHub, so a later question, review or draft is asked without it.
    number (`selectionValue`), the grant re-read before the write, and the same results.
    A thread's form must name its own item and nothing else. Its outcome is shown on that
    thread only (`commentView.Thread`), and a comment that posted nothing comes back in
-   the composer, in Comment mode, with the reason. Nothing is kept for after
-   reconnecting: the thread says to connect on the radar.
+   the composer, in Comment mode, with the reason, but only while the item still names
+   the repository and number it was written for (`pinMatches`): if a write-back
+   changed them, the page shows the comment to copy instead of putting it back ready to
+   send to another item. The outcome shows even if the item was hidden meanwhile.
+   Nothing is kept for after reconnecting: the thread says to connect on the radar.
 3. **Approve PR is offered beside Send** while the comment asks for an approval
    (`comment.ApprovalWords`), on a pull request whose revision gofer can vouch for
    (`approvalRevision`), which the page shows. It runs ADR 0012's checks and order
    unchanged: the comment, then an approving review pinned to that revision.
 4. **The comment is recorded in the thread** as a turn of its own role,
    `worklist.RoleComment`, carrying what became of it (`Message.Comment`: the link,
-   whether GitHub's answer was lost, and the approval's outcome). A comment that
-   certainly posted, or may have, is recorded; one refused before posting is not. The
-   web tier alone writes it (`worklist.AppendComment`); `AppendReply` clears the field
-   on any reply, and a run's write-back carries no thread.
+   whether GitHub's answer was lost, and the approval's outcome). The turn is written
+   BEFORE the comment goes to GitHub, marked `Pending` (`worklist.AppendComment`; if
+   that write fails, nothing is posted), so a web pod that exits mid-post leaves a
+   record that it may have posted. When the post returns, a comment that certainly
+   posted, or may have, settles the turn (`worklist.SettleComment`); one GitHub
+   certainly did not take removes it (`worklist.DropPendingComment`). A turn still
+   pending after the post's window (`commentFlightWindow`) says it was interrupted and
+   may be on GitHub. Every write checks the item still names the repository and number
+   the comment went to: a write-back can change them under the same ID, and a comment
+   must never appear in another pull request's conversation as the owner's words (on a
+   mismatch the pending turn is removed and the receipt says it is unrecorded). The
+   removal is the only removal of a single turn from a thread, and only of one never
+   hidden or unhidden (removing a toggled turn would move `VisibilityRev` back), so a
+   turn whose post may still run cannot be hidden (`CommentInFlight`). The web tier
+   alone writes these turns; `AppendReply` clears the field on any reply, and a run's
+   write-back carries no thread.
 5. **Nothing waits on it, and every model reads it as the owner's word.** Every rule
    about pending, stalled, retried or answered turns reads `RoleUser` and `RoleAgent`
    only, so a comment turn is never pending, never retried, never the "latest
    question", and never answered. Discuss, research and the review drafter read it as
    the user's words said on GitHub (`worklist.PostedCommentText`), so it counts toward
    what the conversation agreed, and like any new visible turn it makes research stale.
-   The owner can hide it like any turn: hidden, it is withheld from the model, and the
-   comment stays on GitHub.
+   The owner can hide it like any turn: hidden, gofer's copy is withheld from the model,
+   but the comment itself stays on GitHub, and Discuss reads the item's recent GitHub
+   comments as live context, so the model can still see it there. The Hide button
+   says so.
 
 ## Consequences
 

@@ -215,12 +215,13 @@
             <div class="zz-msgfoot">
               {{if $m.Model}}<span class="zz-model">via {{$m.Model}}</span>{{end}}
               {{if eq $m.Role "agent"}}<button class="zz-iconbtn zz-copy" type="button" data-copy="{{$m.Content}}" title="Copy" aria-label="Copy reply" hidden>{{template "copyIcons"}}</button>{{end}}
-              {{if not $.ItemHidden}}
+              {{/* A comment still being posted cannot be hidden yet (its post may remove it). */}}
+              {{if and (not $.ItemHidden) (not (commentPosting $m))}}
               <form method="post" action="/items/thread/hide">
                 <input type="hidden" name="id" value="{{$.Item.ID}}">
                 <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
                 <input type="hidden" name="hidden" value="true">
-                <button class="zz-linkbtn" type="submit" title="Hide this from the thread and from future model context">Hide</button>
+                <button class="zz-linkbtn" type="submit" title="{{if eq $m.Role "comment"}}Hide gofer's copy of this comment from the thread and from future model context. The comment stays on GitHub, and the assistant can still read it there when it looks at the item's comments.{{else}}Hide this from the thread and from future model context{{end}}">Hide</button>
               </form>
               {{end}}
             </div>
@@ -306,10 +307,11 @@
         {{end}}
       </div>
       {{end}}{{end}}
+      {{/* A thread comment's outcome shows whatever the composer shows: a post refused because the item was hidden meanwhile says so here. */}}
+      {{with .ThreadComment}}{{template "threadCommentOutcome" .}}{{end}}
       {{if .ItemHidden}}
       <p class="zz-meta">This item is hidden.{{if .Assistant}} Unhide it to discuss it.{{end}}</p>
       {{else if .ConvEnabled}}
-      {{with .ThreadComment}}{{template "threadCommentOutcome" .}}{{end}}
       {{/* Comment mode (threadcomment.go): the mode picker sends the box as the owner's comment on GitHub instead of a question for the assistant. The server reads the mode, so it works without script; comment.js hides what the other mode does not use. */}}
       <form class="zz-chat-form" method="post" action="/items/thread"{{with .ThreadComment}}{{if .Offered}} id="zz-thread-comment" data-repo="{{.Repo}}"{{end}}{{end}}>
         <input type="hidden" name="id" value="{{.Item.ID}}">
@@ -342,6 +344,12 @@
         {{with .ThreadComment}}{{if .Offered}}
         <p class="zz-compose-hint" data-comment-only{{if ne .Mode "comment"}} hidden{{end}}>Send posts this on GitHub as you{{with userHandle $.User}} ({{.}}){{end}}, as a comment on this {{if eq $.Item.Type "pull_request"}}pull request{{else}}issue{{end}}, and records it in this conversation; no model is asked. gofer cannot take it back once it is posted.</p>
         {{if .Approve}}<p class="zz-compose-hint" data-approve-hint{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}}>Approve PR posts this comment, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code> (what gofer last read). Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since; one found pushed to right before the approval keeps the comment and skips the approval. Neither can be taken back from gofer.</p>{{end}}
+        {{/* Without script the hints above never show and the hidden Approve PR never appears: say what Comment does, and offer Approve PR outright (it posts as a comment whatever the picker says; the server checks the words). */}}
+        <noscript>
+          <p class="zz-compose-hint">With Send as Comment, Send posts the box on GitHub as you{{with userHandle $.User}} ({{.}}){{end}}, as a comment on this {{if eq $.Item.Type "pull_request"}}pull request{{else}}issue{{end}}, and records it in this conversation; no model is asked. gofer cannot take it back once it is posted.</p>
+          {{if .Approve}}<div class="zz-chat-actions"><button class="btn" type="submit" name="action" value="approve" title="Posts this comment on the pull request, then approves it as you">Approve PR</button></div>
+          <p class="zz-compose-hint">Approve PR posts the box as a comment, whichever Send as is chosen, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code>. The comment must say lgtm or approve. Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since. Neither can be taken back from gofer.</p>{{end}}
+        </noscript>
         {{if .RevisionChanged}}<p class="zz-stalled" role="alert">The pull request has a new commit or base branch since you asked to approve it. Look at the changes before approving the revision shown now.</p>{{end}}
         {{end}}{{end}}
       </form>
@@ -699,7 +707,8 @@
         {{else if .Retry}}
         <p class="zz-stalled" role="alert">{{with .Error}}{{.}}{{else}}Nothing was posted.{{end}}</p>
         {{template "commentResults" .Results}}{{template "skipped" .Skipped}}
-        {{if not $tc.Offered}}<pre class="zz-comment-body">{{.Body}}</pre>{{end}}
+        {{with $tc.Moved}}<p class="zz-stalled">You wrote this for {{.}}, but this item now points at {{$tc.Now}}, so gofer did not put it back in the box. Copy it from here if you still want to post it.</p>{{end}}
+        {{if or (not $tc.Offered) $tc.Moved}}<pre class="zz-comment-body">{{.Body}}</pre>{{end}}
         {{else}}{{with .Error}}<p class="zz-stalled" role="alert">{{.}}</p>{{end}}
         {{end}}
         {{end}}
@@ -708,10 +717,12 @@
 {{/* A RoleComment turn: the owner's comment as posted on GitHub, and its approval's outcome. */}}
 {{define "postedComment"}}
             <div class="zz-posted-body">{{.Content}}</div>
-            {{with .Comment}}
+            {{if commentPosting .}}<p class="zz-posted"><span class="zz-posted-unknown">Posting on GitHub&hellip;</span></p>
+            {{else if commentInterrupted .}}<p class="zz-posted"><span class="zz-posted-unknown">gofer was interrupted while posting this{{if .Comment.Approve}} and approving the pull request{{end}}: it may or may not be on GitHub. Check the item on GitHub.</span></p>
+            {{else}}{{with .Comment}}
             <p class="zz-posted">{{if .Unknown}}<span class="zz-posted-unknown">Sent to GitHub, but gofer lost the answer: it may not have posted. Check the item on GitHub.</span>{{else}}Commented on GitHub{{with .URL}} &middot; <a href="{{.}}" target="_blank" rel="noopener noreferrer">view comment</a>{{end}}{{end}}</p>
             {{if .Approve}}<p class="zz-posted">{{if .Approved}}<span class="zz-posted-ok">Approved{{with .Commit}} at <code>{{shortSHA .}}</code>{{end}}</span>{{with .ReviewURL}} &middot; <a href="{{.}}" target="_blank" rel="noopener noreferrer">view review</a>{{end}}{{else if .ApproveUnknown}}<span class="zz-posted-unknown">Approval sent, but gofer lost the answer: it may or may not be approved. Check the pull request on GitHub.</span>{{else}}<span class="zz-posted-fail">{{with .ApproveNote}}{{.}}{{else}}Not approved.{{end}}</span>{{end}}</p>{{end}}
-            {{end}}
+            {{end}}{{end}}
 {{end}}
 {{/* Each target of a batch: posted (with its comment), unknown, or not posted and why. */}}
 {{define "commentResults"}}{{with .}}

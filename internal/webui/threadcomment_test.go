@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackfrancis/gofer/internal/comment"
 	"github.com/jackfrancis/gofer/internal/worklist"
@@ -363,5 +364,178 @@ func TestThreadCommentOutcomeStaysOnItsPage(t *testing.T) {
 	}
 	if page := threadOf(t, h, threadURL("github:b/two#2")+"&comment="+key); strings.Contains(page, "thread words") {
 		t.Error("another thread shows the comment")
+	}
+}
+
+// moveItem changes item id's GitHub destination under the same ID, as a write-back can.
+func moveItem(t *testing.T, h *Handler, id, repo string, n int) {
+	t.Helper()
+	err := h.store.Update(context.Background(), commentOwner, func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		for i := range cur {
+			if cur[i].ID == id {
+				cur[i].GitHub.Repo, cur[i].GitHub.Number = repo, n
+				return cur[i : i+1], nil
+			}
+		}
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A refused comment is never put back ready to send once its item names another
+// GitHub item: the page shows it to copy, and the composer stays empty.
+func TestThreadCommentRetryKeepsItsDestination(t *testing.T) {
+	c := &fakeCommenter{enabled: true, connected: true, refuseAll: "Not posted: GitHub is rate limiting gofer."}
+	h, _ := threadCommentFixture(t, c)
+	id := "github:a/one#1"
+	rec := postThread(h, threadCommentForm(t, h, id, "/approve"))
+	moveItem(t, h, id, "new/project", 10)
+	page := threadOf(t, h, strings.TrimSuffix(rec.Header().Get("Location"), threadEnd))
+	if strings.Contains(page, ">/approve</textarea>") || strings.Contains(page, `<option value="comment" selected>`) {
+		t.Fatal("the comment was put back ready to send to the moved item")
+	}
+	for _, want := range []string{"You wrote this for a/one #1, but this item now points at new/project #10", `<pre class="zz-comment-body">/approve</pre>`, "aria-label=\"Message\""} {
+		if !strings.Contains(page, want) {
+			t.Errorf("thread lacks %s", want)
+		}
+	}
+}
+
+// The comment is recorded before it goes to GitHub, so a pod that exits mid-post
+// leaves a record; a post GitHub refused removes it.
+func TestThreadCommentMarkedBeforePosting(t *testing.T) {
+	c := &fakeCommenter{enabled: true, connected: true}
+	h, _ := threadCommentFixture(t, c)
+	id := "github:a/one#1"
+	var during []worklist.Message
+	c.onPost = func() { during = storedThread(t, h, id) }
+	threadPosted(t, h, threadCommentForm(t, h, id, "first"))
+	if len(during) != 1 || during[0].Role != worklist.RoleComment || during[0].Comment == nil || !during[0].Comment.Pending {
+		t.Fatalf("while posting, the thread = %+v", during)
+	}
+	if th := storedThread(t, h, id); len(th) != 1 || th[0].ID != during[0].ID || th[0].Comment.Pending || th[0].Comment.URL == "" {
+		t.Fatalf("settled thread = %+v", th)
+	}
+
+	c.refuseAll = "Not posted: no."
+	during = nil
+	threadPosted(t, h, threadCommentForm(t, h, id, "second"))
+	if len(during) != 2 || !during[1].Comment.Pending {
+		t.Fatalf("while posting, the thread = %+v", during)
+	}
+	if th := storedThread(t, h, id); len(th) != 1 {
+		t.Errorf("a refused comment's record stayed: %+v", th)
+	}
+}
+
+// A post whose item names another pull request by the time it returns is not
+// recorded on it: the pending record goes, and the page says it is unrecorded.
+func TestThreadCommentMovedWhilePosting(t *testing.T) {
+	c := &fakeCommenter{enabled: true, connected: true}
+	h, _ := threadCommentFixture(t, c)
+	id := "github:a/one#1"
+	c.onPost = func() { moveItem(t, h, id, "new/project", 10) }
+	page, _ := threadPosted(t, h, threadCommentForm(t, h, id, "on the old one"))
+	if c.postCount() != 1 {
+		t.Fatalf("posts = %d", c.postCount())
+	}
+	if th := storedThread(t, h, id); len(th) != 0 {
+		t.Errorf("the old pull request's comment is in the new one's thread: %+v", th)
+	}
+	if !strings.Contains(page, "could not record it in this conversation") {
+		t.Errorf("the page does not say the comment is unrecorded:\n%s", page)
+	}
+}
+
+// A pending comment shows as being posted, with no Hide, which the server refuses
+// too; one pending past the post's window says it was interrupted, and can be hidden.
+func TestThreadPendingCommentShown(t *testing.T) {
+	h, _ := threadCommentFixture(t, &fakeCommenter{enabled: true, connected: true})
+	id := "github:a/one#1"
+	live := worklist.Message{ID: "live", Role: worklist.RoleComment, Content: "posting now", Comment: &worklist.PostedComment{Pending: true}, At: time.Now()}
+	old := worklist.Message{ID: "old", Role: worklist.RoleComment, Content: "interrupted", Comment: &worklist.PostedComment{Pending: true, Approve: true}, At: time.Now().Add(-time.Hour)}
+	if ok, _ := worklist.AppendComment(context.Background(), h.store, commentOwner, id, worklist.CommentDestination{Repo: "a/one", Number: 1}, old); !ok {
+		t.Fatal("seed")
+	}
+	if ok, _ := worklist.AppendComment(context.Background(), h.store, commentOwner, id, worklist.CommentDestination{Repo: "a/one", Number: 1}, live); !ok {
+		t.Fatal("seed")
+	}
+	page := threadOf(t, h, threadURL(id))
+	if !strings.Contains(page, "Posting on GitHub&hellip;") || !strings.Contains(page, "interrupted while posting this and approving the pull request") {
+		t.Errorf("thread:\n%s", page)
+	}
+	if n := strings.Count(page, `name="msg" value="old"`); n != 1 || strings.Contains(page, `name="msg" value="live"`) {
+		t.Errorf("Hide offered for old %d times, live %v", n, strings.Contains(page, `name="msg" value="live"`))
+	}
+	hide := func(key string) bool {
+		req := httptest.NewRequest(http.MethodPost, "/items/thread/hide", strings.NewReader(url.Values{"id": {id}, "msg": {key}, "hidden": {"true"}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		h.HideMessage(httptest.NewRecorder(), req)
+		for _, m := range storedThread(t, h, id) {
+			if m.ID == key {
+				return m.Hidden
+			}
+		}
+		return false
+	}
+	if hide("live") {
+		t.Error("a comment in flight was hidden")
+	}
+	if !hide("old") {
+		t.Error("an interrupted comment could not be hidden")
+	}
+	if !strings.Contains(page, "The comment stays on GitHub, and the assistant can still read it there") {
+		t.Error("Hide does not say the comment stays readable on GitHub")
+	}
+}
+
+// A post refused because the item was hidden meanwhile says so on the hidden item's
+// read-only page, with the comment to copy.
+func TestThreadCommentRefusalShownOnHiddenItem(t *testing.T) {
+	c := &fakeCommenter{enabled: true, connected: true}
+	h, _ := threadCommentFixture(t, c)
+	id := "github:a/one#1"
+	form := threadCommentForm(t, h, id, "hello there")
+	_ = h.store.Update(context.Background(), commentOwner, func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		for i := range cur {
+			if cur[i].ID == id && worklist.HideItem(&cur[i], time.Now()) {
+				return cur[i : i+1], nil
+			}
+		}
+		return nil, nil
+	})
+	page, _ := threadPosted(t, h, form)
+	if c.postCount() != 0 {
+		t.Fatal("posted to a hidden item")
+	}
+	for _, want := range []string{"This item is hidden.", "zz-comment-outcome", `<pre class="zz-comment-body">hello there</pre>`, "hidden"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("hidden thread lacks %s", want)
+		}
+	}
+}
+
+// Without script the page says what Comment does and offers Approve PR outright,
+// which posts a comment whatever the picker says.
+func TestThreadCommentWithoutScript(t *testing.T) {
+	c := &approvingCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	h, p := threadCommentFixture(t, c)
+	page := threadOf(t, h, threadURL("github:a/one#1"))
+	i := strings.Index(page, "<noscript>\n          <p class=\"zz-compose-hint\">With Send as Comment")
+	if i < 0 {
+		t.Fatalf("no no-script disclosure:\n%s", page)
+	}
+	ns := page[i : i+strings.Index(page[i:], "</noscript>")]
+	if !strings.Contains(ns, `name="action" value="approve"`) || strings.Contains(ns, " hidden") || !strings.Contains(ns, "<code>0123456</code>") {
+		t.Errorf("no-script block = %s", ns)
+	}
+	form := threadCommentForm(t, h, "github:a/one#1", "lgtm")
+	form.Set("mode", composeReview)
+	form.Set("action", "approve")
+	threadPosted(t, h, form)
+	if c.approvalCount() != 1 || len(p.converses) != 0 {
+		t.Errorf("approvals %d, converses %v", c.approvalCount(), p.converses)
 	}
 }

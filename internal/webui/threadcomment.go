@@ -42,10 +42,14 @@ type threadCommentData struct {
 	Revision *shownRevision
 	// Outcome is the comment this page was sent back from (?comment=<key>), when it
 	// was posted from this thread. Body and Mode refill the composer when it posted
-	// nothing; RevisionChanged says an Approve PR's revision has moved since.
+	// nothing, but only while the item still names the GitHub item it was written for;
+	// otherwise Moved names that one and Now the one the item names now, and the page
+	// shows the comment to copy instead of putting it back ready to send.
+	// RevisionChanged says an Approve PR's revision has moved since.
 	Outcome         *commentView
 	Body            string
 	Mode            string
+	Moved, Now      string
 	RevisionChanged bool
 }
 
@@ -89,14 +93,32 @@ func (h *Handler) threadCommentView(ctx context.Context, r *http.Request, user *
 			d.Approve = d.Revision != nil
 		}
 	}
-	if o := d.Outcome; o.Retry() {
+	if o := d.Outcome; o.Retry() && len(o.Selected) == 1 {
+		pin := o.Selected[0]
+		if !pinMatches(pin, it) {
+			// The item names another GitHub item now (a write-back under the same ID):
+			// the comment was written for the one it named, never this one.
+			d.Moved = pin.Repo + " #" + itoa(pin.Number)
+			d.Now = it.GitHub.Repo + " #" + itoa(it.GitHub.Number)
+			return d
+		}
 		d.Body, d.Mode = o.Body, composeComment
-		if o.Approve && len(o.Selected) == 1 && d.Revision != nil {
-			pin := o.Selected[0]
+		if o.Approve && d.Revision != nil {
 			d.RevisionChanged = pin.Head != "" && (!strings.EqualFold(pin.Head, d.Revision.Head) || pin.Base != d.Revision.Base)
 		}
 	}
 	return d
+}
+
+// commentPosting reports whether m is a thread's comment whose post may still be
+// running (commentFlightWindow), and commentInterrupted whether it stayed pending
+// past that: its post was interrupted, so it may or may not have posted.
+func commentPosting(m worklist.Message) bool {
+	return m.IsPostedComment() && m.Comment != nil && m.Comment.Pending && time.Since(m.At) < commentFlightWindow
+}
+
+func commentInterrupted(m worklist.Message) bool {
+	return m.IsPostedComment() && m.Comment != nil && m.Comment.Pending && time.Since(m.At) >= commentFlightWindow
 }
 
 // ThreadNote reports whether a thread's comment outcome has anything to say beyond

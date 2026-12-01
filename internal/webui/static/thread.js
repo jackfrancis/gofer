@@ -16,7 +16,8 @@
 // the load event (when the meta refresh would have), but not while the user is
 // mid-input (a form control has focus, a menu is open, or the composer holds unsent
 // text); it checks again a poll later, as reload.js does on the radar. It stops once
-// the page starts navigating away, so it never cancels a post or a followed link.
+// the page starts navigating away, so it never cancels a post or a followed link; a
+// submission another script cancelled is not leaving.
 (function () {
   "use strict";
   var el = document.currentScript;
@@ -84,7 +85,16 @@
     });
   }
 
-  document.addEventListener("submit", save);
+  // A submission another script cancelled (comment.js refusing an empty comment) does
+  // not leave the page: it neither saves the offset nor stops the poll.
+  function submitted(fn) {
+    return function (e) {
+      if (!e.defaultPrevented) {
+        fn();
+      }
+    };
+  }
+  document.addEventListener("submit", submitted(save));
 
   var secs = el ? parseInt(el.getAttribute("data-refresh-secs"), 10) : 0;
   if (secs > 0) {
@@ -101,7 +111,7 @@
       leaving = true;
       clearTimeout(timer);
     };
-    document.addEventListener("submit", leave);
+    document.addEventListener("submit", submitted(leave));
     window.addEventListener("beforeunload", leave);
     window.addEventListener("pageshow", function (e) {
       if (e.persisted) {
