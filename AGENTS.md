@@ -545,12 +545,24 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`viewScope`, read by `formScope`). Only an absent `labels` means every label; a
   present one that is not exactly one strict encoding (`parseLabels`), empty included,
   acts on nothing.
+- The radar's author filter (`internal/webui/authorfilter.go`) applies after the label
+  filter, under the same rules: its own account-bound cookie (`gofer_authors`), every
+  section narrowed, Apply's "Select all" judged from the rendered checklist. Its
+  checklist offers every author (`GitHubRef.Author`) on the radar in every project and
+  label, merged by login ignoring case (`authorKey`), plus "Unknown author" for items
+  with none; counts follow the project and label filters. Each author is shown with
+  their avatar, as a `data-avatar` URL that `avatar.js` turns into an image after load
+  (`.zz-filter-author`), built only through `authorAvatarURL`, never an `<img>` in the
+  markup. Each bulk form posts the page's author selection (`authors`) beside `scope`
+  and `labels`, and the actions cover only items all three select (`viewScope`). Only
+  an absent `authors` means every author; a present one that is not exactly one strict
+  encoding (`parseAuthors`), empty included, acts on nothing.
 - The radar's title search (`static/search.js`) is client-side only: a case-insensitive
   substring match on each row's `data-search-title` (ranked, waiting and hidden rows),
   applied per keystroke, with the query kept in `sessionStorage` for the tab and bound
   to the signed-in account (the form's `data-account`), as the filter cookies are. It
   is a view, never a scope: no bulk form posts it, so Review all PRs, Get 2nd Opinion
-  and Reset Conversations still cover what the project and label filters select, and a
+  and Reset Conversations still cover what the project, label and author filters select, and a
   note beside them says so (naming what Reset clears) while a search is active. A row
   checked for a bulk comment stays visible whatever the search says, until unchecked.
   While searching, the match count (every section) replaces the ranked count. Without
@@ -1049,7 +1061,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   click reads the review again.
 - Approve PR (ADR 0012, `internal/comment/approve.go`, `ghcomment.Approvable`/
   `Approve`): the bulk comment box shows it beside Post while the comment asks for an
-  approval (`comment.ApprovalWords`: "lgtm" or "approve" in any case, and no line
+  approval (`comment.ApprovalWords`: "lgtm", "approve" or "/hold cancel" in any
+  case, and no line
   cancelling one as Prow's approve plugin reads it: `/lgtm` or `/approve` with
   "cancel" anywhere in its arguments, or `/remove-lgtm`, `/remove-approve`;
   `static/comment.js` mirrors it, and the server checks it again for form

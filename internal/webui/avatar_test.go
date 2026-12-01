@@ -96,7 +96,7 @@ func TestAvatarScriptServed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("avatar.js not embedded: %v", err)
 	}
-	for _, want := range []string{`".zz-user[data-avatar], .zz-author[data-avatar]"`, `"load"`, `"no-referrer"`} {
+	for _, want := range []string{`".zz-user[data-avatar], .zz-author[data-avatar], .zz-filter-author[data-avatar]"`, `"load"`, `"no-referrer"`} {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("avatar.js lacks %s", want)
 		}

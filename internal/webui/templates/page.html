@@ -320,11 +320,11 @@
       <div class="zz-toolbar">
         <div class="zz-toolbar-lead">
           {{if or (gt (len .Projects) 1) .ProjectsFiltered}}
-          <details class="zz-menu zz-filter">
+          <details class="zz-menu zz-filter" name="zz-filter">
             <summary class="btn btn-sm" title="Choose which projects to show">Projects: {{if .ProjectsFiltered}}{{.SelectedProjects}} of {{len .Projects}}{{else}}All{{end}} &#9662;</summary>
             <form class="zz-menu-list zz-filter-list" method="post" action="/items/projects">
               <input type="hidden" name="offered" value="{{.ProjectsOffered}}">
-              <label class="zz-filter-opt zz-filter-all" hidden><input type="checkbox" name="all" value="1" data-filter-all disabled{{if not .ProjectsFiltered}} checked{{end}}> Select all</label>
+              <label class="zz-filter-opt zz-filter-all" hidden><input type="checkbox" name="all" value="1" data-filter-all disabled{{if and .Projects (eq .SelectedProjects (len .Projects))}} checked{{end}}> Select all</label>
               <div class="zz-filter-options">
                 {{range .Projects}}
                 <label class="zz-filter-opt"><input type="checkbox" name="project" value="{{.Name}}" data-filter-project{{if .Selected}} checked{{end}}> <span class="zz-filter-name">{{.Name}}</span> <span class="zz-filter-count">{{.Count}}</span></label>
@@ -338,11 +338,11 @@
           </details>
           {{end}}
           {{if or (gt (len .Labels) 1) .LabelsFiltered}}
-          <details class="zz-menu zz-filter">
+          <details class="zz-menu zz-filter" name="zz-filter">
             <summary class="btn btn-sm" title="Choose which labels to show, within the selected projects">Labels: {{if .LabelsFiltered}}{{.SelectedLabels}} of {{len .Labels}}{{else}}All{{end}} &#9662;</summary>
             <form class="zz-menu-list zz-filter-list" method="post" action="/items/labels">
               <input type="hidden" name="offered" value="{{.LabelsOffered}}">
-              <label class="zz-filter-opt zz-filter-all" hidden><input type="checkbox" name="all" value="1" data-filter-all disabled{{if not .LabelsFiltered}} checked{{end}}> Select all</label>
+              <label class="zz-filter-opt zz-filter-all" hidden><input type="checkbox" name="all" value="1" data-filter-all disabled{{if and .Labels (eq .SelectedLabels (len .Labels))}} checked{{end}}> Select all</label>
               <div class="zz-filter-options">
                 {{range .Labels}}
                 {{if .None}}<label class="zz-filter-opt"><input type="checkbox" name="nolabel" value="1" data-filter-label{{if .Selected}} checked{{end}}> <span class="zz-filter-name zz-filter-none">{{.Name}}</span> <span class="zz-filter-count">{{.Count}}</span></label>
@@ -356,10 +356,29 @@
             </form>
           </details>
           {{end}}
+          {{if or (gt (len .Authors) 1) .AuthorsFiltered}}
+          <details class="zz-menu zz-filter" name="zz-filter">
+            <summary class="btn btn-sm" title="Choose whose items to show, within the selected projects and labels">Authors: {{if .AuthorsFiltered}}{{.SelectedAuthors}} of {{len .Authors}}{{else}}All{{end}} &#9662;</summary>
+            <form class="zz-menu-list zz-filter-list" method="post" action="/items/authors">
+              <input type="hidden" name="offered" value="{{.AuthorsOffered}}">
+              <label class="zz-filter-opt zz-filter-all" hidden><input type="checkbox" name="all" value="1" data-filter-all disabled{{if and .Authors (eq .SelectedAuthors (len .Authors))}} checked{{end}}> Select all</label>
+              <div class="zz-filter-options">
+                {{range .Authors}}
+                {{if .None}}<label class="zz-filter-opt"><input type="checkbox" name="noauthor" value="1" data-filter-author{{if .Selected}} checked{{end}}> <span class="zz-filter-name zz-filter-none">{{.Login}}</span> <span class="zz-filter-count">{{.Count}}</span></label>
+                {{else}}<label class="zz-filter-opt"><input type="checkbox" name="author" value="{{.Key}}" data-filter-author{{if .Selected}} checked{{end}}> <span class="zz-filter-name zz-filter-author"{{with .Avatar}} data-avatar="{{.}}"{{end}}>{{.Login}}</span> <span class="zz-filter-count">{{.Count}}</span></label>{{end}}
+                {{end}}
+              </div>
+              <div class="zz-filter-actions">
+                <button class="btn btn-primary btn-sm" type="submit">Apply</button>
+                {{if .AuthorsFiltered}}<button class="btn btn-sm" type="submit" name="all" value="1">Show all authors</button>{{end}}
+              </div>
+            </form>
+          </details>
+          {{end}}
           {{if or .Items .Waiting .HiddenItems}}
-          {{/* Filters the rows already on the page by title as you type (search.js, which reveals it); a view only, so bulk actions keep the project and label filters' scope. */}}
+          {{/* Filters the rows already on the page by title as you type (search.js, which reveals it); a view only, so bulk actions keep the project, label and author filters' scope. */}}
           {{/* data-account binds the query kept for the tab to this account, as the filter cookies are bound. */}}<form class="zz-search" role="search" data-search data-reload-free{{with .User}} data-account="{{.ID}}"{{end}} hidden>
-            <input class="zz-search-input" type="search" placeholder="Search titles" aria-label="Search item titles" autocomplete="off" spellcheck="false" data-search-input title="Show only items whose title contains this text (press / to jump here). Bulk actions still cover every item the project and label filters select.">
+            <input class="zz-search-input" type="search" placeholder="Search titles" aria-label="Search item titles" autocomplete="off" spellcheck="false" data-search-input title="Show only items whose title contains this text (press / to jump here). Bulk actions still cover every item the project, label and author filters select.">
           </form>
           {{end}}
           <p class="zz-count"><span data-search-total>{{if .Filtered}}{{len .Items}} of {{.TotalItems}} items{{else}}{{len .Items}} item{{if ne (len .Items) 1}}s{{end}}{{end}} on your radar</span><span data-search-count hidden></span>{{if .WatchRefresh}}<span data-refreshing role="status"{{if not .Refreshing}} hidden{{end}}> · refreshing from GitHub…</span>{{end}}</p>
@@ -436,8 +455,16 @@
         {{end}}{{end}}
       </ul>
       {{end}}
+      {{if and .AuthorsFiltered .SelectedAuthors (lt .SelectedAuthors (len .Authors))}}
+      <ul class="zz-selected-projects zz-selected-authors" aria-label="Selected authors">
+        {{range .Authors}}{{if .Selected}}
+        <li>{{if .None}}<span class="zz-filter-none">{{.Login}}</span>{{else}}<span class="zz-filter-author"{{with .Avatar}} data-avatar="{{.}}"{{end}}>{{.Login}}</span>{{end}}</li>
+        {{end}}{{end}}
+      </ul>
+      {{end}}
       {{with .ProjectsError}}<p class="zz-stalled" role="alert">{{.}}</p>{{end}}
       {{with .LabelsError}}<p class="zz-stalled" role="alert">{{.}}</p>{{end}}
+      {{with .AuthorsError}}<p class="zz-stalled" role="alert">{{.}}</p>{{end}}
       {{with .CommentNotice}}<p class="zz-stalled" role="status">{{.}}</p>{{end}}
       {{/* A batch's results show whether or not commenting is still connected (a grant lost mid-batch); only a comment to post again goes back into the box. */}}
       {{if and .CommentEnabled .Comment}}{{if or (not .Comment.Retry) (not .CommentConnected)}}{{template "commentOutcome" .Comment}}{{end}}{{end}}
@@ -510,7 +537,7 @@
       {{range .Items}}
         {{template "item" (row . $)}}
       {{else}}
-        <div class="zz-empty"><p>{{if .Waiting}}Nothing{{template "filterScope" .}} needs you right now.{{else if .LabelsFiltered}}No {{if .HiddenItems}}ranked {{end}}items match the selected {{if .ProjectsFiltered}}projects and {{end}}labels{{if .HiddenItems}}; only hidden ones do{{end}}.{{else if .ProjectsFiltered}}No {{if .HiddenItems}}ranked {{end}}items in the selected projects{{if .HiddenItems}}; only hidden ones{{end}}.{{else}}Nothing on your radar right now.{{end}}</p></div>
+        <div class="zz-empty"><p>{{if .Waiting}}Nothing{{template "filterScope" .}} needs you right now.{{else if or .LabelsFiltered .AuthorsFiltered}}No {{if .HiddenItems}}ranked {{end}}items match the selected {{.MatchedFilters}}{{if .HiddenItems}}; only hidden ones do{{end}}.{{else if .ProjectsFiltered}}No {{if .HiddenItems}}ranked {{end}}items in the selected projects{{if .HiddenItems}}; only hidden ones{{end}}.{{else}}Nothing on your radar right now.{{end}}</p></div>
       {{end}}
       <p class="zz-meta zz-search-empty" data-search-empty hidden>No items with that title.</p>
       {{with .Waiting}}
@@ -534,7 +561,7 @@
   </div>
 </body>
 </html>
-{{/* The page's filters, posted back by each bulk form: the projects (scope) and the labels it shows. */}}
+{{/* The page's filters, posted back by each bulk form: the projects (scope), labels and authors it shows. */}}
 {{define "copyIcons"}}<svg class="zz-icon zz-icon-copy" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="5.5" y="5.5" width="9" height="9" rx="1.75"/><path d="M3.5 10.5h-.25A1.75 1.75 0 0 1 1.5 8.75v-5.5A1.75 1.75 0 0 1 3.25 1.5h5.5a1.75 1.75 0 0 1 1.75 1.75v.25"/></svg><svg class="zz-icon zz-icon-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 8.5l3.25 3.25L13 5"/></svg><svg class="zz-icon zz-icon-fail" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v3.5M8 11.25h.01"/></svg><span class="zz-copy-fail" aria-hidden="true">Copy failed</span>{{end}}
 {{/* submittedReceipt is a created review gofer knows is no longer pending (a submittedView), on the thread's receipt and the result page alike. */}}
 {{define "submittedReceipt"}}{{if eq .Submitted "approved" "commented"}}
@@ -556,9 +583,9 @@
   <pre class="zz-draft-text">{{.}}</pre>
   <button class="zz-iconbtn zz-copy" type="button" data-copy="{{.}}" title="Copy" aria-label="Copy the review summary" hidden>{{template "copyIcons"}}</button>
 </div>{{end}}{{end}}
-{{define "projectScope"}}{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{end}}
+{{define "projectScope"}}{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}{{end}}
 {{/* Words naming what a bulk action covers under the page's filters, for its tooltip. */}}
-{{define "filterScope"}}{{if and .ProjectsFiltered .LabelsFiltered}} in the selected projects with the selected labels{{else if .ProjectsFiltered}} in the selected projects{{else if .LabelsFiltered}} with the selected labels{{end}}{{end}}
+{{define "filterScope"}}{{if .ProjectsFiltered}} in the selected projects{{end}}{{if .LabelsFiltered}} with the selected labels{{end}}{{if .AuthorsFiltered}} by the selected authors{{end}}{{end}}
 {{/* An item's refresh button (refreshControl): GitHub's sync icon, posting a refresh of that item alone. Disabled while any refresh runs (the page says so and reloads once it ends; reload.js makes every poll decide it, disabled while a run is in flight, idle once none is); spinning while that refresh is this item's. */}}
 {{define "refreshItem"}}<form method="post" action="/items/refresh-item">
                 <input type="hidden" name="id" value="{{.ID}}">{{with .Back}}

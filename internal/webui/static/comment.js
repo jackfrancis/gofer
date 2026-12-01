@@ -42,12 +42,13 @@
   var approveHint = form.querySelector("[data-approve-hint]");
   var postNote = null;
 
-  // approvalWords mirrors comment.ApprovalWords: "lgtm" or "approve" in any case, and
-  // no line cancelling one (/lgtm or /approve with "cancel" anywhere in its
-  // arguments, as Prow's approve plugin reads it, or /remove-lgtm, /remove-approve).
+  // approvalWords mirrors comment.ApprovalWords: "lgtm", "approve" or "/hold cancel"
+  // in any case, and no line cancelling one (/lgtm or /approve with "cancel" anywhere
+  // in its arguments, as Prow's approve plugin reads it, or /remove-lgtm,
+  // /remove-approve).
   function approvalWords(body) {
     var low = body.toLowerCase();
-    if (low.indexOf("lgtm") < 0 && low.indexOf("approve") < 0) {
+    if (low.indexOf("lgtm") < 0 && low.indexOf("approve") < 0 && low.indexOf("/hold cancel") < 0) {
       return false;
     }
     var lines = low.split("\n");

@@ -117,6 +117,13 @@ func TestApprovalWords(t *testing.T) {
 		"/lgtm please cancel":           false,
 		"/approve\n/lgtm\n/approve no-issue CANCEL": false,
 		"/lgtm\n/approve, cancel":                   true, // "/approve," is not the approve command
+		"/hold cancel":                              true,
+		"/HOLD Cancel":                              true,
+		"Ready now.\n/hold cancel\n":                true,
+		"/hold":                                     false,
+		"/hold cancelled? not yet":                  true,  // a substring, like "lgtm" and "approve"
+		"/hold  cancel":                             false, // the words must be adjacent
+		"/hold cancel\n/lgtm cancel":                false, // a cancel line still withholds it
 	} {
 		if got := ApprovalWords(body); got != want {
 			t.Errorf("ApprovalWords(%q) = %v, want %v", body, got, want)
