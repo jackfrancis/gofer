@@ -109,7 +109,7 @@ type GitHubRef struct {
 
 	// CIRead travels only in an enrich write-back that carries CI, and is never
 	// stored: the commit of the CI summary the run read ("" for none), so the merge
-	// can tell when another run stored CI for another head since (SettleDisplay).
+	// can tell when another run stored CI for another head since (SettleCI).
 	CIRead *string `json:"ci_read,omitempty"`
 }
 
@@ -139,6 +139,15 @@ type CISummary struct {
 	// the page labels it as the last known result. Enrich's next read replaces it
 	// (Equal tells the two apart, so an unchanged read is still written).
 	Stale bool `json:"stale,omitempty"`
+	// Contested marks a summary whose head is in doubt: an enrich write carried CI
+	// for another head than the CI stored after its run read it (GitHubRef.CIRead),
+	// so overlapping runs read different heads and which is the later is unknown.
+	// The stored summary was kept, since a write never rolls the CI back to a head it
+	// cannot show is later, and the review badge shows nothing beside it
+	// (WorkItem.ReviewState), whatever mark lands later. The next enrich write made
+	// over it (its run read this summary) clears it (SettleCI); Equal tells it apart,
+	// so an unchanged read is still written.
+	Contested bool `json:"contested,omitempty"`
 }
 
 // CIJob is one failed job as FailedJobs returns it.
@@ -198,7 +207,7 @@ func (c *CISummary) Equal(o *CISummary) bool {
 		return c == o
 	}
 	return c.SHA == o.SHA && c.Passed == o.Passed && c.Pending == o.Pending &&
-		c.FailedOmitted == o.FailedOmitted && c.Partial == o.Partial && c.Stale == o.Stale &&
+		c.FailedOmitted == o.FailedOmitted && c.Partial == o.Partial && c.Stale == o.Stale && c.Contested == o.Contested &&
 		slices.Equal(c.Failed, o.Failed) && slices.Equal(c.FailedURLs, o.FailedURLs)
 }
 

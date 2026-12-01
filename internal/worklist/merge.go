@@ -30,8 +30,9 @@ import (
 // items, so it is the last one read). The user's review mark (GitHubRef.MyReview) is kept the same way
 // (KeepReviewMark), applied only over the mark the run read; the two may still come
 // apart (each lands alone), so the badge shows only while they name one head
-// (WorkItem.ReviewState), and a write that rolls the CI back from a head another
-// run stored since its read leaves no badge showing (SettleDisplay).
+// (WorkItem.ReviewState). A CI write made over a summary another run has since
+// replaced with one for another head keeps the stored one, contested (SettleCI),
+// and no badge shows beside a contested summary.
 //
 // The model-derived signals are the exception to "the run owns its signals": a
 // GitHub fetch cannot produce them, so a refresh sends none, and a scoring pass that
@@ -61,9 +62,8 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.ThreadReadThrough = ""
 			it.Meta.HiddenAt = time.Time{}
 			it.Projected = nil
-			ciRead := carriedCIRead(&it)
+			SettleCI(&it, WorkItem{}, carriedCIRead(&it))
 			KeepReviewMark(&it, WorkItem{}) // a mark made over one never stored is dropped
-			SettleDisplay(&it, WorkItem{}, ciRead)
 			out = append(out, it)
 			continue
 		}
@@ -76,10 +76,9 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.CreatedAt = old.CreatedAt
 		}
 		KeepModelSignals(&it.Signals, old.Signals)
-		ciRead := carriedCIRead(&it)
+		SettleCI(&it, old, carriedCIRead(&it))
 		KeepCI(&it, old)
 		KeepReviewMark(&it, old)
-		SettleDisplay(&it, old, ciRead)
 		if it.IsHidden() {
 			StripScoring(&it) // GitHub fields, the CI summary among them, stay
 		}
@@ -102,6 +101,42 @@ func KeepCI(incoming *WorkItem, stored WorkItem) {
 	if incoming.GitHub.CI == nil && incoming.Type == TypePullRequest {
 		incoming.GitHub.CI = cloneCI(stored.GitHub.CI)
 	}
+}
+
+// SettleCI decides a CI write against the summary stored now (before KeepCI), given
+// the commit of the summary the write's run read (ciRead, its CIRead; nil when the
+// write carries none, as only enrich sends one, and then the write stands as sent).
+// Another run may have stored CI since that read, and arrival order is not
+// observation order. Nothing stored since: the write stands, and clears any
+// contest, since its run read the summary it replaces. CI stored since for the same
+// head: the write stands, a newer reading of that head, and a standing contest is
+// kept. CI stored since for another head: two runs read different heads and which is
+// the later is unknown, so the stored summary is kept, never rolled back, and marked
+// Contested, which no later write but one made over it clears and beside which no
+// review badge shows, since the stored head may be the older one.
+func SettleCI(incoming *WorkItem, stored WorkItem, ciRead *string) {
+	ci := incoming.GitHub.CI
+	if ci == nil || ciRead == nil {
+		return
+	}
+	s := stored.GitHub.CI
+	now := ""
+	if s != nil {
+		now = s.SHA
+	}
+	c := *ci
+	switch {
+	case strings.EqualFold(now, *ciRead):
+		c.Contested = false
+	case strings.EqualFold(now, c.SHA):
+		c.Contested = s != nil && s.Contested
+	case s != nil:
+		c = *cloneCI(s)
+		c.Contested = true
+	default:
+		c.Contested = true // nothing stored to keep: the write's own, still in doubt
+	}
+	incoming.GitHub.CI = &c
 }
 
 // KeepModelSignals fills in the model-derived signals an incoming write-back does not

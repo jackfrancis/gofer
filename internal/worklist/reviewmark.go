@@ -142,13 +142,15 @@ func (m *ReviewMark) Equal(o *ReviewMark) bool {
 // travel alone, since a run sends only what changed), or the run read a head but not
 // its CI. Which head is the later one is unknown, so the badge shows nothing until a
 // refresh stores both from one read. Judging it here, on every read of the stored
-// item, covers every way the two can come apart.
+// item, covers every way the two can come apart. A contested summary (two runs
+// wrote CI for different heads, CISummary.Contested) shows none either, whichever
+// head the mark names: the stored head may be the older one.
 func (w WorkItem) ReviewState() ReviewState {
 	m := w.GitHub.MyReview
 	if w.Type != TypePullRequest || !w.OnRadar() || !m.Valid() || m.Unconfirmed {
 		return ReviewNone
 	}
-	if ci := w.GitHub.CI; ci != nil && ci.SHA != "" && !strings.EqualFold(ci.SHA, m.Head) {
+	if ci := w.GitHub.CI; ci != nil && (ci.Contested || ci.SHA != "" && !strings.EqualFold(ci.SHA, m.Head)) {
 		return ReviewNone
 	}
 	if strings.EqualFold(m.Commit, m.Head) {
@@ -191,39 +193,6 @@ func KeepReviewMark(incoming *WorkItem, stored WorkItem) {
 		v := s.version()
 		incoming.GitHub.MyReview = &v
 	}
-}
-
-// SettleDisplay hides the badge a merge would show when the write-back carried CI
-// for another head than the CI another run stored after this one read it (ciRead,
-// the write's CIRead: the commit it read; incoming, after KeepCI and KeepReviewMark).
-// A CI write is not conditional, so a delayed run that read head A rolls the CI back
-// from B, which a later read had put there, to A; with its review of A (its mark's
-// precondition held: the later run stored no mark) the two would agree on a head
-// GitHub has left. Which run read the later head is unknown, so the result shows
-// nothing: a mark that would show (confirmed, on the CI's head) is kept Unconfirmed
-// until the next refresh judges it again from one read. CI stored meanwhile for the
-// same head as this write's, a write carrying no CI, and one with no CIRead (only
-// enrich sends one) change nothing here; a mark-only write beside CI for another
-// head shows nothing already (ReviewState).
-func SettleDisplay(incoming *WorkItem, stored WorkItem, ciRead *string) {
-	ci := incoming.GitHub.CI
-	if ciRead == nil || ci == nil {
-		return
-	}
-	now := ""
-	if s := stored.GitHub.CI; s != nil {
-		now = s.SHA
-	}
-	if strings.EqualFold(now, *ciRead) || strings.EqualFold(now, ci.SHA) {
-		return
-	}
-	m := incoming.GitHub.MyReview
-	if !m.Valid() || m.Unconfirmed || (ci.SHA != "" && !strings.EqualFold(ci.SHA, m.Head)) {
-		return // shows nothing already (ReviewState)
-	}
-	v := m.version()
-	v.Unconfirmed = true
-	incoming.GitHub.MyReview = &v
 }
 
 // boundCIRead returns the CI head a write-back says it read, held to a commit SHA:

@@ -102,7 +102,7 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	display := make([]displayRead, len(items))
 	// ciRead records the commit of the CI summary each item had as read, sent with a
 	// CI write so the merge can tell another run stored CI for another head meanwhile
-	// (worklist.SettleDisplay).
+	// (worklist.SettleCI).
 	ciRead := make([]string, len(items))
 	for i := range items {
 		if c := items[i].GitHub.CI; c != nil {

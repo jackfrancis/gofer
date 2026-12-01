@@ -590,7 +590,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   the stored summary stands). A write-back that carries no CI keeps the stored one
   (`worklist.KeepCI`, in the merge), so every pass but enrich's CI pass (refresh,
   retire, rank, and an enrich write that changed only the timeline) sends none: never write back CI from a run's read, which may be a projection or
-  older than an enrich that landed meanwhile. CI pages after the first are pinned to
+  older than an enrich that landed meanwhile. Every enrich CI write carries the
+  commit of the summary its run read (`GitHubRef.CIRead`, write-only, never stored),
+  and a write that would replace CI another run stored since for another head is
+  refused: the stored summary is kept, marked `Contested`, since which run read the
+  later head is unknown (`worklist.SettleCI`); only a write made over the contested
+  summary clears it. CI pages after the first are pinned to
   the commit the first resolved, since a named ref can advance between pages. After
   a projected read, enrich writes the fresh summary through `WorkItem.SetCI`, which
   drops the projection marker, since a cut summary compares equal to fresh data it
@@ -631,18 +636,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   not, only while the stored mark is still exactly that one (`KeepReviewMark`, a new
   item included), since arrival order is not observation order. `RunPolicy.Apply`
   drops a write whose `Over` no stored mark could match rather than the condition.
-  A run's CI write is not conditional, and a run sends only what changed (the mark
-  alone, or the CI alone), so the stored mark and CI can come apart in a race between
-  overlapping runs. The button is therefore judged against the stored CI on every
-  read (`WorkItem.ReviewState`): it shows nothing while the CI names another head than
-  the mark's, until a refresh stores both from one read. Never pair them in the
-  merge, which sees only one write's fields. A delayed run can still roll the CI
-  back to the head it read, beside its own review of that head, after a later read
-  stored CI for a newer head: every enrich CI write carries the commit of the CI it
-  read (`GitHubRef.CIRead`, write-only, never stored), and a write whose CI replaces
-  a summary for another head stored since leaves the review `Unconfirmed`
-  (`worklist.SettleDisplay`) until the next refresh. An item that is not a pull
-  request keeps no mark.
+  A run sends only what changed (the mark alone, or the CI alone), so the stored
+  mark and CI can come apart in a race between overlapping runs. The button is
+  therefore judged against the stored CI on every read (`WorkItem.ReviewState`): it
+  shows nothing while the CI names another head than the mark's, or is `Contested`
+  (two runs read different heads, so the stored one may be the older, whatever mark
+  lands later), until a refresh stores both from one read. Never pair them in the
+  merge, which sees only one write's fields, and never record a CI conflict on the
+  mark, which may not exist yet. An item that is not a pull request keeps no mark.
   A pending review (gofer creates them) is not submitted, and the user's own pull
   request carries none (replying inline makes a review). An unreadable head leaves
   the stored mark standing. It is kept like CI: a write-back that

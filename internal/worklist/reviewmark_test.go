@@ -261,49 +261,53 @@ func TestReviewStatePairsWithCI(t *testing.T) {
 	}
 }
 
-// A write that carries CI for another head than the CI another run stored after it
-// read leaves no badge showing: the two runs read different heads, and which is the
-// later is unknown. CIRead itself is never stored.
-func TestSettleDisplayHidesACIRollback(t *testing.T) {
+// A CI write made over a summary another run has since replaced with one for another
+// head keeps the stored summary, contested, and no badge shows beside it. CIRead
+// itself is never stored.
+func TestSettleCIKeepsAContestedSummary(t *testing.T) {
 	sha := func(s string) *string { return &s }
 	write := func(ciRead *string) WorkItem {
 		in := reviewedPR(NewReviewMark(reviewA, time.Time{}, reviewA).OverRead(nil))
-		in.GitHub.CI = &CISummary{SHA: reviewA, Passed: 1}
+		in.GitHub.CI = &CISummary{SHA: reviewA, Passed: 2}
 		in.GitHub.CIRead = ciRead
 		return in
 	}
-	storedCI := func(s string) WorkItem {
+	storedCI := func(s string, contested bool) WorkItem {
 		it := reviewedPR(nil)
 		if s != "" {
-			it.GitHub.CI = &CISummary{SHA: s, Passed: 1}
+			it.GitHub.CI = &CISummary{SHA: s, Passed: 1, Contested: contested}
 		}
 		return it
 	}
 	for _, tc := range []struct {
-		name   string
-		stored []WorkItem
-		in     WorkItem
-		want   ReviewState
+		name          string
+		stored        []WorkItem
+		in            WorkItem
+		wantSHA       string
+		wantContested bool
+		want          ReviewState
 	}{
-		{"rolls CI back from B", []WorkItem{storedCI(reviewB)}, write(sha("")), ReviewNone},
-		{"rolls CI back from B, read uppercase", []WorkItem{storedCI(reviewB)}, write(sha(strings.ToUpper(reviewC()))), ReviewNone},
-		{"CI unchanged since read", []WorkItem{storedCI(reviewB)}, write(sha(reviewB)), ReviewCurrent},
-		{"CI stored meanwhile for the same head", []WorkItem{storedCI(reviewA)}, write(sha("")), ReviewCurrent},
-		{"nothing stored since", []WorkItem{storedCI("")}, write(sha("")), ReviewCurrent},
-		{"no CIRead sent", []WorkItem{storedCI(reviewB)}, write(nil), ReviewCurrent},
-		{"first insert", nil, write(sha("")), ReviewCurrent},
+		{"would roll CI back from B", []WorkItem{storedCI(reviewB, false)}, write(sha("")), reviewB, true, ReviewNone},
+		{"would roll CI back from B, read another", []WorkItem{storedCI(reviewB, false)}, write(sha(strings.ToUpper(reviewC()))), reviewB, true, ReviewNone},
+		{"CI unchanged since read", []WorkItem{storedCI(reviewB, false)}, write(sha(reviewB)), reviewA, false, ReviewCurrent},
+		{"made over a contested summary", []WorkItem{storedCI(reviewB, true)}, write(sha(reviewB)), reviewA, false, ReviewCurrent},
+		{"CI stored meanwhile for the same head", []WorkItem{storedCI(reviewA, false)}, write(sha("")), reviewA, false, ReviewCurrent},
+		{"same head, contest stands", []WorkItem{storedCI(reviewA, true)}, write(sha("")), reviewA, true, ReviewNone},
+		{"nothing stored since", []WorkItem{storedCI("", false)}, write(sha("")), reviewA, false, ReviewCurrent},
+		{"no CIRead sent", []WorkItem{storedCI(reviewB, false)}, write(nil), reviewA, false, ReviewCurrent},
+		{"first insert", nil, write(sha("")), reviewA, false, ReviewCurrent},
 	} {
 		in := []WorkItem{tc.in}
 		NewRunPolicy(nil).Apply(in)
 		got := MergeRunItems(tc.stored, in)[0]
+		if ci := got.GitHub.CI; ci == nil || ci.SHA != tc.wantSHA || ci.Contested != tc.wantContested {
+			t.Errorf("%s: CI = %+v, want %s contested=%v", tc.name, ci, tc.wantSHA, tc.wantContested)
+		}
 		if st := got.ReviewState(); st != tc.want {
 			t.Errorf("%s: ReviewState = %q (mark %+v), want %q", tc.name, st, got.GitHub.MyReview, tc.want)
 		}
 		if got.GitHub.CIRead != nil {
 			t.Errorf("%s: CIRead stored", tc.name)
-		}
-		if tc.want == ReviewNone && (got.GitHub.MyReview == nil || got.GitHub.MyReview.Commit != reviewA || !got.GitHub.MyReview.Unconfirmed) {
-			t.Errorf("%s: mark %+v, want the review of A kept unconfirmed", tc.name, got.GitHub.MyReview)
 		}
 	}
 	// A bad CIRead is recorded as none, never dropped (which would skip the check).
@@ -311,5 +315,40 @@ func TestSettleDisplayHidesACIRollback(t *testing.T) {
 	NewRunPolicy(nil).Apply(in)
 	if r := in[0].GitHub.CIRead; r == nil || *r != "" {
 		t.Fatalf("CIRead = %v, want none", r)
+	}
+}
+
+// Three runs start with no CI and no mark. Whichever of the two CI writes lands
+// first, the other is refused and the contest is remembered on the CI, so a
+// delayed mark-only write confirming the review of A never shows green; a later
+// write made over the contested summary settles it.
+func TestContestedCIOutlivesLaterMarkWrites(t *testing.T) {
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, order := range [][]string{{reviewB, reviewA}, {reviewA, reviewB}} {
+		state := []WorkItem{reviewedPR(nil)}
+		merge := func(ci *CISummary, ciRead *string, mark *ReviewMark) {
+			in := reviewedPR(mark)
+			in.GitHub.CI, in.GitHub.CIRead = ci, ciRead
+			batch := []WorkItem{in}
+			NewRunPolicy(nil).Apply(batch)
+			state = MergeRunItems(state, batch)
+		}
+		read := ""
+		for i, head := range order {
+			merge(&CISummary{SHA: head, Passed: 2 + i}, &read, nil)
+		}
+		if ci := state[0].GitHub.CI; ci.SHA != order[0] || !ci.Contested {
+			t.Fatalf("%s then %s: CI = %+v, want the first kept, contested", order[0][:1], order[1][:1], ci)
+		}
+		merge(nil, nil, NewReviewMark(reviewA, at, reviewA).OverRead(nil))
+		if st := state[0].ReviewState(); st != ReviewNone {
+			t.Fatalf("%s then %s: badge %q beside contested CI for %s", order[0][:1], order[1][:1], st, state[0].GitHub.CI.SHA[:1])
+		}
+		// The next refresh reads the contested summary and writes over it.
+		readNow := state[0].GitHub.CI.SHA
+		merge(&CISummary{SHA: reviewA, Passed: 3}, &readNow, NewReviewMark(reviewA, at, reviewA).OverRead(state[0].GitHub.MyReview))
+		if st := state[0].ReviewState(); st != ReviewCurrent || state[0].GitHub.CI.Contested {
+			t.Fatalf("%s then %s: after a write over the contested CI, badge %q, CI %+v", order[0][:1], order[1][:1], st, state[0].GitHub.CI)
+		}
 	}
 }

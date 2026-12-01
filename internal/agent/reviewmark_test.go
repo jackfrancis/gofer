@@ -519,8 +519,9 @@ func (s *conflictBarrier) Ingest(ctx context.Context, items []worklist.WorkItem)
 
 // Two overlapping runs read the same review of A; the first sees head A, the second
 // head B, and they write in that order against a real store. The second's stale
-// verdict loses the conflict, but its CI for B lands: the badge must not stay green
-// for A beside it.
+// verdict loses the conflict, and so does its CI for B, which would replace CI the
+// first stored after the second read: the stored CI is kept, contested, and the
+// badge must not stay green for A beside it.
 func TestOverlappingRunsKeepBadgeAndCIConsistent(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -559,11 +560,11 @@ func TestOverlappingRunsKeepBadgeAndCIConsistent(t *testing.T) {
 		t.Fatal(err)
 	}
 	it, ok, err := store.Get(ctx, "me", "pr")
-	if !ok || err != nil || it.GitHub.CI == nil || it.GitHub.CI.SHA != markB {
-		t.Fatalf("fixture: want the second run's CI for %s stored: %+v, %v", markB, it.GitHub.CI, err)
+	if !ok || err != nil || it.GitHub.CI == nil || it.GitHub.CI.SHA != markA || !it.GitHub.CI.Contested {
+		t.Fatalf("want the first run's CI for %s kept, contested by the second's for %s: %+v, %v", markA, markB, it.GitHub.CI, err)
 	}
-	if st := it.ReviewState(); st == worklist.ReviewCurrent {
-		t.Fatalf("badge %q for %+v beside CI for %s", st, it.GitHub.MyReview, markB)
+	if st := it.ReviewState(); st != worklist.ReviewNone {
+		t.Fatalf("badge %q for %+v beside contested CI", st, it.GitHub.MyReview)
 	}
 }
 
@@ -731,6 +732,9 @@ func TestDelayedWriteCannotRollBackAPush(t *testing.T) {
 	it, _, err := store.Get(ctx, "me", "pr")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if ci := it.GitHub.CI; ci == nil || ci.SHA != markB || !ci.Contested {
+		t.Fatalf("CI = %+v, want the stored CI for %s kept, contested, never rolled back", ci, markB)
 	}
 	if st := it.ReviewState(); st != worklist.ReviewNone {
 		t.Fatalf("badge %q for %+v beside CI %+v after a push to %s was stored", st, it.GitHub.MyReview, it.GitHub.CI, markB)
