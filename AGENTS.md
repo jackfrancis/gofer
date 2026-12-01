@@ -437,6 +437,16 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`viewScope`, read by `formScope`). Only an absent `labels` means every label; a
   present one that is not exactly one strict encoding (`parseLabels`), empty included,
   acts on nothing.
+- The radar's title search (`static/search.js`) is client-side only: a case-insensitive
+  substring match on each row's `data-search-title` (ranked, waiting and hidden rows),
+  applied per keystroke, with the query kept in `sessionStorage` for the tab and bound
+  to the signed-in account (the form's `data-account`), as the filter cookies are. It
+  is a view, never a scope: no bulk form posts it, so Review all PRs, Get 2nd Opinion
+  and Reset Conversations still cover what the project and label filters select, and a
+  note beside them says so (naming what Reset clears) while a search is active. A row
+  checked for a bulk comment stays visible whatever the search says, until unchecked.
+  While searching, the match count (every section) replaces the ranked count. Without
+  script the box stays hidden.
 - A user turn keeps one answer: `worklist.AppendReply` drops any reply to a turn that
   already has a substantive one (a notice such as `NoticeReconnect` is not an answer),
   so the first answer stored wins. That store rule is what makes retrying a turn safe,
@@ -762,6 +772,20 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`worklist.ClaimDraft`) before calling GitHub, and settles or releases it
   (`SettleDraft`, under its own deadline, never the request's): a draft creates at
   most one review, and a replayed confirmation shows the receipt and sends nothing.
+  A recorded outcome and a replay redirect to the thread's receipt of one attempt
+  (`draftReceiptURL`: `receipt=<turn key>`, `at=<claim time>`, `replay=1` for a
+  replay, which the receipt then says sent nothing, `#pending-review`), which links
+  to the review; the GET shows that attempt's receipt, or the result page for it
+  (naming the draft's pinned pull request, `draftResult.pin`) when the thread no
+  longer offers that draft (`threadReceipt`), never whichever draft or attempt is
+  current, and when the turn no longer carries that attempt's receipt says its
+  outcome is unavailable and to check GitHub (`ReceiptNote`, which then holds the
+  anchor, and links the pull request only while the turn's draft names it), never
+  that it created nothing: no refusal is recorded. Every fallback link
+  is built from the draft's repository and number (`draftPRURL`), never the item's
+  stored URL. The POST redirects only when `SettleDraft` reports it wrote; a
+  claim gone meanwhile (a reset) gets the result page, writing nothing back. The
+  result page is otherwise only for a refusal or an outcome gofer could not record.
   `comment.Service.PendingReview` creates it with the write grant only while the user
   has no pending review there, every commented file's patch still has its digest (a
   related merge into the base can move the merge base without moving head or base

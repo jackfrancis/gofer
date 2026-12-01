@@ -7,7 +7,7 @@
   {{if .RefreshSecs}}{{if eq .View "thread"}}<noscript><meta http-equiv="refresh" content="{{.RefreshSecs}}; url={{.FallbackURL}}"></noscript>{{else}}<meta http-equiv="refresh" content="{{.RefreshSecs}}">{{end}}{{end}}
   <link rel="stylesheet" href="/static/app.css">
   {{with .LabelCSS}}<link rel="stylesheet" href="{{.}}">{{end}}
-  {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script>{{end}}
+  {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script><script src="/static/search.js" defer></script>{{end}}
   {{if and (eq .View "worklist") .CommentConnected}}<script src="/static/comment.js" defer></script>{{end}}
   {{if .WatchRefresh}}{{if .Refreshing}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}" defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
@@ -65,11 +65,11 @@
         {{with .DraftResult}}
         <h1>{{if .Created}}Pending review created{{else if .Unknown}}Pending review: unknown{{else}}No pending review created{{end}}</h1>
         {{if .Repeat}}<p class="zz-meta">This draft was already confirmed, so gofer sent nothing to GitHub now. This is what the earlier confirmation did.</p>{{end}}
-        <p class="zz-meta"><a href="{{.Item.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.Item.GitHub.Repo}} #{{.Item.GitHub.Number}}</a> {{.Item.GitHub.Title}}</p>
+        <p class="zz-meta"><a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{.Repo}} #{{.Number}}</a> {{.Title}}</p>
         {{if .Created}}
-        <p>{{if .Repeat}}gofer created a pending review from this draft.{{else}}gofer created a pending review with {{.Parts}}.{{end}} It is a draft only you can see until you submit it: open it on GitHub to edit, submit or discard it.</p>
+        <p>{{if .Sent}}gofer created a pending review with {{.Parts}}.{{else}}gofer created a pending review from this draft.{{end}} It is a draft only you can see until you submit it: open it on GitHub to edit, submit or discard it.</p>
         {{template "reviewBody" .Body}}
-        <div class="zz-actions"><a class="btn btn-primary" href="{{with .URL}}{{.}}{{else}}{{$.Item.GitHub.URL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a></div>
+        <div class="zz-actions"><a class="btn btn-primary" href="{{with .URL}}{{.}}{{else}}{{$.DraftResult.PRURL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a></div>
         {{else}}
         <p class="zz-stalled" role="alert">{{.Error}}</p>
         {{if .Unknown}}{{template "reviewBody" .Body}}{{end}}
@@ -82,7 +82,7 @@
           <div class="zz-actions"><button class="btn btn-primary" type="submit" title="Drafts review comments again, against the pull request as it stands now">Draft Review Comments again</button></div>
         </form>
         {{else}}
-        <div class="zz-actions"><a class="btn btn-primary" href="{{.Item.GitHub.URL}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a></div>
+        <div class="zz-actions"><a class="btn btn-primary" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a></div>
         {{end}}
         {{end}}
         {{end}}
@@ -114,6 +114,12 @@
         </div>
         {{template "ci" ciSummary .Item}}
       </div>
+      {{/* What became of the confirmation this page was reached from. It holds the redirect's anchor then, so the browser lands here, not on whatever receipt the thread shows now. */}}
+      {{with .ReceiptNote}}<div class="zz-stalled" id="pending-review" role="alert">
+        <p>{{.}}</p>
+        {{/* Only while the turn's draft names the pull request: never a guess from the item. */}}
+        {{with $.ReceiptNoteURL}}<div class="zz-actions"><a class="btn btn-sm" href="{{.}}/files" target="_blank" rel="noopener noreferrer">Check pull request on GitHub</a></div>{{end}}
+      </div>{{end}}
       <div class="zz-chat">
         {{range $i, $m := .Item.Thread}}
           {{if isSynthesisRequest $m}}{{else if isSecondOpinionRequest $m}}
@@ -142,11 +148,15 @@
             {{if and $.Draft $m.Draft (eq $i $.Draft.Index)}}
             {{with $.Draft.Receipt}}
             {{/* Already confirmed: say what happened; never offer to create it again. */}}
-            <div class="zz-draft-receipt">
+            <div class="zz-draft-receipt"{{if not $.ReceiptNote}} id="pending-review"{{end}}>
+              {{if $.Draft.Replay}}<p class="zz-meta" role="status">This draft was already confirmed, so gofer sent nothing to GitHub now: the selection you just submitted was not used. This is what the earlier confirmation did.</p>{{end}}
               {{if eq .State "created"}}
-              <p>Pending review created on GitHub{{with .URL}} &middot; <a href="{{.}}" target="_blank" rel="noopener noreferrer">open it</a>{{end}}. Submit or discard it there. To start over, draft the comments again.</p>
+              <p role="status">Pending review created on GitHub. It is a draft only you can see until you submit it: open it on GitHub to edit, submit or discard it. To start over, draft the comments again.</p>
+              <div class="zz-actions"><a class="btn btn-sm btn-primary" href="{{with .URL}}{{.}}{{else}}{{$.Draft.PRURL}}/files{{end}}" target="_blank" rel="noopener noreferrer">Open pending review on GitHub</a></div>
               {{else}}
               <p role="alert">{{if and (eq .State "creating") (not $.Draft.Interrupted)}}gofer is creating this pending review; reload in a moment.{{else}}gofer may have created this pending review (its answer was lost, or the request was interrupted). Check the pull request on GitHub; gofer will not create another from this draft. To start over, draft the comments again.{{end}}</p>
+              {{/* Not "Open pending review": gofer does not know one exists. */}}
+              <div class="zz-actions"><a class="btn btn-sm" href="{{$.Draft.PRURL}}/files" target="_blank" rel="noopener noreferrer">Check pull request on GitHub</a></div>
               {{end}}
               {{template "reviewBody" .Body}}
             </div>
@@ -349,7 +359,13 @@
             </form>
           </details>
           {{end}}
-          <p class="zz-count">{{if .Filtered}}{{len .Items}} of {{.TotalItems}} items{{else}}{{len .Items}} item{{if ne (len .Items) 1}}s{{end}}{{end}} on your radar{{if .WatchRefresh}}<span data-refreshing role="status"{{if not .Refreshing}} hidden{{end}}> · refreshing from GitHub…</span>{{end}}</p>
+          {{if or .Items .Waiting .HiddenItems}}
+          {{/* Filters the rows already on the page by title as you type (search.js, which reveals it); a view only, so bulk actions keep the project and label filters' scope. */}}
+          {{/* data-account binds the query kept for the tab to this account, as the filter cookies are bound. */}}<form class="zz-search" role="search" data-search{{with .User}} data-account="{{.ID}}"{{end}} hidden>
+            <input class="zz-search-input" type="search" placeholder="Search titles" aria-label="Search item titles" autocomplete="off" spellcheck="false" data-search-input title="Show only items whose title contains this text (press / to jump here). Bulk actions still cover every item the project and label filters select.">
+          </form>
+          {{end}}
+          <p class="zz-count"><span data-search-total>{{if .Filtered}}{{len .Items}} of {{.TotalItems}} items{{else}}{{len .Items}} item{{if ne (len .Items) 1}}s{{end}}{{end}} on your radar</span><span data-search-count hidden></span>{{if .WatchRefresh}}<span data-refreshing role="status"{{if not .Refreshing}} hidden{{end}}> · refreshing from GitHub…</span>{{end}}</p>
         </div>
         <div class="zz-toolbar-actions">
           <form method="post" action="/items/refresh">
@@ -402,6 +418,10 @@
             {{template "projectScope" $}}
             <button class="btn btn-sm btn-danger" type="submit" title="Clear every Discuss thread{{template "filterScope" .}}, including on hidden and completed items, so the review workflows can be run again from scratch. This cannot be undone; the work itself is untouched.">Reset Conversations ({{.ResetCount}})</button>
           </form>
+          {{end}}
+          {{if or (and .ConvEnabled .ReviewCount) (eq .SecondOpinionMode "menu" "auto") .ResetCount}}
+          {{/* Shown by search.js while a title search is active: the search never narrows a bulk action. */}}
+          <p class="zz-search-scope" role="status" data-search-scope hidden>The title search only hides rows. Bulk actions still cover every item{{template "filterScope" .}}, including the ones it hides{{if .ResetCount}}: Reset Conversations clears all {{.ResetCount}} conversations{{end}}.</p>
           {{end}}
         </div>
       </div>
@@ -493,9 +513,10 @@
       {{else}}
         <div class="zz-empty"><p>{{if .Waiting}}Nothing{{template "filterScope" .}} needs you right now.{{else if .LabelsFiltered}}No {{if .HiddenItems}}ranked {{end}}items match the selected {{if .ProjectsFiltered}}projects and {{end}}labels{{if .HiddenItems}}; only hidden ones do{{end}}.{{else if .ProjectsFiltered}}No {{if .HiddenItems}}ranked {{end}}items in the selected projects{{if .HiddenItems}}; only hidden ones{{end}}.{{else}}Nothing on your radar right now.{{end}}</p></div>
       {{end}}
+      <p class="zz-meta zz-search-empty" data-search-empty hidden>No items with that title.</p>
       {{with .Waiting}}
-      <section class="zz-waiting" aria-labelledby="zz-waiting-head">
-        <h2 id="zz-waiting-head" class="zz-section-head">Waiting on others <span class="zz-section-count">{{len .}}</span></h2>
+      <section class="zz-waiting" aria-labelledby="zz-waiting-head" data-search-section>
+        <h2 id="zz-waiting-head" class="zz-section-head">Waiting on others <span class="zz-section-count" data-search-section-count>{{len .}}</span></h2>
         <p class="zz-meta">Your last word is the latest, or a review left the next step to the author. These come back up when someone answers.</p>
         {{range .}}
           {{template "item" (row . $.ConvEnabled $.CommentConnected $.CommentChecked)}}
@@ -503,11 +524,11 @@
       </section>
       {{end}}
       {{with .HiddenItems}}
-      <section class="zz-hidden-list" aria-labelledby="zz-hidden-head">
-        <h2 class="zz-hidden-head" id="zz-hidden-head">Hidden ({{len .}})</h2>
+      <section class="zz-hidden-list" aria-labelledby="zz-hidden-head" data-search-section>
+        <h2 class="zz-hidden-head" id="zz-hidden-head" data-search-section-count>Hidden ({{len .}})</h2>
         {{range .}}
         {{/* No color, no score: a hidden item keeps only its GitHub fields (worklist.HideItem). Its labels carry no ghl- class. */}}
-        <div class="zz-item zz-item--hidden">
+        <div class="zz-item zz-item--hidden" data-search-title="{{.GitHub.Title}}">
           <div class="zz-item-head">
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a></div>
             <div class="zz-item-actions">
@@ -544,7 +565,7 @@
 {{/* Words naming what a bulk action covers under the page's filters, for its tooltip. */}}
 {{define "filterScope"}}{{if and .ProjectsFiltered .LabelsFiltered}} in the selected projects with the selected labels{{else if .ProjectsFiltered}} in the selected projects{{else if .LabelsFiltered}} with the selected labels{{end}}{{end}}
 {{define "item"}}{{with .Item}}
-        <div class="zz-item">
+        <div class="zz-item" data-search-title="{{.GitHub.Title}}">
           <div class="zz-item-head">
             {{if $.CommentConnected}}<input class="zz-select" type="checkbox" name="item" value="{{selection .}}" form="zz-bulk-comment" data-comment-item data-repo="{{.GitHub.Repo}}"{{if $.Checked}} checked{{end}} aria-label="Select {{.GitHub.Repo}} #{{.GitHub.Number}} for a comment">{{end}}
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a></div>
