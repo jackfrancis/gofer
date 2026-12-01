@@ -799,21 +799,28 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 	return items, reopened, retired
 }
 
-// relocate settles the rows a repository rename left behind, given the write batch,
-// the stored items and github.Fetch.Renamed:
-//   - an item in the batch with no stored row of its own (by issue ID, SameGitHubItem
-//     at its ID) whose GitHub issue ID a stored row under another ID records is that
-//     item at its new path: it is written with MovedFrom naming that row (the live
-//     one before an archive, the newest), whose thread, read cursor and hidden flag
-//     the merge moves to it (worklist.MergeRunItems), and any other write of that
-//     row in the batch (its "missing" retirement) is dropped, since the merge retires
-//     it. An archive of its own ID is left to the merge (FindArchive).
+// relocate settles the rows a move left behind (a repository renamed, an item seen at
+// another path than the row that holds it), given the write batch, the stored items
+// and github.Fetch.Renamed:
+//   - an item in the batch whose owner state (thread, read cursor, hidden flag) a
+//     stored row under another ID holds, found by GitHub issue ID, is written with
+//     MovedFrom naming that row, whose owner state the merge moves to it
+//     (worklist.MergeRunItems), when its own row is absent, another GitHub item, or
+//     the same item holding no owner state (left empty by an earlier move: a rename
+//     and back). With no row holding owner state, a row of that item under another
+//     path still gives up its place (retired by the merge). The live row is preferred
+//     to an archive, then the newest. The source's own writes in the batch (its
+//     "missing" retirement) are dropped, since the merge retires it; another GitHub
+//     item written at the source's ID (the path reused in the same refresh) still
+//     takes it, and the merge archives the source empty. An archive of the item's own
+//     ID is left to the merge (FindArchive).
+//   - the moved state never rolls back: when the source records a newer state of the
+//     item than the write (newerState: a confirmed merge, then an older open hit under
+//     the new name), the write carries the source's GitHub state at the new path,
+//     retired if that state is closed.
 //   - a stored row, not yet retired, under a repository's former name, whose
 //     canonical path the batch writes for another GitHub item, is retired: that
 //     address now names the other item, partial fetch or not.
-//
-// A move is skipped when the batch also writes another GitHub item at the row's ID,
-// which the merge then archives as usual.
 func relocate(items, existing []worklist.WorkItem, renamed map[string]string, now time.Time) []worklist.WorkItem {
 	stored := make(map[string]worklist.WorkItem, len(existing))
 	byIssue := make(map[int64][]worklist.WorkItem)
@@ -827,42 +834,62 @@ func relocate(items, existing []worklist.WorkItem, renamed map[string]string, no
 	for _, it := range items {
 		writes[it.ID] = append(writes[it.ID], it)
 	}
-	// otherAt reports whether the batch writes a GitHub item other than row at its ID.
-	otherAt := func(row worklist.WorkItem) bool {
-		for _, w := range writes[row.ID] {
-			if !sameItem(w, row) {
-				return true
-			}
-		}
-		return false
-	}
 	sources := make(map[string]bool)
 	for i, it := range items {
 		if it.GitHub.IssueID == 0 {
 			continue
 		}
-		if cur, ok := stored[it.ID]; ok && sameItem(cur, it) {
-			continue
+		cur, has := stored[it.ID]
+		own := has && sameItem(cur, it)
+		if own && worklist.HoldsOwnerState(cur) {
+			continue // its conversation is here already
 		}
 		var src worklist.WorkItem
 		found := false
+		better := func(r worklist.WorkItem) bool {
+			if !found {
+				return true
+			}
+			if a, b := worklist.HoldsOwnerState(r), worklist.HoldsOwnerState(src); a != b {
+				return a
+			}
+			if a, b := !strings.Contains(r.ID, "@"), !strings.Contains(src.ID, "@"); a != b {
+				return a
+			}
+			return r.GitHub.UpdatedAt.After(src.GitHub.UpdatedAt)
+		}
 		for _, r := range byIssue[it.GitHub.IssueID] {
-			live, srcLive := !strings.Contains(r.ID, "@"), !strings.Contains(src.ID, "@")
 			switch {
-			case r.ID == it.ID, strings.HasPrefix(r.ID, it.ID+"@"), sources[r.ID], otherAt(r):
-				continue
-			case !found, live && !srcLive, live == srcLive && r.GitHub.UpdatedAt.After(src.GitHub.UpdatedAt):
+			case r.ID == it.ID, strings.HasPrefix(r.ID, it.ID+"@"), sources[r.ID]:
+			case own && !worklist.HoldsOwnerState(r):
+				// The item has its own row: only a row holding its conversation moves.
+			case better(r):
 				src, found = r, true
 			}
 		}
-		if found {
-			items[i].GitHub.MovedFrom = src.ID
-			sources[src.ID] = true
+		if !found {
+			continue
 		}
+		sources[src.ID] = true
+		if newerState(src, it) {
+			gh := src.GitHub
+			gh.Repo, gh.URL, gh.AtPath = it.GitHub.Repo, it.GitHub.URL, it.GitHub.AtPath
+			gh.CI, gh.MyReview = nil, nil // the merge keeps the stored ones
+			items[i].GitHub = gh
+			if isClosed(src) {
+				completed := src.Meta.CompletedAt
+				if completed.IsZero() {
+					completed = now
+				}
+				items[i] = retire(items[i], completed)
+			}
+		}
+		items[i].GitHub.MovedFrom = src.ID
 	}
 	if len(sources) > 0 {
 		items = slices.DeleteFunc(items, func(w worklist.WorkItem) bool {
-			return sources[w.ID] && w.GitHub.MovedFrom == "" // the source's own write
+			src, ok := stored[w.ID]
+			return sources[w.ID] && ok && sameItem(w, src) && w.GitHub.MovedFrom == "" // the source's own write
 		})
 	}
 	for _, r := range existing {

@@ -271,3 +271,54 @@ func TestMergeRunItemsMovedFrom(t *testing.T) {
 		}
 	}
 }
+
+// A move holds when the destination row is the same item holding no conversation (a
+// rename and back), and when another item takes the source's ID in the same batch
+// (the path reused): the source is then archived empty, its conversation moved. A
+// destination holding its own conversation is never overwritten.
+func TestMergeRunItemsMovedFromAtomic(t *testing.T) {
+	hidden := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	held := WorkItem{ID: "github:o/new#1", Source: "github", Type: TypePullRequest,
+		GitHub: GitHubRef{Repo: "o/new", Number: 1, IssueID: 101},
+		Thread: []Message{{ID: "m1", Role: RoleUser, Content: "notes"}},
+		Meta:   Metadata{HiddenAt: hidden}}
+
+	// Back at its original path, whose row was left empty by the first move.
+	emptied := WorkItem{ID: "github:o/r#1", Source: "github", Type: TypePullRequest,
+		GitHub: GitHubRef{Repo: "o/r", Number: 1, IssueID: 101}, Meta: Metadata{CompletedAt: hidden}}
+	back := WorkItem{ID: emptied.ID, Source: "github", Type: TypePullRequest,
+		GitHub: GitHubRef{Repo: "o/r", Number: 1, IssueID: 101, MovedFrom: held.ID}}
+	out := MergeRunItems([]WorkItem{held, emptied}, []WorkItem{back})
+	if len(out) != 2 || out[0].ID != held.ID || len(out[0].Thread) != 0 || out[1].ID != back.ID || len(out[1].Thread) != 1 || !out[1].IsHidden() {
+		t.Fatalf("rename and back: %+v", out)
+	}
+
+	// Renamed, and another item takes the old path in the same refresh.
+	src := held
+	src.ID, src.GitHub.Repo = "github:o/r#1", "o/r"
+	moved := WorkItem{ID: "github:o/new#1", Source: "github", Type: TypePullRequest,
+		GitHub: GitHubRef{Repo: "o/new", Number: 1, IssueID: 101, MovedFrom: src.ID}}
+	other := WorkItem{ID: src.ID, Source: "github", Type: TypePullRequest, GitHub: GitHubRef{Repo: "o/r", Number: 1, IssueID: 202}}
+	for _, batch := range [][]WorkItem{{moved, other}, {other, moved}} {
+		out := MergeRunItems([]WorkItem{src}, batch)
+		byID := map[string]WorkItem{}
+		for _, it := range out {
+			byID[it.ID] = it
+		}
+		arch, at, repl := byID[ArchivedID(src)], byID[moved.ID], byID[src.ID]
+		if len(out) != 3 || arch.ID == "" || len(arch.Thread) != 0 || arch.IsHidden() ||
+			len(at.Thread) != 1 || !at.IsHidden() || repl.GitHub.IssueID != 202 || len(repl.Thread) != 0 {
+			t.Fatalf("rename with the path reused: %+v", out)
+		}
+	}
+
+	// A destination holding its own conversation of the item keeps it.
+	own := held
+	own.ID, own.GitHub.Repo = "github:o/r#1", "o/r"
+	own.Thread = []Message{{ID: "m2", Role: RoleUser, Content: "its own"}}
+	own.Meta = Metadata{}
+	out = MergeRunItems([]WorkItem{held, own}, []WorkItem{back})
+	if len(out) != 1 || out[0].ID != own.ID || len(out[0].Thread) != 1 || out[0].Thread[0].ID != "m2" {
+		t.Fatalf("a held conversation was overwritten: %+v", out)
+	}
+}

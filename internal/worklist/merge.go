@@ -63,21 +63,44 @@ import (
 // archived item returning (read at its path, AtPath), with its own owner state moved back from
 // its archive (thread, read cursor, hidden flag, creation time), the archive left
 // empty, so one conversation is never in two places nor lost to a later archiving.
-// A write of an item with no stored row of its own that names the row holding it
-// under a former path (GitHubRef.MovedFrom: its repository renamed) takes that row's
-// owner state the same way, the row left retired and empty, but only from a row
-// recording the same GitHub issue ID.
+// A write that names the row holding its item's conversation under another path
+// (GitHubRef.MovedFrom: its repository renamed, and maybe back) takes that row's
+// owner state the same way, when the row records the same GitHub issue ID and the
+// write's own row holds no conversation of that item; the row is left retired and
+// empty, or, when another item is written at its ID in the same batch (the path
+// reused), archived empty.
 func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	stored := make(map[string]WorkItem, len(current))
 	for _, it := range current {
 		stored[it.ID] = it
 	}
 	out := make([]WorkItem, 0, len(incoming))
-	moved := make(map[string]bool) // rows whose owner state moved to another ID
+	// moves are the owner-state moves the batch asks for (GitHubRef.MovedFrom) that
+	// hold, by destination ID: the source records the same GitHub issue ID, and the
+	// destination has no row holding that item's conversation. movedOut names their
+	// sources, each given up once; written names every ID the batch writes.
+	moves := make(map[string]WorkItem)
+	movedOut := make(map[string]bool)
+	written := make(map[string]bool, len(incoming))
 	for _, it := range incoming {
-		atPath, movedFrom := it.GitHub.AtPath, it.GitHub.MovedFrom
+		written[it.ID] = true
+		from := it.GitHub.MovedFrom
+		src, found := stored[from]
+		if from == "" || from == it.ID || movedOut[from] || !found || src.GitHub.IssueID == 0 || src.GitHub.IssueID != it.GitHub.IssueID {
+			continue
+		}
+		if dest, ok := stored[it.ID]; ok && SameGitHubItem(it, dest) && HoldsOwnerState(dest) {
+			continue // one conversation is never overwritten by another
+		}
+		moves[it.ID], movedOut[from] = src, true
+	}
+	for _, it := range incoming {
+		atPath := it.GitHub.AtPath
 		it.GitHub.AtPath, it.GitHub.MovedFrom = false, "" // write-only: never stored
 		old, ok := stored[it.ID]
+		if movedOut[it.ID] {
+			old = emptyArchive(old) // its owner state moved to another ID in this batch
+		}
 		if ok && !SameGitHubItem(it, old) {
 			a, was := FindArchive(current, it)
 			if was && !atPath {
@@ -93,16 +116,15 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 				old, ok = a, true
 			}
 		}
-		if !ok && movedFrom != "" && movedFrom != it.ID && !moved[movedFrom] {
-			// The item at its new path (its repository renamed): its owner state comes
-			// from the row under its former path, which keeps none of it. Only a row
-			// recording the same GitHub issue ID gives it up.
-			if src, found := stored[movedFrom]; found && src.GitHub.IssueID != 0 && src.GitHub.IssueID == it.GitHub.IssueID {
-				moved[movedFrom] = true
+		if src, move := moves[it.ID]; move && (!ok || !HoldsOwnerState(old)) {
+			// The item at its new path: its owner state comes from the row that held
+			// it under another, which keeps none of it, retired, unless another item
+			// written at that ID in this batch takes the row (archived empty above).
+			if !written[src.ID] {
 				out = append(out, movedAway(src))
-				src.ID = it.ID
-				old, ok = src, true
 			}
+			src.ID = it.ID
+			old, ok = src, true
 		}
 		if !ok {
 			it.Thread = nil
@@ -140,6 +162,12 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		out = append(out, it)
 	}
 	return out
+}
+
+// HoldsOwnerState reports whether a stored row holds a conversation or the owner's
+// choices about it: a thread, a read cursor, or a hidden flag.
+func HoldsOwnerState(it WorkItem) bool {
+	return len(it.Thread) > 0 || it.ThreadReadThrough != "" || !it.ThreadReadAt.IsZero() || it.IsHidden()
 }
 
 // movedAway returns the row src after its item moved to a new path and took its owner

@@ -1041,3 +1041,192 @@ func TestRunIngestRenameKeepsOneRow(t *testing.T) {
 		})
 	}
 }
+
+// Fixtures for moves: a hit for issue id at repo#n, a search answer, and a full
+// refresh against local stubs (aliases maps a repository to its canonical name, ""
+// for a 404; direct serves fixed bodies by path).
+func moveHit(id int64, repo string, n int, title, updated string) string {
+	return strings.ReplaceAll(withIssueID(tieHit(n, title, tieOpened, updated, false), id), "o/r", repo)
+}
+func moveSearch(hits []string) string {
+	return fmt.Sprintf(`{"total_count":%d,"items":[%s]}`, len(hits), strings.Join(hits, ","))
+}
+
+// All repository/issue responses are local fixtures. aliases maps an observed repo
+// to its canonical address; an empty canonical address means GitHub returns 404.
+func runMoveRefresh(t *testing.T, s *worklist.MemoryStore, involves, reviews []string, aliases map[string]string, direct map[string]string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		p := r.URL.Path
+		switch {
+		case p == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case p == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+			fmt.Fprint(w, moveSearch(reviews))
+		case p == "/search/issues" && strings.Contains(q, "is:pr") && strings.Contains(q, "involves:@me"):
+			fmt.Fprint(w, moveSearch(involves))
+		case p == "/search/issues":
+			fmt.Fprint(w, moveSearch(nil))
+		case direct[p] != "":
+			fmt.Fprint(w, direct[p])
+		case strings.HasPrefix(p, "/repos/") && strings.Count(p, "/") == 3:
+			repo := strings.TrimPrefix(p, "/repos/")
+			canon, override := aliases[repo]
+			if !override {
+				canon = repo
+			}
+			if canon == "" {
+				http.NotFound(w, r)
+				return
+			}
+			if canon != repo {
+				http.Redirect(w, r, "/repos/"+canon, 301)
+				return
+			}
+			fmt.Fprintf(w, `{"full_name":%q,"private":false}`, canon)
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+}
+func seedMoved(t *testing.T, hidden, merged bool) (*worklist.MemoryStore, worklist.WorkItem) {
+	t.Helper()
+	a := prItem(1, worklist.Message{ID: "q", Role: worklist.RoleUser, Content: "Conversation belonging to A"})
+	a.GitHub.IssueID = 101
+	a.GitHub.Author = "alice"
+	a.GitHub.Title = "A"
+	a.Signals.OpenedAt = mustTime(tieOpened)
+	a.GitHub.UpdatedAt = mustTime(tieAt)
+	if hidden {
+		worklist.HideItem(&a, mustTime(tieLater))
+	}
+	if merged {
+		a.GitHub.State = "closed"
+		a.GitHub.Merged = true
+		a.Meta.CompletedAt = mustTime(tieLater)
+	}
+	s := worklist.NewMemoryStore()
+	s.Seed("owner", a)
+	return s, a
+}
+
+func TestRunIngestRenameAndBackKeepsTheConversation(t *testing.T) {
+	s, a := seedMoved(t, true, false)
+	old := moveHit(101, "o/r", 1, "A", tieAt)
+	newerPath := moveHit(101, "o/new", 1, "A", tieAt)
+	runMoveRefresh(t, s, []string{newerPath}, []string{old}, map[string]string{"o/r": "o/new"}, nil)
+	f := getItem(s, "github:o/new#1")
+	if !f.IsHidden() || len(f.Thread) != 1 {
+		t.Fatal("first rename did not move the owner state")
+	}
+	runMoveRefresh(t, s, []string{old}, []string{newerPath}, map[string]string{"o/new": "o/r"}, nil)
+	got := getItem(s, a.ID)
+	if !got.IsHidden() || len(got.Thread) != 1 {
+		t.Fatalf("after A returned to its original path: current id=%d hidden=%t onRadar=%t thread=%d", got.GitHub.IssueID, got.IsHidden(), got.OnRadar(), len(got.Thread))
+	}
+}
+func TestRunIngestMoveAndPathReuseInOneRefresh(t *testing.T) {
+	s, _ := seedMoved(t, true, false)
+	a := moveHit(101, "o/new", 1, "A renamed", tieAt)
+	b := moveHit(202, "o/r", 1, "B now at old path", tieLater)
+	runMoveRefresh(t, s, []string{a, b}, nil, nil, nil)
+	got := getItem(s, "github:o/new#1")
+	repl := getItem(s, "github:o/r#1")
+	if got.GitHub.IssueID != 101 || repl.GitHub.IssueID != 202 {
+		t.Fatal("search did not discover both items")
+	}
+	if !got.IsHidden() || len(got.Thread) != 1 {
+		t.Fatalf("replacement is correctly stored but renamed A is hidden=%v onRadar=%v thread=%d; the owner's state did not follow A", got.IsHidden(), got.OnRadar(), len(got.Thread))
+	}
+}
+func TestRunIngestMovedMergeStaysFinal(t *testing.T) {
+	s, _ := seedMoved(t, false, true)
+	hit := moveHit(101, "o/new", 1, "Old open version", tieEarlier)
+	runMoveRefresh(t, s, []string{hit}, nil, nil, nil)
+	got := getItem(s, "github:o/new#1")
+	if got.GitHub.IssueID == 101 && (got.OnRadar() || !got.GitHub.Merged) {
+		t.Fatalf("recorded merge under old name at %s; same id under new name has onRadar=%v merged=%v updated=%s", tieAt, got.OnRadar(), got.GitHub.Merged, got.GitHub.UpdatedAt)
+	}
+}
+func TestRunIngestPublicCopySurvivesADefunctFormerName(t *testing.T) {
+	s, _ := seedMoved(t, false, false)
+	c := getItem(s, "github:o/r#1")
+	c.ID = "github:o/new#1"
+	c.GitHub.Repo = "o/new"
+	s.Seed("owner", c)
+	old := moveHit(101, "o/r", 1, "A", tieAt)
+	hit := moveHit(101, "o/new", 1, "A", tieAt)
+	runMoveRefresh(t, s, []string{old}, []string{hit}, map[string]string{"o/r": ""}, nil)
+	got := getItem(s, c.ID)
+	if !got.OnRadar() {
+		t.Fatalf("public copy in complete review search was retired because the other copy's old repo returned 404: %s %s", got.ID, got.Meta.CompletedAt)
+	}
+}
+func TestRunIngestContestedPathReadFindsItClosed(t *testing.T) {
+	s := worklist.NewMemoryStore()
+	a := moveHit(101, "o/r", 1, "Old occupant", tieEarlier)
+	b := moveHit(202, "o/r", 1, "Stale B from search", tieAt)
+	merged := strings.Replace(moveHit(202, "o/r", 1, "Confirmed closed B", tieLater), `"state":"open"`, `"state":"closed"`, 1)
+	mergedPull := strings.Replace(withIssueID(tiePull(1, "Confirmed closed B", tieOpened, tieLater, false), 1202), `"state":"open"`, `"state":"closed","merged_at":"`+tieLater+`"`, 1)
+	runMoveRefresh(t, s, []string{b}, []string{a}, nil, map[string]string{"/repos/o/r/issues/1": merged, "/repos/o/r/pulls/1": mergedPull})
+	got, ok, _ := s.Get(context.Background(), "owner", "github:o/r#1")
+	if ok && got.OnRadar() {
+		t.Fatalf("direct endpoint answered closed at %s but scored item %d is %q, %q at %s", tieLater, got.GitHub.IssueID, got.GitHub.Title, got.GitHub.State, got.GitHub.UpdatedAt)
+	}
+}
+
+// A virtual clock, the real workload and a deadline-aware sink. The collision probes
+// are optional; they should not consume the time needed to persist the unambiguous #3.
+func TestRunIngestContestedPathReadsLeaveWriteTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		var probes int
+		hit := func(id int64, n int) string { return moveHit(id, "o/r", n, "hit", tieAt) }
+		rt := roundTrip(func(r *http.Request) (*http.Response, error) {
+			p := r.URL.Path
+			q := r.URL.Query().Get("q")
+			var body string
+			switch {
+			case p == "/user":
+				body = `{"login":"me"}`
+			case p == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+				body = moveSearch([]string{hit(101, 1), hit(102, 2)})
+			case p == "/search/issues" && strings.Contains(q, "is:pr") && strings.Contains(q, "involves:@me"):
+				body = moveSearch([]string{hit(201, 1), hit(202, 2), hit(303, 3)})
+			case p == "/search/issues":
+				body = moveSearch(nil)
+			case p == "/repos/o/r":
+				body = `{"id":1,"full_name":"o/r","private":false}`
+			case p == "/repos/o/r/issues/1" || p == "/repos/o/r/issues/2":
+				probes++
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-time.After(25 * time.Second):
+				}
+				if p == "/repos/o/r/issues/1" {
+					body = hit(201, 1)
+				} else {
+					body = hit(202, 2)
+				}
+			default:
+				body = `[]`
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		})
+		sink := &deadlineSink{&memSink{}}
+		err := Run(ctx, Params{JobType: JobIngest, GitHubBaseURL: "http://mock.test", Client: &http.Client{Transport: rt, Timeout: 30 * time.Second}}, fakeVendor{token: "tok"}, sink)
+		for _, it := range sink.items {
+			if it.GitHub.Number == 3 {
+				return
+			}
+		}
+		t.Fatalf("probes=%d; unrelated verified issue #3 never persisted: %v", probes, err)
+	})
+}

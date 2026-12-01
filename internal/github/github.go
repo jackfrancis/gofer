@@ -165,25 +165,14 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 	if err != nil {
 		return Fetch{}, fmt.Errorf("github login: %w", err)
 	}
-	// Hits are reconciled by GitHub item (its immutable issue ID) before anything is
-	// decided about them: the same item can come back from two queries walked at
-	// different moments, and the copy GitHub updated last is its current state (a pull
-	// request marked draft, or ready, between the two walks), and from two paths (a
-	// repository renamed between the walks). Reasons are merged across every copy of
-	// that item, never across two items. A hit with no issue ID (an older fixture) is
-	// grouped by its path, as before IDs were read.
-	type hit struct {
-		item    searchItem
-		reasons []worklist.Reason
+	// Every observation is collected first: whether its repository is public decides
+	// whether it is evidence of anything, before any copy is chosen over another.
+	type observation struct {
+		item   searchItem
+		reason worklist.Reason
 	}
-	groups := make(map[string]*hit)
-	var order []string
-	// reviewIDs are the issue IDs the review-requested search returned, whatever path
-	// it returned them under: the membership belongs to the item.
-	reviewIDs := make(map[int64]bool)
-	// Every repository name a hit used, the copies a newer one replaced included: a
-	// former name is evidence of a rename even when the copy kept uses the new one.
-	var repos []string
+	var seen []observation
+	var repos []string // every repository name a hit used, former names included
 	seenRepo := make(map[string]bool)
 	complete, reviewsComplete := true, true
 	for _, s := range signals {
@@ -200,32 +189,14 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 				seenRepo[it.repo()] = true
 				repos = append(repos, it.repo())
 			}
-			key := it.id()
-			if it.IssueID != 0 {
-				key = "gh-" + strconv.FormatInt(it.IssueID, 10)
-				if s.reason == worklist.ReasonReviewRequested {
-					reviewIDs[it.IssueID] = true
-				}
-			}
-			rs := reasonsFor(s.reason, it, viewer)
-			h, dup := groups[key]
-			if !dup {
-				groups[key] = &hit{item: it, reasons: rs}
-				order = append(order, key)
-				continue
-			}
-			for _, r := range rs {
-				h.reasons = appendReason(h.reasons, r)
-			}
-			if newerState(it, h.item) {
-				h.item = it
-			}
+			seen = append(seen, observation{it, s.reason})
 		}
 	}
 	// Every observation, hit or another contributor's draft, passes the public-only
 	// gate: one from a repository not confirmed public is evidence of nothing (a
-	// definite private verdict overrides it). The gate also names each repository
-	// canonically: an item seen under a repository's old name is kept under its
+	// definite private verdict overrides it), so it can neither stand for its item
+	// nor keep another copy of it out. The gate also names each repository
+	// canonically: an item seen under a repository's former name is kept under its
 	// current one, so one GitHub item is one row.
 	_, verdicts, confirmed := c.publicHits(ctx, token, nil, repos)
 	complete = complete && confirmed
@@ -241,6 +212,48 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 			renamed[strings.ToLower(repo)] = canon
 		}
 	}
+	// The public observations are reconciled by GitHub item (its immutable issue ID):
+	// the same item can come back from two queries walked at different moments, and
+	// the copy GitHub updated last is its current state (a pull request marked draft,
+	// or ready, between the two walks), and from two paths (a repository renamed
+	// between the walks). Reasons are merged across every copy of that item, never
+	// across two items. A hit with no issue ID (an older fixture) is grouped by its
+	// path, as before IDs were read.
+	type hit struct {
+		item    searchItem
+		reasons []worklist.Reason
+	}
+	groups := make(map[string]*hit)
+	var order []string
+	// reviewIDs are the issue IDs the review-requested search returned, whatever path
+	// it returned them under: the membership belongs to the item.
+	reviewIDs := make(map[int64]bool)
+	for _, o := range seen {
+		it := o.item
+		if verdicts[it.repo()] != verdictPublic {
+			continue
+		}
+		key := it.id()
+		if it.IssueID != 0 {
+			key = "gh-" + strconv.FormatInt(it.IssueID, 10)
+			if o.reason == worklist.ReasonReviewRequested {
+				reviewIDs[it.IssueID] = true
+			}
+		}
+		rs := reasonsFor(o.reason, it, viewer)
+		h, dup := groups[key]
+		if !dup {
+			groups[key] = &hit{item: it, reasons: rs}
+			order = append(order, key)
+			continue
+		}
+		for _, r := range rs {
+			h.reasons = appendReason(h.reasons, r)
+		}
+		if newerState(it, h.item) {
+			h.item = it
+		}
+	}
 	type candidate struct {
 		h    *hit
 		repo string // canonical
@@ -250,9 +263,6 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 	for _, k := range order {
 		h := groups[k]
 		repo := h.item.repo()
-		if verdicts[repo] != verdictPublic {
-			continue
-		}
 		if canon, ok := renamed[strings.ToLower(repo)]; ok {
 			repo = canon // renamed or transferred; the hit's own spelling otherwise
 		}
@@ -262,6 +272,15 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		}
 		byPath[path] = append(byPath[path], candidate{h, repo})
 	}
+	// The reads that settle a contested path are optional: they stop gateTimeReserve
+	// before the run's deadline, as the gate does, so the rest of the fetch is still
+	// written; a path left unread stays unsettled.
+	rctx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		rctx, cancel = context.WithDeadline(ctx, deadline.Add(-gateTimeReserve))
+		defer cancel()
+	}
 	out := make([]worklist.WorkItem, 0, len(paths))
 	var drafts map[string]worklist.WorkItem
 	reads := 0
@@ -270,17 +289,19 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		if len(cands) > 1 {
 			// Two GitHub items claim one path (it was reused, and the searches were
 			// walked at different moments): which is there now is a fact only a read
-			// of the path tells, never which was updated last. Unsettled, neither is
-			// kept and the fetch is incomplete, so nothing is retired or concluded
-			// from its absence.
-			var occupant int64
-			if reads < maxPathReads {
+			// of the path tells, never which was updated last, and the read is also a
+			// copy of that item, which may be newer than the hit (closed since).
+			// Unsettled, neither is kept and the fetch is incomplete, so nothing is
+			// retired or concluded from its absence.
+			var read searchItem
+			ok := false
+			if reads < maxPathReads && rctx.Err() == nil {
 				reads++
-				occupant = c.issueAt(ctx, token, cands[0].repo, cands[0].h.item.Number)
+				read, ok = c.issueAt(rctx, token, cands[0].repo, cands[0].h.item.Number)
 			}
 			kept := cands[:0]
 			for _, cd := range cands {
-				if occupant != 0 && cd.h.item.IssueID == occupant {
+				if ok && cd.h.item.IssueID == read.IssueID {
 					kept = append(kept, cd)
 				}
 			}
@@ -289,6 +310,15 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 				continue
 			}
 			cands = kept
+			if h := cands[0].h; newerState(read, h.item) || read.UpdatedAt.Equal(h.item.UpdatedAt) && read.State == "closed" {
+				if read.State == "closed" {
+					// Not open work: no hit stands for it, and a stored copy is
+					// retired as one missing from a complete fetch is.
+					continue
+				}
+				read.RepositoryURL = h.item.RepositoryURL // the search's spelling; the path is canonical below
+				h.item = read
+			}
 		}
 		h, repo := cands[0].h, cands[0].repo
 		rs := h.reasons
@@ -326,21 +356,18 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 // items claim (FetchWorklistDetail).
 const maxPathReads = 20
 
-// issueAt reads the issue GitHub serves at repo's number now and returns its
-// immutable ID, or 0 when the read fails or does not say.
-func (c *Client) issueAt(ctx context.Context, token, repo string, number int) int64 {
+// issueAt reads the issue GitHub serves at repo's number now, as a search hit reads
+// it (its immutable ID, state and update time), or ok false when the read fails or
+// names another number or no ID.
+func (c *Client) issueAt(ctx context.Context, token, repo string, number int) (it searchItem, ok bool) {
 	body, err := c.get(ctx, token, "/repos/"+repo+"/issues/"+strconv.Itoa(number))
 	if err != nil {
-		return 0
+		return searchItem{}, false
 	}
-	var got struct {
-		ID     int64 `json:"id"`
-		Number int   `json:"number"`
+	if json.Unmarshal(body, &it) != nil || it.Number != number || it.IssueID == 0 || it.State == "" {
+		return searchItem{}, false
 	}
-	if json.Unmarshal(body, &got) != nil || got.Number != number {
-		return 0
-	}
-	return got.ID
+	return it, true
 }
 
 // newerState reports whether search hit a, for the same item as b, is its newer
