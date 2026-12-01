@@ -361,3 +361,82 @@ func TestRunIngestUnchangedItemReturnsToItsPath(t *testing.T) {
 		t.Fatalf("stored id=%d title=%q thread=%d atPath=%v (err=%v)", got.GitHub.IssueID, got.GitHub.Title, len(got.Thread), got.GitHub.AtPath, err)
 	}
 }
+
+// returnFixture stores A (issue 101) at o/r#1, then has a full refresh put B (issue
+// 202) there, archiving A. originallyDraft makes A another contributor's retired
+// draft.
+func returnFixture(t *testing.T, originallyDraft bool) (*worklist.MemoryStore, worklist.WorkItem) {
+	t.Helper()
+	a := prItem(1, worklist.Message{ID: "a", Role: worklist.RoleUser, Content: "A's original conversation"})
+	a.GitHub.IssueID = 101
+	a.GitHub.Title = "A"
+	a.Signals.OpenedAt = mustTime(tieOpened)
+	a.GitHub.UpdatedAt = mustTime(tieAt)
+	if originallyDraft {
+		a.GitHub.Author = "alice"
+		a.GitHub.Draft = true
+		a.Meta.CompletedAt = mustTime(tieAt)
+	}
+	s := worklist.NewMemoryStore()
+	s.Seed("owner", a)
+	hitB := withIssueID(tieHit(1, "B", tieEarlier, tieLater, false), 202)
+	storeRefresh(t, s, hitB, hitB, withIssueID(tiePull(1, "B", tieEarlier, tieLater, false), 1202))
+	if got, _, _ := s.Get(context.Background(), "owner", a.ID); got.GitHub.IssueID != 202 {
+		t.Fatal("B was not installed")
+	}
+	return s, a
+}
+
+// An archived item confirmed back at its path is written as the direct read shows it,
+// never as the search hit did: merged or another contributor's draft stays off the
+// radar, and an open one returns with the read's fields. (Reproduced in the PR #70
+// review.)
+func TestRunIngestReturnWritesTheDirectRead(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		merged, draft bool
+	}{{"merged", true, false}, {"another contributor's draft", false, true}, {"open with newer metadata", false, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, a := returnFixture(t, false)
+			hit := withIssueID(tieHit(1, "Stale ready search result", tieOpened, tieAt, false), 101)
+			const liveTitle = "Current direct result"
+			issue := withIssueID(tieHit(1, liveTitle, tieOpened, tieLater, tc.draft), 101)
+			pull := withIssueID(tiePull(1, liveTitle, tieOpened, tieLater, tc.draft), 1101)
+			if tc.merged {
+				issue = strings.Replace(issue, `"state":"open"`, `"state":"closed"`, 1)
+				pull = strings.Replace(pull, `"state":"open"`, `"state":"closed","merged_at":"`+tieLater+`"`, 1)
+			}
+			storeRefresh(t, s, hit, issue, pull)
+			got, _, _ := s.Get(context.Background(), "owner", a.ID)
+			if got.GitHub.IssueID != 101 || got.OnRadar() != (!tc.merged && !tc.draft) || got.GitHub.Title != liveTitle ||
+				!got.GitHub.UpdatedAt.Equal(mustTime(tieLater)) || len(got.Thread) != 1 {
+				t.Fatalf("stored id=%d onRadar=%v title=%q merged=%t draft=%t updated=%s thread=%d", got.GitHub.IssueID, got.OnRadar(), got.GitHub.Title, got.GitHub.Merged, got.GitHub.Draft, got.GitHub.UpdatedAt, len(got.Thread))
+			}
+		})
+	}
+}
+
+// A later update time on a search hit of an archived item proves activity, not that it
+// holds its old path again: the direct read still serves the current item, which
+// stays. (Reproduced in the PR #70 review.)
+func TestRunIngestLaterActivityIsNotPathProof(t *testing.T) {
+	s, a := returnFixture(t, false)
+	hit := withIssueID(tieHit(1, "Stale path for A", tieOpened, "2026-03-01T10:00:00Z", false), 101)
+	current := withIssueID(tieHit(1, "B", tieEarlier, tieLater, false), 202)
+	storeRefresh(t, s, hit, current, withIssueID(tiePull(1, "B", tieEarlier, tieLater, false), 1202))
+	if got, _, _ := s.Get(context.Background(), "owner", a.ID); got.GitHub.IssueID != 202 {
+		t.Fatalf("issue 202 at the path was replaced by archived issue %d (%q)", got.GitHub.IssueID, got.GitHub.Title)
+	}
+}
+
+// A draft observation of an archived item is settled the same way: confirmed at its
+// path, it displaces the current item, retired. (Reproduced in the PR #70 review.)
+func TestRunIngestReturningDraftDisplaces(t *testing.T) {
+	s, a := returnFixture(t, true)
+	hit := withIssueID(tieHit(1, "A, still another contributor's draft", tieOpened, tieAt, true), 101)
+	storeRefresh(t, s, hit, hit, withIssueID(tiePull(1, "A, still another contributor's draft", tieOpened, tieAt, true), 1101))
+	got, _, _ := s.Get(context.Background(), "owner", a.ID)
+	if got.OnRadar() || got.GitHub.IssueID != 101 || len(got.Thread) != 1 {
+		t.Fatalf("stored id=%d onRadar=%t title=%q thread=%d; want A's draft, retired, with its conversation", got.GitHub.IssueID, got.OnRadar(), got.GitHub.Title, len(got.Thread))
+	}
+}

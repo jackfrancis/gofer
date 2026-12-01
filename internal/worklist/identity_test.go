@@ -44,11 +44,18 @@ func TestMergeRunItemsReplacement(t *testing.T) {
 	if out := MergeRunItems([]WorkItem{archived, fresh}, []WorkItem{stale}); len(out) != 0 {
 		t.Fatalf("a write-back about the archived item was stored: %+v", out)
 	}
-	// The same item read from GitHub as updated since (its repository renamed back
+	// Nor does a later update time make it the item at the path: activity proves
+	// nothing about the path.
+	later2 := stale
+	later2.GitHub.UpdatedAt = time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	if out := MergeRunItems([]WorkItem{archived, fresh}, []WorkItem{later2}); len(out) != 0 {
+		t.Fatalf("a later write about the archived item, not read at its path, was stored: %+v", out)
+	}
+	// The same item read at its path just now (AtPath; its repository renamed back
 	// onto the path): the item there now, whenever it was created, and its owner
 	// state comes back from its archive, which keeps none of it.
-	back := stale
-	back.GitHub.UpdatedAt = time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	back := later2
+	back.GitHub.AtPath = true
 	out = MergeRunItems([]WorkItem{archived, fresh}, []WorkItem{back})
 	if len(out) != 3 || out[0].ID != ArchivedID(fresh) || out[1].ID != ArchivedID(old) || out[2].ID != old.ID {
 		t.Fatalf("writes = %+v; want the replacement archived, the old archive emptied, the item back", out)
@@ -146,7 +153,9 @@ func TestReturningItemKeepsItsOwnConversation(t *testing.T) {
 	if got := mustGet(t, s, ArchivedID(a)); !got.IsHidden() || len(got.Thread) != 1 {
 		t.Fatalf("bad archive precondition: %+v", got)
 	}
-	writeRun(t, s, pathItem(101, "A has returned", 1, 6))
+	returned := pathItem(101, "A has returned", 1, 6)
+	returned.GitHub.AtPath = true // read at its path just now
+	writeRun(t, s, returned)
 	if cur := mustGet(t, s, a.ID); !cur.IsHidden() || len(cur.Thread) != 1 || cur.GitHub.Title != "A has returned" {
 		t.Fatalf("returning issue: hidden=%v thread=%d title=%q", cur.IsHidden(), len(cur.Thread), cur.GitHub.Title)
 	}
@@ -154,6 +163,7 @@ func TestReturningItemKeepsItsOwnConversation(t *testing.T) {
 		t.Fatal("the conversation is in two places: the archive kept a copy")
 	}
 	b.GitHub.UpdatedAt = archiveDay(7)
+	b.GitHub.AtPath = true
 	writeRun(t, s, b)
 	if again := mustGet(t, s, ArchivedID(a)); len(again.Thread) != 1 || !again.IsHidden() {
 		t.Fatalf("archiving A again lost its conversation: thread=%d hidden=%v", len(again.Thread), again.IsHidden())

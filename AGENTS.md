@@ -226,14 +226,19 @@ Wired on the web-tier side; they define what a runtime must respect:
   or the same known creation time and type; what a copy does not record never
   matches), never by exact key, so one keyed before GitHub's ID was recorded still
   matches and one recording no identity matches nothing. A write about an archived
-  item not updated on GitHub since (a run that read it before it was replaced) is
-  dropped, unless the run read it directly at its path just now
-  (`GitHubRef.AtPath`, write-only, never stored, set by `agent.confirmReturns`
-  within the tie reads' reserve): a repository moved back onto a path updates none
-  of its items. One updated since, or so confirmed, is that item back at its path,
-  and takes its thread, read cursor and hidden flag back from the archive, which
-  keeps none of them (one conversation is never in two places, nor overwritten by a
-  later archiving). A run's reconciliation carries nothing onto
+  item is dropped unless the run read it directly at its path just now
+  (`GitHubRef.AtPath`, write-only, never stored): its update time decides nothing
+  (a later one proves activity, not the path; a repository moved back onto a path
+  updates none of its items). A full refresh settles every such observation, search
+  hit or draft, by a direct read (`agent.confirmReturns`, within the tie reads'
+  reserve) and writes what the read says: another issue ID at the path drops the
+  observation; the same one is written from the read with AtPath, retired if closed,
+  merged or another contributor's draft. A confirmed item is that item back at its
+  path, and takes its thread, read cursor and hidden flag back from the archive,
+  which keeps none of them (one conversation is never in two places, nor overwritten
+  by a later archiving). The "missing from a complete fetch" retirement takes the
+  drafts as observed, so a confirmed draft never shares a write batch with the
+  retirement of the item it displaces. A run's reconciliation carries nothing onto
   a different item; a one-item refresh that reads another item at the path writes
   nothing (only the full refresh's searches say whether it is the user's work); and
   a draft of another item is recorded retired, displacing the stored one, never
@@ -794,9 +799,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   written to; a row naming only the item's type identifies nothing and is refused
   (`ErrItemUnknown`: refresh and select it again). The comment is then posted to
   the item that passed the check by its node ID (GraphQL `addComment`, ADR 0009),
-  never by repository and number again; GraphQL refuses with a 200 and errors, so
-  only an answer naming the new comment is posted, and a 200 whose body is lost is
-  an unknown outcome. A refill re-checks a row only while it is that item and names the
+  never by repository and number again. GraphQL answers with a 200 whatever
+  happened, so `ghcomment.graphQLOutcome` reads the body: posted only when it names
+  the created comment; a rate limit (type `RATE_LIMITED`, or a message naming one,
+  as secondary limits arrive as `FORBIDDEN`) is a `RateLimitError` with the headers'
+  wait, which stops the batch; not posted only on a definite refusal (`FORBIDDEN`,
+  `NOT_FOUND`, `UNPROCESSABLE`, or an error raised before the mutation ran, with no
+  path); anything else (`INTERNAL`, an unknown type, partial data without the
+  comment, a lost or unreadable body) is an unknown outcome, never offered as a
+  retry that could post twice. A refill re-checks a row only while it is that item and names the
   destination it was checked for (`pinMatches`). An unsent comment is kept per owner (`saveDraft`) only from a
   verified, unused form of that account posted without a grant (kept with its key,
   so the original tab and the restored form share one batch, `restoreDraft`) or a

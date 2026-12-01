@@ -53,13 +53,14 @@ import (
 // The owner's state belongs to one GitHub item, not to its ID (identity.go). A
 // write-back of another GitHub item than the stored one (SameGitHubItem) is the item
 // at that path now, whenever either was created, unless it is a write about an item
-// already archived from this ID (FindArchive) that GitHub has not updated since: a run
-// that read that item before it was replaced. That write is dropped, unless the run
-// read the item directly at its path just now (GitHubRef.AtPath): a repository moved
-// back onto a path updates none of its items. Otherwise the
+// already archived from this ID (FindArchive): a run that read that item before it
+// was replaced, or a search lagging the path. That write is dropped unless the run
+// read the item directly at its path just now (GitHubRef.AtPath); neither a later
+// update time (activity proves nothing about the path) nor an unchanged one (a
+// repository moved back onto a path updates none of its items) decides it. Otherwise the
 // stored item is archived, its conversation and hidden flag with it, under
 // ArchivedID, retired, and the incoming one takes the ID: as new, or, when it is an
-// archived item returning (updated since), with its own owner state moved back from
+// archived item returning (read at its path, AtPath), with its own owner state moved back from
 // its archive (thread, read cursor, hidden flag, creation time), the archive left
 // empty, so one conversation is never in two places nor lost to a later archiving.
 func MergeRunItems(current, incoming []WorkItem) []WorkItem {
@@ -74,8 +75,8 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		old, ok := stored[it.ID]
 		if ok && !SameGitHubItem(it, old) {
 			a, was := FindArchive(current, it)
-			if was && !atPath && !it.GitHub.UpdatedAt.After(a.GitHub.UpdatedAt) {
-				continue // about the item archived from this ID, as it was then
+			if was && !atPath {
+				continue // about the item archived from this ID, not read at its path now
 			}
 			out = append(out, archive(old))
 			ok = false

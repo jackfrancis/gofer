@@ -442,3 +442,56 @@ func TestCommentGraphQLRefusals(t *testing.T) {
 		}
 	}
 }
+
+// graphQLOutcome decides a 200's outcome from its body: posted only when the created
+// comment is named, not posted only on a definite refusal, a rate limit (with the
+// wait the headers ask for) whatever its error type, and unknown otherwise, so a
+// mutation that may have committed is never offered for a retry that could post it
+// twice. (Reproduced in the PR #70 review.)
+func TestGraphQLOutcome(t *testing.T) {
+	wait := make(http.Header)
+	wait.Set("Retry-After", "75")
+	for _, tc := range []struct {
+		name, body string
+		hdr        http.Header
+		check      func(link string, err error) bool
+	}{
+		{"posted", `{"data":{"addComment":{"commentEdge":{"node":{"url":"https://github.com/o/r/issues/1#c"}}}}}`, nil,
+			func(link string, err error) bool { return err == nil && link == "https://github.com/o/r/issues/1#c" }},
+		{"internal error", `{"data":{"addComment":null},"errors":[{"type":"INTERNAL","path":["addComment"],"message":"Something went wrong"}]}`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		{"partial, no comment", `{"data":{"addComment":{"commentEdge":null}},"errors":[{"type":"INTERNAL","path":["addComment","commentEdge"],"message":"Failed to resolve"}]}`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		{"no errors, no comment", `{"data":{"addComment":null}}`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		{"unknown type during execution", `{"data":{"addComment":null},"errors":[{"type":"SERVICE_UNAVAILABLE","path":["addComment"],"message":"try later"}]}`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		{"secondary limit as FORBIDDEN", `{"data":{"addComment":null},"errors":[{"type":"FORBIDDEN","message":"You have exceeded a secondary rate limit."}]}`, wait,
+			func(_ string, err error) bool {
+				var rl *RateLimitError
+				return errors.As(err, &rl) && rl.RetryAfter == 75*time.Second
+			}},
+		{"RATE_LIMITED", `{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`, wait,
+			func(_ string, err error) bool {
+				var rl *RateLimitError
+				return errors.As(err, &rl) && rl.RetryAfter == 75*time.Second
+			}},
+		{"refused before execution", `{"errors":[{"message":"Parse error on \"}\""}]}`, nil,
+			func(_ string, err error) bool {
+				var se *StatusError
+				return errors.As(err, &se) && !errors.Is(err, ErrOutcomeUnknown)
+			}},
+		{"not found", `{"data":{"addComment":null},"errors":[{"type":"NOT_FOUND","path":["addComment"],"message":"Could not resolve to a node"}]}`, nil,
+			func(_ string, err error) bool {
+				var se *StatusError
+				return errors.As(err, &se) && se.Status == http.StatusNotFound
+			}},
+		{"unreadable", `{"data":`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+	} {
+		link, err := graphQLOutcome([]byte(tc.body), tc.hdr, time.Now())
+		if !tc.check(link, err) {
+			t.Errorf("%s: link %q, err %v", tc.name, link, err)
+		}
+	}
+}

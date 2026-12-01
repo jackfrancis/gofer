@@ -296,67 +296,93 @@ func (c *Client) Comment(ctx context.Context, token, repo string, number int, wa
 const addCommentMutation = `mutation($id: ID!, $body: String!) { addComment(input: {subjectId: $id, body: $body}) { commentEdge { node { url } } } }`
 
 // addComment posts body as a comment on the issue or pull request with node ID node,
-// through GitHub's GraphQL API, and returns its web URL. GraphQL answers a refusal
-// with a 200 and an errors list, so only an answer naming the new comment is posted;
-// a 200 whose body was lost or cannot be read may or may not have posted
-// (ErrOutcomeUnknown), as any POST whose answer is lost.
+// through GitHub's GraphQL API, and returns its web URL. GraphQL answers with a 200
+// whatever happened, so the outcome is read from the body (graphQLOutcome): posted
+// only when the answer names the created comment, not posted only on a definite
+// refusal, and otherwise unknown (ErrOutcomeUnknown), as is a 200 whose body was lost
+// or cannot be read. A retry after an unknown outcome could post a duplicate.
 func (c *Client) addComment(ctx context.Context, token, node, body string) (string, error) {
 	payload, err := json.Marshal(map[string]any{"query": addCommentMutation, "variables": map[string]string{"id": node, "body": body}})
 	if err != nil {
 		return "", err
 	}
-	resp, err := c.do(ctx, token, http.MethodPost, "/graphql", payload, http.StatusOK)
+	resp, hdr, err := c.doHeader(ctx, token, http.MethodPost, "/graphql", payload, http.StatusOK, maxResponseBytes)
 	if errors.Is(err, errBodyLost) {
 		return "", ErrOutcomeUnknown
 	}
 	if err != nil {
 		return "", err
 	}
+	return graphQLOutcome(resp, hdr, time.Now())
+}
+
+// graphQLError is one entry of a GraphQL answer's errors list. Path is set for an
+// error raised while the mutation executed; one with none was raised before it ran
+// (the request was parsed and validated, and refused).
+type graphQLError struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	Path    []any  `json:"path"`
+}
+
+// graphQLOutcome reads an addComment answer:
+//   - the created comment is named (commentEdge.node): posted, with its link when it
+//     is an https URL;
+//   - a rate limit (type RATE_LIMITED, or a message naming one, whatever the type, as
+//     GitHub's secondary limits arrive as FORBIDDEN): a RateLimitError, with the wait
+//     the headers ask for, which stops a batch;
+//   - a definite refusal (FORBIDDEN, NOT_FOUND, UNPROCESSABLE, or an error raised
+//     before the mutation ran): not posted, worded as the REST client's errors are;
+//   - anything else (INTERNAL, an unknown type, no errors, partial data without the
+//     comment): ErrOutcomeUnknown, since the mutation may have committed.
+func graphQLOutcome(raw []byte, hdr http.Header, now time.Time) (string, error) {
 	var out struct {
-		Data struct {
+		Data *struct {
 			AddComment *struct {
-				CommentEdge struct {
-					Node struct {
+				CommentEdge *struct {
+					Node *struct {
 						URL string `json:"url"`
 					} `json:"node"`
 				} `json:"commentEdge"`
 			} `json:"addComment"`
 		} `json:"data"`
-		Errors []struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		} `json:"errors"`
+		Errors []graphQLError `json:"errors"`
 	}
-	if err := json.Unmarshal(resp, &out); err != nil {
+	if err := json.Unmarshal(raw, &out); err != nil {
 		return "", ErrOutcomeUnknown
 	}
-	if out.Data.AddComment == nil {
-		return "", graphQLRefusal(out.Errors)
+	if d := out.Data; d != nil && d.AddComment != nil && d.AddComment.CommentEdge != nil && d.AddComment.CommentEdge.Node != nil {
+		link := d.AddComment.CommentEdge.Node.URL
+		if u, perr := url.Parse(link); perr != nil || u.Scheme != "https" {
+			link = "" // posted, but no link worth showing
+		}
+		return link, nil
 	}
-	link := out.Data.AddComment.CommentEdge.Node.URL
-	if u, perr := url.Parse(link); perr != nil || u.Scheme != "https" {
-		link = "" // posted, but no link worth showing
+	for _, e := range out.Errors {
+		if e.Type == "RATE_LIMITED" || strings.Contains(strings.ToLower(e.Message), "rate limit") {
+			return "", &RateLimitError{RetryAfter: retryAfter(hdr, now)}
+		}
 	}
-	return link, nil
+	if d := out.Data; d != nil && d.AddComment != nil {
+		return "", ErrOutcomeUnknown // the mutation returned, but not the comment: it may exist
+	}
+	for _, e := range out.Errors {
+		if err := graphQLRefusal(e); err != nil {
+			return "", err
+		}
+	}
+	return "", ErrOutcomeUnknown
 }
 
-// graphQLRefusal words a GraphQL answer that created nothing as the REST client's
-// errors, so the caller words it the same way.
-func graphQLRefusal(errs []struct {
-	Type    string `json:"type"`
-	Message string `json:"message"`
-}) error {
-	if len(errs) == 0 {
-		return &StatusError{Status: http.StatusUnprocessableEntity, Message: "GitHub created no comment"}
-	}
-	e := errs[0]
+// graphQLRefusal words a definite refusal as the REST client's errors, so the caller
+// words it the same way, or returns nil for an error that does not say nothing was
+// written.
+func graphQLRefusal(e graphQLError) error {
 	m := e.Message
 	if len(m) > 200 {
 		m = m[:200]
 	}
 	switch e.Type {
-	case "RATE_LIMITED":
-		return &RateLimitError{}
 	case "FORBIDDEN":
 		// An organization's OAuth App restriction can arrive here as well as on a
 		// REST 403: worded the same way either way.
@@ -366,8 +392,14 @@ func graphQLRefusal(errs []struct {
 		return &StatusError{Status: http.StatusForbidden, Message: m}
 	case "NOT_FOUND":
 		return &StatusError{Status: http.StatusNotFound, Message: m}
+	case "UNPROCESSABLE":
+		return &StatusError{Status: http.StatusUnprocessableEntity, Message: m}
 	}
-	return &StatusError{Status: http.StatusUnprocessableEntity, Message: m}
+	if len(e.Path) == 0 && e.Type != "INTERNAL" {
+		// Raised before the mutation ran (parse, validation): nothing was written.
+		return &StatusError{Status: http.StatusUnprocessableEntity, Message: m}
+	}
+	return nil
 }
 
 // Assignees lists the logins that can be assigned in repo (public only), up to
@@ -514,15 +546,21 @@ func rateLimit(resp *http.Response, message string, now time.Time) *RateLimitErr
 	if !limited {
 		return nil
 	}
-	rl := &RateLimitError{}
-	if secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && secs > 0 {
-		rl.RetryAfter = time.Duration(secs) * time.Second
-	} else if resp.Header.Get("X-RateLimit-Remaining") == "0" {
-		if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+	return &RateLimitError{RetryAfter: retryAfter(resp.Header, now)}
+}
+
+// retryAfter is how long GitHub's headers ask gofer to wait: Retry-After, or the
+// time to X-RateLimit-Reset when none remain; 0 when they say nothing.
+func retryAfter(h http.Header, now time.Time) time.Duration {
+	if secs, err := strconv.Atoi(strings.TrimSpace(h.Get("Retry-After"))); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if h.Get("X-RateLimit-Remaining") == "0" {
+		if reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); err == nil {
 			if d := time.Unix(reset, 0).Sub(now); d > 0 {
-				rl.RetryAfter = d
+				return d
 			}
 		}
 	}
-	return rl
+	return 0
 }
