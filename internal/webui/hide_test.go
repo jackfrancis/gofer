@@ -206,7 +206,7 @@ func TestBatchActionsSkipHiddenAndClosedPRs(t *testing.T) {
 }
 
 // Every radar row offers Hide (with or without the assistant); the thread page
-// offers "Hide item", or Unhide (back to the thread) once the item is hidden, and a
+// offers Hide, or Unhide (back to the thread) once the item is hidden, and a
 // hidden item's thread takes no new turn or review panel.
 func TestHideItemControls(t *testing.T) {
 	pr := worklist.WorkItem{ID: "pr1", Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Number: 1, Repo: "o/r", Title: "A PR"}}
@@ -219,8 +219,8 @@ func TestHideItemControls(t *testing.T) {
 
 	opts := []ModelOption{{Value: "a"}, {Value: "b"}}
 	out := renderPage(t, pageData{View: "thread", Item: pr, ConvEnabled: true, SecondOpinionEnabled: true, SecondOpinionOptions: opts, User: &session.User{ID: "u1"}})
-	if !strings.Contains(out, `action="/items/hide"`) || !strings.Contains(out, ">Hide item</button>") {
-		t.Fatalf("expected a Hide item control on the thread, got:\n%s", out)
+	if !strings.Contains(out, `action="/items/hide"`) || !strings.Contains(out, ">Hide</button>") || !strings.Contains(out, `name="back" value="thread"`) {
+		t.Fatalf("expected a Hide control returning to the thread, got:\n%s", out)
 	}
 	if !strings.Contains(out, `action="/items/thread"`) || !strings.Contains(out, `action="/items/second-opinion"`) {
 		t.Fatalf("a visible item's thread takes turns, got:\n%s", out)
@@ -229,7 +229,7 @@ func TestHideItemControls(t *testing.T) {
 	pr.Meta.HiddenAt = time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
 	// Thread disables the conversation controls for a hidden item (ItemHidden).
 	out = renderPage(t, pageData{View: "thread", Item: pr, ItemHidden: true, Assistant: true, User: &session.User{ID: "u1"}})
-	if strings.Contains(out, ">Hide item</button>") || !strings.Contains(out, `name="back" value="thread"`) || !strings.Contains(out, "Hidden from your radar until you unhide it") {
+	if strings.Contains(out, ">Hide</button>") || !strings.Contains(out, `name="back" value="thread"`) || !strings.Contains(out, "Hidden from your radar until you unhide it") {
 		t.Fatalf("a hidden item's thread offers Unhide instead, got:\n%s", out)
 	}
 	if strings.Contains(out, `action="/items/thread"`) || strings.Contains(out, `action="/items/second-opinion"`) || !strings.Contains(out, "Unhide it to discuss it.") {

@@ -9,8 +9,7 @@
   {{with .LabelCSS}}<link rel="stylesheet" href="{{.}}">{{end}}
   {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script><script src="/static/search.js" defer></script>{{end}}
   {{if and (eq .View "worklist") .CommentConnected}}<script src="/static/comment.js" defer></script>{{end}}
-  {{if or .WatchRefresh (eq .View "thread")}}<script src="/static/changed.js" defer></script>{{end}}
-  {{if .WatchRefresh}}{{if .Refreshing}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}" defer></script>{{end}}
+  {{if .WatchRefresh}}{{if and .Refreshing (or (eq .View "worklist") (and (eq .View "thread") (not .RefreshSecs) .FallbackURL))}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}" defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
@@ -93,36 +92,8 @@
 
     {{else if eq .View "thread"}}
       <p><a href="/">&larr; Back to radar</a></p>
-      <div class="zz-thread-head">
-        <div class="zz-item-head">
-          <div class="zz-title">{{stateIcon .Item}}<a href="{{.Item.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.Item.GitHub.Title}}</a>{{template "reviewed" .Item}}</div>
-          {{with .ThreadRefresh}}<div class="zz-item-actions">
-            {{if .Running}}<span class="zz-refresh-note" data-refreshing role="status">Refreshing from GitHub…</span>{{else if .Busy}}<span class="zz-refresh-note" data-refreshing role="status">A refresh from GitHub is running</span>{{end}}
-            {{template "refreshItem" .}}
-          </div>{{end}}
-        </div>
-        <div class="zz-meta">
-          <span>{{.Item.GitHub.Repo}}{{if .Item.GitHub.Number}} #{{.Item.GitHub.Number}}{{end}}</span>
-          {{template "author" .Item}}
-          {{if .Item.Meta.HiddenAt.IsZero}}
-          <form method="post" action="/items/hide">
-            <input type="hidden" name="id" value="{{.Item.ID}}">
-            <input type="hidden" name="hidden" value="true">
-            <input type="hidden" name="back" value="thread">
-            <button class="zz-linkbtn" type="submit" title="Move this item to the hidden section of your radar until you unhide it">Hide item</button>
-          </form>
-          {{else}}
-          <span class="zz-hidden-item">Hidden from your radar until you unhide it</span>
-          <form method="post" action="/items/hide">
-            <input type="hidden" name="id" value="{{.Item.ID}}">
-            <input type="hidden" name="hidden" value="false">
-            <input type="hidden" name="back" value="thread">
-            <button class="zz-linkbtn" type="submit" title="Bring this item back to your radar; the next refresh scores it">Unhide</button>
-          </form>
-          {{end}}
-        </div>
-        {{template "ci" ciSummary .Item}}
-      </div>
+      {{/* The item as its radar row shows it (hidden or not), without the radar's own controls. */}}
+      <div class="zz-thread-head">{{if .Item.Meta.HiddenAt.IsZero}}{{template "item" (threadRow .)}}{{else}}{{template "hiddenItem" (threadRow .)}}{{end}}</div>
       {{/* What became of the confirmation this page was reached from. It holds the redirect's anchor then, so the browser lands here, not on whatever receipt the thread shows now. */}}
       {{with .ReceiptNote}}<div class="zz-stalled" id="pending-review" role="alert">
         <p>{{.}}</p>
@@ -387,7 +358,7 @@
           {{end}}
           {{if or .Items .Waiting .HiddenItems}}
           {{/* Filters the rows already on the page by title as you type (search.js, which reveals it); a view only, so bulk actions keep the project and label filters' scope. */}}
-          {{/* data-account binds the query kept for the tab to this account, as the filter cookies are bound. */}}<form class="zz-search" role="search" data-search{{with .User}} data-account="{{.ID}}"{{end}} hidden>
+          {{/* data-account binds the query kept for the tab to this account, as the filter cookies are bound. */}}<form class="zz-search" role="search" data-search data-reload-free{{with .User}} data-account="{{.ID}}"{{end}} hidden>
             <input class="zz-search-input" type="search" placeholder="Search titles" aria-label="Search item titles" autocomplete="off" spellcheck="false" data-search-input title="Show only items whose title contains this text (press / to jump here). Bulk actions still cover every item the project and label filters select.">
           </form>
           {{end}}
@@ -555,25 +526,7 @@
       <section class="zz-hidden-list" aria-labelledby="zz-hidden-head" data-search-section>
         <h2 class="zz-hidden-head" id="zz-hidden-head" data-search-section-count>Hidden ({{len .}})</h2>
         {{range .}}
-        {{/* No color, no score: a hidden item keeps only its GitHub fields (worklist.HideItem). Its labels carry no ghl- class. */}}
-        <div class="zz-item zz-item--hidden" data-search-title="{{.GitHub.Title}}">
-          <div class="zz-item-head">
-            <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a></div>
-            <div class="zz-item-actions">
-              <form method="post" action="/items/hide">
-                <input type="hidden" name="id" value="{{.ID}}">
-                <input type="hidden" name="hidden" value="false">
-                <button class="btn btn-sm" type="submit" title="Bring this item back to your radar; the next refresh scores it">Unhide</button>
-              </form>
-            </div>
-          </div>
-          <div class="zz-meta">
-            <span>{{.GitHub.Repo}} #{{.GitHub.Number}}</span>
-            {{template "author" .}}
-            {{with ghLabels .}}<span class="zz-labels">{{range .}}<span class="Label zz-ghlabel">{{.Name}}</span>{{end}}</span>{{end}}
-          </div>
-          {{template "ci" ciSummary .}}
-        </div>
+          {{template "hiddenItem" (hiddenRow .)}}
         {{end}}
       </section>
       {{end}}
@@ -612,33 +565,38 @@
                 <input type="hidden" name="back" value="{{.}}">{{end}}
                 <button class="btn btn-sm zz-refresh{{if .Running}} zz-refresh--running{{end}}" type="submit" data-refresh-item{{if .Busy}} disabled{{end}} title="{{if .Running}}Refreshing this item from GitHub…{{else if .Busy}}A refresh from GitHub is already running{{else}}Refresh this item from GitHub{{end}}" aria-label="{{if .Running}}Refreshing this item from GitHub{{else}}Refresh this item from GitHub{{end}}">{{syncIcon}}</button>
               </form>{{end}}
+{{/* An item's row on the radar, and the same row atop its thread (Thread), where the radar's own controls (the comment checkbox, Discuss) are left out. */}}
 {{define "item"}}{{with .Item}}
-        <div class="zz-item" data-search-title="{{.GitHub.Title}}" id="{{itemAnchor .ID}}">
+        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}"{{if not $.Thread}} data-search-title="{{.GitHub.Title}}" id="{{itemAnchor .ID}}"{{end}}>
           <div class="zz-item-head">
             {{if $.CommentConnected}}<input class="zz-select" type="checkbox" name="item" value="{{selection .}}" form="zz-bulk-comment" data-comment-item data-repo="{{.GitHub.Repo}}"{{if $.Checked}} checked{{end}} aria-label="Select {{.GitHub.Repo}} #{{.GitHub.Number}} for a comment">{{end}}
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a>{{template "reviewed" .}}</div>
-            <div class="zz-item-actions">
-              {{with $.Refresh}}{{template "refreshItem" .}}{{end}}
+            <div class="zz-item-actions">{{with $.Refresh}}{{if $.Thread}}
+              {{if .Running}}<span class="zz-refresh-note" data-refreshing role="status">Refreshing from GitHub…</span>{{else if .Busy}}<span class="zz-refresh-note" data-refreshing role="status">A refresh from GitHub is running</span>{{end}}{{end}}
+              {{template "refreshItem" .}}{{end}}
               {{if $.ConvEnabled}}
               <a class="btn btn-sm zz-discuss{{if .HasUnreadReply}} zz-discuss--unread{{end}}" href="/items/thread?id={{.ID | urlquery}}"{{with discussTitle .}} title="{{.}}"{{end}}>{{with discussBadge .}}{{.}} {{end}}Discuss</a>
               {{end}}
               <form method="post" action="/items/hide">
-                <input type="hidden" name="id" value="{{.ID}}">
+                <input type="hidden" name="id" value="{{.ID}}">{{if $.Thread}}
+                <input type="hidden" name="back" value="thread">{{end}}
                 <button class="btn btn-sm" type="submit" title="Move this item to the hidden section at the bottom of your radar until you unhide it">Hide</button>
               </form>
             </div>
           </div>
           <div class="zz-meta">
-            <span>{{.GitHub.Repo}} #{{.GitHub.Number}}</span>{{if $.CommentConnected}}{{with revision .}}
+            <span>{{.GitHub.Repo}}{{if .GitHub.Number}} #{{.GitHub.Number}}{{end}}</span>{{if $.CommentConnected}}{{with revision .}}
             <span class="zz-rev" title="The head commit gofer last read ({{.Head}}) and the branch it merges into: what Approve PR would approve">{{.Short}} &rarr; {{.Base}}</span>{{end}}{{end}}
-            {{template "author" .}}
-            <span class="Label zz-priority {{priorityClass .Meta.Priority}}">{{with .Meta.Priority}}{{.}}{{else}}unranked{{end}}</span>{{with waitingBadge .}}
-            <span class="Label zz-waiting-badge" title="{{waitingTitle $.Item}}">{{.}}</span>{{end}}
+            {{template "author" .}}{{if $.Ranked}}
+            <span class="Label zz-priority {{priorityClass .Meta.Priority}}">{{with .Meta.Priority}}{{.}}{{else}}unranked{{end}}</span>{{if $.Waiting}}{{with waitingBadge .}}
+            <span class="Label zz-waiting-badge" title="{{waitingTitle $.Item}}">{{.}}</span>{{end}}{{end}}{{end}}
             {{with ghLabels .}}<span class="zz-labels">{{range .}}<span class="Label zz-ghlabel{{with .Class}} {{.}}{{end}}">{{.Name}}</span>{{end}}</span>{{end}}
           </div>
           {{template "ci" ciSummary .}}
-          {{if .Meta.AwaitingRefresh}}
-          <div class="zz-rationale zz-awaiting">Waiting for the next refresh</div>
+          {{if not $.Ranked}}
+          <div class="zz-rationale">No longer on your radar, so not ranked</div>
+          {{else if .Meta.AwaitingRefresh}}
+          <div class="zz-rationale zz-awaiting">Waiting for the next refresh{{if $.Thread}}<noscript> &middot; <a href="/items/thread?id={{.ID | urlquery}}">Reload</a></noscript>{{end}}</div>
           {{else}}
           <div class="zz-bar"><span class="zz-w-{{pctBucket .Meta.Rank}}"></span></div>
           <div class="zz-axes">
@@ -649,6 +607,29 @@
           </div>
           {{with .Meta.Rationale}}<div class="zz-rationale">{{.}}</div>{{end}}
           {{end}}
+        </div>
+{{end}}{{end}}
+{{/* An open hidden item, in the radar's hidden section or atop its thread (Thread). No color, no score: a hidden item keeps only its GitHub fields (worklist.HideItem). Its labels carry no ghl- class. */}}
+{{define "hiddenItem"}}{{with .Item}}
+        <div class="zz-item zz-item--hidden"{{if not $.Thread}} data-search-title="{{.GitHub.Title}}"{{end}}>
+          <div class="zz-item-head">
+            <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a></div>
+            <div class="zz-item-actions">
+              <form method="post" action="/items/hide">
+                <input type="hidden" name="id" value="{{.ID}}">
+                <input type="hidden" name="hidden" value="false">{{if $.Thread}}
+                <input type="hidden" name="back" value="thread">{{end}}
+                <button class="btn btn-sm" type="submit" title="Bring this item back to your radar; the next refresh scores it">Unhide</button>
+              </form>
+            </div>
+          </div>
+          <div class="zz-meta">
+            <span>{{.GitHub.Repo}}{{if .GitHub.Number}} #{{.GitHub.Number}}{{end}}</span>
+            {{template "author" .}}{{if $.Thread}}
+            <span class="zz-hidden-item">Hidden from your radar until you unhide it</span>{{end}}
+            {{with ghLabels .}}<span class="zz-labels">{{range .}}<span class="Label zz-ghlabel">{{.Name}}</span>{{end}}</span>{{end}}
+          </div>
+          {{template "ci" ciSummary .}}
         </div>
 {{end}}{{end}}
 {{/* Who opened the item, with their avatar's URL for avatar.js (no <img> in the markup), or nothing when the author is unknown. */}}

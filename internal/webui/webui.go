@@ -303,7 +303,7 @@ type pageData struct {
 	SecondOpinionMenuOptions []ModelOption             // menu-mode models (every model except the single first-review model)
 	ResetCount               int                       // stored items carrying a conversation (hidden and closed too: Reset clears them all); gates/labels "Reset Conversations"
 	RefreshSecs              int                       // when > 0, the page auto-refreshes after this many seconds
-	WatchRefresh             bool                      // worklist: watch the refresh state (reload.js) and reload once a pass that started after this render has ended
+	WatchRefresh             bool                      // worklist, or a thread awaiting its refresh: watch the refresh state (reload.js) and reload once a pass that started after this render has ended
 	RefreshDone              uint64                    // worklist: the refresh version read before the items were (every run up to it had ended)
 	Refreshing               bool                      // worklist: a refresh was in flight before the items were read
 	PollSecs, IdlePollSecs   int                       // worklist: how often reload.js polls while a refresh runs, and while none does
@@ -384,7 +384,8 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	// Before the item, as the radar does: a run writes before it ends, so a refresh
 	// seen ending after this read wrote nothing this page misses, and one still
-	// running here gets the watch that reloads the page once it ends.
+	// running here (or an item awaiting its refresh) gets the watch that reloads the
+	// page once it ends.
 	rr := h.readRefresh(r, user)
 	items, err := h.store.List(r.Context(), user.ID)
 	if err != nil {
@@ -394,6 +395,19 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 	for _, it := range items {
 		if it.ID == id {
 			data := pageData{View: "thread", User: user, Item: it, ConvEnabled: h.convEnabled, Assistant: h.convEnabled, ModelOptions: h.options, SecondOpinionOptions: h.panelChoices(it)}
+			// The header is the item's radar row, scored as the radar scores it at read
+			// time (worklist.Resolve), with its labels in their colors.
+			data.Item.Meta = worklist.Rescore(it, h.now())
+			if !it.IsHidden() { // a hidden item's labels are drawn without color
+				data.LabelCSS = labelStylesheet([]worklist.WorkItem{it})
+			}
+			if rr.watch && it.Meta.AwaitingRefresh && it.OnRadar() {
+				// Unhide asked for a refresh and came back here: reload.js reloads once a
+				// run ends, so the header gets its score without a click. Without script,
+				// the header offers a reload link instead.
+				data.WatchRefresh, data.RefreshDone, data.Refreshing = true, rr.done, rr.active
+				data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
+			}
 			data.SecondOpinionEnabled = h.secondOpinionEnabled() && len(data.SecondOpinionOptions) > 0
 			data.SignInRequired = h.signInRequired(r, user)
 			now := h.now().UTC()
@@ -1581,6 +1595,8 @@ var funcs = template.FuncMap{
 	"row":                    newItemRow,
 	"itemAnchor":             itemAnchor,
 	"syncIcon":               syncIcon,
+	"threadRow":              threadRow,
+	"hiddenRow":              hiddenRow,
 	"selection":              selectionValue,
 	"revision":               revision,
 	"approvalWords":          comment.ApprovalWords,
@@ -1755,16 +1771,40 @@ func titleProvider(s string) string {
 	}
 }
 
-// itemRow is what the radar's item template renders: one item, whether the
+// itemRow is what the radar's item templates render: one item, whether the
 // Discuss action is offered, whether it can be selected for a bulk comment, and its
-// refresh button, if offered.
+// refresh button, if offered. Thread marks the same row atop the item's Discuss
+// page, which offers neither Discuss nor the checkbox, and whose Hide, Unhide and
+// refresh return to the thread.
 type itemRow struct {
 	Item             worklist.WorkItem
 	ConvEnabled      bool
 	CommentConnected bool
 	Checked          bool            // selected for a bulk comment (one that posted nothing, offered again)
 	Refresh          *refreshControl // nil: no refresh button
+	Thread           bool
 }
+
+// Ranked reports whether the row shows gofer's judgment (priority, waiting badge,
+// score): only an item on the radar has one. A retired item's thread stays
+// reachable, and Rescore would still compute a score the radar never shows.
+func (r itemRow) Ranked() bool { return r.Item.OnRadar() }
+
+// Waiting reports whether the row belongs to the radar's Waiting on others section
+// (as worklist.Resolve sorts it), which draws it muted, on the radar and its thread.
+func (r itemRow) Waiting() bool {
+	_, ok := r.Item.Waiting()
+	return ok && r.Item.OnRadar()
+}
+
+// threadRow is the item's row as its Discuss page shows it, with the page's refresh
+// button for it (ThreadRefresh).
+func threadRow(page pageData) itemRow {
+	return itemRow{Item: page.Item, Thread: true, Refresh: page.ThreadRefresh()}
+}
+
+// hiddenRow is a row of the radar's hidden section.
+func hiddenRow(it worklist.WorkItem) itemRow { return itemRow{Item: it} }
 
 // newItemRow builds the row of it on the worklist page.
 func newItemRow(it worklist.WorkItem, page pageData) itemRow {

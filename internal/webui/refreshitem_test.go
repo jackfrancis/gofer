@@ -261,8 +261,8 @@ func TestThreadItemRefreshWithAPendingReply(t *testing.T) {
 	x.h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?id="+url.QueryEscape(one.ID)+"&retry=refused", nil))
 	out := rec.Body.String()
 	fallback := `url=/items/thread?id=` + url.QueryEscape(one.ID) + `&amp;refresh=1&amp;retry=refused"`
-	if n := strings.Count(out, fallback); n != 2 {
-		t.Fatalf("%d no-script refreshes name %s, want both (reply poll, refresh watch):\n%s", n, fallback, out)
+	if n, all := strings.Count(out, fallback), strings.Count(out, `http-equiv="refresh"`); n != 1 || all != 1 {
+		t.Fatalf("%d no-script refreshes (%d naming %s), want one covering both (reply poll, refresh watch):\n%s", all, n, fallback, out)
 	}
 	if !strings.Contains(out, `<script src="/static/thread.js" data-refresh-secs="3" defer></script>`) || !strings.Contains(out, `<script src="/static/reload.js"`) {
 		t.Fatal("the thread must poll for its reply and watch its refresh")
@@ -317,31 +317,5 @@ func TestThreadReadsRefreshStateBeforeTheItem(t *testing.T) {
 	}
 	if !strings.Contains(out, `<script src="/static/reload.js"`) || !strings.Contains(out, `refresh=1"></noscript>`) {
 		t.Fatalf("the old item renders without a watch, so it never reloads:\n%s", out)
-	}
-}
-
-// Both pollers share one test of unsaved input (changed.js), loaded before either:
-// on the radar before reload.js, on a thread before thread.js (and reload.js while a
-// refresh runs). A page with no poller does not load it.
-func TestPollersShareTheUnsavedInputCheck(t *testing.T) {
-	if _, err := staticFS.ReadFile("static/changed.js"); err != nil {
-		t.Fatalf("changed.js is not embedded: %v", err)
-	}
-	const tag = `<script src="/static/changed.js" defer></script>`
-	before := func(page, later string) {
-		t.Helper()
-		i, j := strings.Index(page, tag), strings.Index(page, later)
-		if i < 0 || j < 0 || i > j {
-			t.Errorf("changed.js (at %d) must load before %s (at %d)", i, later, j)
-		}
-	}
-	one := ghItem(1, "First PR")
-	x := newItemHarness(t, one)
-	before(x.radar(), `<script src="/static/reload.js"`)
-	before(x.thread(one.ID), `<script src="/static/thread.js"`)
-	x.refresh(url.Values{"id": {one.ID}, "back": {"thread"}})
-	before(x.thread(one.ID), `<script src="/static/reload.js"`)
-	if out := renderPage(t, pageData{View: "processing", RefreshSecs: 3}); strings.Contains(out, "changed.js") {
-		t.Fatal("a page with no poller loads changed.js")
 	}
 }
