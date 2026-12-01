@@ -368,6 +368,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   `http.ResponseWriter` must implement `Unwrap` (as `statusRecorder` does), or the
   flush fails and no thread is ever marked read. The
   cursor only moves forward; a re-render of an already-read thread skips the store.
+- The Discuss page opens with the item's radar row: the same `item` template
+  (`threadRow`), or `hiddenItem` for a hidden item, so labels, priority, waiting
+  badge, review button, CI, rank bar, axes and rationale match the radar. The
+  handler scores it as `worklist.Resolve` scores the radar (`worklist.Rescore`) and
+  links its label colors. The radar's own controls (comment checkbox, revision,
+  Discuss) are left out, and Hide/Unhide return to the thread (`back=thread`). Add a
+  row detail to that template, never to the thread page alone.
 - The Discuss thread keeps its scroll position across its own reloads
   (`static/thread.js`): before a form on the page submits, and before its poll for a
   pending reply reloads, it saves the offset per item in `sessionStorage` (briefly)

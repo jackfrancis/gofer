@@ -237,7 +237,6 @@ body {
   min-height: 24px; padding: 2px 8px; font-family: inherit; line-height: 1.5;
 }
 .zz-item-actions form { margin: 0; display: flex; }
-.zz-thread-head .zz-meta form { margin: 0; }
 .zz-hidden-item { font-style: italic; }
 /* The radar's hidden section: greyscale, unscored rows below the ranked list. The
    filter greys the state icon; the labels carry no color class, and the title takes
@@ -250,7 +249,9 @@ body {
 .zz-discuss { white-space: nowrap; }
 .zz-discuss--unread { border-color: var(--accent); color: var(--accent); font-weight: 600; }
 
-.zz-thread-head { border-bottom: 1px solid var(--border); padding-bottom: 12px; margin-bottom: 16px; }
+/* The Discuss page opens with the item's radar row. */
+.zz-thread-head { margin-bottom: 16px; }
+.zz-thread-head .zz-item { margin-bottom: 0; }
 
 .zz-chat { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
 .zz-msg { padding: 10px 14px; border-radius: 10px; max-width: 85%; font-size: 14px; }

@@ -376,6 +376,12 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 	for _, it := range items {
 		if it.ID == id {
 			data := pageData{View: "thread", User: user, Item: it, ConvEnabled: h.convEnabled, Assistant: h.convEnabled, ModelOptions: h.options, SecondOpinionOptions: h.panelChoices(it)}
+			// The header is the item's radar row, scored as the radar scores it at read
+			// time (worklist.Resolve), with its labels in their colors.
+			data.Item.Meta = worklist.Rescore(it, h.now())
+			if !it.IsHidden() { // a hidden item's labels are drawn without color
+				data.LabelCSS = labelStylesheet([]worklist.WorkItem{it})
+			}
 			data.SecondOpinionEnabled = h.secondOpinionEnabled() && len(data.SecondOpinionOptions) > 0
 			data.SignInRequired = h.signInRequired(r, user)
 			now := h.now().UTC()
@@ -1457,6 +1463,8 @@ var funcs = template.FuncMap{
 	"discussBadge":           discussBadge,
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,
+	"threadRow":              threadRow,
+	"hiddenRow":              hiddenRow,
 	"selection":              selectionValue,
 	"revision":               revision,
 	"approvalWords":          comment.ApprovalWords,
@@ -1631,14 +1639,23 @@ func titleProvider(s string) string {
 	}
 }
 
-// itemRow is what the radar's item template renders: one item, whether the
+// itemRow is what the radar's item templates render: one item, whether the
 // Discuss action is offered, and whether it can be selected for a bulk comment.
+// Thread marks the same row atop the item's Discuss page, which offers neither and
+// whose Hide and Unhide return to the thread.
 type itemRow struct {
 	Item             worklist.WorkItem
 	ConvEnabled      bool
 	CommentConnected bool
 	Checked          bool // selected for a bulk comment (one that posted nothing, offered again)
+	Thread           bool
 }
+
+// threadRow is the item's row as its Discuss page shows it.
+func threadRow(it worklist.WorkItem) itemRow { return itemRow{Item: it, Thread: true} }
+
+// hiddenRow is a row of the radar's hidden section.
+func hiddenRow(it worklist.WorkItem) itemRow { return itemRow{Item: it} }
 
 func newItemRow(it worklist.WorkItem, convEnabled, commentConnected bool, checked map[string]comment.Target) itemRow {
 	pin, ok := checked[it.ID]
