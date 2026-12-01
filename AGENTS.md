@@ -117,7 +117,8 @@ marked ready for review. Retiring one records the confirmed state (`Draft`, and
 `GitHub.UpdatedAt` advanced to the draft result's, `agent.retireDrafts`); a draft
 with no stored row is stored already retired, never on the radar, to remember it.
 The stored GitHub state never moves back in time: a hit older than it
-(`agent.newerState`, the draft winning a tie) does not write its GitHub fields
+(`agent.newerState`: a merged state always newer than an unmerged one, and on a
+tie a closed state beating an open one and a draft a ready copy) does not write its GitHub fields
 (`agent.keepNewerState`), though it still counts as open for retirement, so an older
 ready copy can neither reopen a draft nor roll back the time a later draft result is
 judged against. Which searches matched is current even when a payload is not, so a
@@ -589,9 +590,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   when it ends). It never pays a follow-up debt (`run.item`). The workload
   (`agent.runIngestItem`) refreshes only a GitHub item on the radar: it reads the
   issue and, for a pull request, the pull directly (`github.Client.FetchItem`, behind
-  the public-only gate; no search), keeping the stored ID. A pull request's state,
-  merge, draft and update time all come from the pull, read after the issue, so one
-  that merges or reopens between the reads is never recorded half in each; a review
+  the public-only gate; no search), keeping the stored ID. Every field the pull and
+  the issue share (state, merge, draft, title, labels, assignees, author, comments,
+  update time) comes from the pull, read after the issue, so one that changes
+  between the reads is never recorded half from each and a lagging issue answer
+  never stamps its older fields with the pull's newer time (the issue supplies only
+  reactions); a review
   the pull requests of the user by name (`requested_reviewers`) adds
   `ReasonReviewRequested`, and a team request is never attributed. In order: an
   answer older than the stored state (`newerState`) closes nothing; a closed or
@@ -605,15 +609,19 @@ Wired on the web-tier side; they define what a runtime must respect:
   then read that item alone (`agent.readTargets`, scoped by `Params.ItemID`). While
   any refresh runs the buttons are disabled and the item's own spins
   (`Ingestor.LocalItemRefresh`, in memory, so a run restored after a restart counts
-  as a whole refresh); `reload.js` disables them too when a poll finds a run the
-  render did not. The radar's redirect names the clicked row (`#item-<hex id>`,
+  as a whole refresh); `reload.js` makes every poll decide them: disabled while a run
+  is in flight, all back to idle once none is (a pending run that was refused ends
+  nothing, so nothing reloads). The radar's redirect names the clicked row (`#item-<hex id>`,
   `webui.itemAnchor`); the thread's ends in `threadEnd`, like every redirect back to
   a thread. The thread page reads the refresh state BEFORE its item, as the radar
   does (`webui.readRefresh`), loads `reload.js` only while a refresh runs, its
   `<noscript>` fallback then the thread with `refreshCheck` (replacing the reply
-  poll's, which it covers). `reload.js` never reloads over text typed into a text
-  box, and, like `thread.js`, stops for good once the page starts leaving
-  (`beforeunload`, `submit`), so no poller cancels a navigation in flight.
+  poll's, which it covers). Neither `reload.js` nor `thread.js` reloads over a
+  control the user changed without submitting it (typed text, a checkbox, such as a
+  draft review's Approval, or a choice), and both stop for good once the page starts
+  leaving (`beforeunload`, or a `submit` nothing cancelled, judged on `window`), so
+  no poller cancels a navigation in flight, and a cancelled submit (the title
+  search's Enter) leaves polling on.
 - The page's CSP admits one third-party origin, GitHub's avatar host, for images
   only, for the header's avatar and each item's author's (`webui.AvatarOrigin`).
   Rendered Markdown never emits an `<img>` (`internal/markdown` renders images as

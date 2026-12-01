@@ -13,8 +13,8 @@ import (
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
-// FetchItem maps a pull request read directly, as a search hit is mapped, taking its
-// draft and merge state from the pull itself, under the repository's canonical name.
+// FetchItem maps a pull request read directly, as a search hit is mapped, taking what
+// the issue and the pull share from the pull, under the repository's canonical name.
 func TestFetchItemPullRequest(t *testing.T) {
 	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -27,7 +27,11 @@ func TestFetchItemPullRequest(t *testing.T) {
 				"assignees":[{"login":"me"}],"labels":[{"name":"bug","color":"d73a4a"}],
 				"pull_request":{"url":"x"}}`))
 		case "/repos/o/r/pulls/7":
-			_, _ = w.Write([]byte(`{"number":7,"state":"open","draft":true,"merged_at":null,"base":{"repo":{"full_name":"o/r"}}}`))
+			_, _ = w.Write([]byte(`{"number":7,"title":"Add a cache","html_url":"https://github.com/o/r/pull/7","state":"open","draft":true,"merged_at":null,
+				"updated_at":"2026-03-04T05:06:07Z","created_at":"2026-03-01T00:00:00Z","comments":3,
+				"user":{"login":"Alice","avatar_url":"https://avatars.githubusercontent.com/u/42?v=4"},
+				"assignees":[{"login":"me"}],"labels":[{"name":"bug","color":"d73a4a"}],
+				"base":{"repo":{"full_name":"o/r"}}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -157,7 +161,7 @@ func TestFetchItemPersonalReviewRequest(t *testing.T) {
 				case "/repos/o/r/issues/7":
 					_, _ = w.Write([]byte(`{"number":7,"state":"open","user":{"login":"alice"},"pull_request":{"url":"x"}}`))
 				case "/repos/o/r/pulls/7":
-					_, _ = w.Write([]byte(`{"number":7,"state":"open",` + tc.reviewers + `,"base":{"repo":{"full_name":"o/r"}}}`))
+					_, _ = w.Write([]byte(`{"number":7,"state":"open","user":{"login":"alice"},` + tc.reviewers + `,"base":{"repo":{"full_name":"o/r"}}}`))
 				default:
 					http.NotFound(w, r)
 				}
@@ -172,5 +176,36 @@ func TestFetchItemPersonalReviewRequest(t *testing.T) {
 				t.Fatalf("reasons = %v, want review requested %v", rs, tc.want)
 			}
 		})
+	}
+}
+
+// A lagging issue answer never stamps its older fields with the pull's newer time:
+// title, labels, assignees and comments come from the pull too, and only the
+// reactions, which the pull does not carry, from the issue.
+func TestFetchItemLaggingIssue(t *testing.T) {
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/issues/7":
+			_, _ = w.Write([]byte(`{"number":7,"title":"Old title","state":"open","updated_at":"2026-03-01T00:00:00Z","comments":1,
+				"labels":[{"name":"old","color":"000000"}],"reactions":{"total_count":4},"pull_request":{"url":"x"}}`))
+		case "/repos/o/r/pulls/7":
+			_, _ = w.Write([]byte(`{"number":7,"title":"New title","state":"open","updated_at":"2026-03-01T00:05:00Z","comments":2,
+				"labels":[{"name":"new","color":"ffffff"}],"assignees":[{"login":"me"}],"base":{"repo":{"full_name":"o/r"}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	got, err := newTestClient(srv).FetchItem(context.Background(), "tok", "o/r", 7, "me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := got.Item
+	if it.GitHub.Title != "New title" || !slices.Equal(it.Signals.Labels, []string{"new"}) || it.Signals.Comments != 2 ||
+		!it.GitHub.UpdatedAt.Equal(time.Date(2026, 3, 1, 0, 5, 0, 0, time.UTC)) {
+		t.Fatalf("took the issue's older fields: title %q labels %v comments %d updated %v", it.GitHub.Title, it.Signals.Labels, it.Signals.Comments, it.GitHub.UpdatedAt)
+	}
+	if !slices.Equal(it.Signals.Reasons, []worklist.Reason{worklist.ReasonAssignee}) || it.Signals.Reactions != 4 {
+		t.Fatalf("reasons %v reactions %d; want the pull's assignment and the issue's reactions", it.Signals.Reasons, it.Signals.Reactions)
 	}
 }

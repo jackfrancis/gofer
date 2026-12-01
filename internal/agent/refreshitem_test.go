@@ -80,7 +80,8 @@ func runItemRefresh(t *testing.T, srv *httptest.Server, sink Sink, id string, ra
 const openPR1 = `{"number":1,"title":"Fresh title","html_url":"https://github.com/o/r/pull/1","state":"open",
 	"updated_at":"2026-02-01T00:00:00Z","labels":[{"name":"bug","color":"d73a4a"}],"pull_request":{"url":"x"}}`
 
-const readyPull1 = `{"number":1,"state":"open","draft":false,"head":{"ref":"b","sha":"sha1"},"base":{"repo":{"full_name":"o/r"}}}`
+const readyPull1 = `{"number":1,"title":"Fresh title","html_url":"https://github.com/o/r/pull/1","state":"open","draft":false,
+	"updated_at":"2026-02-01T00:00:00Z","labels":[{"name":"bug","color":"d73a4a"}],"head":{"ref":"b","sha":"sha1"},"base":{"repo":{"full_name":"o/r"}}}`
 
 // A one-item refresh reads that item directly, with no search, and takes its fresh
 // GitHub fields, timeline and CI, keeping the thread; enrich and rank touch it alone.
@@ -159,7 +160,7 @@ func TestRunIngestItemRetiresOthersDraft(t *testing.T) {
 	g := &itemGitHub{}
 	srv := g.server(t,
 		`{"number":1,"title":"WIP","state":"open","updated_at":"2026-02-01T00:00:00Z","user":{"login":"alice"},"pull_request":{"url":"x"}}`,
-		`{"number":1,"state":"open","draft":true,"base":{"repo":{"full_name":"o/r"}}}`, `[]`)
+		`{"number":1,"title":"WIP","state":"open","draft":true,"updated_at":"2026-02-01T00:00:00Z","user":{"login":"alice"},"base":{"repo":{"full_name":"o/r"}}}`, `[]`)
 	sink := &memSink{items: []worklist.WorkItem{prItem(1)}}
 
 	runItemRefresh(t, srv, sink, "github:o/r#1", nil)
@@ -244,7 +245,7 @@ func TestRunIngestItemClosedDraftRecordsClosure(t *testing.T) {
 	g := &itemGitHub{}
 	srv := g.server(t,
 		`{"number":1,"title":"WIP","state":"closed","updated_at":"2026-02-01T00:00:00Z","user":{"login":"alice"},"pull_request":{"url":"x"}}`,
-		`{"number":1,"state":"closed","draft":true,"updated_at":"2026-02-01T00:00:00Z","base":{"repo":{"full_name":"o/r"}}}`, `[]`)
+		`{"number":1,"title":"WIP","state":"closed","draft":true,"updated_at":"2026-02-01T00:00:00Z","user":{"login":"alice"},"base":{"repo":{"full_name":"o/r"}}}`, `[]`)
 	sink := &memSink{items: []worklist.WorkItem{prItem(1)}}
 
 	runItemRefresh(t, srv, sink, "github:o/r#1", nil)
@@ -271,5 +272,54 @@ func TestRunIngestItemNewPersonalRequest(t *testing.T) {
 	s := sink.items[0].Signals
 	if !slices.Contains(s.Reasons, worklist.ReasonReviewRequested) || s.ReviewRequestedBy != "bob" {
 		t.Fatalf("reasons %v requester %q; want the personal request and its requester", s.Reasons, s.ReviewRequestedBy)
+	}
+}
+
+// A merge or close the one-item refresh confirmed stands against the next full
+// refresh's stale open search hit from the same second: the item stays retired, in the
+// state read, rather than resurface open.
+func TestRunIngestItemConfirmedCloseSurvivesStaleHit(t *testing.T) {
+	const at = "2026-02-01T00:00:00Z"
+	for _, tc := range []struct {
+		name, issue, pull string
+		merged            bool
+	}{
+		{"merged pull request",
+			`{"number":1,"title":"T","state":"closed","updated_at":"` + at + `","pull_request":{"url":"x"}}`,
+			`{"number":1,"title":"T","state":"closed","merged_at":"` + at + `","updated_at":"` + at + `","base":{"repo":{"full_name":"o/r"}}}`, true},
+		{"closed pull request",
+			`{"number":1,"title":"T","state":"closed","updated_at":"` + at + `","pull_request":{"url":"x"}}`,
+			`{"number":1,"title":"T","state":"closed","updated_at":"` + at + `","base":{"repo":{"full_name":"o/r"}}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &itemGitHub{}
+			sink := &memSink{items: []worklist.WorkItem{prItem(1)}}
+			runItemRefresh(t, g.server(t, tc.issue, tc.pull, `[]`), sink, "github:o/r#1", nil)
+			if sink.items[0].Meta.CompletedAt.IsZero() {
+				t.Fatal("the one-item refresh did not retire the closed PR")
+			}
+
+			// The full refresh's search still shows it open, at the same second.
+			srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/user":
+					_, _ = w.Write([]byte(`{"login":"me"}`))
+				case r.URL.Path == "/search/issues" && strings.Contains(r.URL.Query().Get("q"), "involves:@me") && strings.Contains(r.URL.Query().Get("q"), "is:pr"):
+					_, _ = w.Write([]byte(`{"items":[{"number":1,"title":"T","html_url":"u","state":"open","updated_at":"` + at + `","repository_url":"https://api.github.com/repos/o/r","pull_request":{"url":"x"}}]}`))
+				case r.URL.Path == "/search/issues":
+					_, _ = w.Write([]byte(`{"items":[]}`))
+				default:
+					_, _ = w.Write([]byte(`[]`))
+				}
+			}))
+			t.Cleanup(srv.Close)
+			if err := Run(context.Background(), Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, sink); err != nil {
+				t.Fatal(err)
+			}
+			got := sink.items[0]
+			if got.Meta.CompletedAt.IsZero() || got.GitHub.State != "closed" || got.GitHub.Merged != tc.merged {
+				t.Fatalf("a stale open hit resurfaced it: completed %v state %q merged %v", got.Meta.CompletedAt, got.GitHub.State, got.GitHub.Merged)
+			}
+		})
 	}
 }

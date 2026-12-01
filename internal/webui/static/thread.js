@@ -14,9 +14,11 @@
 //
 // With data-refresh-secs, this script is the poll: it reloads that many seconds after
 // the load event (when the meta refresh would have), but not while the user is
-// mid-input (a form control has focus, a menu is open, or the composer holds unsent
-// text); it checks again a poll later, as reload.js does on the radar. It stops once
-// the page starts navigating away, so it never cancels a post or a followed link.
+// mid-input (a form control has focus, a menu is open, the composer holds unsent
+// text, or a checkbox or choice differs from the page as rendered, such as an Approval
+// unchecked in a draft review); it checks again a poll later, as reload.js does on the
+// radar. It stops once the page starts navigating away (a submit nothing cancelled,
+// beforeunload), so it never cancels a post or a followed link.
 (function () {
   "use strict";
   var el = document.currentScript;
@@ -101,7 +103,13 @@
       leaving = true;
       clearTimeout(timer);
     };
-    document.addEventListener("submit", leave);
+    // On window, after the form's and the document's listeners: a submission one
+    // cancelled navigates nowhere, and the poll goes on.
+    window.addEventListener("submit", function (e) {
+      if (!e.defaultPrevented) {
+        leave();
+      }
+    });
     window.addEventListener("beforeunload", leave);
     window.addEventListener("pageshow", function (e) {
       if (e.persisted) {
@@ -118,7 +126,16 @@
         return true;
       }
       var box = document.querySelector(".zz-chat-form textarea");
-      return !!(box && box.value.trim() !== "");
+      if (box && box.value.trim() !== "") {
+        return true;
+      }
+      var ticks = document.querySelectorAll("input[type=checkbox], input[type=radio]");
+      for (var i = 0; i < ticks.length; i++) {
+        if (ticks[i].checked !== ticks[i].defaultChecked) {
+          return true;
+        }
+      }
+      return false;
     };
     var reload = function () {
       if (leaving) {

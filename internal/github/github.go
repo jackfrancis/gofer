@@ -717,11 +717,13 @@ type ItemRead struct {
 // FetchItem reads one issue or pull request directly, rather than through search, so
 // a one-item refresh sees its current state whatever the search index says. The
 // repository must pass the public-only gate first. For a pull request the pull
-// itself is read after the issue and decides its lifecycle: state, merge, draft and
-// update time all come from that one later answer, so a pull request that merges,
-// closes or reopens between the two reads is never recorded half in each. The issue
-// still supplies what the pull does not carry (labels, comments, reactions). A
-// failed read of either fails the whole read rather than guess.
+// itself is read after the issue, and that one later snapshot supplies every field
+// the two share (state, merge, draft, title, labels, assignees, author, milestone,
+// comment count, update time), so a pull request that changes between the reads is
+// never recorded half from each, and a lagging issue answer can never stamp its older
+// fields with the pull's newer time. The issue supplies only what the pull does not
+// carry: its reactions. A failed read of either fails the whole read rather than
+// guess.
 func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, viewer string) (ItemRead, error) {
 	repo, err := c.gate(ctx, token, repo)
 	if err != nil {
@@ -744,12 +746,11 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 		if err != nil {
 			return ItemRead{}, err
 		}
+		// The pull's fields share the search item's names; merged_at and the requested
+		// reviewers are its own.
 		var pr struct {
-			Number             int        `json:"number"`
-			State              string     `json:"state"`
-			Draft              bool       `json:"draft"`
+			searchItem
 			MergedAt           *time.Time `json:"merged_at"`
-			UpdatedAt          time.Time  `json:"updated_at"`
 			RequestedReviewers []struct {
 				Login string `json:"login"`
 			} `json:"requested_reviewers"`
@@ -760,13 +761,13 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 		if pr.Number != number || pr.State == "" {
 			return ItemRead{}, fmt.Errorf("github answered with pull request %d (state %q) for %d", pr.Number, pr.State, number)
 		}
-		it.State, it.Draft, it.PullRequest.MergedAt = pr.State, pr.Draft, pr.MergedAt
-		if !pr.UpdatedAt.IsZero() {
-			it.UpdatedAt = pr.UpdatedAt
-		}
-		if pr.State != "closed" {
-			it.StateReason = "" // an issue's close reason; a pull request has none
-		}
+		issue := it
+		it = pr.searchItem
+		it.StateReason = "" // an issue's close reason; a pull request has none
+		it.RepositoryURL = issue.RepositoryURL
+		it.Reactions = issue.Reactions
+		it.PullRequest = issue.PullRequest
+		it.PullRequest.MergedAt = pr.MergedAt
 		for _, r := range pr.RequestedReviewers {
 			if strings.EqualFold(r.Login, viewer) {
 				from = worklist.ReasonReviewRequested

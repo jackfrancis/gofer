@@ -17,6 +17,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -603,16 +604,31 @@ func sameReasons(a, b []worklist.Reason) bool {
 	return slices.Equal(slices.Compact(a), slices.Compact(b))
 }
 
-// newerState reports whether a holds a newer GitHub state of an item than b: a later
-// GitHub update time, or on a tie (GitHub reports timestamps to the second) a draft
-// against a ready copy, as the fetch's own reconciliation decides
-// (github.newerState). Equal states are not newer, so a refresh of the same version
-// is written as usual.
+// newerState reports whether a holds a newer GitHub state of an item than b. A merge
+// is final (a merged pull request never reopens), so a merged copy is newer than any
+// unmerged one, whatever the times say. Otherwise the later GitHub update time wins,
+// and on a tie (GitHub reports timestamps to the second) a closed state beats an open
+// one and a draft beats a ready copy: the closing, or the conversion, happened in that
+// second, which an open or ready copy from the same second may predate (the search
+// index lags a direct read, agent.runIngestItem). The draft rule is the fetch's own
+// reconciliation (github.newerState). Equal states are not newer, so a refresh of the
+// same version is written as usual.
 func newerState(a, b worklist.WorkItem) bool {
+	if a.GitHub.Merged != b.GitHub.Merged {
+		return a.GitHub.Merged
+	}
 	if c := a.GitHub.UpdatedAt.Compare(b.GitHub.UpdatedAt); c != 0 {
 		return c > 0
 	}
+	if ac, bc := isClosed(a), isClosed(b); ac != bc {
+		return ac
+	}
 	return a.GitHub.Draft && !b.GitHub.Draft
+}
+
+// isClosed reports whether it records a closed (or merged) GitHub state.
+func isClosed(it worklist.WorkItem) bool {
+	return it.GitHub.Merged || strings.EqualFold(it.GitHub.State, "closed")
 }
 
 // readyAfterDraft reports that the store holds the item the fetch saw as another
