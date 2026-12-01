@@ -293,26 +293,28 @@ func parseLabels(raw string) *labelSelection {
 	return decodeLabels(v)
 }
 
-// viewScope is what a bulk form's page showed: the projects and the labels it was
+// viewScope is what a bulk form's page showed: the projects, labels and authors it was
 // filtered to (nil for no filter).
 type viewScope struct {
 	projects map[string]bool
 	labels   *labelSelection
+	authors  *authorSelection
 }
 
-// includes reports whether it is in both the scope's projects and its labels.
+// includes reports whether it is in the scope's projects, labels and authors.
 func (s viewScope) includes(it worklist.WorkItem) bool {
-	return inScope(s.projects, it) && s.labels.matches(it)
+	return inScope(s.projects, it) && s.labels.matches(it) && s.authors.matches(it)
 }
 
-// formScope reads the scope a bulk form posts back (formSelection, then formLabels).
-// ok is false when the form cannot be read: the caller must then change nothing.
+// formScope reads the scope a bulk form posts back (formSelection, then formLabels and
+// formAuthors). ok is false when the form cannot be read: the caller must then change
+// nothing.
 func formScope(r *http.Request) (viewScope, bool) {
 	projects, ok := formSelection(r)
 	if !ok {
 		return viewScope{}, false
 	}
-	return viewScope{projects: projects, labels: formLabels(r)}, true
+	return viewScope{projects: projects, labels: formLabels(r), authors: formAuthors(r)}, true
 }
 
 // FilterLabels handles POST /items/labels, the label filter's Apply. The checked labels
