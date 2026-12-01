@@ -902,7 +902,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   click reads the review again.
 - Approve PR (ADR 0012, `internal/comment/approve.go`, `ghcomment.Approvable`/
   `Approve`): the bulk comment box shows it beside Post while the comment asks for an
-  approval (`comment.ApprovalWords`: "lgtm" or "approve" in any case, and no line
+  approval (`comment.ApprovalWords`: "lgtm", "approve" or "/hold cancel" in any
+  case, and no line
   cancelling one as Prow's approve plugin reads it: `/lgtm` or `/approve` with
   "cancel" anywhere in its arguments, or `/remove-lgtm`, `/remove-approve`;
   `static/comment.js` mirrors it, and the server checks it again for form

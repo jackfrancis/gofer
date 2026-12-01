@@ -19,8 +19,9 @@ When the comment asks for an approval, the comment box offers **Approve PR** bes
 Post. Pressing it posts the comment, exactly as written, and then submits an approving
 review of each pull request, as the user, with the same write grant.
 
-1. **When it is offered.** `comment.ApprovalWords`: the comment holds `lgtm` or
-   `approve` in any case, and no line cancels one: a line whose command is `/lgtm` or
+1. **When it is offered.** `comment.ApprovalWords`: the comment holds `lgtm`,
+   `approve` or `/hold cancel` in any case (lifting a hold is often the last step
+   before an approval), and no line cancels one: a line whose command is `/lgtm` or
    `/approve` (any case) with `cancel` anywhere in its arguments, as Prow's approve
    plugin reads it (so `/approve no-issue cancel` cancels), or `/remove-lgtm` or
    `/remove-approve`. A line may start with spaces, which Prow does not allow: reading

@@ -34,7 +34,8 @@ var ErrNoApproval = errors.New("the comment does not ask for an approval")
 var ErrApprovalUnsupported = errors.New("comment: the GitHub client cannot approve pull requests")
 
 // ApprovalWords reports whether body asks for an approval, which offers Approve PR:
-// it holds "lgtm" or "approve" in any case, and no line cancels one. A line cancels
+// it holds "lgtm", "approve" or "/hold cancel" in any case (lifting a hold is often
+// the last step before an approval), and no line cancels one. A line cancels
 // as Prow's approve plugin reads it: the command /lgtm or /approve (any case) with
 // "cancel" anywhere in its arguments (so /approve no-issue cancel cancels), or
 // /remove-lgtm or /remove-approve. Unlike Prow, a line may start with spaces: reading
@@ -42,7 +43,7 @@ var ErrApprovalUnsupported = errors.New("comment: the GitHub client cannot appro
 // show the button as the user types.
 func ApprovalWords(body string) bool {
 	low := strings.ToLower(body)
-	if !strings.Contains(low, "lgtm") && !strings.Contains(low, "approve") {
+	if !strings.Contains(low, "lgtm") && !strings.Contains(low, "approve") && !strings.Contains(low, "/hold cancel") {
 		return false
 	}
 	for _, line := range strings.Split(low, "\n") {
