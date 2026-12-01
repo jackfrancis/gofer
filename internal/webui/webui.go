@@ -1517,6 +1517,7 @@ var funcs = template.FuncMap{
 	"isSynthesisRequest":     isSynthesisRequest,
 	"isDraftReviewRequest":   isDraftReviewRequest,
 	"commentPosting":         commentPosting,
+	"postedTurn":             postedTurn,
 	"commentInterrupted":     commentInterrupted,
 	"approvalCommands":       func() string { return worklist.ApprovalCommands },
 	"approvalIn":             func(body string) bool { return strings.HasSuffix(body, worklist.ApprovalCommands) },

@@ -143,7 +143,7 @@ func draftPrompt(in worklist.DraftInput) string {
 	}
 	b.WriteString("<<<BEGIN CONVERSATION>>>\n")
 	for _, m := range in.History {
-		if m.Hidden || m.Notice != "" {
+		if m.WithheldFromModel() || m.Notice != "" {
 			continue
 		}
 		switch {
@@ -151,7 +151,7 @@ func draftPrompt(in worklist.DraftInput) string {
 			fmt.Fprintf(&b, "[user]: %s\n\n", m.Content)
 		case m.Role == worklist.RoleComment:
 			// The user's own word, said publicly: it counts as theirs.
-			fmt.Fprintf(&b, "[user, posted on GitHub]: %s\n\n", worklist.PostedCommentText(m))
+			fmt.Fprintf(&b, "[user, posted on GitHub]: %s\n\n", worklist.PostedCommentText(m, in.Item.GitHub.Repo, in.Item.GitHub.Number))
 		case m.Model != "":
 			fmt.Fprintf(&b, "[assistant, model %s%s]: %s\n\n", m.Model, readCommit(m.Head, m.Base), m.Content)
 		default:

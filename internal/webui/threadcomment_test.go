@@ -2,6 +2,7 @@ package webui
 
 import (
 	"context"
+	"errors"
 	"html"
 	"net/http"
 	"net/http/httptest"
@@ -152,7 +153,7 @@ func TestThreadCommentPostsAndRecordsTurn(t *testing.T) {
 	if it.ReplyPending(h.now(), reviewStaleAfter) || it.ReplyStalled(h.now().Add(10*reviewStaleAfter), reviewStaleAfter) {
 		t.Error("a posted comment waits for a reply")
 	}
-	for _, want := range []string{"zz-msg--comment", "Thanks, this reads well.", "Commented on GitHub", "view comment"} {
+	for _, want := range []string{"zz-msg--comment", "Thanks, this reads well.", "Commented on a/one #1 on GitHub", "view comment"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("thread lacks %q", want)
 		}
@@ -275,6 +276,10 @@ func TestThreadCommentOnlyItsItem(t *testing.T) {
 		}
 		if !strings.Contains(page, html.EscapeString(badSelection)) {
 			t.Errorf("%s: no refusal shown", name)
+		}
+		// Not put back ready to send, but there to copy.
+		if strings.Contains(page, ">hi</textarea>") || !strings.Contains(page, `<pre class="zz-comment-body">hi</pre>`) {
+			t.Errorf("%s: the comment is not there to copy, or is ready to send", name)
 		}
 	}
 }
@@ -415,7 +420,8 @@ func TestThreadCommentMarkedBeforePosting(t *testing.T) {
 	if len(during) != 1 || during[0].Role != worklist.RoleComment || during[0].Comment == nil || !during[0].Comment.Pending {
 		t.Fatalf("while posting, the thread = %+v", during)
 	}
-	if th := storedThread(t, h, id); len(th) != 1 || th[0].ID != during[0].ID || th[0].Comment.Pending || th[0].Comment.URL == "" {
+	// Settled as a new turn (a new ID): what a model reads never changes under one it read.
+	if th := storedThread(t, h, id); len(th) != 1 || th[0].ID == during[0].ID || th[0].Comment.Pending || th[0].Comment.URL == "" || th[0].Comment.Repo != "a/one" {
 		t.Fatalf("settled thread = %+v", th)
 	}
 
@@ -463,7 +469,7 @@ func TestThreadPendingCommentShown(t *testing.T) {
 		t.Fatal("seed")
 	}
 	page := threadOf(t, h, threadURL(id))
-	if !strings.Contains(page, "Posting on GitHub&hellip;") || !strings.Contains(page, "interrupted while posting this and approving the pull request") {
+	if !strings.Contains(page, "Posting on a/one #1 on GitHub&hellip;") || !strings.Contains(page, "interrupted while posting this and approving the pull request: it may or may not be on GitHub (a/one #1)") {
 		t.Errorf("thread:\n%s", page)
 	}
 	if n := strings.Count(page, `name="msg" value="old"`); n != 1 || strings.Contains(page, `name="msg" value="live"`) {
@@ -537,5 +543,104 @@ func TestThreadCommentWithoutScript(t *testing.T) {
 	threadPosted(t, h, form)
 	if c.approvalCount() != 1 || len(p.converses) != 0 {
 		t.Errorf("approvals %d, converses %v", c.approvalCount(), p.converses)
+	}
+}
+
+// hookStore runs before before each Update reaches the store, and fails the
+// Updates fail says to.
+type hookStore struct {
+	worklist.Store
+	before func(n int) // n counts Updates from 1
+	fail   func(n int) bool
+	n      int
+}
+
+func (s *hookStore) Update(ctx context.Context, ownerID string, fn func([]worklist.WorkItem) ([]worklist.WorkItem, error)) error {
+	s.n++
+	if s.before != nil {
+		s.before(s.n)
+	}
+	if s.fail != nil && s.fail(s.n) {
+		return errors.New("store unavailable")
+	}
+	return s.Store.Update(ctx, ownerID, fn)
+}
+
+// hideStored hides item id in store, as the owner's Hide in another tab does.
+func hideStored(t *testing.T, store worklist.Store, id string) {
+	t.Helper()
+	_ = store.Update(context.Background(), commentOwner, func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		for i := range cur {
+			if cur[i].ID == id && worklist.HideItem(&cur[i], time.Now()) {
+				return cur[i : i+1], nil
+			}
+		}
+		return nil, nil
+	})
+}
+
+// An item hidden after the post read it, but before its pending turn is written,
+// takes no comment: nothing is posted, and nothing is recorded.
+func TestThreadCommentHiddenBeforeTheWrite(t *testing.T) {
+	c := &fakeCommenter{enabled: true, connected: true}
+	h, _ := threadCommentFixture(t, c)
+	id := "github:a/one#1"
+	inner := h.store
+	h.store = &hookStore{Store: inner, before: func(n int) {
+		if n == 1 { // the pending turn's write
+			hideStored(t, inner, id)
+		}
+	}}
+	page, _ := threadPosted(t, h, threadCommentForm(t, h, id, "late"))
+	if c.postCount() != 0 {
+		t.Fatal("posted to an item hidden before the write")
+	}
+	if th := storedThread(t, h, id); len(th) != 0 {
+		t.Errorf("thread = %+v", th)
+	}
+	if !strings.Contains(page, "no longer on your radar") {
+		t.Errorf("the page does not say why:\n%s", page)
+	}
+}
+
+// A comment that GitHub refused whose pending turn cannot be removed is retried,
+// then reported: the page says nothing was posted though the turn still shows.
+func TestThreadCommentCleanupFailure(t *testing.T) {
+	old := recordRetries
+	recordRetries = []time.Duration{0, 0}
+	defer func() { recordRetries = old }()
+	c := &fakeCommenter{enabled: true, connected: true, refuseAll: "Not posted: no."}
+	h, _ := threadCommentFixture(t, c)
+	id := "github:a/one#1"
+	hs := &hookStore{Store: h.store, fail: func(n int) bool { return n > 1 }}
+	h.store = hs
+	page, _ := threadPosted(t, h, threadCommentForm(t, h, id, "refused"))
+	if hs.n != 4 {
+		t.Errorf("writes = %d, want the pending turn and three removals", hs.n)
+	}
+	if !strings.Contains(page, "Nothing was posted on GitHub, but gofer could not clear its note") {
+		t.Errorf("the page does not report the cleanup:\n%s", page)
+	}
+	if th := storedThread(t, h, id); len(th) != 1 || !th[0].IsPendingComment() {
+		t.Errorf("thread = %+v", th)
+	}
+}
+
+// A recorded comment names the GitHub item it went to, and says so once the item
+// names another.
+func TestThreadCommentNamesItsDestination(t *testing.T) {
+	c := &approvingCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	h, _ := threadCommentFixture(t, c)
+	id := "github:a/one#1"
+	form := threadCommentForm(t, h, id, "/lgtm")
+	form.Set("action", "approve")
+	threadPosted(t, h, form)
+	moveItem(t, h, id, "new/project", 10)
+	page := threadOf(t, h, threadURL(id))
+	if !strings.Contains(page, "Posted on a/one #1, which is not the GitHub item this conversation is about now.") || !strings.Contains(page, "Commented on a/one #1 on GitHub") {
+		t.Errorf("thread:\n%s", page)
+	}
+	if th := storedThread(t, h, id); len(th) != 1 || th[0].Comment.Repo != "a/one" || th[0].Comment.Number != 1 {
+		t.Errorf("thread = %+v", th)
 	}
 }

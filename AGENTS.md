@@ -948,11 +948,17 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`pinMatches`; otherwise it is shown to copy), and nothing is kept for after
   reconnecting. Without script a `<noscript>` block explains Comment and offers Approve
   PR (`action=approve` always posts a comment). The comment is recorded as a
-  `worklist.RoleComment` turn BEFORE it is posted, `Pending` (`worklist.AppendComment`;
-  if that fails nothing is posted), then settled (`SettleComment`) or, when GitHub
-  certainly took nothing, removed (`DropPendingComment`); each write checks the item
-  still names the repository and number (`CommentDestination`), and a mismatch
-  removes the pending turn. Removal is the one single-turn removal from a thread, only
+  `worklist.RoleComment` turn BEFORE it is posted, `Pending` (`worklist.AppendComment`,
+  only while the item is on the radar and names the destination; otherwise, or if
+  the write fails, nothing is posted), then replaced by a new turn at the end with a
+  new ID (`SettleComment`) or, when GitHub certainly took nothing, removed
+  (`DropPendingComment`, retried by `retryRecord`; a removal that still fails is
+  reported). The outcome is recorded only while the item still names the
+  repository and number (a mismatch removes the pending turn); the turn records them
+  (`PostedComment.Repo`, `Number`) and is shown and read against them
+  (`PostedCommentText` takes the item's current destination). A pending turn is
+  withheld from every model read like a hidden one (`Message.WithheldFromModel`:
+  use it, not `Hidden`, wherever a model's view of the thread is built or judged). Removal is the one single-turn removal from a thread, only
   of a turn never toggled (it would move `VisibilityRev` back), so a comment in flight
   cannot be hidden (`CommentInFlight`, `commentFlightWindow`); one still pending after
   it reads as interrupted. Web tier only: `AppendReply` clears `Message.Comment` on any

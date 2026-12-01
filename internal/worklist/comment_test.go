@@ -2,6 +2,7 @@ package worklist
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -71,56 +72,68 @@ func TestAppendReplyDropsAPostedComment(t *testing.T) {
 	}
 }
 
-// AppendComment stores only a RoleComment turn with an ID, on any of the owner's
-// items (hidden ones included) that still names the comment's destination.
+// pendingTurn is a comment being posted to o/r#1.
+func pendingTurn(id string, at time.Time) Message {
+	return Message{ID: id, Role: RoleComment, Content: "lgtm", Comment: &PostedComment{Pending: true, Repo: "o/r", Number: 1}, At: at}
+}
+
+// failingStore fails every write.
+type failingStore struct{ *MemoryStore }
+
+func (failingStore) Update(context.Context, string, func([]WorkItem) ([]WorkItem, error)) error {
+	return errors.New("store unavailable")
+}
+
+// AppendComment stores only a pending RoleComment turn with an ID, recording its
+// destination, on an item on the radar that still names it.
 func TestAppendComment(t *testing.T) {
 	store := NewMemoryStore()
 	at := func(id, repo string, n int) WorkItem {
-		return WorkItem{ID: id, GitHub: GitHubRef{Repo: repo, Number: n}}
+		return WorkItem{ID: id, GitHub: GitHubRef{Repo: repo, Number: n, State: "open"}}
 	}
 	hidden := at("h", "o/r", 2)
 	hidden.Meta.HiddenAt = time.Now()
-	store.Seed("o", at("a", "o/r", 1), hidden)
+	closed := at("x", "o/r", 3)
+	closed.GitHub.State, closed.Meta.CompletedAt = "closed", time.Now()
+	store.Seed("o", at("a", "o/r", 1), hidden, closed)
 	ctx := context.Background()
 	dest := CommentDestination{Repo: "O/R", Number: 1}
-	if ok, err := AppendComment(ctx, store, "o", "a", dest, postedTurn("c", t0)); !ok || err != nil {
+	msg := pendingTurn("c", t0)
+	msg.Comment.Repo, msg.Comment.Number = "", 0
+	if ok, err := AppendComment(ctx, store, "o", "a", dest, msg); !ok || err != nil {
 		t.Fatalf("append = %v %v", ok, err)
 	}
-	if ok, _ := AppendComment(ctx, store, "o", "h", CommentDestination{Repo: "o/r", Number: 2}, postedTurn("c2", t0)); !ok {
-		t.Error("a hidden item's comment was not recorded")
-	}
 	for name, tc := range map[string]struct {
+		id   string
 		dest CommentDestination
 		msg  Message
 		own  string
 	}{
-		"a question":     {dest, Message{ID: "u", Role: RoleUser, Content: "q"}, "o"},
-		"no ID":          {dest, Message{Role: RoleComment, Content: "x"}, "o"},
-		"another owner":  {dest, postedTurn("c3", t0), "other"},
-		"another repo":   {CommentDestination{Repo: "new/project", Number: 1}, postedTurn("c4", t0), "o"},
-		"another number": {CommentDestination{Repo: "o/r", Number: 10}, postedTurn("c5", t0), "o"},
-		"no destination": {CommentDestination{}, postedTurn("c6", t0), "o"},
+		"a hidden item":  {"h", CommentDestination{Repo: "o/r", Number: 2}, pendingTurn("c2", t0), "o"},
+		"a closed item":  {"x", CommentDestination{Repo: "o/r", Number: 3}, pendingTurn("c3", t0), "o"},
+		"a question":     {"a", dest, Message{ID: "u", Role: RoleUser, Content: "q"}, "o"},
+		"a settled turn": {"a", dest, postedTurn("s", t0), "o"},
+		"no ID":          {"a", dest, Message{Role: RoleComment, Content: "x", Comment: &PostedComment{Pending: true}}, "o"},
+		"another owner":  {"a", dest, pendingTurn("c4", t0), "other"},
+		"another repo":   {"a", CommentDestination{Repo: "new/project", Number: 1}, pendingTurn("c5", t0), "o"},
+		"another number": {"a", CommentDestination{Repo: "o/r", Number: 10}, pendingTurn("c6", t0), "o"},
+		"no destination": {"a", CommentDestination{}, pendingTurn("c7", t0), "o"},
 	} {
-		if ok, _ := AppendComment(ctx, store, tc.own, "a", tc.dest, tc.msg); ok {
+		if ok, _ := AppendComment(ctx, store, tc.own, tc.id, tc.dest, tc.msg); ok {
 			t.Errorf("%s: stored", name)
 		}
 	}
 	it, _, _ := store.Get(ctx, "o", "a")
-	if len(it.Thread) != 1 || it.Thread[0].ID != "c" {
-		t.Errorf("thread = %+v", it.Thread)
+	if len(it.Thread) != 1 || it.Thread[0].ID != "c" || it.Thread[0].Comment.Repo != "O/R" || it.Thread[0].Comment.Number != 1 {
+		t.Errorf("thread = %+v %+v", it.Thread, it.Thread[0].Comment)
 	}
 }
 
-// pendingTurn is a comment being posted.
-func pendingTurn(id string, at time.Time) Message {
-	return Message{ID: id, Role: RoleComment, Content: "lgtm", Comment: &PostedComment{Pending: true}, At: at}
-}
-
-// A pending comment is settled with its outcome, keeping the turns written after it,
-// only while the item still names its destination; otherwise it is removed.
+// A pending comment is replaced by a new turn at the end of the thread, after the
+// turns written meanwhile, carrying the destination the pending turn recorded, while
+// the item still names it (hidden since or not); otherwise it is removed.
 func TestSettleComment(t *testing.T) {
 	ctx := context.Background()
-	dest := CommentDestination{Repo: "o/r", Number: 1}
 	seed := func() *MemoryStore {
 		store := NewMemoryStore()
 		store.Seed("o", WorkItem{ID: "a", GitHub: GitHubRef{Repo: "o/r", Number: 1}, Thread: []Message{
@@ -129,14 +142,23 @@ func TestSettleComment(t *testing.T) {
 		return store
 	}
 	store := seed()
-	if ok, err := SettleComment(ctx, store, "o", "a", "c", dest, PostedComment{Pending: true, URL: "u", Approve: true, Approved: true}); !ok || err != nil {
+	_ = store.Update(ctx, "o", func(cur []WorkItem) ([]WorkItem, error) {
+		cur[0].Meta.HiddenAt = t2 // hidden while the comment was on its way
+		return cur, nil
+	})
+	if ok, err := SettleComment(ctx, store, "o", "a", "c", PostedComment{Pending: true, URL: "u", Approve: true, Approved: true, Repo: "x/y", Number: 9}, t3); !ok || err != nil {
 		t.Fatalf("settle = %v %v", ok, err)
 	}
 	it, _, _ := store.Get(ctx, "o", "a")
-	if len(it.Thread) != 2 || it.Thread[0].Comment.Pending || it.Thread[0].Comment.URL != "u" || !it.Thread[0].Comment.Approved || it.Thread[1].ID != "q" {
+	if len(it.Thread) != 2 || it.Thread[0].ID != "q" {
 		t.Fatalf("thread = %+v", it.Thread)
 	}
-	if ok, _ := SettleComment(ctx, store, "o", "a", "c", dest, PostedComment{}); ok {
+	got := it.Thread[1]
+	if got.ID == "c" || got.ID == "" || got.Content != "lgtm" || !got.At.Equal(t3) || got.Comment.Pending || got.Comment.URL != "u" ||
+		!got.Comment.Approved || got.Comment.Repo != "o/r" || got.Comment.Number != 1 {
+		t.Fatalf("settled = %+v %+v", got, got.Comment)
+	}
+	if ok, _ := SettleComment(ctx, store, "o", "a", "c", PostedComment{}, t3); ok {
 		t.Error("a settled comment settled again")
 	}
 
@@ -145,7 +167,7 @@ func TestSettleComment(t *testing.T) {
 		cur[0].GitHub.Repo, cur[0].GitHub.Number = "new/project", 10
 		return cur, nil
 	})
-	if ok, _ := SettleComment(ctx, store, "o", "a", "c", dest, PostedComment{URL: "u"}); ok {
+	if ok, _ := SettleComment(ctx, store, "o", "a", "c", PostedComment{URL: "u"}, t3); ok {
 		t.Error("a comment was recorded on an item that names another pull request")
 	}
 	if it, _, _ := store.Get(ctx, "o", "a"); len(it.Thread) != 1 || it.Thread[0].ID != "q" {
@@ -153,8 +175,9 @@ func TestSettleComment(t *testing.T) {
 	}
 }
 
-// A comment GitHub did not take is removed, unless the owner toggled it, which
-// removing would move the visibility revision back.
+// A comment GitHub did not take is removed; one already gone counts as removed; a
+// toggled one is not removed, which would move the visibility revision back; and a
+// failed write says so.
 func TestDropPendingComment(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()
@@ -162,50 +185,117 @@ func TestDropPendingComment(t *testing.T) {
 	toggled.HiddenRev = 1
 	settled := postedTurn("s", t0)
 	store.Seed("o", WorkItem{ID: "a", Thread: []Message{pendingTurn("c", t0), toggled, settled}})
-	if ok, err := DropPendingComment(ctx, store, "o", "a", "c"); !ok || err != nil {
-		t.Fatalf("drop = %v %v", ok, err)
+	if gone, err := DropPendingComment(ctx, store, "o", "a", "c"); !gone || err != nil {
+		t.Fatalf("drop = %v %v", gone, err)
 	}
-	for _, key := range []string{"t", "s", "missing"} {
-		if ok, _ := DropPendingComment(ctx, store, "o", "a", key); ok {
-			t.Errorf("dropped %s", key)
-		}
+	if gone, err := DropPendingComment(ctx, store, "o", "a", "c"); !gone || err != nil {
+		t.Errorf("an absent turn = %v %v", gone, err)
+	}
+	if gone, err := DropPendingComment(ctx, store, "o", "a", "t"); gone || err != nil {
+		t.Errorf("a toggled turn = %v %v", gone, err)
+	}
+	if gone, err := DropPendingComment(ctx, failingStore{store}, "o", "a", "t"); gone || err == nil {
+		t.Errorf("a failed write = %v %v", gone, err)
 	}
 	if it, _, _ := store.Get(ctx, "o", "a"); len(it.Thread) != 2 || it.Thread[0].ID != "t" || it.Thread[1].ID != "s" || it.VisibilityRev() != 1 {
 		t.Errorf("thread = %+v", it.Thread)
 	}
 }
 
-// A pending comment is in flight for its window, then reads as interrupted; a
-// model reads either as possibly not posted, and no approval outcome is claimed.
-func TestPendingComment(t *testing.T) {
+// A pending comment is in flight for its window; no model read ever holds it, so
+// research and drafts are judged by the settled turn that replaces it.
+func TestPendingCommentWithheldFromModels(t *testing.T) {
 	now := time.Now()
 	it := WorkItem{Thread: []Message{pendingTurn("c", now.Add(-time.Minute)), postedTurn("s", now)}}
 	if !it.CommentInFlight(0, now, 5*time.Minute) || it.CommentInFlight(0, now, 30*time.Second) || it.CommentInFlight(1, now, time.Hour) || it.CommentInFlight(5, now, time.Hour) {
 		t.Error("CommentInFlight")
 	}
-	m := pendingTurn("c", now)
-	m.Comment.Approve = true
-	if got := PostedCommentText(m); !strings.Contains(got, "may not have posted") || strings.Contains(got, "approve") {
-		t.Errorf("text = %q", got)
+	q := Message{ID: "q", Role: RoleUser, Content: "and?", At: now}
+	th := WorkItem{ID: "a", GitHub: GitHubRef{Repo: "o/r", Number: 1}, Thread: []Message{pendingTurn("c", now), q}}
+	for name, w := range map[string]WorkItem{"Discuss": ThreadWindow(th, "q", MaxItemBytes), "research": ThreadWindow(th, "", MaxItemBytes)} {
+		if len(w.Thread) != 1 || w.Thread[0].ID != "q" || w.Thread[0].Omitted {
+			t.Errorf("%s read = %+v", name, w.Thread)
+		}
+	}
+	if ResearchStale(WorkItem{GitHub: GitHubRef{State: "open"}, Thread: []Message{pendingTurn("c", now)}}) {
+		t.Error("a thread of only a pending comment has something to research")
 	}
 }
 
-// A model reads a posted comment as the owner's words, said on GitHub, with what
-// became of the approval.
+// Research that read the thread while a comment was pending is stale once it
+// settles, though it never read the pending turn.
+func TestSettledCommentMakesResearchStale(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	item := WorkItem{ID: "a", GitHub: GitHubRef{Repo: "o/r", Number: 1, State: "open"}, Thread: []Message{
+		{ID: "q", Role: RoleUser, Content: "q", At: t0}, {ID: "r", Role: RoleAgent, ReplyTo: "q", Content: "r", At: t0},
+		pendingTurn("c", t1),
+	}}
+	item.Signals.Research = &ResearchAdjustment{Relevance: 1, Impact: 1, Engagement: 1, Urgency: 1, AppliedAt: t2, Turns: []string{"q", "r"}}
+	if ResearchStale(item) {
+		t.Fatal("research is stale over a pending comment it could not read")
+	}
+	store.Seed("o", item)
+	if ok, _ := SettleComment(ctx, store, "o", "a", "c", PostedComment{Approve: true, Approved: true}, t3); !ok {
+		t.Fatal("settle")
+	}
+	settled, _, _ := store.Get(ctx, "o", "a")
+	if !ResearchStale(settled) {
+		t.Error("research that read the thread before the comment settled is not stale")
+	}
+}
+
+// A draft offered while a comment was pending is not redundant once the comment
+// settles; one the comment was refused for still is.
+func TestSettledCommentAfterADraft(t *testing.T) {
+	ctx := context.Background()
+	base := draftPR(
+		Message{ID: "q0", Role: RoleUser, Content: "leave out the rename"},
+		Message{ID: "d1", Role: RoleUser, Kind: KindDraftReviewRequest, Content: "draft", At: t1, ReadRevKnown: true},
+		Message{ID: "a1", ReplyTo: "d1", Role: RoleAgent, Content: "drafted", Draft: pinned("x")},
+	)
+	base.Thread = append(base.Thread, pendingTurn("c", t3))
+	if !base.RedraftRedundant() {
+		t.Fatal("a pending comment made a redraft worthwhile")
+	}
+	for name, settle := range map[string]bool{"settled": true, "refused": false} {
+		store := NewMemoryStore()
+		store.Seed("o", base)
+		if settle {
+			_, _ = SettleComment(ctx, store, "o", base.ID, "c", PostedComment{}, t3)
+		} else {
+			_, _ = DropPendingComment(ctx, store, "o", base.ID, "c")
+		}
+		got, _, _ := store.Get(ctx, "o", base.ID)
+		if got.RedraftRedundant() == settle {
+			t.Errorf("%s: RedraftRedundant = %v", name, got.RedraftRedundant())
+		}
+	}
+}
+
+// A model reads a posted comment as the owner's words, said on the GitHub item it
+// went to, saying so when that is not this item, with what became of the approval.
 func TestPostedCommentText(t *testing.T) {
 	m := postedTurn("c", t0)
-	if got := PostedCommentText(m); !strings.Contains(got, "I posted this comment") || !strings.Contains(got, "not a question for you") || !strings.HasSuffix(got, "lgtm, thanks") {
+	m.Comment.Repo, m.Comment.Number = "o/r", 1
+	got := PostedCommentText(m, "O/R", 1)
+	if !strings.Contains(got, "I posted this comment on GitHub, on o/r#1.") || !strings.Contains(got, "not a question for you") || !strings.HasSuffix(got, "lgtm, thanks") {
 		t.Errorf("text = %q", got)
 	}
-	m.Comment = &PostedComment{Unknown: true, Approve: true, ApproveUnknown: true, Commit: "abc"}
-	got := PostedCommentText(m)
-	for _, want := range []string{"may not have posted", "may or may not be approved", "at commit abc"} {
+	m.Comment = &PostedComment{Repo: "o/r", Number: 1, Unknown: true, Approve: true, ApproveUnknown: true, Commit: "abc"}
+	got = PostedCommentText(m, "o/r", 1)
+	for _, want := range []string{"may not have posted", "tried to approve o/r#1", "may or may not be approved", "at commit abc"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("text lacks %q: %q", want, got)
 		}
 	}
-	m.Comment = &PostedComment{Approve: true, Approved: true}
-	if got := PostedCommentText(m); !strings.Contains(got, "I then approved the pull request.") {
-		t.Errorf("text = %q", got)
+	m.Comment = &PostedComment{Repo: "o/r", Number: 1, Approve: true, Approved: true}
+	got = PostedCommentText(m, "new/project", 10)
+	if !strings.Contains(got, "on o/r#1, a different GitHub item from the one this conversation is now about") || !strings.Contains(got, "I then approved o/r#1.") {
+		t.Errorf("text for a moved item = %q", got)
+	}
+	m.Comment = &PostedComment{Pending: true, Approve: true}
+	if got := PostedCommentText(m, "o/r", 1); !strings.Contains(got, "may not have posted") || strings.Contains(got, "approved") {
+		t.Errorf("pending text = %q", got)
 	}
 }

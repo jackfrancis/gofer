@@ -125,7 +125,7 @@
           </div>
           {{else}}
           <div class="zz-msg zz-msg--{{$m.Role}}">
-            {{if eq $m.Role "agent"}}{{markdown $m.Content}}{{else if eq $m.Role "comment"}}{{template "postedComment" $m}}{{else}}{{$m.Content}}{{end}}
+            {{if eq $m.Role "agent"}}{{markdown $m.Content}}{{else if eq $m.Role "comment"}}{{template "postedComment" (postedTurn $.Item $m)}}{{else}}{{$m.Content}}{{end}}
             {{if and $.Draft $m.Draft (eq $i $.Draft.Index)}}
             {{with $.Draft.Receipt}}
             {{/* Already confirmed: say what happened; never offer to create it again. */}}
@@ -690,12 +690,13 @@
         <p>gofer is still posting your comment. Reload in a moment; it shows in this conversation once it has posted.</p>
         {{else}}
         {{if .Repeat}}<p class="zz-meta">This comment was already sent, so nothing was posted again.</p>{{end}}
+        {{if .MarkerStuck}}<p class="zz-stalled" role="alert">Nothing was posted on GitHub, but gofer could not clear its note that it was posting this comment, so the conversation may still show it as being posted, and later as interrupted.</p>{{end}}
         {{if .Unrecorded}}<p class="zz-stalled" role="alert">Your comment {{if .Posted}}was posted{{else}}may have been posted{{end}} on GitHub, but gofer could not record it in this conversation.</p>{{template "commentResults" .Results}}
         {{else if .Retry}}
         <p class="zz-stalled" role="alert">{{with .Error}}{{.}}{{else}}Nothing was posted.{{end}}</p>
         {{template "commentResults" .Results}}{{template "skipped" .Skipped}}
         {{with $tc.Moved}}<p class="zz-stalled">You wrote this for {{.}}, but this item now points at {{$tc.Now}}, so gofer did not put it back in the box. Copy it from here if you still want to post it.</p>{{end}}
-        {{if or (not $tc.Offered) $tc.Moved}}<pre class="zz-comment-body">{{.Body}}</pre>{{end}}
+        {{if not $tc.Refilled}}<pre class="zz-comment-body">{{.Body}}</pre>{{end}}
         {{else}}{{with .Error}}<p class="zz-stalled" role="alert">{{.}}</p>{{end}}
         {{end}}
         {{end}}
@@ -704,10 +705,12 @@
 {{/* A RoleComment turn: the owner's comment as posted on GitHub, and its approval's outcome. */}}
 {{define "postedComment"}}
             <div class="zz-posted-body">{{.Content}}</div>
-            {{if commentPosting .}}<p class="zz-posted"><span class="zz-posted-unknown">Posting on GitHub&hellip;</span></p>
-            {{else if commentInterrupted .}}<p class="zz-posted"><span class="zz-posted-unknown">gofer was interrupted while posting this{{if .Comment.Approve}} and approving the pull request{{end}}: it may or may not be on GitHub. Check the item on GitHub.</span></p>
+            {{$dest := .Dest}}
+            {{if .Elsewhere}}<p class="zz-posted"><span class="zz-posted-unknown">Posted on {{.Dest}}, which is not the GitHub item this conversation is about now.</span></p>{{end}}
+            {{if commentPosting .Message}}<p class="zz-posted"><span class="zz-posted-unknown">Posting on {{with $dest}}{{.}} on {{end}}GitHub&hellip;</span></p>
+            {{else if commentInterrupted .Message}}<p class="zz-posted"><span class="zz-posted-unknown">gofer was interrupted while posting this{{if .Comment.Approve}} and approving the pull request{{end}}: it may or may not be on GitHub{{with $dest}} ({{.}}){{end}}. Check there.</span></p>
             {{else}}{{with .Comment}}
-            <p class="zz-posted">{{if .Unknown}}<span class="zz-posted-unknown">Sent to GitHub, but gofer lost the answer: it may not have posted. Check the item on GitHub.</span>{{else}}Commented on GitHub{{with .URL}} &middot; <a href="{{.}}" target="_blank" rel="noopener noreferrer">view comment</a>{{end}}{{end}}</p>
+            <p class="zz-posted">{{if .Unknown}}<span class="zz-posted-unknown">Sent to GitHub{{with $dest}} ({{.}}){{end}}, but gofer lost the answer: it may not have posted. Check there.</span>{{else}}Commented on {{with $dest}}{{.}} on {{end}}GitHub{{with .URL}} &middot; <a href="{{.}}" target="_blank" rel="noopener noreferrer">view comment</a>{{end}}{{end}}</p>
             {{if .Approve}}<p class="zz-posted">{{if .Approved}}<span class="zz-posted-ok">Approved{{with .Commit}} at <code>{{shortSHA .}}</code>{{end}}</span>{{with .ReviewURL}} &middot; <a href="{{.}}" target="_blank" rel="noopener noreferrer">view review</a>{{end}}{{else if .ApproveUnknown}}<span class="zz-posted-unknown">Approval sent, but gofer lost the answer: it may or may not be approved. Check the pull request on GitHub.</span>{{else}}<span class="zz-posted-fail">{{with .ApproveNote}}{{.}}{{else}}Not approved.{{end}}</span>{{end}}</p>{{end}}
             {{end}}{{end}}
 {{end}}

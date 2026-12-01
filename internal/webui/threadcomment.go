@@ -49,6 +49,7 @@ type threadCommentData struct {
 	Outcome         *commentView
 	Body            string
 	Mode            string
+	Refilled        bool // the composer holds Outcome's comment again; otherwise the page shows it to copy
 	Moved, Now      string
 	RevisionChanged bool
 }
@@ -102,7 +103,7 @@ func (h *Handler) threadCommentView(ctx context.Context, r *http.Request, user *
 			d.Now = it.GitHub.Repo + " #" + itoa(it.GitHub.Number)
 			return d
 		}
-		d.Body, d.Mode = o.Body, composeComment
+		d.Body, d.Mode, d.Refilled = o.Body, composeComment, true
 		if o.Approve && d.Revision != nil {
 			d.RevisionChanged = pin.Head != "" && (!strings.EqualFold(pin.Head, d.Revision.Head) || pin.Base != d.Revision.Base)
 		}
@@ -110,20 +111,39 @@ func (h *Handler) threadCommentView(ctx context.Context, r *http.Request, user *
 	return d
 }
 
+// postedTurnView is a RoleComment turn as the thread shows it: the item it went to
+// (Dest), and whether that is no longer the item this thread names (Elsewhere).
+type postedTurnView struct {
+	worklist.Message
+	Dest      string
+	Elsewhere bool
+}
+
+// postedTurn is m as the thread of it shows it.
+func postedTurn(it worklist.WorkItem, m worklist.Message) postedTurnView {
+	v := postedTurnView{Message: m}
+	if m.Comment != nil && m.Comment.Repo != "" {
+		d := m.Comment.Destination()
+		v.Dest = d.Repo + " #" + itoa(d.Number)
+		v.Elsewhere = !d.Names(it)
+	}
+	return v
+}
+
 // commentPosting reports whether m is a thread's comment whose post may still be
 // running (commentFlightWindow), and commentInterrupted whether it stayed pending
 // past that: its post was interrupted, so it may or may not have posted.
 func commentPosting(m worklist.Message) bool {
-	return m.IsPostedComment() && m.Comment != nil && m.Comment.Pending && time.Since(m.At) < commentFlightWindow
+	return m.IsPendingComment() && time.Since(m.At) < commentFlightWindow
 }
 
 func commentInterrupted(m worklist.Message) bool {
-	return m.IsPostedComment() && m.Comment != nil && m.Comment.Pending && time.Since(m.At) >= commentFlightWindow
+	return m.IsPendingComment() && time.Since(m.At) >= commentFlightWindow
 }
 
 // ThreadNote reports whether a thread's comment outcome has anything to say beyond
 // the turn it recorded: it is still posting, the form was resubmitted, the comment
 // could not be recorded, or it posted nothing (and why).
 func (v *commentView) ThreadNote() bool {
-	return v != nil && (v.Running || v.Repeat || v.Unrecorded || v.Error != "" || v.Retry())
+	return v != nil && (v.Running || v.Repeat || v.Unrecorded || v.MarkerStuck || v.Error != "" || v.Retry())
 }

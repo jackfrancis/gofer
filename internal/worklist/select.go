@@ -250,7 +250,9 @@ func ReadItem(ctx context.Context, store Store, ownerID, id, turn string) (WorkI
 // could hold only later replies and lose the question.
 //
 // Without a turn (research), the window is the newest visible turns that fit, oldest
-// first: a hidden turn is withheld from the model, so it is not sent at all.
+// first: a hidden turn is withheld from the model, so it is not sent at all, and so
+// is a comment whose outcome is not known yet (Message.WithheldFromModel), in every
+// window.
 //
 // A turn the window must keep that does not fit is cut (truncateMessage), with a
 // note saying so.
@@ -346,7 +348,7 @@ func ThreadWindow(item WorkItem, turn string, budget int) WorkItem {
 				}
 			}
 			for i := anchor - 1; i >= 0; i-- {
-				if th[i].Hidden || keep[i] {
+				if th[i].WithheldFromModel() || keep[i] {
 					continue // withheld from the model, or already in
 				}
 				s := messageSize(th[i])
@@ -368,7 +370,7 @@ func ThreadWindow(item WorkItem, turn string, budget int) WorkItem {
 					m.Omitted = gap
 					window = append(window, m)
 					gap = false
-				case !th[i].Hidden:
+				case !th[i].WithheldFromModel():
 					gap = true
 				}
 			}
@@ -379,7 +381,7 @@ func ThreadWindow(item WorkItem, turn string, budget int) WorkItem {
 		used := 0
 		for i := len(th) - 1; i >= 0; i-- {
 			m := th[i]
-			if m.Hidden {
+			if m.WithheldFromModel() {
 				continue // withheld from the model, as research never sends it
 			}
 			s := messageSize(m)

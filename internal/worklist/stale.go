@@ -82,11 +82,12 @@ func readTheVisibleThread(item WorkItem, visible []int, read []string) bool {
 	return true
 }
 
-// visibleTurns returns the positions of the turns not hidden, oldest first.
+// visibleTurns returns the positions of the turns a model may read (not hidden, and
+// no comment whose outcome is unknown: Message.WithheldFromModel), oldest first.
 func visibleTurns(item WorkItem) []int {
 	var idx []int
 	for i, m := range item.Thread {
-		if !m.Hidden {
+		if !m.WithheldFromModel() {
 			idx = append(idx, i)
 		}
 	}

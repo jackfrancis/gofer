@@ -115,7 +115,7 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 			msgs = append(msgs, chatMessage{Role: "user", Content: m.Content})
 		case worklist.RoleComment:
 			// The user's own words, posted on GitHub: theirs, never the assistant's.
-			msgs = append(msgs, chatMessage{Role: "user", Content: worklist.PostedCommentText(m)})
+			msgs = append(msgs, chatMessage{Role: "user", Content: worklist.PostedCommentText(m, item.GitHub.Repo, item.GitHub.Number)})
 		default:
 			msgs = append(msgs, chatMessage{Role: "assistant", Content: m.Content})
 		}

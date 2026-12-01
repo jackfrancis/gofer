@@ -41,26 +41,36 @@ GitHub, so a later question, review or draft is asked without it.
    unchanged: the comment, then an approving review pinned to that revision.
 4. **The comment is recorded in the thread** as a turn of its own role,
    `worklist.RoleComment`, carrying what became of it (`Message.Comment`: the link,
-   whether GitHub's answer was lost, and the approval's outcome). The turn is written
-   BEFORE the comment goes to GitHub, marked `Pending` (`worklist.AppendComment`; if
-   that write fails, nothing is posted), so a web pod that exits mid-post leaves a
-   record that it may have posted. When the post returns, a comment that certainly
-   posted, or may have, settles the turn (`worklist.SettleComment`); one GitHub
-   certainly did not take removes it (`worklist.DropPendingComment`). A turn still
-   pending after the post's window (`commentFlightWindow`) says it was interrupted and
-   may be on GitHub. Every write checks the item still names the repository and number
-   the comment went to: a write-back can change them under the same ID, and a comment
-   must never appear in another pull request's conversation as the owner's words (on a
-   mismatch the pending turn is removed and the receipt says it is unrecorded). The
-   removal is the only removal of a single turn from a thread, and only of one never
-   hidden or unhidden (removing a toggled turn would move `VisibilityRev` back), so a
-   turn whose post may still run cannot be hidden (`CommentInFlight`). The web tier
-   alone writes these turns; `AppendReply` clears the field on any reply, and a run's
-   write-back carries no thread.
+   whether GitHub's answer was lost, the approval's outcome, and the repository and
+   number it went to). A pending turn is written BEFORE the comment goes to GitHub
+   (`worklist.AppendComment`), only while the item is on the radar and still names
+   that destination; if the write fails or the item no longer qualifies, nothing is
+   posted. So a web pod that exits mid-post leaves a record that it may have posted.
+   When the post returns, a comment that certainly posted, or may have, replaces the
+   pending turn with a new turn appended at the end of the thread, with a new ID
+   (`worklist.SettleComment`); one GitHub certainly did not take removes it
+   (`worklist.DropPendingComment`). Failed writes are retried (`retryRecord`); a
+   removal that still fails is reported on the page, which otherwise would show the
+   pending turn as being posted. A turn still pending after the post's window
+   (`commentFlightWindow`) says it was interrupted and may be on GitHub. The outcome
+   is recorded only while the item still names the destination: a write-back can
+   change it under the same ID, and a comment must never appear in another pull
+   request's conversation as the owner's words (on a mismatch the pending turn is
+   removed and the receipt says it is unrecorded). After that, the turn is shown and
+   read against the destination it recorded, saying so when the item names another
+   one. The removal is the only removal of a single turn from a thread, and only of
+   one never hidden or unhidden (removing a toggled turn would move `VisibilityRev`
+   back), so a turn whose post may still run cannot be hidden (`CommentInFlight`).
+   The web tier alone writes these turns; `AppendReply` clears the field on any
+   reply, and a run's write-back carries no thread.
 5. **Nothing waits on it, and every model reads it as the owner's word.** Every rule
    about pending, stalled, retried or answered turns reads `RoleUser` and `RoleAgent`
    only, so a comment turn is never pending, never retried, never the "latest
-   question", and never answered. Discuss, research and the review drafter read it as
+   question", and never answered. A pending turn is withheld from every model read,
+   as a hidden one is (`Message.WithheldFromModel`, in `ThreadWindow` and each
+   prompt), so what a model read never changes under a turn it read: research and
+   drafts made while a comment was pending see the settled turn as a new one after
+   them (`ResearchStale`, `RedraftRedundant`). Discuss, research and the review drafter read it as
    the user's words said on GitHub (`worklist.PostedCommentText`), so it counts toward
    what the conversation agreed, and like any new visible turn it makes research stale.
    The owner can hide it like any turn: hidden, gofer's copy is withheld from the model,

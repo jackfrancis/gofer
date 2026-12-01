@@ -107,11 +107,11 @@ func threadKeys(item worklist.WorkItem) []string {
 }
 
 // visibleTurns returns the positions of the thread's turns the model may read: every
-// turn the owner has not hidden.
+// turn the owner has not hidden, and no comment whose outcome is unknown.
 func visibleTurns(item worklist.WorkItem) []int {
 	var idx []int
 	for i, m := range item.Thread {
-		if !m.Hidden {
+		if !m.WithheldFromModel() {
 			idx = append(idx, i)
 		}
 	}
@@ -158,7 +158,7 @@ func researchUserPrompt(item worklist.WorkItem) string {
 		case worklist.RoleAgent:
 			fmt.Fprintf(&b, "assistant: %s\n", m.Content)
 		case worklist.RoleComment:
-			fmt.Fprintf(&b, "user: %s\n", worklist.PostedCommentText(m))
+			fmt.Fprintf(&b, "user: %s\n", worklist.PostedCommentText(m, item.GitHub.Repo, item.GitHub.Number))
 		default:
 			fmt.Fprintf(&b, "user: %s\n", m.Content)
 		}
