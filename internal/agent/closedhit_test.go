@@ -967,3 +967,54 @@ func TestClosedSearchHitLatestReadDecidesThePath(t *testing.T) {
 		})
 	}
 }
+
+// As TestClosedSearchHitLatestReadDecidesThePath, but the item the last read finds
+// at the path is closed: its retirement is built from the stored row, and still
+// records that the read saw it there (SeenAt), so the latest read decides.
+func TestClosedSearchHitLatestClosedReadDecidesThePath(t *testing.T) {
+	s := worklist.NewMemoryStore()
+	a := addedPR(1, mustTime(tieEarlier))
+	a.GitHub.IssueID = 101
+	a.GitHub.Title = "Original"
+	a.GitHub.UpdatedAt = mustTime(tieEarlier)
+	a.Thread = []worklist.Message{{ID: "q", Role: worklist.RoleUser, Content: "A's original discussion"}}
+	s.Seed("owner", a)
+	closed := func(raw string) string { return strings.Replace(raw, `"state":"open"`, `"state":"closed"`, 1) }
+	aHit := moveHit(101, "o/r", 1, "A from search", tieEarlier)
+	bHit := moveHit(202, "o/r", 1, "B from search", tieAt)
+	earlier := closed(moveHit(202, "o/r", 1, "B earlier at the path", tieLater))
+	latest := closed(moveHit(101, "o/r", 1, "A now at the path", "2026-03-01T00:00:00Z"))
+	var reads atomic.Int32
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+			fmt.Fprint(w, moveSearch([]string{bHit}))
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "is:pr"):
+			fmt.Fprint(w, moveSearch([]string{aHit}))
+		case r.URL.Path == "/search/issues":
+			fmt.Fprint(w, moveSearch(nil))
+		case r.URL.Path == "/repos/o/r/issues/1":
+			if reads.Add(1) == 1 {
+				fmt.Fprint(w, earlier)
+			} else {
+				fmt.Fprint(w, latest)
+			}
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	defer srv.Close()
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	g := getItem(s, a.ID)
+	if reads.Load() != 2 {
+		t.Fatalf("setup: expected exactly two direct reads, got %d", reads.Load())
+	}
+	if g.GitHub.IssueID != 101 || g.GitHub.Title != "A now at the path" || g.OnRadar() || !g.IsAdded() || len(g.Thread) != 1 {
+		t.Errorf("both reads said closed, the later named 101: canonical ID=%d title=%q added=%v thread=%d", g.GitHub.IssueID, g.GitHub.Title, g.IsAdded(), len(g.Thread))
+	}
+}

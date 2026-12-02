@@ -163,7 +163,8 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			continue
 		}
 		atPath := it.GitHub.AtPath
-		it.GitHub.AtPath, it.GitHub.Relocate, it.GitHub.DirectAt = false, false, time.Time{} // write-only: never stored
+		it.GitHub.AtPath, it.GitHub.Relocate = false, false // write-only: never stored
+		it.GitHub.DirectAt, it.GitHub.SeenAt = time.Time{}, time.Time{}
 		old, ok := stored[it.ID]
 		if movedOut[it.ID] {
 			old = emptyArchive(old) // its owner state moved to another ID in this batch

@@ -143,9 +143,13 @@ type GitHubRef struct {
 	// for a search hit or a stored copy. It travels with the snapshot, so whichever
 	// stage replaces the fields replaces it too. A direct read is current: it wins a
 	// same-second tie with any other copy (agent.newerState), and of two direct reads
-	// naming different items at one path, the later one says which holds it
-	// (agent.oneWritePerItem).
+	// naming different items at one path, the later one says which holds it (SeenAt).
 	DirectAt time.Time `json:"-"`
+	// SeenAt is set by the run, never sent or stored: when a direct read of this
+	// path named this item, whichever snapshot supplies the write's state (a stored
+	// row the read confirmed, say). Which item holds a path is decided by the latest
+	// such read (agent.oneWritePerItem), apart from which version of it is newest.
+	SeenAt time.Time `json:"-"`
 }
 
 // CISummary is the CI picture of one pull request's head commit: how many jobs

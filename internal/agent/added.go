@@ -40,9 +40,11 @@ func withMovedReads(items []worklist.WorkItem, drafts map[string]worklist.WorkIt
 		byID[r.ID] = r
 	}
 	weigh := func(obs worklist.WorkItem) worklist.WorkItem {
-		if r := byID[obs.ID]; newerState(r, obs) {
+		r := byID[obs.ID]
+		if newerState(r, obs) {
 			return withHitMembership(r, obs)
 		}
+		obs.GitHub.SeenAt = r.GitHub.SeenAt // the read still saw the item at its new path
 		return obs
 	}
 	items = slices.Clone(items)
@@ -197,8 +199,11 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				out.unread++ // no state GitHub would retire it for
 			case newerState(stored, got) && isClosed(stored):
 				// The store already records a newer close or merge it was never retired
-				// for: retired as stored, its time not rolled back.
-				out.retired = append(out.retired, retire(stored, now))
+				// for: retired as stored, its time not rolled back. The read still saw
+				// the item at its path.
+				w := retire(stored, now)
+				w.GitHub.SeenAt = got.GitHub.SeenAt
+				out.retired = append(out.retired, w)
 			case newerState(stored, got):
 				// The store records a newer state (a reopen GitHub updated later than
 				// this close, or the open version the owner saw at the add,
@@ -213,6 +218,9 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				if got.GitHub.UpdatedAt.After(it.GitHub.UpdatedAt) {
 					it.GitHub.UpdatedAt = got.GitHub.UpdatedAt
 				}
+				// The read saw the item at its path, whichever fields the write keeps
+				// from the stored row (oneWritePerItem decides the path's occupant by it).
+				it.GitHub.SeenAt = got.GitHub.SeenAt
 				out.retired = append(out.retired, retire(it, now))
 			}
 		}()

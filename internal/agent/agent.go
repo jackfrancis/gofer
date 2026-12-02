@@ -994,6 +994,7 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 				// An open answer older than the close confirms neither it nor a reopen.
 			case othersDraft:
 				if d := retireDrafts(map[string]worklist.WorkItem{it.ID: it}, []worklist.WorkItem{old}, now); len(d) == 1 {
+					d[0].GitHub.SeenAt = it.GitHub.SeenAt // the read saw it at the path
 					settle(i, d[0])
 				}
 			default:
@@ -1199,7 +1200,9 @@ func confirmedClosures(closed map[string]worklist.WorkItem, existing []worklist.
 		case newerState(c, cur):
 			out = append(out, retireItem(c, cur, retiredSince(cur, now)))
 		case cur.Meta.CompletedAt.IsZero() && isClosed(cur):
-			out = append(out, retire(cur, now))
+			w := retire(cur, now)
+			w.GitHub.SeenAt = c.GitHub.SeenAt // the read saw it at the path
+			out = append(out, w)
 		}
 	}
 	slices.SortFunc(out, func(a, b worklist.WorkItem) int { return strings.Compare(a.ID, b.ID) })
@@ -1405,9 +1408,10 @@ func returning(it, arch, obs worklist.WorkItem, othersDraft, wanted bool, login 
 		// (worklist.MergeRunItems), so only its closed or draft state retires it here,
 		// and the row's run-owned leftovers (scoring, model signals, CI) are not
 		// written back.
-		id := it.ID
+		id, seen := it.ID, it.GitHub.SeenAt
 		it = snap
 		it.ID = id
+		it.GitHub.SeenAt = seen // the read still saw this item at the path
 		readNamed = false
 		othersDraft = !wanted && it.Type == worklist.TypePullRequest && it.GitHub.Draft && !strings.EqualFold(it.GitHub.Author, login)
 		if fromArch && !arch.Meta.CompletedAt.IsZero() {
@@ -1499,7 +1503,8 @@ func withoutKeys(m map[string]worklist.WorkItem, ids map[string]bool) map[string
 
 // oneWritePerItem keeps one write per ID. A path says where an item is, not which
 // item is there, so the occupant is decided first, from the reads: when any write
-// at the ID is a direct read (GitHubRef.DirectAt), the item the latest one names
+// at the ID records a direct read of the path naming its item (GitHubRef.SeenAt,
+// whichever snapshot supplies the write's state), the item the latest one names
 // holds the path, and writes of any other item there are dropped (a displaced item's
 // retirement included: the merge archives the stored row when the occupant is
 // written, its conversation with it). Only then are versions compared, within that
@@ -1511,10 +1516,10 @@ func withoutKeys(m map[string]worklist.WorkItem, ids map[string]bool) map[string
 func oneWritePerItem(items []worklist.WorkItem) []worklist.WorkItem {
 	occupant := make(map[string]int, len(items))
 	for i, it := range items {
-		if it.GitHub.DirectAt.IsZero() {
+		if it.GitHub.SeenAt.IsZero() {
 			continue
 		}
-		if j, ok := occupant[it.ID]; !ok || it.GitHub.DirectAt.After(items[j].GitHub.DirectAt) {
+		if j, ok := occupant[it.ID]; !ok || it.GitHub.SeenAt.After(items[j].GitHub.SeenAt) {
 			occupant[it.ID] = i
 		}
 	}

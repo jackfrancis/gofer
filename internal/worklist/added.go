@@ -77,8 +77,12 @@ func (o AddOutcome) Changed() bool {
 // A path names where an item is, not which item: when the stored row at fresh's ID is
 // another GitHub item (SameGitHubItem: the issue ID, else type and creation time),
 // the path was reused. Nothing of fresh is written onto it: the stored item is
-// archived (archive: retired under ArchivedID, its conversation with it), and fresh is
-// stored as a new item.
+// archived (archive: retired under ArchivedID, its conversation with it). Fresh is
+// stored as a new item, unless it was archived from this path itself (FindArchive:
+// a positive identity match), as MergeRunItems brings a returning item back: its
+// owner state (thread, read cursor, hidden flag, creation time) comes home from the
+// archive, which keeps none of it, so one conversation is never in two places nor
+// lost to a later archiving; it is then added as a retired item coming back.
 func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddOutcome) {
 	open := 0
 	idx := -1
@@ -91,15 +95,24 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 		}
 	}
 	var displaced []WorkItem
-	if idx >= 0 && !SameGitHubItem(current[idx], fresh) {
-		prev := current[idx]
-		if prev.IsAdded() && prev.Meta.CompletedAt.IsZero() {
+	var stored WorkItem
+	have := idx >= 0
+	if have {
+		stored = current[idx]
+	}
+	if have && !SameGitHubItem(stored, fresh) {
+		if stored.IsAdded() && stored.Meta.CompletedAt.IsZero() {
 			open-- // archived below: its add slot is free
 		}
-		displaced, idx = []WorkItem{archive(prev)}, -1
+		displaced, have = []WorkItem{archive(stored)}, false
+		if a, ok := FindArchive(current, fresh); ok {
+			displaced = append(displaced, emptyArchive(a))
+			a.ID = fresh.ID
+			stored, have = a, true
+		}
 	}
-	if idx >= 0 {
-		it := current[idx]
+	if have {
+		it := stored
 		switch {
 		case it.InHiddenList():
 			return nil, AddHidden
@@ -125,7 +138,7 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 			it.Signals = Signals{Labels: slices.Clone(fresh.Signals.Labels)}
 			it.Meta = Metadata{HiddenAt: it.Meta.HiddenAt}
 			it.UpdatedAt = at
-			return []WorkItem{it}, AddHiddenReopened
+			return append(displaced, it), AddHiddenReopened
 		}
 		if it.OnRadar() {
 			if !slices.Contains(it.Signals.Reasons, ReasonAdded) {
@@ -139,7 +152,7 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 				it.GitHub.Draft, it.GitHub.Title = fresh.GitHub.Draft, fresh.GitHub.Title
 				it.GitHub.UpdatedAt = fresh.AddedSeen
 			}
-			return []WorkItem{it}, AddKept
+			return append(displaced, it), AddKept
 		}
 		// Retired: back on the radar with GitHub's current fields and no judgment
 		// until the refresh writes it back.
@@ -155,7 +168,7 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 		it.Signals = addedSignals(fresh.Signals)
 		it.Meta = Metadata{AwaitingRefresh: true}
 		it.UpdatedAt = at
-		return []WorkItem{it}, AddReturned
+		return append(displaced, it), AddReturned
 	}
 	if open >= MaxAddedItems {
 		return nil, AddFull

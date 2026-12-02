@@ -620,6 +620,7 @@ func (it searchItem) workItem(reasons []worklist.Reason, now time.Time) worklist
 		Type:   itemType,
 		GitHub: worklist.GitHubRef{
 			DirectAt:    it.directAt,
+			SeenAt:      it.directAt,
 			IssueID:     it.IssueID,
 			Number:      it.Number,
 			Repo:        repo,

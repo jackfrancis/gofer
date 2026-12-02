@@ -457,3 +457,48 @@ func TestRelocateStaleMoveLeavesAValidMoveWhole(t *testing.T) {
 		}
 	}
 }
+
+// A and B have both held this path. After a refresh archives A, the owner adds A,
+// back at the path, and a later refresh finds B there again. Add Work brings A's
+// archive home, as the merge does, so A's discussion is kept in exactly one place
+// throughout. (Reproduced in the PR #82 review.)
+func TestAddItemRestoresAReturningItemsArchive(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStore()
+	a := pathItem(101, "A", 1, 2)
+	a.Thread = []Message{{ID: "saved", Role: RoleUser, Content: "Keep this discussion of A"}}
+	a.ThreadReadThrough = "saved"
+	s.Seed("owner", a)
+	b := pathItem(202, "B", 3, 4)
+	b.GitHub.AtPath = true
+	writeRun(t, s, b)
+	if archived := mustGet(t, s, ArchivedID(a)); len(archived.Thread) != 1 {
+		t.Fatal("setup: the original thread was not archived")
+	}
+	fresh := pathItem(101, "A (returned)", 1, 5)
+	if err := s.Update(ctx, "owner", func(current []WorkItem) ([]WorkItem, error) {
+		rows, _ := AddItem(current, fresh, archiveDay(6))
+		return rows, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current := mustGet(t, s, a.ID)
+	t.Logf("after adding A back: canonical ID=%d, canonical turns=%d", current.GitHub.IssueID, len(current.Thread))
+	b.GitHub.AtPath = true
+	writeRun(t, s, b)
+	all, err := s.List(ctx, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, it := range all {
+		for _, m := range it.Thread {
+			if m.ID == "saved" && m.Content == "Keep this discussion of A" {
+				n++
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("after B returned, A's message exists on %d rows; its archive now has %d turns (want exactly one copy)", n, len(mustGet(t, s, ArchivedID(a)).Thread))
+	}
+}
