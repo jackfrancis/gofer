@@ -935,10 +935,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   radar keeps its refresh); `RefreshState` reads the current run, the debt and the
   version under one lock AFTER its status probe, since the run it probed may have
   ended and another started meanwhile. The thread a submitted review lands on
-  (`submittedReceipt`) watches the refresh only while one is in flight, so a
-  receipt revisited later is not reloaded by unrelated refreshes, and without
-  script offers a Reload link (`ReceiptReloadURL`) whose render asks the backend
-  (`refresh=1`, as the radar's no-script refresh does). Creating a pending review
+  (`submittedReceipt`) watches the refresh only while one is in flight, and its
+  watcher stops on an idle answer (`data-stop-idle`, `WatchStopIdle`: the refresh
+  gave up), so a receipt left open is never reloaded by an unrelated refresh; the
+  radar and a post-unhide thread keep polling while idle. Without script it offers a
+  Reload link (`ReceiptReloadURL`) whose render asks the backend (`refresh=1`, as
+  the radar's no-script refresh does); the link names no fragment, since a link to
+  the current URL with one only scrolls. Creating a pending review
   asks for none: only its author sees it, and no refresh reads it. A new web-tier
   write to GitHub calls it too.
 - Approve PR (ADR 0012, `internal/comment/approve.go`, `ghcomment.Approvable`/

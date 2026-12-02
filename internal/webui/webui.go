@@ -335,6 +335,7 @@ type pageData struct {
 	RefreshDone              uint64                    // worklist: the refresh version read before the items were (every run up to it had ended)
 	Refreshing               bool                      // worklist: a refresh was in flight before the items were read
 	PollSecs, IdlePollSecs   int                       // worklist: how often reload.js polls while a refresh runs, and while none does
+	WatchStopIdle            bool                      // thread, a submitted receipt: reload.js stops polling once no refresh is in flight (the one it watched gave up)
 	FallbackURL              string                    // no script: where the <noscript> refresh goes (worklist: while a refresh runs, refreshCheck; thread: the thread itself, without threadEnd)
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
 	ReplyStalled             bool                      // a pending reply has not arrived within reviewStaleAfter (thread view)
@@ -453,10 +454,15 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			receiptRefresh := watch && it.OnRadar() && refreshing && submittedReceipt(it, r.URL.Query())
 			if receiptRefresh {
 				// Without script, a reload link by the receipt, whose render asks the
-				// backend whether the refresh ended, so the link goes once it has.
+				// backend whether the refresh ended, so the link goes once it has. It
+				// names no fragment: once the page is at that URL (a reload while the
+				// refresh still ran), a link to it with the fragment would only scroll.
 				q := r.URL.Query()
 				q.Set(refreshCheck, "1")
-				data.ReceiptReloadURL = "/items/thread?" + q.Encode() + "#" + receiptAnchor
+				data.ReceiptReloadURL = "/items/thread?" + q.Encode()
+				// With script, the watcher stops if that refresh gives up rather than
+				// reload on a later, unrelated one.
+				data.WatchStopIdle = !it.Meta.AwaitingRefresh
 			}
 			if watch && it.OnRadar() && (it.Meta.AwaitingRefresh || receiptRefresh) {
 				// Unhide asked for a refresh and came back here, or so did a submitted

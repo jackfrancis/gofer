@@ -162,8 +162,14 @@ func TestSubmittedReceiptWatchesTheRefresh(t *testing.T) {
 	receipt := url.Values{"id": {draftItemID}, "receipt": {"a"}, "at": {strconv.FormatInt(at.UnixNano(), 10)}}
 	const watcher = `src="/static/reload.js" data-done="7" data-active="1"`
 	for _, mark := range []string{worklist.SubmittedApproved, worklist.SubmittedCommented} {
-		if out := receiptPage(t, at, mark, receipt, true, true); !strings.Contains(out, watcher) {
+		out := receiptPage(t, at, mark, receipt, true, true)
+		if !strings.Contains(out, watcher) {
 			t.Errorf("%s: the receipt does not watch the refresh:\n%s", mark, out)
+		}
+		// It watches only the refresh its submission asked for: once none is in
+		// flight (that one gave up), it stops rather than reload on a later one.
+		if !strings.Contains(out, `data-stop-idle="1"`) {
+			t.Errorf("%s: the receipt's watcher keeps polling when idle", mark)
 		}
 	}
 	other := url.Values{"id": {draftItemID}, "receipt": {"a"}, "at": {strconv.FormatInt(at.Add(time.Second).UnixNano(), 10)}}
@@ -193,7 +199,8 @@ func TestSubmittedReceiptNoScriptReload(t *testing.T) {
 	receipt := url.Values{"id": {draftItemID}, "receipt": {"a"}, "at": {strconv.FormatInt(at.UnixNano(), 10)}}
 	out := receiptPage(t, at, worklist.SubmittedApproved, receipt, true, true)
 	reload := url.Values{"id": {draftItemID}, "receipt": {"a"}, "at": {receipt.Get("at")}, refreshCheck: {"1"}}
-	link := `<a href="/items/thread?` + strings.ReplaceAll(reload.Encode(), "&", "&amp;") + `#pending-review">Reload</a>`
+	// No fragment: once the page is at this URL, a link to it with one only scrolls.
+	link := `<a href="/items/thread?` + strings.ReplaceAll(reload.Encode(), "&", "&amp;") + `">Reload</a>`
 	if !strings.Contains(out, "<noscript><p class=\"zz-meta\">gofer is refreshing this pull request from GitHub. "+link) {
 		t.Fatalf("no reload link %s on the receipt:\n%s", link, out)
 	}
@@ -202,5 +209,23 @@ func TestSubmittedReceiptNoScriptReload(t *testing.T) {
 	checked := url.Values{"id": {draftItemID}, "receipt": {"a"}, "at": {receipt.Get("at")}, refreshCheck: {"1"}}
 	if out := receiptPage(t, at, worklist.SubmittedApproved, checked, true, false); strings.Contains(out, "is refreshing this pull request") || strings.Contains(out, "/static/reload.js") {
 		t.Fatal("the no-script reload still offers a reload once the backend says the refresh ended")
+	}
+}
+
+// reload.js stops polling on an idle answer only when told to (a submitted receipt);
+// the radar and an item awaiting its post-unhide refresh keep polling.
+func TestReloadStopsIdleOnlyWhenTold(t *testing.T) {
+	b, err := staticFS.ReadFile("static/reload.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(b)
+	for _, want := range []string{`getAttribute("data-stop-idle") === "1"`, "if (!active && stopIdle) {"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("reload.js lacks %q", want)
+		}
+	}
+	if out := renderPage(t, pageData{View: "worklist", WatchRefresh: true, RefreshDone: 3, PollSecs: 3, IdlePollSecs: 30}); !strings.Contains(out, "/static/reload.js") || strings.Contains(out, "data-stop-idle") {
+		t.Error("the radar's watcher must keep polling when idle")
 	}
 }
