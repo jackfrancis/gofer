@@ -1,4 +1,4 @@
-// Filter checklists (projects, labels): reveals each menu's "Select all" and keeps it in
+// Filter checklists (projects, labels, authors): reveals each menu's "Select all" and keeps it in
 // step with that menu's own boxes. Checking "Select all" checks every option in its
 // menu, clearing it clears them; checking or clearing an option sets "Select all" to
 // whether every option in the menu is now checked. Without this script "Select all"
@@ -12,7 +12,14 @@
       if (!form) {
         return;
       }
-      var boxes = Array.prototype.slice.call(form.querySelectorAll("[data-filter-project], [data-filter-label]"));
+      var boxes = Array.prototype.slice.call(form.querySelectorAll("[data-filter-project], [data-filter-label], [data-filter-author]"));
+      var allChecked = function () {
+        return boxes.length > 0 && boxes.every(function (x) { return x.checked; });
+      };
+      // Start from the boxes as rendered (or as the browser restored them), not from
+      // whether a filter is saved: a deselected option that left the radar leaves
+      // every remaining one checked.
+      all.checked = allChecked();
       all.disabled = false;
       all.closest("label").hidden = false;
       all.addEventListener("change", function () {
@@ -20,7 +27,7 @@
       });
       boxes.forEach(function (b) {
         b.addEventListener("change", function () {
-          all.checked = boxes.every(function (x) { return x.checked; });
+          all.checked = allChecked();
         });
       });
     });

@@ -321,7 +321,13 @@ type pageData struct {
 	LabelScope               string                    // the shown label selection, posted back by each bulk form ("" = every label)
 	LabelsOffered            string                    // the label checklist's options, posted back by its Apply (form "offered")
 	LabelsError              string                    // why the last label selection was not saved
-	Filtered                 bool                      // the project or the label filter narrows the radar
+	Authors                  []AuthorOption            // the author filter's checklist: every author on the radar, by login (worklist view)
+	AuthorsFiltered          bool                      // some author is deselected: Items is a subset of the project- and label-filtered radar
+	SelectedAuthors          int                       // author options shown, for the filter's label
+	AuthorScope              string                    // the shown author selection, posted back by each bulk form ("" = every author)
+	AuthorsOffered           string                    // the author checklist's options, posted back by its Apply (form "offered")
+	AuthorsError             string                    // why the last author selection was not saved
+	Filtered                 bool                      // the project, label or author filter narrows the radar
 	CommentEnabled           bool                      // worklist: the deployment offers bulk comments (ADR 0009)
 	CommentConnected         bool                      // worklist: the user connected the write grant
 	CommentNotice            string                    // worklist: the outcome of the last connect/disconnect, for the user
@@ -806,8 +812,8 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 //
 // This is a demo and development affordance: with the threads gone every PR is
 // unreviewed again, so "Review all PRs" and the review panel can be exercised end to
-// end without rebuilding the environment. It clears every item in the projects and labels
-// the submitting page was filtered to (forms "scope" and "labels"; every one without them), including
+// end without rebuilding the environment. It clears every item in the projects, labels and authors
+// the submitting page was filtered to (forms "scope", "labels" and "authors"; every one without them), including
 // items hidden or completed on the radar — the page's count and tooltip say so. The
 // conversations are not recoverable.
 // SameSite=Lax cookies give baseline CSRF protection.
@@ -828,7 +834,7 @@ func (h *Handler) ResetConversations(w http.ResponseWriter, r *http.Request) {
 		var cleared []worklist.WorkItem
 		for _, it := range current {
 			if !scope.includes(it) || !hasConversation(it) {
-				continue // outside the submitting page's projects and labels, or nothing to clear
+				continue // outside the submitting page's projects, labels and authors, or nothing to clear
 			}
 			it.Thread = nil
 			it.ThreadReadAt = time.Time{}
@@ -986,7 +992,7 @@ const (
 )
 
 // ReviewAllPRs handles POST /items/review-all. For every pull request the submitting
-// page showed (on the radar, in its projects and labels: forms "scope" and "labels"), it appends the review prompt to the item's thread and, in one
+// page showed (on the radar, in its projects, labels and authors: forms "scope", "labels" and "authors"), it appends the review prompt to the item's thread and, in one
 // concurrent batch, schedules an assistant review turn for each — then redirects
 // back to the radar (Post/Redirect/Get). A PR already awaiting a reply is skipped,
 // so a double submit does not stack duplicate reviews.
@@ -1012,7 +1018,7 @@ func (h *Handler) ReviewAllPRs(w http.ResponseWriter, r *http.Request) {
 		refs, retries = refs[:0], retries[:0]
 		for _, it := range current {
 			if !scope.includes(it) || !it.NeedsReview(at, reviewStaleAfter) {
-				// Outside the page's projects and labels, or not a first review this batch
+				// Outside the page's projects, labels and authors, or not a first review this batch
 				// may dispatch (WorkItem.NeedsReview, the same check the radar's count
 				// uses): off the radar or waiting on someone else, already reviewed, a
 				// reply plausibly in flight, or a 2nd opinion the thread retries blind.
@@ -1133,7 +1139,7 @@ func (h *Handler) SecondOpinion(w http.ResponseWriter, r *http.Request) {
 }
 
 // SecondOpinionAllPRs handles POST /items/second-opinion-all. For every pull request
-// the submitting page showed (on the radar, in its projects and labels: forms "scope" and "labels") reviewed once but without a consensus synthesis yet, it appends an independent-review
+// the submitting page showed (on the radar, in its projects, labels and authors: forms "scope", "labels" and "authors") reviewed once but without a consensus synthesis yet, it appends an independent-review
 // prompt and runs the review panel (blind review + chained synthesis) by a model that
 // differs from that PR's first review, then redirects back to the radar (Post/Redirect/
 // Get). When the eligible PRs' first reviews are homogeneous the user picks the model
@@ -1302,24 +1308,41 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		return pageData{View: "error", User: user, Message: res.Message}, http.StatusOK
 	default:
 		now := h.now()
-		// The project filter, then the label filter, narrow what is shown. The bulk
-		// actions' counts below, and the scope each bulk form posts back (ProjectScope,
-		// LabelScope), cover only the selected projects and labels the checklists name,
-		// so an action acts on what this page shows. The label checklist offers every
-		// label on the radar, in any project; its counts follow the project filter.
+		// The project filter, then the label filter, then the author filter narrow what
+		// is shown. The bulk actions' counts below, and the scope each bulk form posts
+		// back (ProjectScope, LabelScope, AuthorScope), cover only the selected
+		// projects, labels and authors the checklists name, so an action acts on what
+		// this page shows. The label and author checklists offer every label and author
+		// on the radar, in any project; their counts follow the filters before them.
 		selected := savedSelection(r, user.ID)
 		labelSel := savedLabels(r, user.ID)
+		authorSel := savedAuthors(r, user.ID)
 		listedAll := listedItems(res)
+		inProjects := filterProjects(listedAll, selected)
 		projects := projectOptions(listedAll, selected)
-		labels := labelOptions(listedAll, filterProjects(listedAll, selected), labelSel)
-		shown := filterLabels(filterProjects(res.Items, selected), labelSel)
-		shownWaiting := filterLabels(filterProjects(res.Waiting, selected), labelSel)
-		shownHidden := filterLabels(filterProjects(res.Hidden, selected), labelSel)
-		scope := viewScope{projects: shownSelection(selected, projects), labels: shownLabelSelection(labelSel, labels)}
+		labels := labelOptions(listedAll, inProjects, labelSel)
+		authors := authorOptions(listedAll, filterLabels(inProjects, labelSel), authorSel)
+		narrow := func(items []worklist.WorkItem) []worklist.WorkItem {
+			return filterAuthors(filterLabels(filterProjects(items, selected), labelSel), authorSel)
+		}
+		shown := narrow(res.Items)
+		shownWaiting := narrow(res.Waiting)
+		shownHidden := narrow(res.Hidden)
+		scope := viewScope{
+			projects: shownSelection(selected, projects),
+			labels:   shownLabelSelection(labelSel, labels),
+			authors:  shownAuthorSelection(authorSel, authors),
+		}
 		selectedLabels := 0
 		for _, l := range labels {
 			if l.Selected {
 				selectedLabels++
+			}
+		}
+		selectedAuthors := 0
+		for _, a := range authors {
+			if a.Selected {
+				selectedAuthors++
 			}
 		}
 		selectedCount := 0
@@ -1350,7 +1373,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 			}
 		}
 		// The radar ranks only items on it, but Reset clears every stored thread in the
-		// selected projects and labels the checklists name, hidden and closed items'
+		// selected projects, labels and authors the checklists name, hidden and closed items'
 		// included, from Resolve's same read (res.OffRadar).
 		for _, it := range res.OffRadar {
 			if scope.includes(it) && hasConversation(it) {
@@ -1363,7 +1386,8 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 			ResetCount: resetCount,
 			Projects:   projects, ProjectsOffered: offeredProjects(projects), ProjectsFiltered: selected != nil, SelectedProjects: selectedCount, TotalItems: len(res.Items),
 			Labels: labels, LabelsFiltered: labelSel != nil, SelectedLabels: selectedLabels, LabelsOffered: offeredLabels(labels),
-			Filtered: selected != nil || labelSel != nil,
+			Authors: authors, AuthorsFiltered: authorSel != nil, SelectedAuthors: selectedAuthors, AuthorsOffered: offeredAuthors(authors),
+			Filtered: selected != nil || labelSel != nil || authorSel != nil,
 		}
 		// The checklist draws every label on the radar in its color, so the stylesheet
 		// covers every listed item, not only the shown ones.
@@ -1402,11 +1426,17 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		if scope.labels != nil {
 			data.LabelScope = encodeLabels(scope.labels)
 		}
+		if scope.authors != nil {
+			data.AuthorScope = encodeAuthors(scope.authors)
+		}
 		if r.URL.Query().Get("projects") == projectsTooMany {
 			data.ProjectsError = "Too many projects selected to save. Choose fewer, or Select all; your previous filter is unchanged."
 		}
 		if r.URL.Query().Get("labels") == projectsTooMany {
 			data.LabelsError = "Too many labels selected to save. Choose fewer, or Select all; your previous filter is unchanged."
+		}
+		if r.URL.Query().Get("authors") == projectsTooMany {
+			data.AuthorsError = "Too many authors selected to save. Choose fewer, or Select all; your previous filter is unchanged."
 		}
 		// "Review all PRs" offers every model when more than one is configured; a
 		// single-model setup keeps the plain button.

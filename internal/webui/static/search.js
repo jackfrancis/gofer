@@ -1,6 +1,6 @@
 // Radar title search: a case-insensitive substring filter over the items already on the
 // page (ranked, waiting and hidden), applied on every keystroke with no request to the
-// server. It is a view only, narrower than the project and label filters: bulk actions
+// server. It is a view only, narrower than the project, label and author filters: bulk actions
 // (Review all PRs, Get 2nd Opinion, Reset Conversations) still cover what those filters
 // select, and while a search is active a note beside them says so. An item checked for
 // a bulk comment stays visible whatever the search says, so a comment never goes to an
