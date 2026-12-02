@@ -44,8 +44,8 @@ func (c *Client) RefSummary(ctx context.Context, token string, ref worklist.RefK
 	}
 	body, err := c.getIssue(ctx, token, repo, ref.Number)
 	if err != nil {
-		var se *statusError
-		if errors.As(err, &se) && (se.status == http.StatusNotFound || se.status == http.StatusGone) {
+		var se *StatusError
+		if errors.As(err, &se) && (se.Code == http.StatusNotFound || se.Code == http.StatusGone) {
 			// Where the issue was found gone: a redirect's destination, else the
 			// address asked in the repository the gate verified (its canonical name,
 			// after a rename the gate followed).
@@ -53,7 +53,7 @@ func (c *Client) RefSummary(ctx context.Context, token string, ref worklist.RefK
 			if se.at != nil {
 				var r string
 				var n int
-				if r, n, ok = c.issueAt(ctx, token, se.at); ok {
+				if r, n, ok = c.issueAtLocation(ctx, token, se.at); ok {
 					dest = worklist.RefKey{Repo: r, Number: n}
 				}
 			}

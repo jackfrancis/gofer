@@ -119,7 +119,7 @@ func (h *IngestHandler) Reply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "item_id, in_reply_to, message.content and message.at are required")
 		return
 	}
-	var synth string
+	var synth worklist.TurnRef
 	var err error
 	if h.synth != nil {
 		synth, err = worklist.ApplyReplyAndChain(r.Context(), h.store, p.ActingUserID, body.ItemID, body.InReplyTo, body.Message, h.now().UTC())
@@ -130,10 +130,11 @@ func (h *IngestHandler) Reply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "could not persist reply")
 		return
 	}
-	if synth != "" {
+	if synth.Turn != "" {
 		// The answer was a panel review's, and its synthesis turn is stored: dispatch
-		// it without holding up the run that is reporting its reply.
-		go h.synth.Synthesize(context.WithoutCancel(r.Context()), p.ActingUserID, worklist.TurnRef{Item: body.ItemID, Turn: synth})
+		// it without holding up the run that is reporting its reply. It names the row
+		// the reply landed on, which a move since the dispatch may have changed.
+		go h.synth.Synthesize(context.WithoutCancel(r.Context()), p.ActingUserID, synth)
 	}
 	// The reply is the run's result landing (see Ingest).
 	if h.noter != nil && p.JobID != "" {

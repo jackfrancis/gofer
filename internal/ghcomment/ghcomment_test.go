@@ -21,7 +21,7 @@ const token = "gho_secret_token"
 type fakeAPI struct {
 	srv        *httptest.Server
 	posted     atomic.Int32
-	postedTo   atomic.Value // string: the path of the last comment POST
+	postedTo   atomic.Value // string: the node ID the last comment was addressed to
 	postedBody atomic.Value
 	assignees  int // how many assignees each public repo has
 }
@@ -48,19 +48,30 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 			w.WriteHeader(http.StatusMovedPermanently)
 		case r.URL.Path == "/repos/org/locked":
 			_, _ = w.Write([]byte(`{"full_name":"org/locked","private":false}`))
-		case r.URL.Path == "/repos/org/locked/issues/1/comments":
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"message":"Unable to create comment because issue is locked."}`))
-		case r.URL.Path == "/repos/Org/Public/issues/7/comments" && r.Method == http.MethodPost:
-			var b struct {
-				Body string `json:"body"`
+		case r.URL.Path == "/repos/org/locked/issues/1" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"id":102,"node_id":"I_locked_1","number":1,"created_at":"2026-01-01T00:00:00Z"}`))
+		case strings.Contains(r.URL.Path, "/comments"):
+			t.Errorf("a comment was addressed by repository and number: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusTeapot)
+		case r.URL.Path == "/graphql" && r.Method == http.MethodPost:
+			var q struct {
+				Query     string            `json:"query"`
+				Variables map[string]string `json:"variables"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&b)
-			f.posted.Add(1)
-			f.postedTo.Store(r.URL.Path)
-			f.postedBody.Store(b.Body)
-			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"html_url":"https://github.com/Org/Public/issues/7#issuecomment-1"}`))
+			_ = json.NewDecoder(r.Body).Decode(&q)
+			switch q.Variables["id"] {
+			case "I_public_7":
+				f.posted.Add(1)
+				f.postedTo.Store(q.Variables["id"])
+				f.postedBody.Store(q.Variables["body"])
+				_, _ = w.Write([]byte(`{"data":{"addComment":{"commentEdge":{"node":{"url":"https://github.com/Org/Public/issues/7#issuecomment-1"}}}}}`))
+			case "I_locked_1":
+				_, _ = w.Write([]byte(`{"data":{"addComment":null},"errors":[{"type":"FORBIDDEN","message":"Unable to create comment because issue is locked."}]}`))
+			default:
+				_, _ = w.Write([]byte(`{"data":{"addComment":null},"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a node."}]}`))
+			}
+		case r.URL.Path == "/repos/Org/Public/issues/7" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"id":101,"node_id":"I_public_7","number":7,"created_at":"2026-01-01T00:00:00Z","pull_request":{"url":"x"}}`))
 		case r.URL.Path == "/repos/Org/Public/assignees":
 			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 			per, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
@@ -89,18 +100,18 @@ func noToken(t *testing.T, err error) {
 	}
 }
 
-// A comment goes to the canonical name the public check returned, with the body as
-// given, and the answer is the new comment's link.
+// A comment goes to the item the check confirmed, addressed by its node ID (GraphQL
+// addComment), with the body as given, and the answer is the new comment's link.
 func TestCommentPostsToCanonicalRepo(t *testing.T) {
 	f := newFakeAPI(t)
-	link, err := f.client().Comment(context.Background(), token, "org/public", 7, "/assign @someone")
+	link, err := f.client().Comment(context.Background(), token, "org/public", 7, Expect{IssueID: 101}, "/assign @someone")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if link != "https://github.com/Org/Public/issues/7#issuecomment-1" {
 		t.Errorf("link = %q", link)
 	}
-	if got := f.postedTo.Load(); got != "/repos/Org/Public/issues/7/comments" {
+	if got := f.postedTo.Load(); got != "I_public_7" {
 		t.Errorf("posted to %q", got)
 	}
 	if got := f.postedBody.Load(); got != "/assign @someone" {
@@ -118,13 +129,13 @@ func TestCommentRefusesAnythingButPublic(t *testing.T) {
 		"org/../x":    ErrInvalidRepo,
 		"org":         ErrInvalidRepo,
 	} {
-		_, err := c.Comment(context.Background(), token, repo, 1, "hi")
+		_, err := c.Comment(context.Background(), token, repo, 1, Expect{}, "hi")
 		if !errors.Is(err, want) {
 			t.Errorf("%s: err = %v, want %v", repo, err, want)
 		}
 		noToken(t, err)
 	}
-	_, err := c.Comment(context.Background(), token, "org/moved", 1, "hi")
+	_, err := c.Comment(context.Background(), token, "org/moved", 1, Expect{}, "hi")
 	var se *StatusError
 	if !errors.As(err, &se) || se.Status != http.StatusMovedPermanently {
 		t.Errorf("redirect: err = %v, want a 301 StatusError (not followed)", err)
@@ -141,20 +152,20 @@ func TestCommentRefusesAnythingButPublic(t *testing.T) {
 func TestCommentErrors(t *testing.T) {
 	f := newFakeAPI(t)
 	c := f.client()
-	_, err := c.Comment(context.Background(), "gho_dead", "org/public", 7, "hi")
+	_, err := c.Comment(context.Background(), "gho_dead", "org/public", 7, Expect{}, "hi")
 	if !errors.Is(err, ErrUnauthorized) {
 		t.Errorf("dead token: %v", err)
 	}
-	_, err = c.Comment(context.Background(), token, "org/locked", 1, "hi")
+	_, err = c.Comment(context.Background(), token, "org/locked", 1, Expect{IssueID: 102}, "hi")
 	var se *StatusError
 	if !errors.As(err, &se) || se.Status != http.StatusForbidden || !strings.Contains(se.Message, "locked") {
 		t.Errorf("locked: %v", err)
 	}
 	noToken(t, err)
-	if _, err := c.Comment(context.Background(), token, "org/public", 7, ""); err == nil {
+	if _, err := c.Comment(context.Background(), token, "org/public", 7, Expect{}, ""); err == nil {
 		t.Error("posted an empty comment")
 	}
-	if _, err := c.Comment(context.Background(), token, "org/public", 0, "hi"); err == nil {
+	if _, err := c.Comment(context.Background(), token, "org/public", 0, Expect{}, "hi"); err == nil {
 		t.Error("posted without an issue number")
 	}
 }
@@ -182,12 +193,17 @@ func TestAssignees(t *testing.T) {
 	}
 }
 
-// postServer answers the public check, then answers a comment POST with respond.
+// postServer answers the public check and the item check (issue 1, id 1), then
+// answers the comment POST (GraphQL) with respond.
 func postServer(t *testing.T, respond func(w http.ResponseWriter, r *http.Request)) *Client {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-OAuth-Scopes", "public_repo")
 		if r.Method == http.MethodGet {
+			if strings.HasSuffix(r.URL.Path, "/issues/1") {
+				_, _ = w.Write([]byte(`{"id":1,"node_id":"I_1","number":1}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"full_name":"o/r","private":false}`))
 			return
 		}
@@ -219,7 +235,7 @@ func TestRateLimits(t *testing.T) {
 			w.WriteHeader(tc.status)
 			_, _ = w.Write([]byte(tc.body))
 		})
-		_, err := c.Comment(context.Background(), token, "o/r", 1, "hi")
+		_, err := c.Comment(context.Background(), token, "o/r", 1, Expect{IssueID: 1}, "hi")
 		var rl *RateLimitError
 		if errors.As(err, &rl) != tc.limited {
 			t.Errorf("%s: err = %v, rate limited = %v", name, err, tc.limited)
@@ -231,21 +247,22 @@ func TestRateLimits(t *testing.T) {
 	}
 }
 
-// Review P2: a 201 is posted even when its body is lost; a gateway error or a
-// connection lost after the request was sent is an unknown outcome.
+// Review P2: a gateway error or a connection lost after the request was sent is an
+// unknown outcome, and so is a GraphQL 200 whose body is lost: GraphQL answers a
+// refusal with a 200 too, so only a body naming the comment says it was posted.
 func TestPostOutcomes(t *testing.T) {
 	lostBody := postServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", "1000")
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"html_url":`)) // then the connection closes short
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":`)) // then the connection closes short
 	})
-	if link, err := lostBody.Comment(context.Background(), token, "o/r", 1, "hi"); err != nil || link != "" {
-		t.Errorf("201 with a lost body: link %q, err %v; want posted with no link", link, err)
+	if _, err := lostBody.Comment(context.Background(), token, "o/r", 1, Expect{IssueID: 1}, "hi"); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Errorf("200 with a lost body: %v, want ErrOutcomeUnknown", err)
 	}
 
 	for _, status := range []int{http.StatusInternalServerError, http.StatusBadGateway} {
 		gateway := postServer(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
-		if _, err := gateway.Comment(context.Background(), token, "o/r", 1, "hi"); !errors.Is(err, ErrOutcomeUnknown) {
+		if _, err := gateway.Comment(context.Background(), token, "o/r", 1, Expect{IssueID: 1}, "hi"); !errors.Is(err, ErrOutcomeUnknown) {
 			t.Errorf("%d on a POST: %v, want ErrOutcomeUnknown", status, err)
 		}
 	}
@@ -257,13 +274,13 @@ func TestPostOutcomes(t *testing.T) {
 			_ = conn.Close() // the request arrived; the answer never does
 		}
 	})
-	if _, err := dropped.Comment(context.Background(), token, "o/r", 1, "hi"); !errors.Is(err, ErrOutcomeUnknown) {
+	if _, err := dropped.Comment(context.Background(), token, "o/r", 1, Expect{IssueID: 1}, "hi"); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Errorf("connection dropped after the POST: %v, want ErrOutcomeUnknown", err)
 	}
 
 	// Nothing sent: a definite failure, not unknown.
 	never := New("http://127.0.0.1:1", nil)
-	if _, err := never.Comment(context.Background(), token, "o/r", 1, "hi"); err == nil || errors.Is(err, ErrOutcomeUnknown) {
+	if _, err := never.Comment(context.Background(), token, "o/r", 1, Expect{IssueID: 1}, "hi"); err == nil || errors.Is(err, ErrOutcomeUnknown) {
 		t.Errorf("unreachable host: %v, want a definite failure", err)
 	}
 }
@@ -277,10 +294,18 @@ func TestAppRestricted(t *testing.T) {
 		b, _ := json.Marshal(map[string]string{"message": msg})
 		_, _ = w.Write(b)
 	})
-	_, err := srv.Comment(context.Background(), token, "o/r", 1, "hi")
+	_, err := srv.Comment(context.Background(), token, "o/r", 1, Expect{IssueID: 1}, "hi")
 	var ar *AppRestrictedError
 	if !errors.As(err, &ar) || ar.Org != "kubernetes" {
 		t.Fatalf("err = %v, want AppRestrictedError for kubernetes", err)
+	}
+	// GraphQL can report the restriction inside a 200 instead of a 403.
+	gql := postServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		b, _ := json.Marshal(map[string]any{"data": map[string]any{"addComment": nil}, "errors": []map[string]string{{"type": "FORBIDDEN", "message": msg}}})
+		_, _ = w.Write(b)
+	})
+	if _, err := gql.Comment(context.Background(), token, "o/r", 1, Expect{IssueID: 1}, "hi"); !errors.As(err, &ar) || ar.Org != "kubernetes" {
+		t.Fatalf("GraphQL refusal: err = %v, want AppRestrictedError for kubernetes", err)
 	}
 	if e := appRestricted(http.StatusForbidden, "Resource not accessible by personal access token"); e != nil {
 		t.Errorf("an unrelated 403 was read as an app restriction: %v", e)
@@ -304,8 +329,9 @@ func TestWritesRefuseWidenedScopes(t *testing.T) {
 			switch {
 			case r.Method == http.MethodPost:
 				posted.Add(1)
-				w.WriteHeader(http.StatusCreated)
-				_, _ = w.Write([]byte(`{"html_url":"https://github.com/o/r/issues/1#c"}`))
+				_, _ = w.Write([]byte(`{"data":{"addComment":{"commentEdge":{"node":{"url":"https://github.com/o/r/issues/1#c"}}}}}`))
+			case strings.HasSuffix(r.URL.Path, "/issues/1"):
+				_, _ = w.Write([]byte(`{"id":1,"node_id":"I_1","number":1}`))
 			case strings.HasSuffix(r.URL.Path, "/assignees"):
 				_, _ = w.Write([]byte(`[{"login":"a"}]`))
 			default:
@@ -327,7 +353,7 @@ func TestWritesRefuseWidenedScopes(t *testing.T) {
 	} {
 		var posted atomic.Int32
 		c := scopeServer(t, tc.scopes, &posted)
-		_, err := c.Comment(context.Background(), token, "o/r", 1, "hi")
+		_, err := c.Comment(context.Background(), token, "o/r", 1, Expect{IssueID: 1}, "hi")
 		// No header is unknown, never a yes: refused as ErrScopesUnknown, which says
 		// nothing against the credential.
 		want := ErrTokenScopes
@@ -343,6 +369,141 @@ func TestWritesRefuseWidenedScopes(t *testing.T) {
 		}
 		if _, _, err := c.Assignees(context.Background(), token, "o/r"); err != nil {
 			t.Errorf("%s: a read checked write scopes: %v", name, err)
+		}
+	}
+}
+
+// A comment goes only to the item the user chose: the issue at the repository and
+// number is read first, and another one there (a reused path) gets nothing written.
+// GitHub's issue ID decides when known, else the creation time and type.
+func TestCommentChecksTheItem(t *testing.T) {
+	pr, issue := true, false
+	jan := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		want Expect
+		ok   bool
+	}{
+		{"same issue id", Expect{IssueID: 101}, true},
+		{"another issue id", Expect{IssueID: 202}, false},
+		{"same creation and type", Expect{CreatedAt: jan, PullRequest: &pr}, true},
+		{"another creation time", Expect{CreatedAt: jan.AddDate(0, 1, 0), PullRequest: &pr}, false},
+		{"another type", Expect{CreatedAt: jan, PullRequest: &issue}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeAPI(t)
+			_, err := f.client().Comment(context.Background(), token, "org/public", 7, tc.want, "hi")
+			if posted := f.posted.Load() == 1; posted != tc.ok || (tc.ok && err != nil) || (!tc.ok && !errors.Is(err, ErrItemChanged)) {
+				t.Fatalf("posted=%v err=%v; want posted=%v", posted, err, tc.ok)
+			}
+		})
+	}
+}
+
+// The type alone identifies nothing: a row stored before identities were recorded
+// names only "pull_request", and any PR at that number would match it. Nothing is
+// read or written for it. (Reproduced in the PR #70 review.)
+func TestCommentRefusesAnUnidentifiedItem(t *testing.T) {
+	f := newFakeAPI(t)
+	pr := true
+	for _, want := range []Expect{{PullRequest: &pr}, {}} {
+		if _, err := f.client().Comment(context.Background(), token, "org/public", 7, want, "hi"); !errors.Is(err, ErrItemUnknown) {
+			t.Errorf("%+v: err = %v, want ErrItemUnknown", want, err)
+		}
+	}
+	if f.posted.Load() != 0 {
+		t.Fatal("posted to an item gofer could not identify")
+	}
+}
+
+// A GraphQL refusal arrives as a 200 with errors: a rate limit is a RateLimitError,
+// a permission refusal a 403, and anything else keeps GitHub's message. None is
+// posted.
+func TestCommentGraphQLRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		typ    string
+		check  func(error) bool
+		status int
+	}{
+		{"RATE_LIMITED", func(err error) bool { var rl *RateLimitError; return errors.As(err, &rl) }, 0},
+		{"FORBIDDEN", nil, http.StatusForbidden},
+		{"UNPROCESSABLE", nil, http.StatusUnprocessableEntity},
+	} {
+		c := postServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"data":{"addComment":null},"errors":[{"type":"` + tc.typ + `","message":"refused: ` + tc.typ + `"}]}`))
+		})
+		_, err := c.Comment(context.Background(), token, "o/r", 1, Expect{IssueID: 1}, "hi")
+		var se *StatusError
+		switch {
+		case tc.check != nil && !tc.check(err):
+			t.Errorf("%s: err = %v", tc.typ, err)
+		case tc.check == nil && (!errors.As(err, &se) || se.Status != tc.status || !strings.Contains(se.Message, tc.typ)):
+			t.Errorf("%s: err = %v, want status %d with GitHub's message", tc.typ, err, tc.status)
+		}
+	}
+}
+
+// graphQLOutcome decides a 200's outcome from its body: posted only when the created
+// comment is named, not posted only on a definite refusal, a rate limit (with the
+// wait the headers ask for) whatever its error type, and unknown otherwise, so a
+// mutation that may have committed is never offered for a retry that could post it
+// twice. (Reproduced in the PR #70 review.)
+func TestGraphQLOutcome(t *testing.T) {
+	wait := make(http.Header)
+	wait.Set("Retry-After", "75")
+	for _, tc := range []struct {
+		name, body string
+		hdr        http.Header
+		check      func(link string, err error) bool
+	}{
+		{"posted", `{"data":{"addComment":{"commentEdge":{"node":{"url":"https://github.com/o/r/issues/1#c"}}}}}`, nil,
+			func(link string, err error) bool { return err == nil && link == "https://github.com/o/r/issues/1#c" }},
+		{"internal error", `{"data":{"addComment":null},"errors":[{"type":"INTERNAL","path":["addComment"],"message":"Something went wrong"}]}`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		{"partial, no comment", `{"data":{"addComment":{"commentEdge":null}},"errors":[{"type":"INTERNAL","path":["addComment","commentEdge"],"message":"Failed to resolve"}]}`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		{"no errors, no comment", `{"data":{"addComment":null}}`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		{"unknown type during execution", `{"data":{"addComment":null},"errors":[{"type":"SERVICE_UNAVAILABLE","path":["addComment"],"message":"try later"}]}`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		{"secondary limit as FORBIDDEN", `{"data":{"addComment":null},"errors":[{"type":"FORBIDDEN","message":"You have exceeded a secondary rate limit."}]}`, wait,
+			func(_ string, err error) bool {
+				var rl *RateLimitError
+				return errors.As(err, &rl) && rl.RetryAfter == 75*time.Second
+			}},
+		{"RATE_LIMITED", `{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`, wait,
+			func(_ string, err error) bool {
+				var rl *RateLimitError
+				return errors.As(err, &rl) && rl.RetryAfter == 75*time.Second
+			}},
+		{"refused before execution", `{"errors":[{"message":"Parse error on \"}\""}]}`, nil,
+			func(_ string, err error) bool {
+				var se *StatusError
+				return errors.As(err, &se) && !errors.Is(err, ErrOutcomeUnknown)
+			}},
+		{"not found", `{"data":{"addComment":null},"errors":[{"type":"NOT_FOUND","path":["addComment"],"message":"Could not resolve to a node"}]}`, nil,
+			func(_ string, err error) bool {
+				var se *StatusError
+				return errors.As(err, &se) && se.Status == http.StatusNotFound
+			}},
+		{"unreadable", `{"data":`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		// Data present, even null, means execution began: an untyped error there does
+		// not show the mutation never ran. (Reproduced in the PR #70 review.)
+		{"untyped error, data null", `{"data":null,"errors":[{"message":"Something went wrong while executing your query."}]}`, nil,
+			func(_ string, err error) bool { return errors.Is(err, ErrOutcomeUnknown) }},
+		// A rate limit while reading back a comment the mutation returned: unknown, and
+		// still a rate limit, so the batch stops and waits. (Reproduced in the PR #70
+		// review.)
+		{"rate limit after the mutation returned", `{"data":{"addComment":{"commentEdge":null}},"errors":[{"type":"RATE_LIMITED","path":["addComment","commentEdge"],"message":"Rate limit exceeded"}]}`, wait,
+			func(_ string, err error) bool {
+				var rl *RateLimitError
+				return errors.Is(err, ErrOutcomeUnknown) && errors.As(err, &rl) && rl.RetryAfter == 75*time.Second
+			}},
+	} {
+		link, err := graphQLOutcome([]byte(tc.body), tc.hdr, time.Now(), "addComment", createdComment)
+		if !tc.check(link, err) {
+			t.Errorf("%s: link %q, err %v", tc.name, link, err)
 		}
 	}
 }

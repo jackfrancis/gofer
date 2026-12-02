@@ -127,6 +127,12 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 	// The bulk comment (ADR 0009), when the separate write client is configured: the
 	// web tier posts the user's own comment with their write grant, which the broker
 	// never vends to a run.
+	// Add Work reads the item the user names once, with their read credential, so
+	// only an open item on a public repository is stored. It needs GitHub sign-in,
+	// not the commenting grant.
+	if cfg.Providers.GitHub.Enabled() {
+		webHandler.UseWorkFinder(comment.NewFinder(authH, ghcomment.New("https://api.github.com", nil)))
+	}
 	if cfg.Providers.CommentingEnabled() {
 		webHandler.UseCommenter(comment.New(authH, ghcomment.New("https://api.github.com", nil)))
 		log.Info("bulk comment enabled (GITHUB_WRITE_CLIENT_ID)")
@@ -164,6 +170,11 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 	mux.Handle("POST /items/review-all", http.HandlerFunc(webHandler.ReviewAllPRs))
 	// Force a re-ingest to pull newly created or updated work onto the radar.
 	mux.Handle("POST /items/refresh", http.HandlerFunc(webHandler.Refresh))
+	// Refresh one item alone from GitHub (its row's, or its thread's, refresh button).
+	mux.Handle("POST /items/refresh-item", http.HandlerFunc(webHandler.RefreshItem))
+	// Add Work: store any open issue or pull request on a public repository, read
+	// once with the user's read credential, and keep it on the radar while it is open.
+	mux.Handle("POST /items/add", http.HandlerFunc(webHandler.AddWork))
 	// The radar polls this to notice a refresh that ran while it was open (reload.js).
 	mux.Handle("GET /items/refresh-status", http.HandlerFunc(webHandler.RefreshStatus))
 	// The radar's project filter: saves which repositories the radar shows.

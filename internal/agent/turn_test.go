@@ -349,3 +349,28 @@ func TestRunReadTurnsOneTransaction(t *testing.T) {
 		t.Fatalf("%d of 50 readings stored", read)
 	}
 }
+
+// A refresh owed to a post (focus_items) reads only the named items' last words,
+// before the limit: the posted item is read even with more unread last words
+// elsewhere than one pass reads, and none of those is.
+func TestRunReadTurnsFocusBeforeTheLimit(t *testing.T) {
+	store := worklist.NewMemoryStore()
+	var items []worklist.WorkItem
+	for n := 1; n <= turnReadLimit+1; n++ {
+		items = append(items, waitingPR(n, "I'll make that change"))
+	}
+	if err := store.Upsert(context.Background(), "u", items...); err != nil {
+		t.Fatal(err)
+	}
+	posted := items[len(items)-1].ID
+	reader := &fakeTurnReader{outcome: worklist.TurnMine}
+	if err := runReadTurns(context.Background(), Params{TurnReader: reader, FocusItems: []string{posted}}, NewStoreSink(store, "u")); err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.read) != 1 || reader.read[0] != posted {
+		t.Fatalf("read %v, want only the posted %s", reader.read, posted)
+	}
+	if got, _, _ := store.Get(context.Background(), "u", posted); got.Signals.CurrentTurnReading() == nil {
+		t.Fatal("the posted item's last word has no reading")
+	}
+}

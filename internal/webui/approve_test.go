@@ -85,6 +85,10 @@ func approveForm(h *Handler, body string, ids ...string) url.Values {
 	form := commentForm(h, body, ids...)
 	form["item"] = nil
 	for _, id := range ids {
+		if it, ok, err := h.store.Get(context.Background(), commentOwner, id); ok && err == nil {
+			form.Add("item", selectionValue(it)) // the row as the radar renders it, identity included
+			continue
+		}
 		ref := strings.TrimPrefix(id, "github:")
 		j := strings.LastIndex(ref, "#")
 		n, _ := strconv.Atoi(ref[j+1:])
@@ -262,8 +266,7 @@ func TestApprovalRevision(t *testing.T) {
 func TestRefillLeavesChangedRevisionUnchecked(t *testing.T) {
 	c := &approvingCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
 	h := approveFixture(t, c)
-	form := commentForm(h, "/lgtm", "github:d/issue#6") // refused: an issue (no revision)
-	form.Set("action", "approve")
+	form := approveForm(h, "/lgtm", "github:d/issue#6") // refused: an issue (no revision)
 	form.Add("item", selectionValue(worklist.WorkItem{ID: "github:a/one#1", Type: worklist.TypePullRequest,
 		GitHub: worklist.GitHubRef{Repo: "a/one", Number: 1, CI: &worklist.CISummary{SHA: "fedcba9876543210fedcba9876543210fedcba98", Base: "main"}}}))
 	page := posted(t, h, form)
@@ -285,7 +288,7 @@ func TestRefillLeavesChangedRevisionUnchecked(t *testing.T) {
 // new commit never silently drops a row from a comment; only Approve PR's refill
 // holds rows to their revision, and names the ones it leaves unchecked.
 func TestRefillRows(t *testing.T) {
-	pin := comment.Target{ID: "github:a/one#1", Repo: "a/one", Number: 1, Head: webHead, Base: "main"}
+	pin := comment.Target{ID: "github:a/one#1", Key: string(worklist.TypePullRequest), Repo: "a/one", Number: 1, Head: webHead, Base: "main"}
 	at := func(sha, base string) []worklist.WorkItem {
 		return []worklist.WorkItem{{ID: pin.ID, Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: "a/one", Number: 1, CI: &worklist.CISummary{SHA: sha, Base: base}}}}
 	}

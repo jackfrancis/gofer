@@ -179,6 +179,7 @@ func relevanceScore(s Signals, c *[]Contribution) float64 {
 		ReasonReviewRequested: 1.0,
 		ReasonAssignee:        0.9,
 		ReasonCodeowner:       0.8,
+		ReasonAdded:           0.7,
 		ReasonAuthor:          0.6,
 		ReasonCommented:       0.5,
 		ReasonMentioned:       0.5,
@@ -392,6 +393,8 @@ func humanReason(r Reason) string {
 		return "work you are involved in"
 	case ReasonTeamMentioned:
 		return "a team mention"
+	case ReasonAdded:
+		return "work you added"
 	default:
 		return string(r)
 	}

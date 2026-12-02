@@ -81,10 +81,17 @@ The comment is posted by the web tier (`internal/comment` over `internal/ghcomme
 synchronously, from the user's own submission. No model is involved, and the write
 token never leaves the process that already holds the vault. This amends AGENTS.md's
 "gofer core packages import no provider client": the web tier now has one small,
-purpose-built GitHub client. It makes exactly three kinds of call:
+purpose-built GitHub client. For comments it makes these calls:
 
 - `GET /repos/{repo}`, to check the repository is public;
-- `POST /repos/{repo}/issues/{n}/comments`;
+- `GET /repos/{repo}/issues/{n}`, to confirm the item there is the one the user
+  checked (its immutable issue ID, or for an older row its creation time and type;
+  a row naming neither is refused), since a repository path and number can be
+  reused by another item;
+- `POST /graphql` with the `addComment` mutation, addressed to that item's node ID,
+  never to the repository and number again, which a reuse in between could point at
+  another item (amended with the per-item refresh, PR #70; it was
+  `POST /repos/{repo}/issues/{n}/comments`);
 - `GET /repos/{repo}/assignees`.
 
 The client keeps the workload's guard rules (ADR 0007, "public-only guard"):

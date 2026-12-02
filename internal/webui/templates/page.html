@@ -10,7 +10,7 @@
   {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script><script src="/static/search.js" defer></script>{{end}}
   {{if and (eq .View "worklist") .CommentConnected}}<script src="/static/comment.js" defer></script>{{end}}
   {{if and (eq .View "thread") .ThreadComment}}{{if .ThreadComment.Offered}}<script src="/static/comment.js" defer></script>{{end}}{{end}}
-  {{if .WatchRefresh}}{{if and .Refreshing (eq .View "worklist")}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}" defer></script>{{end}}
+  {{if .WatchRefresh}}{{if and .Refreshing (or (eq .View "worklist") (and (eq .View "thread") (not .RefreshSecs) .FallbackURL))}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}"{{if .WatchStopIdle}} data-stop-idle="1"{{end}} defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
@@ -94,7 +94,8 @@
     {{else if eq .View "thread"}}
       <p><a href="/">&larr; Back to radar</a></p>
       {{/* The item as its radar row shows it (hidden or not), without the radar's own controls. */}}
-      <div class="zz-thread-head">{{if .Item.Meta.HiddenAt.IsZero}}{{template "group" (threadRow .Item .RefIndex .ConvEnabled)}}{{else}}{{template "hiddenItem" (threadRow .Item .RefIndex false)}}{{end}}</div>
+      <div class="zz-thread-head">{{if .Item.Meta.HiddenAt.IsZero}}{{template "group" (threadRow .)}}{{else}}{{template "hiddenItem" (threadRow .)}}{{end}}</div>
+      {{if .RefreshRefused}}<p class="zz-stalled" role="alert">gofer could not start that refresh: the agent runtime refused it, so nothing is refreshing. Try again. <a href="/items/thread?id={{.Item.ID | urlquery}}">Dismiss</a></p>{{end}}
       {{/* What became of the confirmation this page was reached from. It holds the redirect's anchor then, so the browser lands here, not on whatever receipt the thread shows now. */}}
       {{with .ReceiptNote}}<div class="zz-stalled" id="pending-review" role="alert">
         <p>{{.}}</p>
@@ -115,7 +116,7 @@
           <div class="zz-hidden">
             {{/* A comment's GitHub delivery may be unknown: say only what gofer did. */}}
             <span>{{if eq $m.Role "comment"}}Comment hidden in gofer{{else}}Hidden {{if eq $m.Role "agent"}}reply{{else}}message{{end}}{{end}}</span>
-            {{if not $.ItemHidden}}
+            {{if not $.ReadOnly}}
             <form method="post" action="/items/thread/hide">
               <input type="hidden" name="id" value="{{$.Item.ID}}">
               <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
@@ -135,6 +136,7 @@
               {{if eq .State "created"}}
               {{if .Submitted}}
               {{template "submittedReceipt" (submittedView .Submitted .URL .Body $.Draft.PRURL)}}
+              {{with $.ReceiptReloadURL}}<noscript><p class="zz-meta">gofer is refreshing this pull request from GitHub. <a href="{{.}}">Reload</a> to see it.</p></noscript>{{end}}
               {{else}}
               <p role="status">Pending review created on GitHub. It is a draft only you can see until you submit it{{if $.Draft.Submit}}: submit it from here, or open it on GitHub to edit, submit or discard it{{else}}: open it on GitHub to edit, submit or discard it{{end}}. To start over, draft the comments again.</p>
               {{if $.Draft.Submit}}
@@ -195,7 +197,7 @@
               {{if $m.Model}}<span class="zz-model">via {{$m.Model}}</span>{{end}}
               {{if eq $m.Role "agent"}}<button class="zz-iconbtn zz-copy" type="button" data-copy="{{$m.Content}}" title="Copy" aria-label="Copy reply" hidden>{{template "copyIcons"}}</button>{{end}}
               {{/* A comment still being posted cannot be hidden yet (its post may remove it). */}}
-              {{if and (not $.ItemHidden) (not (commentPosting $m))}}
+              {{if and (not $.ReadOnly) (not (commentPosting $m))}}
               <form method="post" action="/items/thread/hide">
                 <input type="hidden" name="id" value="{{$.Item.ID}}">
                 <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
@@ -288,7 +290,9 @@
       {{end}}{{end}}
       {{/* A thread comment's outcome shows whatever the composer shows: a post refused because the item was hidden meanwhile says so here. */}}
       {{with .ThreadComment}}{{template "threadCommentOutcome" .}}{{end}}
-      {{if .ItemHidden}}
+      {{if .ItemArchived}}
+      <p class="zz-meta">This conversation belongs to an earlier item at this address, since replaced by another. It is kept to read; nothing more can be added to it.</p>
+      {{else if .ReadOnly}}
       <p class="zz-meta">This item is hidden.{{if .Assistant}} Unhide it to discuss it.{{end}}</p>
       {{else if .ConvEnabled}}
       {{/* Comment mode (threadcomment.go): the mode picker sends the box as the owner's comment on GitHub instead of a question for the assistant. The server reads the mode, so it works without script; comment.js hides what the other mode does not use. */}}
@@ -412,7 +416,15 @@
             <input class="zz-search-input" type="search" placeholder="Search titles" aria-label="Search item titles" autocomplete="off" spellcheck="false" data-search-input title="Show only items whose title contains this text (press / to jump here). Bulk actions still cover every item the project, label and author filters select.">
           </form>
           {{end}}
+          {{if .AddWorkEnabled}}
+          {{/* Add Work (addwork.go): any open issue or pull request on a public repository joins the radar and stays while it is open. Not data-reload-free: unsent text holds off a reload. */}}<form class="zz-addwork" method="post" action="/items/add">
+            <input class="zz-addwork-input" type="text" name="ref" value="{{.AddWorkRef}}" placeholder="GitHub issue or pull request link, or owner/repo#123" aria-label="GitHub issue or pull request to add" autocomplete="off" spellcheck="false" required maxlength="512">
+            <button class="btn btn-sm" type="submit" title="Add this open issue or pull request to your radar; gofer keeps it there while it is open">Add Work</button>
+          </form>
+          {{with .AddWorkNotice}}<p class="zz-addwork-note{{if $.AddWorkFailed}} zz-addwork-note--failed{{end}}" role="{{if $.AddWorkFailed}}alert{{else}}status{{end}}">{{.}}</p>{{end}}
+          {{end}}
           <p class="zz-count"><span data-search-total>{{if .Filtered}}{{len .Items}} of {{.TotalItems}} items{{else}}{{len .Items}} item{{if ne (len .Items) 1}}s{{end}}{{end}} on your radar</span><span data-search-count hidden></span>{{if .WatchRefresh}}<span data-refreshing role="status"{{if not .Refreshing}} hidden{{end}}> · refreshing from GitHub…</span>{{end}}</p>
+          {{if .RefreshRefused}}<p class="zz-stalled" role="alert">gofer could not start that refresh: the agent runtime refused it, so nothing is refreshing. Try again. <a href="/">Dismiss</a></p>{{end}}
         </div>
         <div class="zz-toolbar-actions">
           <form method="post" action="/items/refresh">
@@ -566,7 +578,7 @@
       {{end}}
       {{end}}{{end}}
       {{range .Items}}
-        {{template "group" (row . $.ConvEnabled $.CommentConnected $.CommentChecked $.RefIndex)}}
+        {{template "group" (row . $)}}
       {{else}}
         <div class="zz-empty"><p>{{if .Waiting}}Nothing{{template "filterScope" .}} needs you right now.{{else if or .LabelsFiltered .AuthorsFiltered}}No {{if .HiddenItems}}ranked {{end}}items match the selected {{.MatchedFilters}}{{if .HiddenItems}}; only hidden ones do{{end}}.{{else if .ProjectsFiltered}}No {{if .HiddenItems}}ranked {{end}}items in the selected projects{{if .HiddenItems}}; only hidden ones{{end}}.{{else}}Nothing on your radar right now.{{end}}</p></div>
       {{end}}
@@ -576,7 +588,7 @@
         <h2 id="zz-waiting-head" class="zz-section-head">Waiting on others <span class="zz-section-count" data-search-section-count>{{len .}}</span></h2>
         <p class="zz-meta">Your last word is the latest, or a review left the next step to the author. These come back up when someone answers.</p>
         {{range .}}
-          {{template "group" (row . $.ConvEnabled $.CommentConnected $.CommentChecked $.RefIndex)}}
+          {{template "group" (row . $)}}
         {{end}}
       </section>
       {{end}}
@@ -617,6 +629,12 @@
 {{define "projectScope"}}{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}{{end}}
 {{/* Words naming what a bulk action covers under the page's filters, for its tooltip. */}}
 {{define "filterScope"}}{{if .ProjectsFiltered}} in the selected projects{{end}}{{if .LabelsFiltered}} with the selected labels{{end}}{{if .AuthorsFiltered}} by the selected authors{{end}}{{end}}
+{{/* An item's refresh button (refreshControl): GitHub's sync icon, posting a refresh of that item alone. Disabled while any refresh runs (the page says so and reloads once it ends; reload.js makes every poll decide it, disabled while a run is in flight, idle once none is); spinning while that refresh is this item's. */}}
+{{define "refreshItem"}}<form method="post" action="/items/refresh-item">
+                <input type="hidden" name="id" value="{{.ID}}">{{with .Back}}
+                <input type="hidden" name="back" value="{{.}}">{{end}}
+                <button class="btn btn-sm zz-refresh{{if .Running}} zz-refresh--running{{end}}" type="submit" data-refresh-item{{if .Busy}} disabled{{end}} title="{{if .Running}}Refreshing this item from GitHub…{{else if .Busy}}A refresh from GitHub is already running{{else}}Refresh this item from GitHub{{end}}" aria-label="{{if .Running}}Refreshing this item from GitHub{{else}}Refresh this item from GitHub{{end}}">{{syncIcon}}</button>
+              </form>{{end}}
 {{/* An item's row with the rows of the items it references attached below it, no gap between them (itemRow.Attachments): on the radar, and atop its thread (Thread). The title search matches the item's own title and shows or hides the whole group. */}}
 {{define "group"}}{{$refs := .Attachments}}
         <div class="zz-group{{if $refs}} zz-group--refs{{end}}"{{if not .Thread}} data-search-title="{{.Item.GitHub.Title}}"{{end}}>
@@ -641,13 +659,15 @@
           </div>
         </div>
 {{end}}{{end}}
-{{/* An item's row on the radar, and the same row atop its thread (Thread), where the radar's own controls (the comment checkbox, Discuss) are left out. An attached copy (Attached) of an item on the radar keeps every control, its checkbox naming the copy (selectionOn) so it is independent of the item's own row; atop a thread (NoHide) it has no checkbox and no Hide. */}}
+{{/* An item's row on the radar, and the same row atop its thread (Thread), where the radar's own controls (the comment checkbox, Discuss) are left out. Only the item's own row on the radar carries its anchor (itemAnchor), which a refresh of it returns to. An attached copy (Attached) of an item on the radar keeps every control, its checkbox naming the copy (selectionOn) so it is independent of the item's own row; atop a thread (NoHide) it has no checkbox and no Hide. */}}
 {{define "item"}}{{with .Item}}
-        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}{{if $.Attached}} zz-item--attached{{end}}">
+        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}{{if $.Attached}} zz-item--attached{{end}}"{{if not (or $.Thread $.Attached)}} id="{{itemAnchor .ID}}"{{end}}>
           <div class="zz-item-head">
             {{if $.CommentConnected}}<input class="zz-select" type="checkbox" name="item" value="{{selectionOn . $.Attached}}" form="zz-bulk-comment" data-comment-item data-item-id="{{.ID}}" data-repo="{{.GitHub.Repo}}"{{if $.Checked}} checked{{end}} aria-label="Select {{.GitHub.Repo}} #{{.GitHub.Number}} for a comment">{{end}}
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a>{{template "reviewed" .}}</div>
-            <div class="zz-item-actions">
+            <div class="zz-item-actions">{{with $.Refresh}}{{if $.Thread}}
+              {{if .Running}}<span class="zz-refresh-note" data-refreshing role="status">Refreshing from GitHub…</span>{{else if .Busy}}<span class="zz-refresh-note" data-refreshing role="status">A refresh from GitHub is running</span>{{end}}{{end}}
+              {{template "refreshItem" .}}{{end}}
               {{if $.ConvEnabled}}
               <a class="btn btn-sm zz-discuss{{if .HasUnreadReply}} zz-discuss--unread{{end}}" href="/items/thread?id={{.ID | urlquery}}"{{with discussTitle .}} title="{{.}}"{{end}}>{{with discussBadge .}}{{.}} {{end}}Discuss</a>
               {{end}}{{if not $.NoHide}}

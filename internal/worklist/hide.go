@@ -66,11 +66,12 @@ func UnhideItem(w *WorkItem) bool {
 }
 
 // StripScoring deletes w's gofer judgment: every signal but the item's GitHub labels
-// (display data, kept with the GitHub fields), and all scoring metadata, including
-// any human override, the model proposal and the research adjustment. It keeps the
-// hide and completion marks, which are not judgment.
+// (display data, kept with the GitHub fields) and its creation time (a GitHub fact,
+// part of its identity: identity.go), and all scoring metadata, including any human
+// override, the model proposal and the research adjustment. It keeps the hide and
+// completion marks, which are not judgment.
 func StripScoring(w *WorkItem) {
-	w.Signals = Signals{Labels: w.Signals.Labels}
+	w.Signals = Signals{Labels: w.Signals.Labels, OpenedAt: w.Signals.OpenedAt}
 	w.Meta = Metadata{HiddenAt: w.Meta.HiddenAt, CompletedAt: w.Meta.CompletedAt}
 }
 

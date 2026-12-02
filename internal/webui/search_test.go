@@ -39,6 +39,9 @@ func TestRadarSearchTagsEveryRow(t *testing.T) {
 		// A row on the radar is matched as a group: the item with its references.
 		`<div class="zz-group" data-search-title="Fix &#34;quotes&#34; &amp; &lt;tags&gt;">`,
 		`<div class="zz-group" data-search-title="Waiting PR">`,
+		// The item's own row carries its anchor.
+		`<div class="zz-item" id="` + itemAnchor("mine") + `">`,
+		`<div class="zz-item zz-item--waiting" id="` + itemAnchor("waiting") + `">`,
 		`<div class="zz-item zz-item--hidden" data-search-title="Hidden PR">`,
 		`<span class="zz-section-count" data-search-section-count>1</span>`,
 		`<h2 class="zz-hidden-head" id="zz-hidden-head" data-search-section-count>Hidden (1)</h2>`,

@@ -153,6 +153,9 @@ func (r itemRow) Attachments() []itemRow {
 			if pin, ok := r.checked[it.ID]; ok && pin.Via == r.Item.ID && pinMatches(pin, it) {
 				row.Checked = true
 			}
+			if r.refresh != nil {
+				row.Refresh = r.refresh(it)
+			}
 			out = append(out, row)
 		case hasSum && s.Displayable() && s.URL() != "" && r.Item.OnRadar():
 			out = append(out, itemRow{Item: s.Item(), Attached: r.Item.ID, ReadOnly: true})

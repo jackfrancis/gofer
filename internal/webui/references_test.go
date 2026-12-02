@@ -62,9 +62,13 @@ func TestRadarAttachesReferences(t *testing.T) {
 	if strings.Contains(ctx, "data-comment-item") || strings.Contains(ctx, "/items/hide") || strings.Contains(ctx, "Discuss") {
 		t.Error("the read-only reference row has controls")
 	}
-	// The referenced item still has its own row, unchanged.
+	// The referenced item still has its own row, unchanged, and only that row carries
+	// its anchor: the attached copy repeats no id.
 	if !strings.Contains(out, `<div class="zz-group" data-search-title="Referenced PR">`) {
 		t.Error("the referenced item lost its own row")
+	}
+	if n := strings.Count(out, `id="`+itemAnchor(b.ID)+`"`); n != 1 {
+		t.Errorf("the referenced item's anchor appears %d times, want once", n)
 	}
 }
 
@@ -78,10 +82,10 @@ func TestSelectionsDedupeCopies(t *testing.T) {
 	}
 	checked := map[string]comment.Target{b.ID: pins[0]}
 	idx := refIndex([]worklist.WorkItem{a, b})
-	if newItemRow(b, true, true, checked, idx).Checked {
+	if newItemRow(b, refsPage(checked, idx)).Checked {
 		t.Error("the item's own row is checked again, but the copy was checked")
 	}
-	rows := newItemRow(a, true, true, checked, idx).Attachments()
+	rows := newItemRow(a, refsPage(checked, idx)).Attachments()
 	if len(rows) != 2 || !rows[0].Checked || rows[0].Item.ID != b.ID {
 		t.Fatalf("attachments = %+v, want the checked copy first", rows)
 	}
@@ -119,7 +123,7 @@ func TestAttachmentsLeaveOutHiddenTargets(t *testing.T) {
 	a, b := refFixture()
 	b.Meta.HiddenAt = time.Unix(1, 0)
 	a.GitHub.RefInfo = append(a.GitHub.RefInfo, worklist.RefSummary{Repo: "o/r", Number: 2, Type: worklist.TypePullRequest, Title: "Referenced PR", State: "open"})
-	rows := newItemRow(a, true, true, nil, refIndex([]worklist.WorkItem{a, b})).Attachments()
+	rows := newItemRow(a, refsPage(nil, refIndex([]worklist.WorkItem{a, b}))).Attachments()
 	for _, r := range rows {
 		if r.Item.GitHub.Number == 2 {
 			t.Fatalf("a hidden item is attached: %+v", r)
@@ -135,7 +139,7 @@ func TestAttachmentsLeaveOutHiddenTargets(t *testing.T) {
 func TestAttachmentsOfRetiredParentShowNoDetails(t *testing.T) {
 	a, b := refFixture()
 	a.Meta.CompletedAt = time.Unix(1, 0)
-	rows := threadRow(a, refIndex([]worklist.WorkItem{b}), true).Attachments()
+	rows := threadRow(pageData{Item: a, RefIndex: refIndex([]worklist.WorkItem{b}), ConvEnabled: true}).Attachments()
 	if len(rows) != 1 || rows[0].ReadOnly || rows[0].Item.ID != b.ID {
 		t.Fatalf("attachments = %+v, want only the item on the radar", rows)
 	}
@@ -150,7 +154,7 @@ func TestAttachmentsFindMovedItems(t *testing.T) {
 		BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{{Repo: "old/r", Number: 12}, {Repo: "new/r", Number: 37}}},
 		RefInfo: []worklist.RefSummary{{Repo: "old/r", Number: 12, Type: worklist.TypeIssue, Title: "Moved", State: "open",
 			Resolved: &worklist.RefKey{Repo: "new/r", Number: 37}}}}}
-	rows := newItemRow(a, true, true, nil, refIndex([]worklist.WorkItem{a, moved})).Attachments()
+	rows := newItemRow(a, refsPage(nil, refIndex([]worklist.WorkItem{a, moved}))).Attachments()
 	if len(rows) != 1 || rows[0].ReadOnly || rows[0].Item.ID != moved.ID {
 		t.Fatalf("attachments = %+v, want the moved item's own row once", rows)
 	}
@@ -171,11 +175,11 @@ func TestAttachmentsSettleMovedAliasesInAnyOrder(t *testing.T) {
 	gone := worklist.RefSummary{Repo: "new/r", Number: 37, Gone: true, CheckedAt: time.Unix(200, 0)}
 	for _, refs := range [][]worklist.RefKey{{old, dest}, {dest, old}} {
 		p := parent([]worklist.RefSummary{alias, gone}, refs...)
-		if rows := newItemRow(p, true, true, nil, refIndex([]worklist.WorkItem{p})).Attachments(); len(rows) != 0 {
+		if rows := newItemRow(p, refsPage(nil, refIndex([]worklist.WorkItem{p}))).Attachments(); len(rows) != 0 {
 			t.Errorf("refs %v: attachments = %+v, want none (the new address was found gone later)", refs, rows)
 		}
 		p = parent([]worklist.RefSummary{alias}, refs...)
-		rows := newItemRow(p, true, true, nil, refIndex([]worklist.WorkItem{p})).Attachments()
+		rows := newItemRow(p, refsPage(nil, refIndex([]worklist.WorkItem{p}))).Attachments()
 		if len(rows) != 1 || !rows[0].ReadOnly || rows[0].Item.ID != "github:new/r#37" {
 			t.Errorf("refs %v: attachments = %+v, want the alias's details once", refs, rows)
 		}
@@ -199,7 +203,7 @@ func TestAttachmentsUseTheOwnersLatestCheck(t *testing.T) {
 	// Another parent saw the destination gone later.
 	p1 := refParent("github:o/r#1", 1, []worklist.RefKey{old}, alias)
 	p2 := refParent("github:o/r#2", 2, []worklist.RefKey{dest}, worklist.RefSummary{Repo: "new/r", Number: 37, Gone: true, CheckedAt: t2})
-	if rows := newItemRow(p1, true, true, nil, refIndex([]worklist.WorkItem{p1, p2})).Attachments(); len(rows) != 0 {
+	if rows := newItemRow(p1, refsPage(nil, refIndex([]worklist.WorkItem{p1, p2}))).Attachments(); len(rows) != 0 {
 		t.Errorf("another parent's later deletion: attachments = %+v, want none", rows)
 	}
 
@@ -208,7 +212,7 @@ func TestAttachmentsUseTheOwnersLatestCheck(t *testing.T) {
 	p := refParent("github:o/r#1", 1, []worklist.RefKey{dest, old},
 		worklist.RefSummary{Repo: "new/r", Number: 37, Type: worklist.TypeIssue, Title: "Deleted", State: "open", CheckedAt: t1},
 		worklist.RefSummary{Repo: "old/r", Number: 12, Gone: true, Resolved: &dest, CheckedAt: t2})
-	if rows := newItemRow(p, true, true, nil, refIndex([]worklist.WorkItem{p})).Attachments(); len(rows) != 0 {
+	if rows := newItemRow(p, refsPage(nil, refIndex([]worklist.WorkItem{p}))).Attachments(); len(rows) != 0 {
 		t.Errorf("gone at the destination: attachments = %+v, want none", rows)
 	}
 
@@ -218,16 +222,16 @@ func TestAttachmentsUseTheOwnersLatestCheck(t *testing.T) {
 	hidden.Meta.HiddenAt = time.Unix(1, 0)
 	p2 = refParent("github:o/r#2", 2, []worklist.RefKey{dest},
 		worklist.RefSummary{Repo: "new/r", Number: 37, Type: worklist.TypeIssue, Title: "Moved again", State: "open", Resolved: &final, CheckedAt: t2})
-	if rows := newItemRow(p1, true, true, nil, refIndex([]worklist.WorkItem{p1, p2, hidden})).Attachments(); len(rows) != 0 {
+	if rows := newItemRow(p1, refsPage(nil, refIndex([]worklist.WorkItem{p1, p2, hidden}))).Attachments(); len(rows) != 0 {
 		t.Errorf("hidden final destination: attachments = %+v, want none", rows)
 	}
 	hidden.Meta.HiddenAt = time.Time{}
-	rows := newItemRow(p1, true, true, nil, refIndex([]worklist.WorkItem{p1, p2, hidden})).Attachments()
+	rows := newItemRow(p1, refsPage(nil, refIndex([]worklist.WorkItem{p1, p2, hidden}))).Attachments()
 	if len(rows) != 1 || rows[0].ReadOnly || rows[0].Item.ID != hidden.ID {
 		t.Errorf("final destination on the radar: attachments = %+v, want its own row", rows)
 	}
 	// Not on the radar: the latest details, linked where the item is now.
-	rows = newItemRow(p1, true, true, nil, refIndex([]worklist.WorkItem{p1, p2})).Attachments()
+	rows = newItemRow(p1, refsPage(nil, refIndex([]worklist.WorkItem{p1, p2}))).Attachments()
 	if len(rows) != 1 || !rows[0].ReadOnly || rows[0].Item.ID != "github:final/r#5" || rows[0].Item.GitHub.Title != "Moved again" ||
 		rows[0].Item.GitHub.URL != "https://github.com/final/r/issues/5" {
 		t.Errorf("final destination off the radar: attachments = %+v", rows)
@@ -241,7 +245,7 @@ func TestAttachmentsSettleRenameCycle(t *testing.T) {
 	p := refParent("github:o/r#1", 1, []worklist.RefKey{b, a},
 		worklist.RefSummary{Repo: "a/r", Number: 5, Type: worklist.TypeIssue, Title: "old", State: "open", Resolved: &b, CheckedAt: time.Unix(100, 0)},
 		worklist.RefSummary{Repo: "b/r", Number: 5, Type: worklist.TypeIssue, Title: "new", State: "open", Resolved: &a, CheckedAt: time.Unix(200, 0)})
-	rows := newItemRow(p, true, true, nil, refIndex([]worklist.WorkItem{p})).Attachments()
+	rows := newItemRow(p, refsPage(nil, refIndex([]worklist.WorkItem{p}))).Attachments()
 	if len(rows) != 1 || rows[0].Item.GitHub.Title != "new" || rows[0].Item.GitHub.Repo != "a/r" {
 		t.Fatalf("attachments = %+v, want one row: a/r#5, titled new", rows)
 	}
@@ -260,14 +264,14 @@ func TestAttachmentsIgnoreUnsettledParents(t *testing.T) {
 	gone := refParent("github:o/r#2", 2, []worklist.RefKey{x}, worklist.RefSummary{Repo: "ext/r", Number: 9, Gone: true, CheckedAt: time.Unix(200, 0)})
 	gone.GitHub.BodyRefs, gone.GitHub.RefInfo = &worklist.RefList{}, nil // its link removed
 	worklist.UnhideItem(&hidden)
-	if rows := newItemRow(hidden, true, true, nil, refIndex([]worklist.WorkItem{hidden, gone})).Attachments(); len(rows) != 0 {
+	if rows := newItemRow(hidden, refsPage(nil, refIndex([]worklist.WorkItem{hidden, gone}))).Attachments(); len(rows) != 0 {
 		t.Fatalf("unhidden parent: attachments = %+v, want none before a new check", rows)
 	}
 
 	sup := refParent("github:o/r#3", 3, []worklist.RefKey{x}, det.Supersede(time.Unix(200, 0)))
 	retired := refParent("github:o/r#4", 4, []worklist.RefKey{x}, worklist.RefSummary{Repo: "ext/r", Number: 9, Type: worklist.TypeIssue, Title: "Deleted", State: "open", CheckedAt: time.Unix(150, 0)})
 	retired.Meta.CompletedAt = time.Unix(160, 0)
-	if rows := newItemRow(sup, true, true, nil, refIndex([]worklist.WorkItem{sup, retired})).Attachments(); len(rows) != 0 {
+	if rows := newItemRow(sup, refsPage(nil, refIndex([]worklist.WorkItem{sup, retired}))).Attachments(); len(rows) != 0 {
 		t.Fatalf("a retired parent's details: attachments = %+v, want none", rows)
 	}
 }
@@ -283,7 +287,7 @@ func TestAttachmentsUnhideIsNoEvidence(t *testing.T) {
 	worklist.UnhideItem(&p1)
 	view := refIndex([]worklist.WorkItem{p1, p2})
 	for _, p := range []worklist.WorkItem{p1, p2} {
-		if rows := newItemRow(p, true, true, nil, view).Attachments(); len(rows) != 1 || rows[0].Item.GitHub.Title != "Live" {
+		if rows := newItemRow(p, refsPage(nil, view)).Attachments(); len(rows) != 1 || rows[0].Item.GitHub.Title != "Live" {
 			t.Fatalf("%s: attachments = %+v, want the live details", p.ID, rows)
 		}
 	}
@@ -296,8 +300,14 @@ func TestAttachmentsServedDestination(t *testing.T) {
 	p := refParent("github:o/r#1", 1, []worklist.RefKey{a, b},
 		worklist.RefSummary{Repo: "b/r", Number: 5, Type: worklist.TypeIssue, Title: "obsolete", State: "open", Resolved: &c, CheckedAt: time.Unix(100, 0)},
 		worklist.RefSummary{Repo: "a/r", Number: 5, Type: worklist.TypeIssue, Title: "current", State: "open", Resolved: &b, CheckedAt: time.Unix(200, 0)})
-	rows := newItemRow(p, true, true, nil, refIndex([]worklist.WorkItem{p})).Attachments()
+	rows := newItemRow(p, refsPage(nil, refIndex([]worklist.WorkItem{p}))).Attachments()
 	if len(rows) != 1 || rows[0].Item.GitHub.Title != "current" || rows[0].Item.GitHub.Repo != "b/r" {
 		t.Fatalf("attachments = %+v, want one row: b/r#5, titled current", rows)
 	}
+}
+
+// refsPage is a radar page with Discuss and commenting on, offering checked back,
+// whose references are refs.
+func refsPage(checked map[string]comment.Target, refs *refView) pageData {
+	return pageData{ConvEnabled: true, CommentConnected: true, CommentChecked: checked, RefIndex: refs}
 }

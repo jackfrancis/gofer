@@ -29,7 +29,8 @@ type recordPipeline struct {
 	reviewEndpoint    string
 	reviewModel       string
 	refreshed         int
-	followUps         int // RefreshFollowUp calls (FollowUpRefresher)
+	followUps         int        // RefreshFollowUp calls (FollowUpRefresher)
+	itemRefreshes     [][]string // RefreshFollowUpItems calls (FollowUpItemsRefresher), by the items each named
 	converses         []string
 	converseModels    []string
 	converseEndpoints []string
@@ -78,6 +79,9 @@ func (p *recordPipeline) Refresh(context.Context, string) error { p.refreshed++;
 func (p *recordPipeline) RefreshFollowUp(context.Context, string) error {
 	p.followUps++
 	return nil
+}
+func (p *recordPipeline) RefreshFollowUpItems(_ string, ids []string) {
+	p.itemRefreshes = append(p.itemRefreshes, ids)
 }
 func (p *recordPipeline) SecondOpinion(_ context.Context, _ string, ref worklist.TurnRef, endpoint, model string) error {
 	if p.onDispatch != nil {

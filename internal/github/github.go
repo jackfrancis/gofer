@@ -10,6 +10,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -148,6 +149,19 @@ type Fetch struct {
 	// repository that is private, gone or unanswered is evidence of nothing, and an
 	// unanswered check also makes the fetch incomplete, as for a hit.
 	OthersDrafts map[string]worklist.WorkItem
+	// Renamed maps each repository a hit named by a former name (lower-cased) to the
+	// canonical name the public-only gate confirmed it has now, under which its hits
+	// are kept. A stored row under the former name is that item's old address
+	// (agent.relocate).
+	Renamed map[string]string
+	// Closed maps, by item ID, the paths a direct read settled (two GitHub items
+	// claimed them) to the item there, which the read found closed, newer than the
+	// search's copy: positive evidence, recorded as such by ingest (not an absence).
+	Closed map[string]worklist.WorkItem
+	// Viewer is the signed-in user's login the fetch judged relationships against,
+	// also for reading the items the owner added by hand (Client.Item) the way a hit
+	// is read.
+	Viewer string
 }
 
 // FetchWorklistDetail is FetchWorklist, also reporting whether the review-request
@@ -160,15 +174,15 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 	if err != nil {
 		return Fetch{}, fmt.Errorf("github login: %w", err)
 	}
-	// Hits are reconciled by item ID before anything is decided about them: the same
-	// item can come back from two queries walked at different moments, and the copy
-	// GitHub updated last is its current state (a pull request marked draft, or ready,
-	// between the two walks). Reasons are merged across every copy.
-	type hit struct {
-		item    searchItem
-		reasons []worklist.Reason
+	// Every observation is collected first: whether its repository is public decides
+	// whether it is evidence of anything, before any copy is chosen over another.
+	type observation struct {
+		item   searchItem
+		reason worklist.Reason
 	}
-	seen := make(map[string]*hit)
+	var seen []observation
+	var repos []string // every repository name a hit used, former names included
+	seenRepo := make(map[string]bool)
 	complete, reviewsComplete := true, true
 	for _, s := range signals {
 		found, whole, err := c.searchIssues(ctx, token, s.query)
@@ -180,47 +194,169 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 			reviewsComplete = reviewsComplete && whole
 		}
 		for _, it := range found {
-			id, rs := it.id(), reasonsFor(s.reason, it, viewer)
-			h, dup := seen[id]
-			if !dup {
-				seen[id] = &hit{item: it, reasons: rs}
+			if !seenRepo[it.repo()] {
+				seenRepo[it.repo()] = true
+				repos = append(repos, it.repo())
+			}
+			seen = append(seen, observation{it, s.reason})
+		}
+	}
+	// Every observation, hit or another contributor's draft, passes the public-only
+	// gate: one from a repository not confirmed public is evidence of nothing (a
+	// definite private verdict overrides it), so it can neither stand for its item
+	// nor keep another copy of it out. The gate also names each repository
+	// canonically: an item seen under a repository's former name is kept under its
+	// current one, so one GitHub item is one row.
+	_, verdicts, confirmed := c.publicHits(ctx, token, nil, repos)
+	complete = complete && confirmed
+	var renamed map[string]string
+	for _, repo := range repos {
+		if verdicts[repo] != verdictPublic {
+			continue
+		}
+		if canon := c.checkRepo(ctx, token, repo).fullName; canon != "" && !strings.EqualFold(canon, repo) {
+			if renamed == nil {
+				renamed = make(map[string]string)
+			}
+			renamed[strings.ToLower(repo)] = canon
+		}
+	}
+	// The public observations are reconciled by GitHub item (its immutable issue ID):
+	// the same item can come back from two queries walked at different moments, and
+	// the copy GitHub updated last is its current state (a pull request marked draft,
+	// or ready, between the two walks), and from two paths (a repository renamed
+	// between the walks). Reasons are merged across every copy of that item, never
+	// across two items. A hit with no issue ID (an older fixture) is grouped by its
+	// path, as before IDs were read.
+	type hit struct {
+		item    searchItem
+		reasons []worklist.Reason
+	}
+	groups := make(map[string]*hit)
+	var order []string
+	// reviewIDs are the issue IDs the review-requested search returned, whatever path
+	// it returned them under: the membership belongs to the item.
+	reviewIDs := make(map[int64]bool)
+	for _, o := range seen {
+		it := o.item
+		if verdicts[it.repo()] != verdictPublic {
+			continue
+		}
+		key := it.id()
+		if it.IssueID != 0 {
+			key = "gh-" + strconv.FormatInt(it.IssueID, 10)
+			if o.reason == worklist.ReasonReviewRequested {
+				reviewIDs[it.IssueID] = true
+			}
+		}
+		rs := reasonsFor(o.reason, it, viewer)
+		h, dup := groups[key]
+		if !dup {
+			groups[key] = &hit{item: it, reasons: rs}
+			order = append(order, key)
+			continue
+		}
+		for _, r := range rs {
+			h.reasons = appendReason(h.reasons, r)
+		}
+		if newerState(it, h.item) {
+			h.item = it
+		}
+	}
+	type candidate struct {
+		h    *hit
+		repo string // canonical
+	}
+	byPath := make(map[string][]candidate)
+	var paths []string
+	for _, k := range order {
+		h := groups[k]
+		repo := h.item.repo()
+		if canon, ok := renamed[strings.ToLower(repo)]; ok {
+			repo = canon // renamed or transferred; the hit's own spelling otherwise
+		}
+		path := "github:" + repo + "#" + strconv.Itoa(h.item.Number)
+		if _, ok := byPath[path]; !ok {
+			paths = append(paths, path)
+		}
+		byPath[path] = append(byPath[path], candidate{h, repo})
+	}
+	// The reads that settle a contested path are optional: they stop gateTimeReserve
+	// before the run's deadline, as the gate does, so the rest of the fetch is still
+	// written; a path left unread stays unsettled.
+	rctx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		rctx, cancel = context.WithDeadline(ctx, deadline.Add(-gateTimeReserve))
+		defer cancel()
+	}
+	out := make([]worklist.WorkItem, 0, len(paths))
+	var drafts, closed map[string]worklist.WorkItem
+	reads := 0
+	for _, path := range paths {
+		cands := byPath[path]
+		if len(cands) > 1 {
+			// Two GitHub items claim one path (it was reused, and the searches were
+			// walked at different moments): which is there now is a fact only a read
+			// of the path tells, never which was updated last, and the read is also a
+			// copy of that item, which may be newer than the hit (closed since).
+			// Unsettled, neither is kept and the fetch is incomplete, so nothing is
+			// retired or concluded from its absence.
+			var read searchItem
+			ok := false
+			if reads < maxPathReads && rctx.Err() == nil {
+				reads++
+				read, ok = c.issueAt(rctx, token, cands[0].repo, cands[0].h.item.Number)
+			}
+			kept := cands[:0]
+			for _, cd := range cands {
+				if ok && cd.h.item.IssueID == read.IssueID {
+					kept = append(kept, cd)
+				}
+			}
+			if len(kept) != 1 {
+				complete, reviewsComplete = false, false
 				continue
 			}
-			for _, r := range rs {
-				h.reasons = appendReason(h.reasons, r)
-			}
-			if newerState(it, h.item) {
-				h.item = it
+			cands = kept
+			if h := cands[0].h; newerState(read, h.item) || read.UpdatedAt.Equal(h.item.UpdatedAt) && read.State == "closed" {
+				read.RepositoryURL = h.item.RepositoryURL // the search's spelling; the path is canonical below
+				if read.State == "closed" {
+					// Not open work: no hit stands for it. The confirmed close is
+					// reported (Fetch.Closed), so ingest records it and an older open
+					// hit later cannot undo it.
+					wi := read.workItem(h.reasons, now)
+					wi.ID, wi.GitHub.Repo = path, cands[0].repo
+					if closed == nil {
+						closed = make(map[string]worklist.WorkItem)
+					}
+					closed[path] = wi
+					continue
+				}
+				h.item = read
+				// What the payload proves (author, assignee) comes from the copy that
+				// won, as its title and time do; the review search's membership is
+				// separate evidence, added by issue ID below.
+				h.reasons = reasonsFor(worklist.ReasonInvolved, read, viewer)
 			}
 		}
-	}
-	out := make([]worklist.WorkItem, 0, len(seen))
-	var draftHits []*hit
-	for _, h := range seen {
+		h, repo := cands[0].h, cands[0].repo
+		rs := h.reasons
+		if reviewIDs[h.item.IssueID] && !slices.Contains(rs, worklist.ReasonReviewRequested) {
+			rs = append([]worklist.Reason{worklist.ReasonReviewRequested}, slices.DeleteFunc(slices.Clone(rs), func(r worklist.Reason) bool {
+				return r == worklist.ReasonInvolved // kept only when nothing else applies (reasonsFor)
+			})...)
+		}
+		wi := h.item.workItem(rs, now)
+		wi.ID, wi.GitHub.Repo = path, repo
 		if h.item.othersDraft(viewer) {
-			draftHits = append(draftHits, h)
+			if drafts == nil {
+				drafts = make(map[string]worklist.WorkItem)
+			}
+			drafts[path] = wi
 			continue
 		}
-		out = append(out, h.item.workItem(h.reasons, now))
-	}
-	// A draft observation passes the same public-only gate as a hit: one from a
-	// repository not confirmed public is evidence of nothing (a definite private
-	// verdict overrides it), so it can neither retire nor preserve a stored item.
-	draftRepos := make([]string, 0, len(draftHits))
-	for _, d := range draftHits {
-		draftRepos = append(draftRepos, d.item.repo())
-	}
-	out, verdicts, confirmed := c.publicHits(ctx, token, out, draftRepos)
-	complete = complete && confirmed
-	var drafts map[string]worklist.WorkItem
-	for _, d := range draftHits {
-		if verdicts[d.item.repo()] != verdictPublic {
-			continue
-		}
-		if drafts == nil {
-			drafts = make(map[string]worklist.WorkItem)
-		}
-		drafts[d.item.id()] = d.item.workItem(d.reasons, now)
+		out = append(out, wi)
 	}
 	// Deduplication runs through a map, so without this the result order is Go's
 	// randomized map iteration — and every downstream "first N" (the rank cap, any
@@ -233,7 +369,34 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
-	return Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts}, nil
+	return Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts, Renamed: renamed, Closed: closed, Viewer: viewer}, nil
+}
+
+// ErrItemChanged reports that the issue and pull request reads of one path named two
+// different items (the path changed hands between them): nothing was combined.
+var ErrItemChanged = errors.New("github served different items at one path between two reads")
+
+// maxPathReads caps the direct reads one fetch makes to settle a path two GitHub
+// items claim (FetchWorklistDetail).
+const maxPathReads = 20
+
+// issueAt reads the issue GitHub serves at repo's number now, as a search hit reads
+// it (its immutable ID, state and update time), through the gate every issue read
+// takes (getIssue, which refuses an answer naming another repository not confirmed
+// public), or ok false when the read fails, is refused, names another repository
+// (the item moved away: not what holds this path) or another number, or no ID.
+func (c *Client) issueAt(ctx context.Context, token, repo string, number int) (it searchItem, ok bool) {
+	body, err := c.getIssue(ctx, token, repo, number)
+	if err != nil {
+		return searchItem{}, false
+	}
+	if json.Unmarshal(body, &it) != nil || it.Number != number || it.IssueID == 0 || it.State == "" {
+		return searchItem{}, false
+	}
+	if at := c.repoFromAPIURL(it.RepositoryURL); at == "" || !strings.EqualFold(at, repo) {
+		return searchItem{}, false
+	}
+	return it, true
 }
 
 // newerState reports whether search hit a, for the same item as b, is its newer
@@ -296,6 +459,9 @@ type searchResponse struct {
 }
 
 type searchItem struct {
+	// IssueID is GitHub's immutable ID for the issue (a pull request's issue): the
+	// item's identity (worklist.Identity). A pull's own "id" is another number.
+	IssueID       int64     `json:"id"`
 	Number        int       `json:"number"`
 	Title         string    `json:"title"`
 	Body          string    `json:"body"` // read only for the references it holds (worklist.ParseReferences)
@@ -415,6 +581,7 @@ func (it searchItem) workItem(reasons []worklist.Reason, now time.Time) worklist
 		Source: "github",
 		Type:   itemType,
 		GitHub: worklist.GitHubRef{
+			IssueID:     it.IssueID,
 			Number:      it.Number,
 			Repo:        repo,
 			Title:       it.Title,
@@ -704,6 +871,144 @@ func fitsBudget(ctx context.Context, d time.Duration) bool {
 		return true
 	}
 	return time.Until(deadline) > d
+}
+
+// ItemRead is FetchItem's result: the item as GitHub reports it now.
+type ItemRead struct {
+	// Item is the issue or pull request mapped as a search hit is (searchItem.workItem),
+	// under the repository's canonical name. Its reasons are what the payload proves:
+	// author, assignee, and for a pull request a review requested of the viewer by
+	// name (requested_reviewers), else the generic ReasonInvolved. A team request is
+	// never attributed to the viewer: the read does not say who is on the team.
+	Item worklist.WorkItem
+	// OthersDraft reports another contributor's draft pull request
+	// (searchItem.othersDraft), which does not belong on the worklist.
+	OthersDraft bool
+}
+
+// FetchItem reads one issue or pull request directly, rather than through search, so
+// a one-item refresh sees its current state whatever the search index says. The
+// repository must pass the public-only gate first. For a pull request the pull
+// itself is read after the issue, and that one later snapshot supplies every field
+// the two share (state, merge, draft, title, labels, assignees, author, milestone,
+// comment count, update time), so a pull request that changes between the reads is
+// never recorded half from each, and a lagging issue answer can never stamp its older
+// fields with the pull's newer time. The issue supplies only what the pull does not
+// carry: its reactions. A failed read of either fails the whole read rather than
+// guess.
+func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, viewer string) (ItemRead, error) {
+	repo, err := c.gate(ctx, token, repo)
+	if err != nil {
+		return ItemRead{}, err
+	}
+	body, err := c.getIssue(ctx, token, repo, number)
+	if err != nil {
+		return ItemRead{}, err
+	}
+	var it searchItem
+	if err := json.Unmarshal(body, &it); err != nil {
+		return ItemRead{}, fmt.Errorf("decode issue: %w", err)
+	}
+	if at := c.repoFromAPIURL(it.RepositoryURL); at != "" && !strings.EqualFold(at, repo) {
+		// The issue read was answered from another repository (the item was
+		// transferred, and getIssue confirmed that one public), where it may have
+		// another number: the item is no longer at this path. Report where it is, so
+		// a caller sees the move and leaves it to a full refresh, never stores it
+		// under this path.
+		return movedRead(it, at, viewer), nil
+	}
+	if it.Number != number {
+		return ItemRead{}, fmt.Errorf("github answered with item %d for %d", it.Number, number)
+	}
+	var issueNode struct {
+		NodeID string `json:"node_id"`
+	}
+	_ = json.Unmarshal(body, &issueNode)
+	from := worklist.ReasonInvolved
+	if it.PullRequest != nil {
+		pbody, err := c.getPull(ctx, token, repo, number)
+		if err != nil {
+			return ItemRead{}, err
+		}
+		// The pull's fields share the search item's names; merged_at and the requested
+		// reviewers are its own.
+		var pr struct {
+			searchItem
+			MergedAt           *time.Time `json:"merged_at"`
+			RequestedReviewers []struct {
+				Login string `json:"login"`
+			} `json:"requested_reviewers"`
+		}
+		if err := json.Unmarshal(pbody, &pr); err != nil {
+			return ItemRead{}, fmt.Errorf("decode pull request: %w", err)
+		}
+		if pr.Number != number || pr.State == "" {
+			return ItemRead{}, fmt.Errorf("github answered with pull request %d (state %q) for %d", pr.Number, pr.State, number)
+		}
+		// The two reads are combined only when both positively name one pull request:
+		// a pull request's node ID is its issue's, so a path that changed hands
+		// between them shows as two node IDs, and an answer naming none proves
+		// nothing. Either way nothing is combined (the stored item stands).
+		var pullID struct {
+			NodeID string `json:"node_id"`
+			Base   struct {
+				Repo struct {
+					FullName string `json:"full_name"`
+				} `json:"repo"`
+			} `json:"base"`
+		}
+		_ = json.Unmarshal(pbody, &pullID)
+		if issueNode.NodeID == "" || pullID.NodeID != issueNode.NodeID {
+			return ItemRead{}, ErrItemChanged
+		}
+		// The same pull request, but it must still be at this path: the repository can
+		// be renamed or the pull redirected between the reads. The pull's base
+		// repository is where it lives; one the pull does not name proves nothing.
+		switch at := pullID.Base.Repo.FullName; {
+		case at == "":
+			return ItemRead{}, fmt.Errorf("github answered pull request %d without its repository", number)
+		case !strings.EqualFold(at, repo):
+			at, err := c.gate(ctx, token, at)
+			if err != nil {
+				return ItemRead{}, err
+			}
+			if !strings.EqualFold(at, repo) {
+				pr.searchItem.IssueID = it.IssueID
+				pr.searchItem.PullRequest = it.PullRequest
+				return movedRead(pr.searchItem, at, viewer), nil
+			}
+		}
+		issue := it
+		it = pr.searchItem
+		it.IssueID = issue.IssueID // the pull's own id is another number
+		it.StateReason = ""        // an issue's close reason; a pull request has none
+		it.RepositoryURL = issue.RepositoryURL
+		it.Reactions = issue.Reactions
+		it.PullRequest = issue.PullRequest
+		it.PullRequest.MergedAt = pr.MergedAt
+		for _, r := range pr.RequestedReviewers {
+			if strings.EqualFold(r.Login, viewer) {
+				from = worklist.ReasonReviewRequested
+				break
+			}
+		}
+	}
+	wi := it.workItem(reasonsFor(from, it, viewer), time.Now().UTC())
+	// The canonical name the gate confirmed, not repository_url, which names the API
+	// host it was served from.
+	wi.ID = "github:" + repo + "#" + strconv.Itoa(number)
+	wi.GitHub.Repo = repo
+	return ItemRead{Item: wi, OthersDraft: it.othersDraft(viewer)}, nil
+}
+
+// movedRead is FetchItem's report of an item GitHub serves under another repository
+// now (repo, confirmed public): its ID and repository name where it is, never the path
+// that was read.
+func movedRead(it searchItem, repo, viewer string) ItemRead {
+	wi := it.workItem(reasonsFor(worklist.ReasonInvolved, it, viewer), time.Now().UTC())
+	wi.ID = "github:" + repo + "#" + strconv.Itoa(it.Number)
+	wi.GitHub.Repo = repo
+	return ItemRead{Item: wi}
 }
 
 // Login returns the authenticated user's GitHub login.

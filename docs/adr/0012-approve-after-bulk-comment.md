@@ -42,7 +42,7 @@ review of each pull request, as the user, with the same write grant.
    rows by destination, since a comment does not depend on the commit. The revision is
    checked on GitHub before the batch, again right before each comment, since the
    comment is a Prow command that names no commit, and once more right before the
-   approval, whose `commit_id` pins the head but not the base branch. A pull request
+   approval, whose commit pins the head but not the base branch. A pull request
    found pushed to or retargeted before its comment gets neither write; one found so
    between the comment and the approval keeps the comment and is not approved.
 3. **Every target must be someone else's pull request, or nothing is posted.** The web
@@ -52,27 +52,38 @@ review of each pull request, as the user, with the same write grant.
    `comment.PostAndApprove` checks each on GitHub (`ghcomment.Approvable`): the
    repository public and the grant's scopes exactly `public_repo` (the check every
    write makes), no pending review of the user's there (GitHub takes no other review
-   while one is pending), and then, read last so a push or retarget while the review
-   pages were read is seen, the pull request open, still at the head and base branch
-   the row showed, and not opened by the user (GitHub refuses self-approval; compared
-   by numeric account id, from the session's `github:<id>`). If any fails,
+   while one is pending), the item at that number still the one the row was checked
+   for (its GitHub identity, read from the issue as every comment does, ADR 0009),
+   and then, read last so a push, retarget or replacement while those were read is
+   seen, the pull request the same item (its node ID is the issue's), open, still at
+   the head and base branch the row showed, and not opened by the user (GitHub refuses self-approval; compared
+   by numeric account id, from the session's `github:<id>`). The pull request node
+   that first check verified is what the rest of the batch is held to: every later
+   check, the comment and the approval require it, since a row stored before GitHub's
+   issue ID was recorded is identified by type and creation time, which a
+   replacement can share. If any fails,
    the batch posts nothing, each failing target says why and the rest say another
    could not be approved, and the comment box reopens with the comment and selection.
    Selected items the bulk comment would skip anyway (gone, hidden, closed) are
    skipped as before, and the checks apply to the rest; the box says so.
 4. **Serial order: comment, then approval.** For each target in turn, gofer posts the
-   comment, and only if GitHub certainly created it (a 201), submits
-   `POST /repos/{repo}/pulls/{n}/reviews` with `event: APPROVE`, **no body** (the
-   comment already carries the words, and a repeated body would run its Prow commands
-   twice), and `commit_id` the head the row showed, so the approval is of the commit
-   the user saw, never one pushed meanwhile (GitHub then shows it as an approval of an
-   earlier commit). A comment whose answer was lost is not followed by
+   comment, and only if GitHub certainly created it, submits an APPROVE review
+   (GraphQL `addPullRequestReview` with `event: APPROVE`) addressed to the pull
+   request node the last check verified, never by repository and number (two pull
+   requests can share a head and base, as forks can, and the number can be taken by
+   another item between reads), with **no body** (the comment already carries the
+   words, and a repeated body would run its Prow commands twice), and `commitOID` the
+   head the row showed, so the approval is of the commit the user saw, never one
+   pushed meanwhile (GitHub then shows it as an approval of an earlier commit). A comment whose answer was lost is not followed by
    an approval. Every write, approvals included, keeps the bulk comment's rules: a
    second apart, the grant read again right before each is sent (after that target's
    check, which pages through GitHub; the first comment included) (a disconnect or
    reconnect stops the batch), a 401, a rate limit or
    widened scopes stops the rest, and an approval whose answer was lost, got a 5xx, or
-   does not say `APPROVED` is reported unknown, never "approved" or "not approved". The form's
+   does not say `APPROVED` (GraphQL answers 200 whatever happened, so the body is read
+   as a comment's is, ADR 0009) is reported unknown, never "approved" or "not approved";
+   an unknown answer that also carries a rate limit stops the rest, as an unknown
+   comment's does. The form's
    one-time key covers the whole batch, so a resubmit approves nothing twice.
 5. **The radar shows both outcomes.** Each target shows whether the comment posted and
    whether the pull request was approved (or why no approval was attempted), with links

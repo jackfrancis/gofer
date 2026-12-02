@@ -70,7 +70,7 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 		}
 		return fmt.Errorf("github login: %w", err)
 	}
-	items, err := readAll(ctx, p, sink, worklist.Selection{Open: true})
+	items, err := readTargets(ctx, p, sink, worklist.Selection{Open: true})
 	if err != nil {
 		return fmt.Errorf("list worklist: %w", err)
 	}

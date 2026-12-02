@@ -303,8 +303,10 @@ func TestRefreshKeepsWholeStoredCI(t *testing.T) {
 		t.Errorf("refresh must keep the stored CI whole, got %d names, %d omitted",
 			len(merged[0].GitHub.CI.Failed), merged[0].GitHub.CI.FailedOmitted)
 	}
-	if merged[1].GitHub.CI != nil {
-		t.Errorf("only a pull request carries CI, got %+v", merged[1].GitHub.CI)
+	// A pull request never becomes an issue: this is another GitHub item at the ID,
+	// so the old one is archived (worklist.ArchivedID), and the issue carries no CI.
+	if was := itemByID(t, merged, "was-pr"); was.GitHub.CI != nil {
+		t.Errorf("only a pull request carries CI, got %+v", was.GitHub.CI)
 	}
 }
 
@@ -443,5 +445,37 @@ func TestRunEnrichClearsWithdrawnLinkOnProjectedItem(t *testing.T) {
 	got := sink.items[0].GitHub.CI
 	if want := (&worklist.CISummary{SHA: "sha1", Failed: []string{"pull-e2e"}, FailedURLs: []string{""}}); !got.Equal(want) {
 		t.Fatalf("withdrawn link kept: %+v", got)
+	}
+}
+
+// A run that names the items to rank (focus_items: a refresh owed to a post on them)
+// asks the model about those alone, among the items a full pass would select; the
+// rest keep their stored proposals. Naming nothing ranks nothing.
+func TestRunRankOnlyNamedItems(t *testing.T) {
+	item := func(id string) worklist.WorkItem {
+		return worklist.WorkItem{ID: id, Source: "github", Signals: worklist.Signals{Reasons: []worklist.Reason{worklist.ReasonReviewRequested}}}
+	}
+	ranked := func(sink *memSink) []string {
+		var out []string
+		for _, it := range sink.items {
+			if it.Signals.Proposed != nil {
+				out = append(out, it.ID)
+			}
+		}
+		return out
+	}
+	sink := &memSink{items: []worklist.WorkItem{item("a"), item("b"), item("c")}}
+	if err := Run(context.Background(), Params{JobType: JobRank, FocusItems: []string{"c", "a", "gone"}}, fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if got := ranked(sink); len(got) != 2 || got[0] != "a" || got[1] != "c" {
+		t.Fatalf("ranked %v, want only the named a and c", got)
+	}
+	sink = &memSink{items: []worklist.WorkItem{item("a")}}
+	if err := Run(context.Background(), Params{JobType: JobRank, FocusItems: []string{}}, fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if got := ranked(sink); len(got) != 0 {
+		t.Fatalf("naming nothing ranked %v", got)
 	}
 }

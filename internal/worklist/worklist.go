@@ -55,6 +55,10 @@ const (
 	// possible, and enrich upgrades this to ReasonCommented once the timeline shows the
 	// user actually spoke.
 	ReasonInvolved Reason = "involved"
+	// ReasonAdded marks an item the owner added to the radar by hand (Add Work,
+	// WorkItem.AddedAt): ingest keeps it on the radar while it is open, whatever the
+	// searches return, and gives it this reason alongside any the payload proves.
+	ReasonAdded Reason = "added"
 )
 
 // Origin records who set the metadata, so human overrides outrank agent values.
@@ -65,6 +69,11 @@ const (
 
 // GitHubRef identifies the upstream GitHub item.
 type GitHubRef struct {
+	// IssueID is GitHub's own immutable ID for the issue (for a pull request, its
+	// issue's), which a reused path and number never share: the item's identity
+	// (identity.go). An item stored before it was recorded has none until the next
+	// refresh.
+	IssueID   int64     `json:"issue_id,omitempty"`
 	Number    int       `json:"number"`
 	Repo      string    `json:"repo"`
 	Title     string    `json:"title"`
@@ -128,6 +137,17 @@ type GitHubRef struct {
 	// CIReadBase travels with CIRead, never stored: the base branch of the CI
 	// summary the run read, so a retarget is a conflict like a push (SettleCI).
 	CIReadBase string `json:"ci_read_base,omitempty"`
+	// AtPath travels only in a write-back, and is never stored: the run read this
+	// item directly from GitHub at its repository and number just now and found the
+	// same issue ID there (agent.confirmReturns), so the item is at that path even if
+	// GitHub has not updated it since it was archived from its ID (MergeRunItems).
+	AtPath bool `json:"at_path,omitempty"`
+	// Relocate travels only in a write-back, and is never stored: the run observed
+	// this item at this path while the store holds rows of the same GitHub issue ID
+	// under other IDs (its repository renamed, maybe back), so the merge may move the
+	// item's owner state here from the row that holds it (MergeRunItems), chosen
+	// inside the store's transaction, where threads and archives are visible.
+	Relocate bool `json:"relocate,omitempty"`
 }
 
 // CISummary is the CI picture of one pull request's head commit: how many jobs
@@ -382,8 +402,13 @@ type WorkItem struct {
 	// it is unread. It applies only while ThreadReadThrough is empty, and gofer no
 	// longer sets it.
 	ThreadReadAt time.Time `json:"thread_read_at,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	// AddedAt is when the owner added this item by hand (Add Work, added.go); zero
+	// for an item only the searches found. It is the owner's state, like the thread:
+	// a run never sets or clears it (MergeRunItems). While the item is open, ingest
+	// reads it directly instead of retiring it when the searches do not return it.
+	AddedAt   time.Time `json:"added_at,omitzero"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 	// Projected is set only on an item a run read cut to size (Project): it names
 	// each cut field with a fingerprint of the value the run received, so the
 	// write-back restores the stored value (MergeRunItems). It is never stored.
