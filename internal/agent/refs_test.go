@@ -302,3 +302,44 @@ func TestReadRefInfoRecordsGoneDestination(t *testing.T) {
 		t.Fatalf("bounded = %+v, want the destination kept", g.RefInfo[0])
 	}
 }
+
+// A deletion one parent saw is copied onto every other parent's older copy of the
+// issue, under that parent's own address and alias, so removing the first parent's
+// link cannot bring the older details back. Settled copies are written once.
+func TestSettleRefInfoCopiesLatestCheck(t *testing.T) {
+	old, dest := worklist.RefKey{Repo: "old/r", Number: 12}, worklist.RefKey{Repo: "new/r", Number: 12}
+	t1, t2 := time.Unix(100, 0).UTC(), time.Unix(200, 0).UTC()
+	p1 := worklist.WorkItem{ID: "github:o/r#1", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1,
+		BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{old}},
+		RefInfo:  []worklist.RefSummary{{Repo: "old/r", Number: 12, Type: worklist.TypeIssue, Title: "Deleted", State: "open", Resolved: &dest, CheckedAt: t1}}}}
+	p2 := worklist.WorkItem{ID: "github:o/r#2", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 2,
+		BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{dest}},
+		RefInfo:  []worklist.RefSummary{{Repo: "new/r", Number: 12, Gone: true, CheckedAt: t2}}}}
+	items := []worklist.WorkItem{p1, p2}
+	upd := make([][]worklist.RefSummary, 2)
+	settleRefInfo(items, make([]*worklist.RefList, 2), upd)
+	if len(upd[1]) != 0 || len(upd[0]) != 1 {
+		t.Fatalf("updates = %+v, want one, for the first parent", upd)
+	}
+	got := upd[0][0]
+	if got.Ref() != old || !got.Gone || got.Resolved == nil || *got.Resolved != dest || !got.CheckedAt.Equal(t2) {
+		t.Fatalf("copy = %+v, want Gone under old/r#12, resolved to new/r#12, checked at t2", got)
+	}
+
+	// Apply it, then the second parent drops its link (its copy is pruned).
+	inc := worklist.WorkItem{GitHub: worklist.GitHubRef{RefInfo: upd[0]}}
+	worklist.KeepReferences(&inc, p1)
+	p1.GitHub.RefInfo = inc.GitHub.RefInfo
+	inc = worklist.WorkItem{GitHub: worklist.GitHubRef{BodyRefs: &worklist.RefList{}}}
+	worklist.KeepReferences(&inc, p2)
+	p2.GitHub.BodyRefs, p2.GitHub.RefInfo = inc.GitHub.BodyRefs, inc.GitHub.RefInfo
+	v := worklist.ResolveRefs(nil, []worklist.WorkItem{p1, p2})
+	if s, ok := v.Latest(v.Final(old)); !ok || !s.Gone {
+		t.Fatalf("after the link was removed: latest = %+v, %v; want the deletion", s, ok)
+	}
+	upd = make([][]worklist.RefSummary, 2)
+	settleRefInfo([]worklist.WorkItem{p1, p2}, make([]*worklist.RefList, 2), upd)
+	if len(upd[0])+len(upd[1]) != 0 {
+		t.Fatalf("settled copies written again: %+v", upd)
+	}
+}

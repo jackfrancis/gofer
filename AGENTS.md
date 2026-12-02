@@ -737,27 +737,36 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`RefSummary.LastTried`), so passes rotate through every reference, past slow ones;
   only a lookup never started records nothing. A summary
   of an item GitHub moved records where it answered from (`Resolved`), which is how
-  the radar finds it; a redirect to an issue that then answered 404 or 410
-  (`github.RefGoneError`, the destination through the gate, its canonical name) is
-  Gone with that destination as `Resolved`, so the deletion counts against the item
-  actually gone; a failure at the address asked names none. All three
+  the radar finds it; an issue found gone (404 or 410) anywhere but the address asked
+  (`github.RefGoneError`: a redirect's destination through the gate, or its number in
+  the canonical repository the gate resolved a rename to) is Gone with that issue as
+  `Resolved`, so the deletion counts against the item actually gone; a failure at the
+  address asked names none. All three
   are kept like CI (`worklist.KeepReferences`): only the refresh sends `BodyRefs`, only
   enrich the other two, and `RefInfo` carries only what that enrich checked, folded into
   the stored summaries per reference by `CheckedAt` (an older check is dropped, the
   later `TriedAt` always kept) and
   pruned to what the lists name; every other
   pass sends none (`agent.clearRefs`). `RunPolicy.Apply` bounds them
-  (`BoundReferences`). A reference on the radar (by its key or `Resolved`) is
+  (`BoundReferences`). Enrich then settles every parent's copies
+  (`agent.settleRefInfo`): each reference whose own copy is older than the latest
+  conclusive check any item holds of what it names now gets that check, under its own
+  address and alias (`RefResolver.Next`, never the whole chain), so a deletion one
+  parent saw is held by every parent and removing that parent's link (which prunes
+  its copy) never revives older details. A reference on the radar (by its key or `Resolved`) is
   shown as its own full row (`itemRow.Attachments`), every control included; one the
   owner hid is not shown at all; any other is shown read-only from a `Displayable`
   summary (`refItem`, link built by `RefSummary.URL`), only under an item on the radar
   (enrich keeps no other parent's details current), and not at all without one.
   Attachments read the page's `refView` (`refIndex`, `threadRefs`), built from every
-  item the page read, so one parent never contradicts another: each address is
-  followed through every alias any item's latest check of it recorded, to an item on
-  the radar or hidden (stop there) or the end of the chain (`refView.final`), and a
-  read-only row shows the latest conclusive check of any address of that item by any
-  item (`refView.summary`, linked where it is now). Addresses naming one item are
+  item the page read over `worklist.RefResolver` (which enrich's settling shares), so
+  one parent never contradicts another: each address is followed through every alias
+  any item's latest check of it recorded, to an item on the radar or hidden (stop
+  there) or the end of the chain (`RefResolver.Final`; a cycle, a repository renamed
+  and renamed back, settles on the destination of its most recently observed alias,
+  whichever address the walk began at), and a read-only row shows the latest
+  conclusive check of any address of that item by any item (`refView.summary`, linked
+  where it is now). Addresses naming one item are
   settled first, so their order never changes the result: it is attached once, at
   the first of them. The same item may then be listed twice: each copy's checkbox is independent
   (`selectionOn` names the copy, `comment.Target.Via`, display only), the same item

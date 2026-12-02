@@ -7,21 +7,16 @@ import (
 )
 
 // refView is what a page knows of the owner's references, gathered from every item
-// it read, so one item's attachments never contradict another's:
-//
-//   - items: each item on the radar, and each the owner hid, by reference key
-//     (worklist.RefIndexKey of its ID), scored as the radar shows it;
-//   - alias: for each address some item's latest conclusive check found GitHub
-//     answering from elsewhere (a transfer, a rename; worklist.RefSummary.Resolved,
-//     a Gone result's included), where it answered from;
-//   - latest: for each final item (an address with every alias followed), the latest
-//     conclusive check of any address of it, by any item: details, or Gone.
+// it read, so one item's attachments never contradict another's: items, each item on
+// the radar and each the owner hid, by reference key (worklist.RefIndexKey of its
+// ID), scored as the radar shows it; and the resolver (worklist.RefResolver) of
+// every conclusive check any item recorded, which follows an address through its
+// aliases to the item it names now, stopping at an item in items.
 //
 // A nil view knows nothing.
 type refView struct {
-	items  map[string]worklist.WorkItem
-	alias  map[string]worklist.RefKey
-	latest map[string]worklist.RefSummary
+	items map[string]worklist.WorkItem
+	res   *worklist.RefResolver
 }
 
 // refIndex is the view of the owner's references from the items of lists (the
@@ -35,20 +30,27 @@ func refIndex(lists ...[]worklist.WorkItem) *refView {
 			}
 		}
 	}
-	v.learn(lists...)
+	v.res = worklist.ResolveRefs(v.holds, lists...)
 	return v
+}
+
+// holds reports whether the view has an item at key k: resolution stops there.
+func (v *refView) holds(k string) bool {
+	_, ok := v.items[k]
+	return ok
 }
 
 // threadRefs is the view a thread's header row attaches from: every check any item
 // recorded, and only the items on the radar, or hidden, that it attaches, each on
-// the radar scored as the radar scores it (worklist.Rescore).
+// the radar scored as the radar scores it (worklist.Rescore). Resolution still stops
+// at every item the page read, attached or not.
 func threadRefs(it worklist.WorkItem, items []worklist.WorkItem, now time.Time) *refView {
 	all := refIndex(items, []worklist.WorkItem{it})
 	want := map[string]bool{}
 	for _, r := range it.GitHub.References() {
 		want[worklist.RefIndexKey(all.final(r).ID())] = true
 	}
-	v := &refView{items: map[string]worklist.WorkItem{}, alias: all.alias, latest: all.latest}
+	v := &refView{items: map[string]worklist.WorkItem{}, res: all.res}
 	for k, o := range all.items {
 		if !want[k] {
 			continue
@@ -61,58 +63,12 @@ func threadRefs(it worklist.WorkItem, items []worklist.WorkItem, now time.Time) 
 	return v
 }
 
-// learn records every conclusive check the items of lists hold: per address the
-// latest (alias), then per final item the latest of all its addresses (latest).
-func (v *refView) learn(lists ...[]worklist.WorkItem) {
-	byAddr := map[string]worklist.RefSummary{}
-	for _, items := range lists {
-		for _, it := range items {
-			for _, s := range it.GitHub.RefInfo {
-				if !s.Displayable() && !s.Gone {
-					continue // an attempt that read nothing
-				}
-				k := worklist.RefIndexKey(s.Ref().ID())
-				if old, ok := byAddr[k]; !ok || s.CheckedAt.After(old.CheckedAt) {
-					byAddr[k] = s
-				}
-			}
-		}
-	}
-	v.alias = map[string]worklist.RefKey{}
-	for k, s := range byAddr {
-		if sh := s.Shown(); worklist.RefIndexKey(sh.ID()) != k {
-			v.alias[k] = sh
-		}
-	}
-	v.latest = map[string]worklist.RefSummary{}
-	for _, s := range byAddr {
-		f := worklist.RefIndexKey(v.final(s.Ref()).ID())
-		if old, ok := v.latest[f]; !ok || s.CheckedAt.After(old.CheckedAt) {
-			v.latest[f] = s
-		}
-	}
-}
-
-// final is the item r names now: r with every known alias followed, stopping at an
-// item the page has (on the radar or hidden: GitHub lists it there now) and at a
-// cycle (an item moved back).
+// final is the item r names now (worklist.RefResolver.Final).
 func (v *refView) final(r worklist.RefKey) worklist.RefKey {
 	if v == nil {
 		return r
 	}
-	seen := map[string]bool{}
-	for {
-		k := worklist.RefIndexKey(r.ID())
-		if _, ok := v.items[k]; ok || seen[k] {
-			return r
-		}
-		seen[k] = true
-		next, ok := v.alias[k]
-		if !ok {
-			return r
-		}
-		r = next
-	}
+	return v.res.Final(r)
 }
 
 // item is the page's item at key k (on the radar or hidden), if any.
@@ -130,7 +86,7 @@ func (v *refView) summary(f worklist.RefKey) (worklist.RefSummary, bool) {
 	if v == nil {
 		return worklist.RefSummary{}, false
 	}
-	s, ok := v.latest[worklist.RefIndexKey(f.ID())]
+	s, ok := v.res.Latest(f)
 	if !ok {
 		return s, false
 	}

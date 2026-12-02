@@ -121,6 +121,13 @@ func TestRefSummaryGoneAtDestination(t *testing.T) {
 		case "/repos/old/r/issues/13":
 			http.Error(w, "deleted", http.StatusGone)
 			return
+		case "/repos/old/project":
+			// Renamed: the gate learns the canonical name before the issue is asked.
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 78, "full_name": "new/project", "private": false})
+			return
+		case "/repos/new/project/issues/12":
+			http.Error(w, "deleted", http.StatusGone)
+			return
 		}
 		githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }).ServeHTTP(w, r)
 	}))
@@ -134,5 +141,10 @@ func TestRefSummaryGoneAtDestination(t *testing.T) {
 	_, err = c.RefSummary(context.Background(), "tok", worklist.RefKey{Repo: "old/r", Number: 13})
 	if !errors.Is(err, ErrRefGone) || errors.As(err, &ge) {
 		t.Fatalf("err = %v, want plain ErrRefGone for a deletion at the address asked", err)
+	}
+	// A repository renamed before the issue was asked: gone under its canonical name.
+	_, err = c.RefSummary(context.Background(), "tok", worklist.RefKey{Repo: "old/project", Number: 12})
+	if !errors.Is(err, ErrRefGone) || !errors.As(err, &ge) || ge.Resolved != (worklist.RefKey{Repo: "new/project", Number: 12}) {
+		t.Fatalf("err = %v (%+v), want gone at new/project#12", err, ge)
 	}
 }

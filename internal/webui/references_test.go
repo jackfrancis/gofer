@@ -233,3 +233,16 @@ func TestAttachmentsUseTheOwnersLatestCheck(t *testing.T) {
 		t.Errorf("final destination off the radar: attachments = %+v", rows)
 	}
 }
+
+// A parent naming both names of a repository renamed and renamed back shows the
+// issue once, with its latest details, linked where it is now.
+func TestAttachmentsSettleRenameCycle(t *testing.T) {
+	a, b := worklist.RefKey{Repo: "a/r", Number: 5}, worklist.RefKey{Repo: "b/r", Number: 5}
+	p := refParent("github:o/r#1", 1, []worklist.RefKey{b, a},
+		worklist.RefSummary{Repo: "a/r", Number: 5, Type: worklist.TypeIssue, Title: "old", State: "open", Resolved: &b, CheckedAt: time.Unix(100, 0)},
+		worklist.RefSummary{Repo: "b/r", Number: 5, Type: worklist.TypeIssue, Title: "new", State: "open", Resolved: &a, CheckedAt: time.Unix(200, 0)})
+	rows := newItemRow(p, true, true, nil, refIndex([]worklist.WorkItem{p})).Attachments()
+	if len(rows) != 1 || rows[0].Item.GitHub.Title != "new" || rows[0].Item.GitHub.Repo != "a/r" {
+		t.Fatalf("attachments = %+v, want one row: a/r#5, titled new", rows)
+	}
+}

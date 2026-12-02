@@ -16,11 +16,13 @@ import (
 // stands.
 var ErrRefGone = errors.New("referenced item is not public or not found")
 
-// RefGoneError is ErrRefGone for a reference GitHub redirected (a transfer) to an
-// issue that then answered 404 or 410: Resolved names that destination, which passed
-// the public-only gate, so the deletion is recorded against the issue that was
-// actually gone, not only the address asked. A failure at the address asked, before
-// any redirect, is plain ErrRefGone.
+// RefGoneError is ErrRefGone for a reference found gone (404 or 410) somewhere other
+// than the address asked: at the issue GitHub redirected it to (a transfer), or at
+// its number in the repository's canonical name when the gate followed a rename
+// before the issue was asked for. Resolved names that issue, which passed the
+// public-only gate, so the deletion is recorded against the issue that was actually
+// gone, not only the address asked. A failure at the address asked itself is plain
+// ErrRefGone.
 type RefGoneError struct {
 	Resolved worklist.RefKey
 }
@@ -43,12 +45,20 @@ func (c *Client) RefSummary(ctx context.Context, token string, ref worklist.RefK
 	body, err := c.getIssue(ctx, token, repo, ref.Number)
 	if err != nil {
 		var se *statusError
-		if errors.As(err, &se) && se.at != nil && (se.status == http.StatusNotFound || se.status == http.StatusGone) {
-			if r, n, ok := c.issueAt(ctx, token, se.at); ok {
-				dest := worklist.RefKey{Repo: r, Number: n}
-				if !strings.EqualFold(dest.Repo, ref.Repo) || dest.Number != ref.Number {
-					return worklist.RefSummary{}, &RefGoneError{Resolved: dest}
+		if errors.As(err, &se) && (se.status == http.StatusNotFound || se.status == http.StatusGone) {
+			// Where the issue was found gone: a redirect's destination, else the
+			// address asked in the repository the gate verified (its canonical name,
+			// after a rename the gate followed).
+			dest, ok := worklist.RefKey{Repo: repo, Number: ref.Number}, se.at == nil
+			if se.at != nil {
+				var r string
+				var n int
+				if r, n, ok = c.issueAt(ctx, token, se.at); ok {
+					dest = worklist.RefKey{Repo: r, Number: n}
 				}
+			}
+			if ok && (!strings.EqualFold(dest.Repo, ref.Repo) || dest.Number != ref.Number) {
+				return worklist.RefSummary{}, &RefGoneError{Resolved: dest}
 			}
 		}
 		return worklist.RefSummary{}, refErr(err)

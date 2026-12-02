@@ -232,3 +232,25 @@ func TestKeepReferencesAttemptsNeverMaskChecks(t *testing.T) {
 		t.Fatalf("LastTried = %v, want t3", s.LastTried())
 	}
 }
+
+// A repository renamed and renamed back leaves a cycle of aliases: every address in
+// it names the destination of the rename observed last, whichever the walk began at.
+func TestRefResolverSettlesCycles(t *testing.T) {
+	a, b := RefKey{Repo: "a/r", Number: 5}, RefKey{Repo: "b/r", Number: 5}
+	items := []WorkItem{{GitHub: GitHubRef{RefInfo: []RefSummary{
+		{Repo: "a/r", Number: 5, Title: "old", State: "open", Resolved: &b, CheckedAt: time.Unix(100, 0)},
+		{Repo: "b/r", Number: 5, Title: "new", State: "open", Resolved: &a, CheckedAt: time.Unix(200, 0)},
+	}}}}
+	v := ResolveRefs(nil, items)
+	if fa, fb := v.Final(a), v.Final(b); fa != a || fb != a {
+		t.Fatalf("Final(a) = %v, Final(b) = %v; want both a/r#5", fa, fb)
+	}
+	if s, ok := v.Latest(a); !ok || s.Title != "new" {
+		t.Fatalf("Latest = %+v, %v; want the later check", s, ok)
+	}
+	// A stop on the cycle still wins.
+	v = ResolveRefs(func(k string) bool { return k == b.key() }, items)
+	if f := v.Final(a); f != b {
+		t.Fatalf("Final(a) with b held = %v, want b/r#5", f)
+	}
+}

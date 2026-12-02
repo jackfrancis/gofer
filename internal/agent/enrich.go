@@ -197,10 +197,16 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	// The referenced items not on the radar are read last, display-only like CI, with
 	// whatever time the passes above left.
 	fresh, refSkipped := readRefInfo(ctx, gh, token, items, commentRefs)
+	upd := make([][]worklist.RefSummary, len(items))
+	for i := range items {
+		upd[i] = refInfoUpdate(items[i], commentRefs[i], fresh)
+	}
+	// Every parent's copy of an issue converges on the latest check any holds.
+	settleRefInfo(items, commentRefs, upd)
 	infoChanged := make([]bool, len(items))
 	for i := range items {
-		if upd := refInfoUpdate(items[i], commentRefs[i], fresh); len(upd) > 0 {
-			items[i].GitHub.RefInfo = upd
+		if len(upd[i]) > 0 {
+			items[i].GitHub.RefInfo = upd[i]
 			changed[i], infoChanged[i] = true, true
 		}
 	}
