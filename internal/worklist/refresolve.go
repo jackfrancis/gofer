@@ -2,6 +2,8 @@ package worklist
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"time"
 )
 
@@ -177,6 +179,69 @@ func RefInfoFor(it WorkItem, info []RefSummary) ItemRefInfo {
 // MaxRefInfoBatch bounds the items one ApplyRefInfo call (one agent-plane request)
 // carries.
 const MaxRefInfoBatch = 5000
+
+// RefUpdates is ItemRefInfo updates as one write sends them: each distinct summary
+// once (Summaries), and per item the indexes of its summaries there. Many items
+// naming one issue share its lookup's result, so the size of a write grows with the
+// distinct observations, not with every parent that repeats them.
+type RefUpdates struct {
+	Summaries []RefSummary  `json:"summaries"`
+	Items     []ItemRefRefs `json:"items"`
+}
+
+// ItemRefRefs is one item of RefUpdates: its ID and identity (as ItemRefInfo), and
+// its summaries by index into RefUpdates.Summaries.
+type ItemRefRefs struct {
+	ID       string    `json:"id"`
+	IssueID  int64     `json:"issue_id,omitempty"`
+	Type     ItemType  `json:"type,omitempty"`
+	OpenedAt time.Time `json:"opened_at,omitempty"`
+	Refs     []int     `json:"refs"`
+}
+
+// PackRefUpdates is updates as one write sends them (RefUpdates).
+func PackRefUpdates(updates []ItemRefInfo) RefUpdates {
+	var w RefUpdates
+	at := map[string]int{}
+	for _, u := range updates {
+		item := ItemRefRefs{ID: u.ID, IssueID: u.IssueID, Type: u.Type, OpenedAt: u.OpenedAt, Refs: []int{}}
+		for _, s := range u.RefInfo {
+			b, _ := json.Marshal(s)
+			i, ok := at[string(b)]
+			if !ok {
+				i = len(w.Summaries)
+				at[string(b)] = i
+				w.Summaries = append(w.Summaries, s)
+			}
+			item.Refs = append(item.Refs, i)
+		}
+		w.Items = append(w.Items, item)
+	}
+	return w
+}
+
+// Unpack is the updates w carries, or an error if an item names a summary w does not
+// hold or more items than MaxRefInfoBatch.
+func (w RefUpdates) Unpack() ([]ItemRefInfo, error) {
+	if len(w.Items) > MaxRefInfoBatch {
+		return nil, errors.New("too many items in one write")
+	}
+	out := make([]ItemRefInfo, 0, len(w.Items))
+	for _, it := range w.Items {
+		if it.ID == "" || len(it.Refs) > MaxRefInfo {
+			return nil, errors.New("every item needs an id and at most MaxRefInfo summaries")
+		}
+		u := ItemRefInfo{ID: it.ID, IssueID: it.IssueID, Type: it.Type, OpenedAt: it.OpenedAt}
+		for _, i := range it.Refs {
+			if i < 0 || i >= len(w.Summaries) {
+				return nil, errors.New("an item names a summary the write does not hold")
+			}
+			u.RefInfo = append(u.RefInfo, cloneRefSummary(w.Summaries[i]))
+		}
+		out = append(out, u)
+	}
+	return out, nil
+}
 
 // ApplyRefInfo folds each update's details into the stored row of ownerID's item
 // with its ID (KeepReferences, after BoundReferences), and changes nothing else, all

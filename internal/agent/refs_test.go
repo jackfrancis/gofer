@@ -607,3 +607,71 @@ func TestRunEnrichWritesRefsAtomically(t *testing.T) {
 		}
 	}
 }
+
+// One write sends each shared observation once: 350 parents naming the same 20
+// issues fit one request with room to spare (repeating each summary per parent took
+// over 10 MiB).
+func TestRefWritesShareObservations(t *testing.T) {
+	var sums []worklist.RefSummary
+	for n := 1; n <= 20; n++ {
+		sums = append(sums, worklist.RefSummary{Repo: "ext/r", Number: n, Type: worklist.TypePullRequest, Title: strings.Repeat("t", worklist.MaxRefTitleBytes),
+			State: "open", Author: "someone", Labels: []string{"kind/bug", "area/x", "priority/p1"}, CheckedAt: time.Unix(100, 0).UTC(), TriedAt: time.Unix(100, 0).UTC()})
+	}
+	var updates []worklist.ItemRefInfo
+	for p := 1; p <= 350; p++ {
+		updates = append(updates, worklist.ItemRefInfo{ID: fmt.Sprintf("github:o/r#%d", p), IssueID: int64(p), RefInfo: sums})
+	}
+	w := worklist.PackRefUpdates(updates)
+	b, _ := json.Marshal(w)
+	if len(w.Summaries) != 20 || len(b) > MaxRefsBody/4 {
+		t.Fatalf("%d summaries, %d bytes; want 20, well under %d", len(w.Summaries), len(b), MaxRefsBody)
+	}
+	back, err := w.Unpack()
+	if err != nil || !reflect.DeepEqual(back, updates) {
+		t.Fatalf("Unpack = %v; want the updates back", err)
+	}
+}
+
+// Writes are split only between issues: every item's summaries of addresses naming
+// one final item (a transfer's old address and its destination included) go in one
+// write, so each issue's results and supersessions land together.
+func TestRefBatchesKeepIssuesWhole(t *testing.T) {
+	old, dest, other := worklist.RefKey{Repo: "old/r", Number: 1}, worklist.RefKey{Repo: "new/r", Number: 1}, worklist.RefKey{Repo: "ext/r", Number: 2}
+	at := time.Unix(100, 0).UTC()
+	moved := worklist.RefSummary{Repo: "old/r", Number: 1, Type: worklist.TypeIssue, Title: "t", State: "open", Resolved: &dest, CheckedAt: at}
+	items := []worklist.WorkItem{parent(1, old, moved), parent(2, dest, moved), parent(3, other, moved)}
+	upd := [][]worklist.RefSummary{
+		{moved.Supersede(at.Add(time.Hour))},
+		{{Repo: "new/r", Number: 1, Gone: true, CheckedAt: at.Add(time.Hour)}, {Repo: "ext/r", Number: 2, Gone: true, CheckedAt: at}},
+		{{Repo: "ext/r", Number: 2, Gone: true, CheckedAt: at}},
+	}
+	v := worklist.ResolveRefs(nil, nil, items)
+	defer func(b int) { refBatchBudget = b }(refBatchBudget)
+	refBatchBudget = 1 // every issue its own write
+	batches := refBatches(items, upd, v)
+	if len(batches) != 2 {
+		t.Fatalf("%d writes, want one per issue: %+v", len(batches), batches)
+	}
+	names := func(b []worklist.ItemRefInfo) (out []string) {
+		for _, u := range b {
+			for _, s := range u.RefInfo {
+				out = append(out, u.ID+" "+s.Ref().ID())
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	want := [][]string{
+		{"github:o/r#2 github:ext/r#2", "github:o/r#3 github:ext/r#2"},
+		{"github:o/r#1 github:old/r#1", "github:o/r#2 github:new/r#1"},
+	}
+	for i, b := range batches {
+		if got := names(b); !slices.Equal(got, want[i]) {
+			t.Errorf("write %d = %v, want %v", i, got, want[i])
+		}
+	}
+	refBatchBudget = MaxRefsBody
+	if batches := refBatches(items, upd, v); len(batches) != 1 {
+		t.Errorf("%d writes under a roomy budget, want one", len(batches))
+	}
+}

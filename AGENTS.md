@@ -962,7 +962,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   draft, `retireDrafts`; one inferred from absence sends none, and nothing of an
   answer not positively the same GitHub issue, `KnownSameGitHubItem`, is copied
   onto a stored added item; Add Work records the issue ID and creation time, so an
-  added row has an identity from the start), only
+  added row has an identity from the start, and adding at a path another GitHub
+  item's row holds archives that row with its conversation, `worklist.AddItem`, the
+  new item starting clean, or coming back from its own archive), only
   enrich the other two, and `RefInfo` carries only what that enrich checked, folded into
   the stored summaries per reference by `CheckedAt` (an older check is dropped, the
   later `TriedAt` always kept) and
@@ -987,13 +989,18 @@ Wired on the web-tier side; they define what a runtime must respect:
   one on the radar, and settles every other item's copies. If the radar cannot be
   read (within the write-back reserve), the pass leaves references to a later one
   rather than record a result on the item alone. Every enrich writes the referenced
-  items' details apart from the item write-back, after it, all in ONE write
-  (`Sink.Refs`, `POST /agent/worklist/refs`, `worklist.ApplyRefInfo`, one store
-  update): each to the current stored row of the same GitHub item (`SameGitHubItem`)
-  and nothing else of it, so an override, a hide or unhide, or signals written since
-  stand, and a partial write can never leave one item holding a result while another
-  still shows the details it contradicts. Never split it; updates too large for one
-  request (`agent.ErrRefsTooLarge`) are not written, and a later pass tries again.
+  items' details apart from the item write-back, after it (`Sink.Refs`,
+  `POST /agent/worklist/refs`, `worklist.ApplyRefInfo`, one store update per write):
+  each to the current stored row of the same GitHub item (`SameGitHubItem`) and
+  nothing else of it, so an override, a hide or unhide, or signals written since
+  stand. A contradiction is only ever between copies of one issue, so the unit kept
+  whole is the issue (`agent.refBatches`): every item's summaries of addresses naming
+  one final item go in one write, and a partial write can never leave one item
+  holding a result while another still shows the details it contradicts. Issues are
+  packed into writes up to `refBatchBudget`; never split one issue across writes. A
+  write sends each shared observation once (`worklist.RefUpdates`), so its size grows
+  with distinct observations, not with every parent repeating them; an issue too large
+  alone (`agent.ErrRefsTooLarge`) is left to a later pass.
   Enrich reads no hidden or retired item, so an item
   coming back onto the radar (`UnhideItem`, a reopen in `MergeRunItems`) has its
   details superseded with no evidence (`SupersedeRefInfo`): it only asks for a new

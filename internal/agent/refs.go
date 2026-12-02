@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
@@ -214,7 +215,10 @@ func refInfoUpdate(it worklist.WorkItem, cl *worklist.RefList, fresh map[string]
 // it stands as that evidence against other items' older details after the
 // observation itself is gone. This holds for a reference that now names an item on
 // the radar too, which is shown as that item's row while it stays there.
-func settleRefInfo(items []worklist.WorkItem, commentRefs []*worklist.RefList, upd [][]worklist.RefSummary) {
+//
+// It returns the resolver it judged by, whose final items group the writes
+// (refBatches).
+func settleRefInfo(items []worklist.WorkItem, commentRefs []*worklist.RefList, upd [][]worklist.RefSummary) *worklist.RefResolver {
 	onRadar := map[string]bool{}
 	for _, it := range items {
 		if it.OnRadar() {
@@ -282,6 +286,66 @@ func settleRefInfo(items []worklist.WorkItem, commentRefs []*worklist.RefList, u
 			upd[i] = replaceRef(upd[i], r, own.Supersede(at))
 		}
 	}
+	return v
+}
+
+// refBatchBudget is the encoded size refBatches packs one Sink.Refs write to, below
+// the plane's limit (MaxRefsBody), leaving room for the encoding's own overhead.
+var refBatchBudget = MaxRefsBody * 3 / 4
+
+// refBatches splits the details a pass settled (upd, per item of items) into the
+// writes Sink.Refs takes, each atomic. A contradiction is only ever between copies of
+// one issue, so the unit kept whole is the issue: every item's summaries of
+// addresses that name one final item (v, the resolver settleRefInfo judged by) go in
+// one write. Issues are packed into writes up to refBatchBudget (as
+// worklist.PackRefUpdates encodes them, each shared observation once), in a stable
+// order; an issue too large alone is still its own write, which the sink may refuse.
+func refBatches(items []worklist.WorkItem, upd [][]worklist.RefSummary, v *worklist.RefResolver) [][]worklist.ItemRefInfo {
+	type entry struct {
+		item int
+		sum  worklist.RefSummary
+	}
+	byIssue := map[string][]entry{}
+	for i := range items {
+		for _, s := range upd[i] {
+			k := worklist.RefIndexKey(v.Final(s.Ref()).ID())
+			byIssue[k] = append(byIssue[k], entry{i, s})
+		}
+	}
+	collect := func(es []entry) []worklist.ItemRefInfo {
+		var out []worklist.ItemRefInfo
+		at := map[int]int{}
+		for _, e := range es {
+			j, ok := at[e.item]
+			if !ok {
+				j = len(out)
+				at[e.item] = j
+				out = append(out, worklist.RefInfoFor(items[e.item], nil))
+			}
+			out[j].RefInfo = append(out[j].RefInfo, e.sum)
+		}
+		return out
+	}
+	size := func(es []entry) int {
+		b, _ := json.Marshal(worklist.PackRefUpdates(collect(es)))
+		return len(b)
+	}
+	var (
+		batches [][]worklist.ItemRefInfo
+		cur     []entry
+	)
+	for _, k := range slices.Sorted(maps.Keys(byIssue)) {
+		next := append(slices.Clone(cur), byIssue[k]...)
+		if len(cur) > 0 && size(next) > refBatchBudget {
+			batches = append(batches, collect(cur))
+			next = slices.Clone(byIssue[k])
+		}
+		cur = next
+	}
+	if len(cur) > 0 {
+		batches = append(batches, collect(cur))
+	}
+	return batches
 }
 
 // replaceRef is upd with s as the summary of r, in place of any it held.

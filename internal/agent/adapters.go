@@ -358,18 +358,13 @@ func (c *PlaneClient) Refs(ctx context.Context, updates []worklist.ItemRefInfo) 
 	if len(updates) > worklist.MaxRefInfoBatch {
 		return ErrRefsTooLarge
 	}
-	body := RefsRequest{Updates: updates}
+	body := worklist.PackRefUpdates(updates) // each shared observation once
 	if b, err := json.Marshal(body); err != nil {
 		return err
 	} else if len(b) > MaxRefsBody {
 		return ErrRefsTooLarge
 	}
 	return c.post(ctx, "/agent/worklist/refs", "referenced-item details", body)
-}
-
-// RefsRequest is the body of POST /agent/worklist/refs.
-type RefsRequest struct {
-	Updates []worklist.ItemRefInfo `json:"updates"`
 }
 
 // MaxRefsBody bounds a POST /agent/worklist/refs body; the plane refuses a larger

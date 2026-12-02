@@ -260,16 +260,12 @@ func (h *IngestHandler) Turns(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// refsRequest is the body of POST /agent/worklist/refs.
-type refsRequest struct {
-	Updates []worklist.ItemRefInfo `json:"updates"`
-}
-
 // maxRefsBody bounds a referenced-item details request (agent.MaxRefsBody).
 const maxRefsBody = 8 << 20
 
 // Refs handles POST /agent/worklist/refs. An enrich pass writes the referenced-item
-// details it settled here, for every item they touch, in one update
+// details it settled here (worklist.RefUpdates: each shared observation once), for
+// every item they touch, in one update
 // (worklist.ApplyRefInfo), and only those: the rest of each item stays as stored
 // now. An update for an item that is gone, or that is now another GitHub item, is
 // accepted and dropped.
@@ -279,22 +275,17 @@ func (h *IngestHandler) Refs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	var body refsRequest
+	var body worklist.RefUpdates
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRefsBody)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if len(body.Updates) > worklist.MaxRefInfoBatch {
-		writeError(w, http.StatusBadRequest, "too many items in one request")
+	updates, err := body.Unpack()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	for _, u := range body.Updates {
-		if u.ID == "" {
-			writeError(w, http.StatusBadRequest, "every update needs an id")
-			return
-		}
-	}
-	if err := worklist.ApplyRefInfo(r.Context(), h.store, p.ActingUserID, body.Updates); err != nil {
+	if err := worklist.ApplyRefInfo(r.Context(), h.store, p.ActingUserID, updates); err != nil {
 		writeError(w, http.StatusBadGateway, "could not persist referenced-item details")
 		return
 	}

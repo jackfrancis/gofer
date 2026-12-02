@@ -336,3 +336,42 @@ func TestMergeCountsEachItemOnce(t *testing.T) {
 		t.Errorf("a closure reported twice: %d writes, %d reopenings tracked, want 3 and 1", len(out), tracked)
 	}
 }
+
+// Adding an item at a path a retired item of another GitHub issue holds archives
+// that item with its conversation and starts the new one clean; adding the first
+// one again brings it back from its archive, conversation and all.
+func TestAddItemAtReusedPath(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	first := freshAdded(1)
+	first.GitHub.IssueID = 101
+	retired := first
+	retired.AddedAt, retired.Meta.CompletedAt = at.Add(-48*time.Hour), at.Add(-24*time.Hour)
+	retired.Thread = []Message{{ID: "t1", Role: RoleUser, Content: "about 101"}}
+	second := freshAdded(1)
+	second.GitHub.IssueID = 202
+
+	out, got := AddItem([]WorkItem{retired}, second, at)
+	if got != AddNew || len(out) != 2 {
+		t.Fatalf("outcome %v, %d items: %+v", got, len(out), out)
+	}
+	arch, row := out[0], out[1]
+	if arch.ID != ArchivedID(retired) || len(arch.Thread) != 1 || arch.GitHub.IssueID != 101 {
+		t.Fatalf("archive = %+v, want issue 101 with its conversation under its archived ID", arch)
+	}
+	if row.ID != second.ID || row.GitHub.IssueID != 202 || len(row.Thread) != 0 {
+		t.Fatalf("new row = %+v, want issue 202 with no conversation", row)
+	}
+
+	// Issue 101 is added again, at the path 202 holds: 202 is archived, and 101
+	// comes back from its archive with its conversation, its archive left empty.
+	row.Meta.CompletedAt = at.Add(time.Hour) // 202 retired since
+	again := first
+	out, got = AddItem([]WorkItem{arch, row}, again, at.Add(2*time.Hour))
+	if got != AddReturned || len(out) != 3 {
+		t.Fatalf("outcome %v, %d items: %+v", got, len(out), out)
+	}
+	if out[0].ID != ArchivedID(row) || out[1].ID != arch.ID || len(out[1].Thread) != 0 ||
+		out[2].ID != first.ID || out[2].GitHub.IssueID != 101 || len(out[2].Thread) != 1 {
+		t.Fatalf("writes = %+v, want 202 archived, 101's archive emptied, 101 back with its conversation", out)
+	}
+}

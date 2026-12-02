@@ -559,10 +559,13 @@ func TestAgentRefs(t *testing.T) {
 	if s, _ := got[0].GitHub.RefSummaryFor(x); !s.Gone || got[0].GitHub.Title != "Stored title" || got[0].Meta.Origin != worklist.OriginUser {
 		t.Fatalf("stored = %+v %+v, want only the deletion written", got[0].GitHub, got[0].Meta)
 	}
-	if code := f.post(t, f.refs, "/agent/worklist/refs", full, map[string]any{"updates": []map[string]any{{"ref_info": []any{}}}}); code != http.StatusBadRequest {
+	if code := f.post(t, f.refs, "/agent/worklist/refs", full, map[string]any{"summaries": []any{}, "items": []map[string]any{{"refs": []int{}}}}); code != http.StatusBadRequest {
 		t.Fatalf("an update naming no item: want 400, got %d", code)
 	}
-	if code := f.post(t, f.refs, "/agent/worklist/refs", f.mint("signals:read"), map[string]any{"updates": []map[string]any{{"id": "a"}}}); code == http.StatusOK {
+	if code := f.post(t, f.refs, "/agent/worklist/refs", full, map[string]any{"summaries": []any{}, "items": []map[string]any{{"id": "a", "refs": []int{3}}}}); code != http.StatusBadRequest {
+		t.Fatalf("an item naming a summary the write lacks: want 400, got %d", code)
+	}
+	if code := f.post(t, f.refs, "/agent/worklist/refs", f.mint("signals:read"), map[string]any{"summaries": []any{}, "items": []map[string]any{{"id": "a", "refs": []int{}}}}); code == http.StatusOK {
 		t.Fatal("a run without metadata:write wrote referenced-item details")
 	}
 }
