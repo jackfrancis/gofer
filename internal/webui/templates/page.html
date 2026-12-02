@@ -113,7 +113,8 @@
           <div class="zz-notice">{{$m.Content}}</div>
           {{else if $m.Hidden}}
           <div class="zz-hidden">
-            <span>Hidden {{if eq $m.Role "agent"}}reply{{else if eq $m.Role "comment"}}comment (still on GitHub){{else}}message{{end}}</span>
+            {{/* A comment's GitHub delivery may be unknown: say only what gofer did. */}}
+            <span>{{if eq $m.Role "comment"}}Comment hidden in gofer{{else}}Hidden {{if eq $m.Role "agent"}}reply{{else}}message{{end}}{{end}}</span>
             {{if not $.ItemHidden}}
             <form method="post" action="/items/thread/hide">
               <input type="hidden" name="id" value="{{$.Item.ID}}">

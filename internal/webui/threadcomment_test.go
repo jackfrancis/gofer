@@ -499,6 +499,9 @@ func TestThreadPendingCommentShown(t *testing.T) {
 	if !hide("old") {
 		t.Error("an interrupted comment could not be hidden")
 	}
+	if page := threadOf(t, h, threadURL(id)); !strings.Contains(page, "<span>Comment hidden in gofer</span>") || strings.Contains(page, "still on GitHub") {
+		t.Error("a hidden comment whose delivery is unknown is said to be on GitHub")
+	}
 	if !strings.Contains(page, "The comment stays on GitHub, and the assistant can still read it there") {
 		t.Error("Hide does not say the comment stays readable on GitHub")
 	}
