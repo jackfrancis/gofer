@@ -225,15 +225,25 @@ func PackRefUpdates(updates []ItemRefInfo) RefUpdates {
 	return w
 }
 
-// bounded validates w (Validate) and returns its summaries each held to the stored
-// bounds once (BoundReferences; nil for one that names no valid reference). Items
-// share the bounded summaries: none is copied per item here.
+// bounded validates w (Validate) and returns the summaries some item names, each
+// held to the stored bounds once (BoundReferences; nil for one that names no valid
+// reference, or that no item names). Items share the bounded summaries: none is
+// copied per item here.
 func (w RefUpdates) bounded() ([]*RefSummary, error) {
 	if err := w.Validate(); err != nil {
 		return nil, err
 	}
+	used := make([]bool, len(w.Summaries))
+	for _, it := range w.Items {
+		for _, i := range it.Refs {
+			used[i] = true
+		}
+	}
 	out := make([]*RefSummary, len(w.Summaries))
 	for i, s := range w.Summaries {
+		if !used[i] {
+			continue // named by no item: never normalized, never kept
+		}
 		g := GitHubRef{RefInfo: []RefSummary{s}}
 		BoundReferences(&g)
 		if len(g.RefInfo) == 1 {
@@ -245,10 +255,15 @@ func (w RefUpdates) bounded() ([]*RefSummary, error) {
 
 // Validate reports whether w is a write ApplyRefUpdates accepts: every item has an ID
 // and at most MaxRefInfo summaries, each held by w, and w carries at most
-// MaxRefInfoBatch items and MaxRefEntries summaries counted per item.
+// MaxRefInfoBatch items, MaxRefEntries summaries counted per item, and MaxRefEntries
+// distinct summaries (a write read from a request is held to all of these as it is
+// read, DecodeRefUpdates).
 func (w RefUpdates) Validate() error {
 	if len(w.Items) > MaxRefInfoBatch {
 		return errors.New("too many items in one write")
+	}
+	if len(w.Summaries) > MaxRefEntries {
+		return errors.New("too many summaries in one write")
 	}
 	entries := 0
 	for _, it := range w.Items {

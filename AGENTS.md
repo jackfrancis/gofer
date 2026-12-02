@@ -1007,8 +1007,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   never split one issue across writes. A write sends each shared observation once
   (`worklist.RefUpdates`), so its size grows with distinct observations, not with
   every parent repeating them; an issue too large alone (`agent.ErrRefsTooLarge`) is
-  left to a later pass. The web tier keeps it compact (`worklist.ApplyRefUpdates`):
-  each distinct summary is bounded once and shared, read-only, by every row the write
+  left to a later pass. The web tier reads it with every collection held to its bound
+  as it arrives (`worklist.DecodeRefUpdates`: summaries, items and indexes counted and
+  refused the moment one is over, each summary cut to the stored bounds as it is
+  read, unknown fields refused), never decoding the whole request first, and keeps it
+  compact (`worklist.ApplyRefUpdates`): each distinct summary an item names (no
+  other) is bounded once and shared, read-only, by every row the write
   changes (no per-row copy), and an item's list is built only as its row changes. The
   SQLite store's `Update` encodes each changed row as it writes it, never all first. Enrich judges the comment references a partial timeline leaves
   exactly as the store merges them (`worklist.MergeCommentRefs`), so it never sends

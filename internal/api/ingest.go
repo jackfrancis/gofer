@@ -275,8 +275,11 @@ func (h *IngestHandler) Refs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	var body worklist.RefUpdates
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRefsBody)).Decode(&body); err != nil {
+	// Read with every collection held to its bound as it arrives
+	// (worklist.DecodeRefUpdates), so the read's memory is bounded by those limits,
+	// not by what the request carries within its byte limit.
+	body, err := worklist.DecodeRefUpdates(http.MaxBytesReader(w, r.Body, maxRefsBody))
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
