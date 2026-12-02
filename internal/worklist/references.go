@@ -1,6 +1,7 @@
 package worklist
 
 import (
+	"html"
 	"maps"
 	"regexp"
 	"slices"
@@ -25,10 +26,12 @@ import (
 // radar, which enrich keeps current. A reference enrich could not confirm public, or
 // found deleted, has no details (Gone) and is not shown.
 //
-// Every check enrich makes of a reference is recorded with its time
-// (RefSummary.CheckedAt), whatever it found, and enrich checks the references
-// checked longest ago first, so a bounded pass still reaches every reference in
-// turn.
+// Every attempt enrich makes to check a reference is recorded with its time
+// (RefSummary.TriedAt), whatever it found, a lookup that failed or ran out of time
+// included, and enrich tries the references tried longest ago first, so a bounded
+// pass still reaches every reference in turn. What decides whether details show is
+// the last conclusive check apart (RefSummary.CheckedAt: details read, or Gone), so
+// a later failed attempt never outranks a deletion observed before it.
 //
 // Each of the three fields is kept like the CI summary (KeepReferences): a
 // write-back that carries none keeps the stored one, so a pass that did not derive
@@ -96,8 +99,14 @@ type RefSummary struct {
 	// Resolved is the item GitHub answered for when it is not the one asked for (an
 	// issue transferred, a repository renamed): how the radar finds it on the radar.
 	Resolved *RefKey `json:"resolved,omitempty"`
-	// CheckedAt is when enrich last checked the reference, whatever it found.
+	// CheckedAt is when the last conclusive check was observed: details read, or the
+	// reference found Gone. Zero when none was (an Unread entry). Checks are ordered
+	// by it, so a result that arrives late never replaces a later one.
 	CheckedAt time.Time `json:"checked_at,omitempty"`
+	// TriedAt is when enrich last tried to check the reference, whatever came of it
+	// (a failure or a timeout included): what rotation orders references by
+	// (LastTried), never what decides which details show.
+	TriedAt time.Time `json:"tried_at,omitempty"`
 	// Gone records that the last check found the reference cannot be shown (not
 	// public, not found, or deleted): it carries no details.
 	Gone bool `json:"gone,omitempty"`
@@ -109,6 +118,15 @@ type RefSummary struct {
 
 // Displayable reports whether the summary holds details to show.
 func (s RefSummary) Displayable() bool { return !s.Gone && !s.Unread }
+
+// LastTried is when enrich last tried to check the reference: TriedAt, or
+// CheckedAt if later (a summary written before TriedAt was recorded).
+func (s RefSummary) LastTried() time.Time {
+	if s.CheckedAt.After(s.TriedAt) {
+		return s.CheckedAt
+	}
+	return s.TriedAt
+}
 
 // Ref is the reference the summary describes.
 func (s RefSummary) Ref() RefKey { return RefKey{Repo: s.Repo, Number: s.Number} }
@@ -188,12 +206,14 @@ func (g GitHubRef) RefSummaryFor(r RefKey) (RefSummary, bool) {
 // KeepReferences settles an item's references in a write-back's merge (stored is the
 // zero item for a new one). A list the write-back does not carry is kept from the
 // store; a partial CommentRefs (Partial) is joined with the stored one, the found
-// references first. Each summary the write-back carries is a check of its reference
-// at its CheckedAt: one older than the stored summary's check is dropped (arrival
-// order is not observation order); an Unread one only records the check over the
-// stored details; any other replaces them (a Gone one removes the details). Then
-// only summaries of a reference either list still names are kept, in the lists'
-// order.
+// references first. Each summary the write-back carries is an attempt at its
+// TriedAt, and the later attempt time is always kept (rotation). A conclusive one
+// (details or Gone) is a check observed at its CheckedAt: it replaces the stored
+// details unless the stored check is later (arrival order is not observation
+// order), and a Gone one removes them. An Unread one (a failure or timeout) never
+// touches the stored details or their CheckedAt, so it cannot make an older
+// result outrank a later deletion. Then only summaries of a reference either list
+// still names are kept, in the lists' order.
 func KeepReferences(incoming *WorkItem, stored WorkItem) {
 	g, s := &incoming.GitHub, stored.GitHub
 	if g.BodyRefs == nil {
@@ -223,13 +243,22 @@ func KeepReferences(incoming *WorkItem, stored WorkItem) {
 	for _, r := range g.RefInfo {
 		k := r.Ref().key()
 		old, has := info[k]
+		tried := r.LastTried()
+		if has && old.LastTried().After(tried) {
+			tried = old.LastTried()
+		}
 		switch {
-		case has && r.CheckedAt.Before(old.CheckedAt):
-			// an older check than the one stored
-		case r.Unread && has:
-			old.CheckedAt = r.CheckedAt
+		case !has:
+			if r.Unread {
+				r.CheckedAt = time.Time{}
+			}
+			info[k] = r
+		case r.Unread, !old.Unread && r.CheckedAt.Before(old.CheckedAt):
+			// only an attempt: the stored details (or their absence) stand
+			old.TriedAt = tried
 			info[k] = old
 		default:
+			r.TriedAt = tried
 			info[k] = r
 		}
 	}
@@ -275,10 +304,14 @@ func BoundReferences(g *GitHubRef) {
 		}
 		seen[k] = true
 		if r.Gone || r.Unread {
-			out = append(out, RefSummary{Repo: r.Repo, Number: r.Number, Gone: r.Gone, Unread: r.Unread && !r.Gone, CheckedAt: r.CheckedAt})
+			t := RefSummary{Repo: r.Repo, Number: r.Number, Gone: r.Gone, Unread: r.Unread && !r.Gone, CheckedAt: r.CheckedAt, TriedAt: r.TriedAt}
+			if t.Unread {
+				t.CheckedAt = time.Time{}
+			}
+			out = append(out, t)
 			continue
 		}
-		b := RefSummary{Repo: r.Repo, Number: r.Number, Type: TypeIssue, CheckedAt: r.CheckedAt,
+		b := RefSummary{Repo: r.Repo, Number: r.Number, Type: TypeIssue, CheckedAt: r.CheckedAt, TriedAt: r.TriedAt,
 			Title: truncateUTF8(r.Title, MaxRefTitleBytes), Draft: r.Draft, Merged: r.Merged,
 			Author: truncateUTF8(r.Author, 64), AuthorAvatar: NormalizeAvatarPath(r.AuthorAvatar)}
 		if r.Type == TypePullRequest {
@@ -384,8 +417,10 @@ var (
 // an issue or pull request, "owner/name#N", and "#N" (an item of repo). The text is
 // read as Markdown (goldmark), so what is not the author's own prose is skipped:
 // quotes (someone else's words), code blocks and code spans, HTML (a template's
-// comments among it) and images. A link is read once, by its destination: its text
-// ("[#42](…upstream/lib/pull/42)") names nothing else. The item itself
+// comments among it) and images, and inline HTML code (<code>, <kbd>, …) with its
+// contents. A link is read once, by its destination: its text
+// ("[#42](…upstream/lib/pull/42)", or an HTML <a href> element's) names nothing
+// else. The item itself
 // (repo#number) is left out.
 func ParseReferences(src, repo string, number int) []RefKey {
 	var found []RefKey
@@ -433,6 +468,49 @@ func ParseReferences(src, repo string, number int) []RefKey {
 type prose struct {
 	text  strings.Builder
 	links []proseLink
+	// skip is the inline HTML element whose contents are being skipped (lowercase
+	// tag name, "" for none), and depth how many of it are open. goldmark gives an
+	// element's tags as separate RawHTML nodes around its text, so the state spans
+	// siblings.
+	skip  string
+	depth int
+}
+
+// skippedHTML are the inline HTML elements whose contents are not prose: code, and
+// a link, which is read by its href alone.
+var skippedHTML = map[string]bool{"a": true, "code": true, "kbd": true, "pre": true, "samp": true, "tt": true, "var": true, "script": true, "style": true}
+
+var (
+	htmlTagRE  = regexp.MustCompile(`(?s)^<(/?)([A-Za-z][A-Za-z0-9-]*)(.*)>$`)
+	htmlHrefRE = regexp.MustCompile("(?is)(?:^|\\s)href\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'=<>`]+))")
+)
+
+// htmlTag reads an inline HTML tag: whether it closes an element, its lowercase name
+// and its attributes ("" name for anything else: a comment, a declaration).
+func htmlTag(raw string) (closing bool, name, attrs string, selfClosing bool) {
+	m := htmlTagRE.FindStringSubmatch(raw)
+	if m == nil {
+		return false, "", "", false
+	}
+	return m[1] == "/", strings.ToLower(m[2]), m[3], strings.HasSuffix(m[3], "/")
+}
+
+// htmlHref is the href attribute of an <a> tag's attributes, entities decoded.
+func htmlHref(attrs string) string {
+	m := htmlHrefRE.FindStringSubmatch(attrs)
+	if m == nil {
+		return ""
+	}
+	return html.UnescapeString(m[1] + m[2] + m[3])
+}
+
+func rawHTML(h *ast.RawHTML, src []byte) string {
+	var b strings.Builder
+	for i := 0; i < h.Segments.Len(); i++ {
+		s := h.Segments.At(i)
+		b.Write(s.Value(src))
+	}
+	return b.String()
 }
 
 type proseLink struct {
@@ -480,9 +558,39 @@ func scanInlines(block ast.Node, src []byte, add func(owner, name, n string)) {
 
 // inline appends n's prose to p: text as written, a link as its destination (its
 // text is not read), and code spans, raw HTML and images as a space, so text on
-// either side never joins into a reference.
+// either side never joins into a reference. An inline HTML element in skippedHTML
+// is skipped to its closing tag, an <a> recorded by its href.
 func (p *prose) inline(n ast.Node, src []byte) {
+	if p.skip != "" {
+		if h, ok := n.(*ast.RawHTML); ok {
+			if closing, name, _, self := htmlTag(rawHTML(h, src)); name == p.skip && !self {
+				if !closing {
+					p.depth++
+				} else if p.depth--; p.depth == 0 {
+					p.skip = ""
+					p.text.WriteByte(' ')
+				}
+			}
+			return
+		}
+		for c := n.FirstChild(); c != nil; c = c.NextSibling() {
+			p.inline(c, src)
+		}
+		return
+	}
 	switch v := n.(type) {
+	case *ast.RawHTML:
+		closing, name, attrs, self := htmlTag(rawHTML(v, src))
+		if !closing && name == "a" {
+			if href := htmlHref(attrs); href != "" {
+				p.links = append(p.links, proseLink{p.text.Len(), href})
+			}
+		}
+		if !closing && !self && skippedHTML[name] {
+			p.skip, p.depth = name, 1
+		}
+		p.text.WriteByte(' ')
+		return
 	case *ast.Text:
 		p.text.Write(v.Segment.Value(src))
 		if v.SoftLineBreak() || v.HardLineBreak() {
@@ -502,7 +610,7 @@ func (p *prose) inline(n ast.Node, src []byte) {
 		}
 		p.text.WriteByte(' ')
 		return
-	case *ast.CodeSpan, *ast.RawHTML, *ast.Image:
+	case *ast.CodeSpan, *ast.Image:
 		p.text.WriteByte(' ')
 		return
 	}

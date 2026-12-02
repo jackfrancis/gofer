@@ -25,10 +25,13 @@ func TestParseReferences(t *testing.T) {
 		"<!-- template: #50 -->",
 		"",
 		"Inline <!-- #51 --> and `` #52 `` and ![#53](https://github.com/o/r/issues/54) are not refs.",
+		"",
+		`Use <code>#60</code> as an example, <KBD>a <b>#61</b></KBD> too, and <a href="https://github.com/upstream/lib/issues/62">#63</a>; then #64.`,
 	}, "\n")
 	got := ParseReferences(text, "o/r", 5)
 	want := []RefKey{
 		{"o/r", 12}, {"kubernetes/kubernetes", 99}, {"other/repo", 7}, {"o/r", 13}, {"o/r", 14}, {"upstream/lib", 42},
+		{"upstream/lib", 62}, {"o/r", 64},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ParseReferences = %v, want %v", got, want)
@@ -171,8 +174,8 @@ func TestRefSummaryURLAndItem(t *testing.T) {
 }
 
 // Each summary a write-back carries is a check at its time: an older check than the
-// stored one is dropped, and one that read nothing only records the check, keeping
-// the stored details.
+// stored one is dropped, and one that read nothing only records the attempt, keeping
+// the stored details and the time they were checked.
 func TestKeepReferencesOrdersChecks(t *testing.T) {
 	t1, t2, t3 := time.Unix(100, 0), time.Unix(200, 0), time.Unix(300, 0)
 	stored := WorkItem{GitHub: GitHubRef{
@@ -188,8 +191,8 @@ func TestKeepReferencesOrdersChecks(t *testing.T) {
 	if got[0].Title != "one" || got[0].Gone || got[0].CheckedAt != t2 {
 		t.Errorf("an older check replaced the stored one: %+v", got[0])
 	}
-	if got[1].Title != "two" || got[1].Unread || got[1].CheckedAt != t3 {
-		t.Errorf("an unread check = %+v, want the details kept, checked at t3", got[1])
+	if got[1].Title != "two" || got[1].Unread || got[1].CheckedAt != t1 || got[1].TriedAt != t3 {
+		t.Errorf("an unread check = %+v, want the details kept, checked at t1, tried at t3", got[1])
 	}
 }
 
@@ -201,5 +204,29 @@ func TestRefSummaryResolved(t *testing.T) {
 	}
 	if (RefSummary{Gone: true}).Displayable() || (RefSummary{Unread: true}).Displayable() || !s.Displayable() {
 		t.Fatal("Displayable")
+	}
+}
+
+// A failed attempt records only that it was tried: it never advances the time of the
+// last conclusive check, so a deletion observed before it, written after it, still
+// removes the older details.
+func TestKeepReferencesAttemptsNeverMaskChecks(t *testing.T) {
+	t1, t2, t3 := time.Unix(100, 0), time.Unix(200, 0), time.Unix(300, 0)
+	item := WorkItem{GitHub: GitHubRef{
+		BodyRefs: refList(RefKey{"o/r", 1}),
+		RefInfo:  []RefSummary{{Repo: "o/r", Number: 1, Title: "one", CheckedAt: t1, TriedAt: t1}},
+	}}
+	timeout := WorkItem{GitHub: GitHubRef{RefInfo: []RefSummary{{Repo: "o/r", Number: 1, Unread: true, TriedAt: t3}}}}
+	KeepReferences(&timeout, item)
+	if s := timeout.GitHub.RefInfo[0]; s.Title != "one" || s.CheckedAt != t1 || s.TriedAt != t3 {
+		t.Fatalf("after the timeout: %+v, want the details checked at t1, tried at t3", s)
+	}
+	gone := WorkItem{GitHub: GitHubRef{RefInfo: []RefSummary{{Repo: "o/r", Number: 1, Gone: true, CheckedAt: t2, TriedAt: t2}}}}
+	KeepReferences(&gone, timeout)
+	if s := gone.GitHub.RefInfo[0]; !s.Gone || s.Title != "" || s.CheckedAt != t2 || s.TriedAt != t3 {
+		t.Fatalf("after the deletion: %+v, want Gone checked at t2, tried at t3", s)
+	}
+	if s := gone.GitHub.RefInfo[0]; s.LastTried() != t3 {
+		t.Fatalf("LastTried = %v, want t3", s.LastTried())
 	}
 }

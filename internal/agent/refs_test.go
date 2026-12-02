@@ -6,12 +6,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackfrancis/gofer/internal/github"
 	"github.com/jackfrancis/gofer/internal/github/githubtest"
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
@@ -79,8 +81,8 @@ func TestRunEnrichReadsReferences(t *testing.T) {
 	if want := []worklist.RefKey{{Repo: "other/x", Number: 5}, {Repo: "secret/repo", Number: 6}}; g.CommentRefs == nil || !reflect.DeepEqual(g.CommentRefs.Refs, want) {
 		t.Fatalf("CommentRefs = %+v, want %v", g.CommentRefs, want)
 	}
-	// Every check is recorded with its time, whatever it found: the private
-	// reference as Gone, the one that failed as Unread, so neither is checked first
+	// Every attempt is recorded with its time, whatever it found: the private
+	// reference as Gone, the one that failed as Unread, so neither is tried first
 	// again on every pass.
 	var got []string
 	for _, s := range g.RefInfo {
@@ -91,8 +93,8 @@ func TestRunEnrichReadsReferences(t *testing.T) {
 		if s.Unread {
 			v += "unread"
 		}
-		if s.CheckedAt.IsZero() {
-			v += " unchecked"
+		if s.LastTried().IsZero() {
+			v += " untried"
 		}
 		got = append(got, v)
 	}
@@ -177,5 +179,97 @@ func TestRunEnrichRotatesReferenceChecks(t *testing.T) {
 		if !second[n] {
 			t.Errorf("second pass did not check #%s, which the first pass left", n)
 		}
+	}
+}
+
+// refServer answers a referenced issue in ext/r through handle, which reports the
+// issue number it was asked for.
+func refServer(handle func(w http.ResponseWriter, r *http.Request, n string)) *httptest.Server {
+	return httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		if n, ok := strings.CutPrefix(r.URL.Path, "/repos/ext/r/issues/"); ok {
+			handle(w, r, n)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+}
+
+func refItem(n ...int) worklist.WorkItem {
+	it := worklist.WorkItem{ID: "github:o/r#1", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, BodyRefs: &worklist.RefList{}}}
+	for _, v := range n {
+		it.GitHub.BodyRefs.Refs = append(it.GitHub.BodyRefs.Refs, worklist.RefKey{Repo: "ext/r", Number: v})
+	}
+	return it
+}
+
+func refOK(w http.ResponseWriter, r *http.Request) {
+	_, _ = w.Write([]byte(`{"repository_url":"http://` + r.Host + `/repos/ext/r","title":"t","state":"open"}`))
+}
+
+// Each lookup is stamped when it returns, not when the batch does: one that
+// finished before a slow one is an earlier observation, so a deletion seen in
+// between by another pass outranks it.
+func TestReadRefInfoStampsEachLookup(t *testing.T) {
+	srv := refServer(func(w http.ResponseWriter, r *http.Request, n string) {
+		if n == "2" {
+			time.Sleep(300 * time.Millisecond)
+		}
+		refOK(w, r)
+	})
+	defer srv.Close()
+	it := refItem(1, 2)
+	out, _ := readRefInfo(context.Background(), github.NewClient(srv.Client(), srv.URL), "t", []worklist.WorkItem{it}, []*worklist.RefList{nil})
+	fast, slow := out["github:ext/r#1"], out["github:ext/r#2"]
+	if fast.at.IsZero() || slow.at.Sub(fast.at) < 200*time.Millisecond {
+		t.Fatalf("fast at %v, slow at %v: want each its own time", fast.at, slow.at)
+	}
+	upd := refInfoUpdate(it, nil, out)
+	if len(upd) != 2 || !upd[0].CheckedAt.Equal(fast.at) || !upd[1].CheckedAt.Equal(slow.at) {
+		t.Fatalf("update = %+v", upd)
+	}
+}
+
+// A lookup the run's deadline cuts short is an attempt: the next pass tries the
+// references it never reached before the slow ones again.
+func TestReadRefInfoRotatesPastTimeouts(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		looked []string
+	)
+	srv := refServer(func(w http.ResponseWriter, r *http.Request, n string) {
+		mu.Lock()
+		looked = append(looked, n)
+		mu.Unlock()
+		if v, _ := strconv.Atoi(n); v <= enrichConcurrency {
+			<-r.Context().Done() // slow: outlasts the run
+			return
+		}
+		refOK(w, r)
+	})
+	defer srv.Close()
+	gh := github.NewClient(srv.Client(), srv.URL)
+	it := refItem(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+	for pass := 1; pass <= 2; pass++ {
+		looked = nil
+		ctx, cancel := context.WithTimeout(context.Background(), enrichReserve+400*time.Millisecond)
+		out, _ := readRefInfo(ctx, gh, "t", []worklist.WorkItem{it}, []*worklist.RefList{nil})
+		cancel()
+		in := worklist.WorkItem{GitHub: worklist.GitHubRef{RefInfo: refInfoUpdate(it, nil, out)}}
+		worklist.KeepReferences(&in, it)
+		it.GitHub.RefInfo = in.GitHub.RefInfo
+		if pass == 1 {
+			if len(out) != enrichConcurrency {
+				t.Fatalf("pass 1 recorded %d lookups, want the %d that timed out", len(out), enrichConcurrency)
+			}
+			for _, s := range it.GitHub.RefInfo {
+				if !s.Unread || s.TriedAt.IsZero() || !s.CheckedAt.IsZero() {
+					t.Fatalf("a timed-out lookup = %+v, want an attempt that read nothing", s)
+				}
+			}
+		}
+	}
+	slices.Sort(looked)
+	if !slices.Contains(looked, "9") || !slices.Contains(looked, "10") {
+		t.Fatalf("pass 2 looked up %v, want #9 and #10, which pass 1 never reached", looked)
 	}
 }

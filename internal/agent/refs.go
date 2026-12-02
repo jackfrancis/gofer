@@ -14,17 +14,21 @@ import (
 
 // maxRefLookups bounds the referenced items one enrich pass reads. References are
 // display-only context, so they get a fixed share of the run rather than a cost that
-// grows with every link in every body. Every check is recorded with its time
-// (worklist.RefSummary.CheckedAt), whatever it found, and the references checked
-// longest ago (never, first) go first, so successive passes rotate through them all.
+// grows with every link in every body. Every attempt is recorded with its time
+// (worklist.RefSummary.TriedAt), whatever came of it, a timeout included, and the
+// references tried longest ago (never, first) go first, so successive passes rotate
+// through them all, past any that are slow.
 const maxRefLookups = 60
 
 // refRead is what one lookup of a referenced item found: its details, that it cannot
-// be shown (gone), or nothing (unread: a transient error).
+// be shown (gone), or nothing (unread: a transient error or a timeout), and when the
+// lookup returned (at), each its own time: a lookup that finishes early and one that
+// waits on a slow server are two observations, ordered as they were made.
 type refRead struct {
 	sum    worklist.RefSummary
 	gone   bool
 	unread bool
+	at     time.Time
 }
 
 // effectiveRefs is the item's references as this pass knows them: the body's as
@@ -48,7 +52,8 @@ func effectiveRefs(it worklist.WorkItem, cl *worklist.RefList) []worklist.RefKey
 // those checked longest ago first, with whatever time the run has left before its
 // reserve. It returns what each check found by reference key (worklist.RefIndexKey of
 // its ID) and how many references it did not check. A lookup cut short by the run's
-// own deadline records nothing, since nothing was checked.
+// own deadline is an attempt that read nothing (unread), so a slow reference goes
+// to the back of the line; only a lookup never started records nothing.
 func readRefInfo(ctx context.Context, gh *github.Client, token string, items []worklist.WorkItem, commentRefs []*worklist.RefList) (map[string]refRead, int) {
 	onRadar := make(map[string]bool, len(items))
 	for _, it := range items {
@@ -58,7 +63,7 @@ func readRefInfo(ctx context.Context, gh *github.Client, token string, items []w
 	}
 	type candidate struct {
 		ref     worklist.RefKey
-		checked time.Time // the oldest check any item records; zero for never
+		checked time.Time // the oldest attempt any item records; zero for never
 	}
 	var want []candidate
 	at := map[string]int{}
@@ -73,7 +78,7 @@ func readRefInfo(ctx context.Context, gh *github.Client, token string, items []w
 			}
 			var checked time.Time
 			if s, ok := it.GitHub.RefSummaryFor(r); ok {
-				checked = s.CheckedAt
+				checked = s.LastTried()
 			}
 			if j, ok := at[k]; ok {
 				if checked.Before(want[j].checked) {
@@ -98,29 +103,32 @@ func readRefInfo(ctx context.Context, gh *github.Client, token string, items []w
 		sem = make(chan struct{}, enrichConcurrency)
 	)
 	for i, c := range want {
+		// Wait for a worker first, then judge the time left: a lookup that would start
+		// past the reserve is not started, and so not recorded.
+		sem <- struct{}{}
 		if !hasBudget(ctx, enrichReserve) {
+			<-sem
 			skipped += len(want) - i
 			break
 		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(r worklist.RefKey) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			rctx, cancel := reserveContext(ctx, enrichReserve)
 			sum, err := gh.RefSummary(rctx, token, r)
-			cut := rctx.Err() != nil
+			at := time.Now().UTC() // this lookup's observation, not the batch's
 			cancel()
 			var res refRead
 			switch {
 			case errors.Is(err, github.ErrRefGone):
-				res = refRead{gone: true}
-			case err != nil && cut:
-				return // the run's own deadline: nothing was checked
+				res = refRead{gone: true, at: at}
 			case err != nil:
-				res = refRead{unread: true} // best-effort: the stored details stand
+				// A transient error, or the run's deadline cut the lookup: an attempt
+				// that read nothing. The stored details stand.
+				res = refRead{unread: true, at: at}
 			default:
-				res = refRead{sum: boundSummary(sum)}
+				res = refRead{sum: boundSummary(sum), at: at}
 			}
 			mu.Lock()
 			out[worklist.RefIndexKey(r.ID())] = res
@@ -143,11 +151,11 @@ func boundSummary(s worklist.RefSummary) worklist.RefSummary {
 }
 
 // refInfoUpdate is the summaries to write back for an item: one for each of its
-// references this pass checked, stamped with the check's time (now): the details
-// read, Gone, or Unread (the merge then keeps the stored details and records only
-// the check). Nothing else is sent, so the merge keeps the rest as stored
-// (worklist.KeepReferences).
-func refInfoUpdate(it worklist.WorkItem, cl *worklist.RefList, fresh map[string]refRead, now time.Time) []worklist.RefSummary {
+// references this pass tried, stamped with that lookup's own time: the details read
+// or Gone (a conclusive check, CheckedAt and TriedAt), or Unread (an attempt only,
+// TriedAt: the merge keeps the stored details and their check time). Nothing else is
+// sent, so the merge keeps the rest as stored (worklist.KeepReferences).
+func refInfoUpdate(it worklist.WorkItem, cl *worklist.RefList, fresh map[string]refRead) []worklist.RefSummary {
 	if len(fresh) == 0 || it.Source != "github" || !it.OnRadar() {
 		return nil
 	}
@@ -162,7 +170,10 @@ func refInfoUpdate(it worklist.WorkItem, cl *worklist.RefList, fresh map[string]
 			sum = res.sum
 			sum.Repo, sum.Number = r.Repo, r.Number // as this item names it
 		}
-		sum.CheckedAt = now
+		sum.TriedAt = res.at
+		if !sum.Unread {
+			sum.CheckedAt = res.at
+		}
 		upd = append(upd, sum)
 	}
 	return upd

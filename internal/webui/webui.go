@@ -1761,26 +1761,46 @@ type itemRow struct {
 //     thread would show a reference long since deleted or made private); not at all
 //     without details.
 //
-// Each item is attached once. An attached row has no attachments of its own. They
-// never change the item's place.
+// References that name one item (a moved item's old and new addresses) are settled
+// together before anything is shown, so their order never changes the result: the
+// item is attached at the first of them, as its radar row if it is on the radar, or
+// else from the latest conclusive check any of them recorded (details, or Gone,
+// which shows nothing). An attached row has no attachments of its own. They never
+// change the item's place.
 func (r itemRow) Attachments() []itemRow {
 	if r.Attached != "" || r.ReadOnly {
 		return nil
 	}
-	shown := map[string]bool{worklist.RefIndexKey(r.Item.ID): true}
-	var out []itemRow
+	type target struct {
+		sum    worklist.RefSummary
+		hasSum bool
+	}
+	self := worklist.RefIndexKey(r.Item.ID)
+	var order []string
+	targets := map[string]*target{}
 	for _, ref := range r.Item.GitHub.References() {
 		s, hasSum := r.Item.GitHub.RefSummaryFor(ref)
 		k := worklist.RefIndexKey(ref.ID())
-		it, ok := r.refs[k]
-		if !ok && hasSum && s.Displayable() {
+		if _, ok := r.refs[k]; !ok && hasSum && s.Displayable() {
 			k = worklist.RefIndexKey(s.Shown().ID())
-			it, ok = r.refs[k]
 		}
-		if shown[k] {
+		if k == self {
 			continue
 		}
-		shown[k] = true
+		t := targets[k]
+		if t == nil {
+			t = &target{}
+			targets[k] = t
+			order = append(order, k)
+		}
+		if hasSum && (s.Displayable() || s.Gone) && (!t.hasSum || s.CheckedAt.After(t.sum.CheckedAt)) {
+			t.sum, t.hasSum = s, true
+		}
+	}
+	var out []itemRow
+	for _, k := range order {
+		t := targets[k]
+		it, ok := r.refs[k]
 		switch {
 		case ok && it.IsHidden():
 		case ok && it.OnRadar():
@@ -1790,8 +1810,8 @@ func (r itemRow) Attachments() []itemRow {
 				row.Checked = true
 			}
 			out = append(out, row)
-		case hasSum && s.Displayable() && s.URL() != "" && r.Item.OnRadar():
-			out = append(out, itemRow{Item: s.Item(), Attached: r.Item.ID, ReadOnly: true})
+		case t.hasSum && t.sum.Displayable() && t.sum.URL() != "" && r.Item.OnRadar():
+			out = append(out, itemRow{Item: t.sum.Item(), Attached: r.Item.ID, ReadOnly: true})
 		}
 	}
 	return out

@@ -155,3 +155,27 @@ func TestAttachmentsFindMovedItems(t *testing.T) {
 		t.Fatalf("attachments = %+v, want the moved item's own row once", rows)
 	}
 }
+
+// A moved item named by both its old and its new address is settled as one item
+// before it is shown, whichever is listed first: the latest conclusive check of
+// either decides, so a deletion seen at the new address hides the old alias's
+// details, and a new address with no details of its own leaves the alias's.
+func TestAttachmentsSettleMovedAliasesInAnyOrder(t *testing.T) {
+	old, dest := worklist.RefKey{Repo: "old/r", Number: 12}, worklist.RefKey{Repo: "new/r", Number: 37}
+	alias := worklist.RefSummary{Repo: "old/r", Number: 12, Type: worklist.TypeIssue, Title: "Moved", State: "open",
+		Resolved: &dest, CheckedAt: time.Unix(100, 0)}
+	parent := func(info []worklist.RefSummary, refs ...worklist.RefKey) worklist.WorkItem {
+		return worklist.WorkItem{ID: "github:o/r#1", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1,
+			BodyRefs: &worklist.RefList{Refs: refs}, RefInfo: info}}
+	}
+	gone := worklist.RefSummary{Repo: "new/r", Number: 37, Gone: true, CheckedAt: time.Unix(200, 0)}
+	for _, refs := range [][]worklist.RefKey{{old, dest}, {dest, old}} {
+		if rows := newItemRow(parent([]worklist.RefSummary{alias, gone}, refs...), true, true, nil, nil).Attachments(); len(rows) != 0 {
+			t.Errorf("refs %v: attachments = %+v, want none (the new address was found gone later)", refs, rows)
+		}
+		rows := newItemRow(parent([]worklist.RefSummary{alias}, refs...), true, true, nil, nil).Attachments()
+		if len(rows) != 1 || !rows[0].ReadOnly || rows[0].Item.ID != "github:new/r#37" {
+			t.Errorf("refs %v: attachments = %+v, want the alias's details once", refs, rows)
+		}
+	}
+}
