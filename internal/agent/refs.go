@@ -24,11 +24,17 @@ const maxRefLookups = 60
 // be shown (gone), or nothing (unread: a transient error or a timeout), and when the
 // lookup returned (at), each its own time: a lookup that finishes early and one that
 // waits on a slow server are two observations, ordered as they were made.
+//
+// A reference GitHub redirected to an issue that then answered 404 or 410 is gone
+// at that destination (resolved, from github.RefGoneError): the Gone summary records
+// it as Resolved, so the deletion counts against the destination wherever it is
+// named. A failure at the address asked, before any redirect, names none.
 type refRead struct {
-	sum    worklist.RefSummary
-	gone   bool
-	unread bool
-	at     time.Time
+	sum      worklist.RefSummary
+	gone     bool
+	unread   bool
+	resolved *worklist.RefKey
+	at       time.Time
 }
 
 // effectiveRefs is the item's references as this pass knows them: the body's as
@@ -119,8 +125,14 @@ func readRefInfo(ctx context.Context, gh *github.Client, token string, items []w
 			sum, err := gh.RefSummary(rctx, token, r)
 			at := time.Now().UTC() // this lookup's observation, not the batch's
 			cancel()
-			var res refRead
+			var (
+				res refRead
+				ge  *github.RefGoneError
+			)
 			switch {
+			case errors.As(err, &ge):
+				dest := ge.Resolved
+				res = refRead{gone: true, resolved: &dest, at: at}
 			case errors.Is(err, github.ErrRefGone):
 				res = refRead{gone: true, at: at}
 			case err != nil:
@@ -166,6 +178,10 @@ func refInfoUpdate(it worklist.WorkItem, cl *worklist.RefList, fresh map[string]
 			continue
 		}
 		sum := worklist.RefSummary{Repo: r.Repo, Number: r.Number, Gone: res.gone || res.sum.Gone, Unread: res.unread}
+		if res.gone && res.resolved != nil {
+			dest := *res.resolved
+			sum.Resolved = &dest
+		}
 		if sum.Displayable() {
 			sum = res.sum
 			sum.Repo, sum.Number = r.Repo, r.Number // as this item names it

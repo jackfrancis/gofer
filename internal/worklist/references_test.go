@@ -27,11 +27,13 @@ func TestParseReferences(t *testing.T) {
 		"Inline <!-- #51 --> and `` #52 `` and ![#53](https://github.com/o/r/issues/54) are not refs.",
 		"",
 		`Use <code>#60</code> as an example, <KBD>a <b>#61</b></KBD> too, and <a href="https://github.com/upstream/lib/issues/62">#63</a>; then #64.`,
+		"",
+		`<a title="e.g. href=https://github.com/o/r/issues/70" href="https://github.com/o/r/issues/71">this</a>.`,
 	}, "\n")
 	got := ParseReferences(text, "o/r", 5)
 	want := []RefKey{
 		{"o/r", 12}, {"kubernetes/kubernetes", 99}, {"other/repo", 7}, {"o/r", 13}, {"o/r", 14}, {"upstream/lib", 42},
-		{"upstream/lib", 62}, {"o/r", 64},
+		{"upstream/lib", 62}, {"o/r", 64}, {"o/r", 71},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ParseReferences = %v, want %v", got, want)

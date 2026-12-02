@@ -15,7 +15,6 @@ import (
 	"html/template"
 	"io"
 	"log/slog"
-	"maps"
 	"math"
 	"mime"
 	"net/http"
@@ -276,81 +275,81 @@ type pageData struct {
 	User                     *session.User
 	Providers                []string
 	Items                    []worklist.WorkItem
-	Waiting                  []worklist.WorkItem          // worklist: items waiting on someone else, after Items (same filter)
-	HiddenItems              []worklist.WorkItem          // worklist: the hidden section, most recently hidden first, unscored
-	ItemHidden               bool                         // thread: the item is hidden, so its thread is read-only until it is unhidden
-	Assistant                bool                         // thread: the assistant is configured (ConvEnabled is off on a hidden item's page)
-	LabelCSS                 string                       // the stylesheet coloring the shown items' GitHub labels, if any
-	Item                     worklist.WorkItem            // the single item, for the thread view
-	RefIndex                 map[string]worklist.WorkItem // the radar's items by reference key, for the rows references attach (itemRow.Attachments)
-	ConvEnabled              bool                         // whether the assistive conversation is available
-	ModelOptions             []ModelOption                // conversation picker options (default first)
-	SecondOpinionEnabled     bool                         // whether a second-opinion model is configured
-	SecondOpinionOptions     []ModelOption                // alternative options offered in the 2nd-opinion picker
-	ReviewCount              int                          // PRs needing a first review; gates/labels "Review all PRs"
-	ReviewModelOptions       []ModelOption                // models for the "Review all PRs" dropdown; nil = plain button (<=1 model)
-	SecondOpinionCount       int                          // PRs reviewed once without a 2nd opinion; gates/labels "Get 2nd Opinion"
-	SecondOpinionMode        string                       // "" hidden | "menu" (pick a model) | "auto" (heterogeneous first reviews, immediate)
-	SecondOpinionMenuOptions []ModelOption                // menu-mode models (every model except the single first-review model)
-	ResetCount               int                          // stored items carrying a conversation (hidden and closed too: Reset clears them all); gates/labels "Reset Conversations"
-	RefreshSecs              int                          // when > 0, the page auto-refreshes after this many seconds
-	WatchRefresh             bool                         // worklist, or a thread awaiting its refresh: watch the refresh state (reload.js) and reload once a pass that started after this render has ended
-	RefreshDone              uint64                       // worklist: the refresh version read before the items were (every run up to it had ended)
-	Refreshing               bool                         // worklist: a refresh was in flight before the items were read
-	PollSecs, IdlePollSecs   int                          // worklist: how often reload.js polls while a refresh runs, and while none does
-	FallbackURL              string                       // no script: where the <noscript> refresh goes (worklist: while a refresh runs, refreshCheck; thread: the thread itself, without threadEnd)
-	ReplyPending             bool                         // a reply is plausibly in flight (thread view): shown as working, no new review panel
-	ReplyStalled             bool                         // a pending reply has not arrived within reviewStaleAfter (thread view)
-	StalledTurn              string                       // the stalled turn's key, which the Retry form names; "" offers no Retry (thread view)
-	RetryOptions             []ModelOption                // the models Retry may use (retryChoices); a picker when more than one
-	RetryRefused             bool                         // the last Retry was refused by the backend, so no run started
-	StalledHidden            bool                         // the stalled turn is hidden: unhide it to retry
-	StalledSynthesis         bool                         // the turn offered for Retry is a consensus synthesis (thread view)
-	SynthesisTooLarge        bool                         // a stalled synthesis's reviews are too large to read together: no Retry (thread view)
-	Message                  string                       // failure detail rendered on the error view
-	Failure                  string                       // a failed user action, rendered on the error view in place of the discovery wording
-	RetryURL                 string                       // where the error view's "Try again" goes; empty = the radar
-	SignInRequired           bool                         // gofer holds no usable credential: prompt the user to sign in again
-	Projects                 []ProjectOption              // the project filter's checklist, by name (worklist view)
-	ProjectsFiltered         bool                         // some project is deselected: Items is a subset of the radar
-	SelectedProjects         int                          // projects shown, for the filter's label
-	TotalItems               int                          // items on the whole radar, before the project and label filters
-	ProjectScope             string                       // the shown selection, posted back by each bulk form ("" = every project)
-	ProjectsError            string                       // why the last project selection was not saved
-	ProjectsOffered          string                       // the project checklist's options, posted back by its Apply (form "offered")
-	Labels                   []LabelOption                // the label filter's checklist: every label on the radar, by name (worklist view)
-	LabelsFiltered           bool                         // some label is deselected: Items is a subset of the project-filtered radar
-	SelectedLabels           int                          // label options shown, for the filter's label
-	LabelScope               string                       // the shown label selection, posted back by each bulk form ("" = every label)
-	LabelsOffered            string                       // the label checklist's options, posted back by its Apply (form "offered")
-	LabelsError              string                       // why the last label selection was not saved
-	Authors                  []AuthorOption               // the author filter's checklist: every author on the radar, by login (worklist view)
-	AuthorsFiltered          bool                         // some author is deselected: Items is a subset of the project- and label-filtered radar
-	SelectedAuthors          int                          // author options shown, for the filter's label
-	AuthorScope              string                       // the shown author selection, posted back by each bulk form ("" = every author)
-	AuthorsOffered           string                       // the author checklist's options, posted back by its Apply (form "offered")
-	AuthorsError             string                       // why the last author selection was not saved
-	Filtered                 bool                         // the project, label or author filter narrows the radar
-	CommentEnabled           bool                         // worklist: the deployment offers bulk comments (ADR 0009)
-	CommentConnected         bool                         // worklist: the user connected the write grant
-	CommentNotice            string                       // worklist: the outcome of the last connect/disconnect, for the user
-	CommentTokensAllowed     bool                         // worklist: the user may connect commenting with a personal access token (ADR 0011)
-	CommentToken             bool                         // worklist: commenting is connected with a personal access token
-	CommentTokenExpires      time.Time                    // worklist: when that token expires (or expired)
-	CommentTokenExpired      bool                         // worklist: a stored token has expired; offer a new one and Disconnect
-	CommentTokenDisabled     bool                         // worklist: a token is stored while tokens are not allowed; offer Disconnect
-	CommentOtherClient       bool                         // worklist: a grant from another commenting app is stored; offer Disconnect
-	CommentCleanupPending    bool                         // worklist: a disconnect has not finished deleting gofer's copy; offer a retry
-	Comment                  *commentView                 // worklist: the outcome of the bulk comment the radar was sent back from
-	CommentKey               string                       // worklist: the comment form's one-time key
-	CommentApprove           bool                         // worklist: the comment box offers Approve PR for a comment that asks for one (ADR 0012)
-	CommentChecked           map[string]comment.Target    // worklist: rows to show checked again, by item, with the destination each was checked for
-	CommentUnchecked         []string                     // worklist: Approve PR rows not checked again, since their revision changed
-	Draft                    *draftThread                 // thread: the draft review's button and newest draft (draftreview.go); nil shows neither
-	DraftResult              *draftResult                 // draft-review-result view
-	ReceiptNote              string                       // thread: what became of the confirmation the page was reached from (threadReceipt)
-	ReceiptNoteURL           string                       // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
-	ThreadComment            *threadCommentData           // thread: the composer's comment mode and the last comment's outcome (threadcomment.go); nil when commenting is not configured
+	Waiting                  []worklist.WorkItem       // worklist: items waiting on someone else, after Items (same filter)
+	HiddenItems              []worklist.WorkItem       // worklist: the hidden section, most recently hidden first, unscored
+	ItemHidden               bool                      // thread: the item is hidden, so its thread is read-only until it is unhidden
+	Assistant                bool                      // thread: the assistant is configured (ConvEnabled is off on a hidden item's page)
+	LabelCSS                 string                    // the stylesheet coloring the shown items' GitHub labels, if any
+	Item                     worklist.WorkItem         // the single item, for the thread view
+	RefIndex                 *refView                  // the owner's references as the page knows them, for the rows references attach (itemRow.Attachments)
+	ConvEnabled              bool                      // whether the assistive conversation is available
+	ModelOptions             []ModelOption             // conversation picker options (default first)
+	SecondOpinionEnabled     bool                      // whether a second-opinion model is configured
+	SecondOpinionOptions     []ModelOption             // alternative options offered in the 2nd-opinion picker
+	ReviewCount              int                       // PRs needing a first review; gates/labels "Review all PRs"
+	ReviewModelOptions       []ModelOption             // models for the "Review all PRs" dropdown; nil = plain button (<=1 model)
+	SecondOpinionCount       int                       // PRs reviewed once without a 2nd opinion; gates/labels "Get 2nd Opinion"
+	SecondOpinionMode        string                    // "" hidden | "menu" (pick a model) | "auto" (heterogeneous first reviews, immediate)
+	SecondOpinionMenuOptions []ModelOption             // menu-mode models (every model except the single first-review model)
+	ResetCount               int                       // stored items carrying a conversation (hidden and closed too: Reset clears them all); gates/labels "Reset Conversations"
+	RefreshSecs              int                       // when > 0, the page auto-refreshes after this many seconds
+	WatchRefresh             bool                      // worklist, or a thread awaiting its refresh: watch the refresh state (reload.js) and reload once a pass that started after this render has ended
+	RefreshDone              uint64                    // worklist: the refresh version read before the items were (every run up to it had ended)
+	Refreshing               bool                      // worklist: a refresh was in flight before the items were read
+	PollSecs, IdlePollSecs   int                       // worklist: how often reload.js polls while a refresh runs, and while none does
+	FallbackURL              string                    // no script: where the <noscript> refresh goes (worklist: while a refresh runs, refreshCheck; thread: the thread itself, without threadEnd)
+	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
+	ReplyStalled             bool                      // a pending reply has not arrived within reviewStaleAfter (thread view)
+	StalledTurn              string                    // the stalled turn's key, which the Retry form names; "" offers no Retry (thread view)
+	RetryOptions             []ModelOption             // the models Retry may use (retryChoices); a picker when more than one
+	RetryRefused             bool                      // the last Retry was refused by the backend, so no run started
+	StalledHidden            bool                      // the stalled turn is hidden: unhide it to retry
+	StalledSynthesis         bool                      // the turn offered for Retry is a consensus synthesis (thread view)
+	SynthesisTooLarge        bool                      // a stalled synthesis's reviews are too large to read together: no Retry (thread view)
+	Message                  string                    // failure detail rendered on the error view
+	Failure                  string                    // a failed user action, rendered on the error view in place of the discovery wording
+	RetryURL                 string                    // where the error view's "Try again" goes; empty = the radar
+	SignInRequired           bool                      // gofer holds no usable credential: prompt the user to sign in again
+	Projects                 []ProjectOption           // the project filter's checklist, by name (worklist view)
+	ProjectsFiltered         bool                      // some project is deselected: Items is a subset of the radar
+	SelectedProjects         int                       // projects shown, for the filter's label
+	TotalItems               int                       // items on the whole radar, before the project and label filters
+	ProjectScope             string                    // the shown selection, posted back by each bulk form ("" = every project)
+	ProjectsError            string                    // why the last project selection was not saved
+	ProjectsOffered          string                    // the project checklist's options, posted back by its Apply (form "offered")
+	Labels                   []LabelOption             // the label filter's checklist: every label on the radar, by name (worklist view)
+	LabelsFiltered           bool                      // some label is deselected: Items is a subset of the project-filtered radar
+	SelectedLabels           int                       // label options shown, for the filter's label
+	LabelScope               string                    // the shown label selection, posted back by each bulk form ("" = every label)
+	LabelsOffered            string                    // the label checklist's options, posted back by its Apply (form "offered")
+	LabelsError              string                    // why the last label selection was not saved
+	Authors                  []AuthorOption            // the author filter's checklist: every author on the radar, by login (worklist view)
+	AuthorsFiltered          bool                      // some author is deselected: Items is a subset of the project- and label-filtered radar
+	SelectedAuthors          int                       // author options shown, for the filter's label
+	AuthorScope              string                    // the shown author selection, posted back by each bulk form ("" = every author)
+	AuthorsOffered           string                    // the author checklist's options, posted back by its Apply (form "offered")
+	AuthorsError             string                    // why the last author selection was not saved
+	Filtered                 bool                      // the project, label or author filter narrows the radar
+	CommentEnabled           bool                      // worklist: the deployment offers bulk comments (ADR 0009)
+	CommentConnected         bool                      // worklist: the user connected the write grant
+	CommentNotice            string                    // worklist: the outcome of the last connect/disconnect, for the user
+	CommentTokensAllowed     bool                      // worklist: the user may connect commenting with a personal access token (ADR 0011)
+	CommentToken             bool                      // worklist: commenting is connected with a personal access token
+	CommentTokenExpires      time.Time                 // worklist: when that token expires (or expired)
+	CommentTokenExpired      bool                      // worklist: a stored token has expired; offer a new one and Disconnect
+	CommentTokenDisabled     bool                      // worklist: a token is stored while tokens are not allowed; offer Disconnect
+	CommentOtherClient       bool                      // worklist: a grant from another commenting app is stored; offer Disconnect
+	CommentCleanupPending    bool                      // worklist: a disconnect has not finished deleting gofer's copy; offer a retry
+	Comment                  *commentView              // worklist: the outcome of the bulk comment the radar was sent back from
+	CommentKey               string                    // worklist: the comment form's one-time key
+	CommentApprove           bool                      // worklist: the comment box offers Approve PR for a comment that asks for one (ADR 0012)
+	CommentChecked           map[string]comment.Target // worklist: rows to show checked again, by item, with the destination each was checked for
+	CommentUnchecked         []string                  // worklist: Approve PR rows not checked again, since their revision changed
+	Draft                    *draftThread              // thread: the draft review's button and newest draft (draftreview.go); nil shows neither
+	DraftResult              *draftResult              // draft-review-result view
+	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
+	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
+	ThreadComment            *threadCommentData        // thread: the composer's comment mode and the last comment's outcome (threadcomment.go); nil when commenting is not configured
 }
 
 // Index handles GET /. It renders the sign-in view for anonymous visitors, the
@@ -404,7 +403,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 				// those on the radar scored as the radar scores them.
 				data.RefIndex = threadRefs(it, items, h.now())
 				data.LabelCSS = labelStylesheet(slices.Concat([]worklist.WorkItem{it},
-					slices.Collect(maps.Values(data.RefIndex)), refContext(data.RefIndex, []worklist.WorkItem{data.Item})))
+					data.RefIndex.Items(), refContext(data.RefIndex, []worklist.WorkItem{data.Item})))
 			}
 			if watch && it.Meta.AwaitingRefresh && it.OnRadar() {
 				// Unhide asked for a refresh and came back here: reload.js reloads once a
@@ -1741,134 +1740,12 @@ type itemRow struct {
 	Attached string
 	ReadOnly bool
 	NoHide   bool
-	// refs finds the radar's items by reference (worklist.RefIndexKey of the ID),
-	// scored as the radar shows them; checked is the selection offered back.
-	refs    map[string]worklist.WorkItem
+	// refs is what the page knows of the owner's references (refView): the radar's
+	// items, scored as the radar shows them, and the latest check of every address;
+	// checked is the selection offered back.
+	refs    *refView
 	checked map[string]comment.Target
 	refConv bool // Discuss is offered on the attachments of a thread's header row, which has none itself
-}
-
-// Attachments are the rows shown attached to the item's own row: each item it
-// references (worklist.GitHubRef.References), found by the reference or, for an item
-// GitHub moved, by where it answered from (worklist.RefSummary.Resolved):
-//
-//   - on the radar: its own radar row, every control included, its checkbox
-//     independent of the item's own row;
-//   - hidden by the owner: not shown, since the owner set it aside (it stays in the
-//     hidden section);
-//   - otherwise: read-only from the details enrich read, and only while the item is
-//     itself on the radar, since enrich keeps only those current (a retired item's
-//     thread would show a reference long since deleted or made private); not at all
-//     without details.
-//
-// References that name one item (a moved item's old and new addresses) are settled
-// together before anything is shown, so their order never changes the result: the
-// item is attached at the first of them, as its radar row if it is on the radar, or
-// else from the latest conclusive check any of them recorded (details, or Gone,
-// which shows nothing). An attached row has no attachments of its own. They never
-// change the item's place.
-func (r itemRow) Attachments() []itemRow {
-	if r.Attached != "" || r.ReadOnly {
-		return nil
-	}
-	type target struct {
-		sum    worklist.RefSummary
-		hasSum bool
-	}
-	self := worklist.RefIndexKey(r.Item.ID)
-	var order []string
-	targets := map[string]*target{}
-	for _, ref := range r.Item.GitHub.References() {
-		s, hasSum := r.Item.GitHub.RefSummaryFor(ref)
-		k := worklist.RefIndexKey(ref.ID())
-		if _, ok := r.refs[k]; !ok && hasSum && s.Displayable() {
-			k = worklist.RefIndexKey(s.Shown().ID())
-		}
-		if k == self {
-			continue
-		}
-		t := targets[k]
-		if t == nil {
-			t = &target{}
-			targets[k] = t
-			order = append(order, k)
-		}
-		if hasSum && (s.Displayable() || s.Gone) && (!t.hasSum || s.CheckedAt.After(t.sum.CheckedAt)) {
-			t.sum, t.hasSum = s, true
-		}
-	}
-	var out []itemRow
-	for _, k := range order {
-		t := targets[k]
-		it, ok := r.refs[k]
-		switch {
-		case ok && it.IsHidden():
-		case ok && it.OnRadar():
-			row := itemRow{Item: it, ConvEnabled: r.ConvEnabled || r.refConv, CommentConnected: r.CommentConnected,
-				Attached: r.Item.ID, NoHide: r.Thread}
-			if pin, ok := r.checked[it.ID]; ok && pin.Via == r.Item.ID && pinMatches(pin, it) {
-				row.Checked = true
-			}
-			out = append(out, row)
-		case t.hasSum && t.sum.Displayable() && t.sum.URL() != "" && r.Item.OnRadar():
-			out = append(out, itemRow{Item: t.sum.Item(), Attached: r.Item.ID, ReadOnly: true})
-		}
-	}
-	return out
-}
-
-// refIndex maps each item on the radar, and each the owner hid, to itself by
-// reference key, for the rows its references attach (itemRow.Attachments): a hidden
-// one is known, so it is left out rather than shown from its details.
-func refIndex(lists ...[]worklist.WorkItem) map[string]worklist.WorkItem {
-	idx := map[string]worklist.WorkItem{}
-	for _, items := range lists {
-		for _, it := range items {
-			if it.OnRadar() || it.IsHidden() {
-				idx[worklist.RefIndexKey(it.ID)] = it
-			}
-		}
-	}
-	return idx
-}
-
-// threadRefs is the items it references that are on the radar, or hidden by the
-// owner, by reference key (as refIndex), each on the radar scored as the radar scores
-// it (worklist.Rescore), for the rows attached to a thread's header.
-func threadRefs(it worklist.WorkItem, items []worklist.WorkItem, now time.Time) map[string]worklist.WorkItem {
-	want := map[string]bool{}
-	for _, r := range it.GitHub.References() {
-		want[worklist.RefIndexKey(r.ID())] = true
-		if s, ok := it.GitHub.RefSummaryFor(r); ok && s.Displayable() {
-			want[worklist.RefIndexKey(s.Shown().ID())] = true
-		}
-	}
-	idx := map[string]worklist.WorkItem{}
-	for _, o := range items {
-		k := worklist.RefIndexKey(o.ID)
-		if !want[k] || !(o.OnRadar() || o.IsHidden()) {
-			continue
-		}
-		if o.OnRadar() {
-			o.Meta = worklist.Rescore(o, now)
-		}
-		idx[k] = o
-	}
-	return idx
-}
-
-// refContext is the read-only reference rows of items (as work items), for the
-// label stylesheet: their labels are drawn in color too.
-func refContext(refs map[string]worklist.WorkItem, items []worklist.WorkItem) []worklist.WorkItem {
-	var out []worklist.WorkItem
-	for _, it := range items {
-		for _, a := range (itemRow{Item: it, refs: refs}).Attachments() {
-			if a.ReadOnly {
-				out = append(out, a.Item)
-			}
-		}
-	}
-	return out
 }
 
 // Ranked reports whether the row shows gofer's judgment (priority, waiting badge,
@@ -1886,14 +1763,14 @@ func (r itemRow) Waiting() bool {
 // threadRow is the item's row as its Discuss page shows it.
 // Its attachments are offered Discuss (convEnabled) but no checkbox, which the
 // thread's own comment form would not read, and no Hide.
-func threadRow(it worklist.WorkItem, refs map[string]worklist.WorkItem, convEnabled bool) itemRow {
+func threadRow(it worklist.WorkItem, refs *refView, convEnabled bool) itemRow {
 	return itemRow{Item: it, Thread: true, refs: refs, refConv: convEnabled}
 }
 
 // hiddenRow is a row of the radar's hidden section.
 func hiddenRow(it worklist.WorkItem) itemRow { return itemRow{Item: it} }
 
-func newItemRow(it worklist.WorkItem, convEnabled, commentConnected bool, checked map[string]comment.Target, refs map[string]worklist.WorkItem) itemRow {
+func newItemRow(it worklist.WorkItem, convEnabled, commentConnected bool, checked map[string]comment.Target, refs *refView) itemRow {
 	pin, ok := checked[it.ID]
 	return itemRow{Item: it, ConvEnabled: convEnabled, CommentConnected: commentConnected,
 		Checked: ok && pin.Via == "" && pinMatches(pin, it), refs: refs, checked: checked}

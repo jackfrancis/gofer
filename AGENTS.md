@@ -720,7 +720,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   parses the search hit's body (`GitHubRef.BodyRefs`, `worklist.ParseReferences`:
   links, `owner/name#N`, `#N`, read as Markdown by goldmark, so quotes, code, HTML and
   images are skipped, inline HTML code elements (`<code>`, `<kbd>`, …) with their
-  contents, and a link, Markdown or `<a href>`, is read once, by its destination, never its text; at
+  contents, and a link, Markdown or `<a href>` (read by an HTML tokenizer,
+  `x/net/html`, never a pattern that a quoted attribute could fool), is read once, by
+  its destination, never its text; at
   most `MaxRefs` distinct; the item itself left out); the body is not stored. Enrich parses the comments and review summaries of the timeline
   it reads anyway, a bot's left out (`CommentRefs`, `github.Activity.References`; a
   timeline cut short is `Partial`, joined with the stored list), then reads the
@@ -735,7 +737,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`RefSummary.LastTried`), so passes rotate through every reference, past slow ones;
   only a lookup never started records nothing. A summary
   of an item GitHub moved records where it answered from (`Resolved`), which is how
-  the radar finds it. All three
+  the radar finds it; a redirect to an issue that then answered 404 or 410
+  (`github.RefGoneError`, the destination through the gate, its canonical name) is
+  Gone with that destination as `Resolved`, so the deletion counts against the item
+  actually gone; a failure at the address asked names none. All three
   are kept like CI (`worklist.KeepReferences`): only the refresh sends `BodyRefs`, only
   enrich the other two, and `RefInfo` carries only what that enrich checked, folded into
   the stored summaries per reference by `CheckedAt` (an older check is dropped, the
@@ -747,9 +752,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   owner hid is not shown at all; any other is shown read-only from a `Displayable`
   summary (`refItem`, link built by `RefSummary.URL`), only under an item on the radar
   (enrich keeps no other parent's details current), and not at all without one.
-  References naming one item (a moved item's old and new addresses) are settled
-  together first, so their order never changes the result: the item is attached once,
-  at the first of them, from the latest conclusive check of any. The same item may then be listed twice: each copy's checkbox is independent
+  Attachments read the page's `refView` (`refIndex`, `threadRefs`), built from every
+  item the page read, so one parent never contradicts another: each address is
+  followed through every alias any item's latest check of it recorded, to an item on
+  the radar or hidden (stop there) or the end of the chain (`refView.final`), and a
+  read-only row shows the latest conclusive check of any address of that item by any
+  item (`refView.summary`, linked where it is now). Addresses naming one item are
+  settled first, so their order never changes the result: it is attached once, at
+  the first of them. The same item may then be listed twice: each copy's checkbox is independent
   (`selectionOn` names the copy, `comment.Target.Via`, display only), the same item
   checked twice is one target (`parseSelections` keeps the first), a comment offered
   back re-checks only the copy that was checked, and `comment.js` counts items, not

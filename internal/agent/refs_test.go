@@ -273,3 +273,32 @@ func TestReadRefInfoRotatesPastTimeouts(t *testing.T) {
 		t.Fatalf("pass 2 looked up %v, want #9 and #10, which pass 1 never reached", looked)
 	}
 }
+
+// A reference whose transfer led to a deleted issue is written back Gone, naming
+// that destination (Resolved), so the deletion counts against it wherever it is
+// named.
+func TestReadRefInfoRecordsGoneDestination(t *testing.T) {
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/ext/r/issues/12":
+			http.Redirect(w, r, "http://"+r.Host+"/repos/new/r/issues/37", http.StatusMovedPermanently)
+		case "/repos/new/r/issues/37":
+			http.Error(w, "deleted", http.StatusGone)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	it := refItem(12)
+	out, _ := readRefInfo(context.Background(), github.NewClient(srv.Client(), srv.URL), "t", []worklist.WorkItem{it}, []*worklist.RefList{nil})
+	upd := refInfoUpdate(it, nil, out)
+	if len(upd) != 1 || !upd[0].Gone || upd[0].Resolved == nil || *upd[0].Resolved != (worklist.RefKey{Repo: "new/r", Number: 37}) ||
+		upd[0].Ref() != (worklist.RefKey{Repo: "ext/r", Number: 12}) || upd[0].CheckedAt.IsZero() {
+		t.Fatalf("update = %+v, want ext/r#12 gone at new/r#37", upd)
+	}
+	g := worklist.GitHubRef{RefInfo: upd}
+	worklist.BoundReferences(&g)
+	if r := g.RefInfo[0].Resolved; r == nil || *r != (worklist.RefKey{Repo: "new/r", Number: 37}) {
+		t.Fatalf("bounded = %+v, want the destination kept", g.RefInfo[0])
+	}
+}

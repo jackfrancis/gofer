@@ -1,7 +1,6 @@
 package worklist
 
 import (
-	"html"
 	"maps"
 	"regexp"
 	"slices"
@@ -12,6 +11,7 @@ import (
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/text"
+	"golang.org/x/net/html"
 )
 
 // An item's REFERENCES are the other issues and pull requests it refers to: in its
@@ -98,6 +98,8 @@ type RefSummary struct {
 	LabelColors  map[string]string `json:"label_colors,omitempty"`
 	// Resolved is the item GitHub answered for when it is not the one asked for (an
 	// issue transferred, a repository renamed): how the radar finds it on the radar.
+	// On a Gone summary it is the destination a redirect led to that answered 404 or
+	// 410, so the deletion counts against that item wherever it is named.
 	Resolved *RefKey `json:"resolved,omitempty"`
 	// CheckedAt is when the last conclusive check was observed: details read, or the
 	// reference found Gone. Zero when none was (an Unread entry). Checks are ordered
@@ -308,6 +310,10 @@ func BoundReferences(g *GitHubRef) {
 			if t.Unread {
 				t.CheckedAt = time.Time{}
 			}
+			if res := r.Resolved; t.Gone && res != nil && validRefKey(*res) {
+				v := *res // where GitHub found it gone, after a redirect
+				t.Resolved = &v
+			}
 			out = append(out, t)
 			continue
 		}
@@ -481,8 +487,7 @@ type prose struct {
 var skippedHTML = map[string]bool{"a": true, "code": true, "kbd": true, "pre": true, "samp": true, "tt": true, "var": true, "script": true, "style": true}
 
 var (
-	htmlTagRE  = regexp.MustCompile(`(?s)^<(/?)([A-Za-z][A-Za-z0-9-]*)(.*)>$`)
-	htmlHrefRE = regexp.MustCompile("(?is)(?:^|\\s)href\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'=<>`]+))")
+	htmlTagRE = regexp.MustCompile(`(?s)^<(/?)([A-Za-z][A-Za-z0-9-]*)(.*)>$`)
 )
 
 // htmlTag reads an inline HTML tag: whether it closes an element, its lowercase name
@@ -495,13 +500,26 @@ func htmlTag(raw string) (closing bool, name, attrs string, selfClosing bool) {
 	return m[1] == "/", strings.ToLower(m[2]), m[3], strings.HasSuffix(m[3], "/")
 }
 
-// htmlHref is the href attribute of an <a> tag's attributes, entities decoded.
-func htmlHref(attrs string) string {
-	m := htmlHrefRE.FindStringSubmatch(attrs)
-	if m == nil {
+// htmlHref is the href attribute of an <a> start tag (raw, as written), entities
+// decoded, read by an HTML tokenizer: "href=" inside another attribute's quoted value
+// (a title quoting an example) is that value, not a destination.
+func htmlHref(raw string) string {
+	z := html.NewTokenizer(strings.NewReader(raw))
+	if tt := z.Next(); tt != html.StartTagToken && tt != html.SelfClosingTagToken {
 		return ""
 	}
-	return html.UnescapeString(m[1] + m[2] + m[3])
+	if name, hasAttr := z.TagName(); string(name) != "a" || !hasAttr {
+		return ""
+	}
+	for {
+		k, v, more := z.TagAttr()
+		if string(k) == "href" {
+			return string(v)
+		}
+		if !more {
+			return ""
+		}
+	}
 }
 
 func rawHTML(h *ast.RawHTML, src []byte) string {
@@ -580,9 +598,10 @@ func (p *prose) inline(n ast.Node, src []byte) {
 	}
 	switch v := n.(type) {
 	case *ast.RawHTML:
-		closing, name, attrs, self := htmlTag(rawHTML(v, src))
+		raw := rawHTML(v, src)
+		closing, name, _, self := htmlTag(raw)
 		if !closing && name == "a" {
-			if href := htmlHref(attrs); href != "" {
+			if href := htmlHref(raw); href != "" {
 				p.links = append(p.links, proseLink{p.text.Len(), href})
 			}
 		}

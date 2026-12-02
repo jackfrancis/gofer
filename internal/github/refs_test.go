@@ -102,3 +102,37 @@ func TestRefSummary(t *testing.T) {
 		t.Errorf("a transferred issue = %+v, %v; want it keyed as asked, resolved to new/r#37", moved, err)
 	}
 }
+
+// A transferred reference whose destination answers 410 is gone there: the error
+// names the destination (by its canonical name, the transfer's /repositories/{id}
+// form resolved through the gate). One gone at the address asked names none.
+func TestRefSummaryGoneAtDestination(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/old/r/issues/12":
+			http.Redirect(w, r, "http://"+r.Host+"/repositories/77/issues/37", http.StatusMovedPermanently)
+			return
+		case "/repositories/77":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 77, "full_name": "new/r", "private": false})
+			return
+		case "/repositories/77/issues/37":
+			http.Error(w, "deleted", http.StatusGone)
+			return
+		case "/repos/old/r/issues/13":
+			http.Error(w, "deleted", http.StatusGone)
+			return
+		}
+		githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }).ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	c := NewClient(srv.Client(), srv.URL)
+	_, err := c.RefSummary(context.Background(), "tok", worklist.RefKey{Repo: "old/r", Number: 12})
+	var ge *RefGoneError
+	if !errors.Is(err, ErrRefGone) || !errors.As(err, &ge) || ge.Resolved != (worklist.RefKey{Repo: "new/r", Number: 37}) {
+		t.Fatalf("err = %v (%+v), want gone at new/r#37", err, ge)
+	}
+	_, err = c.RefSummary(context.Background(), "tok", worklist.RefKey{Repo: "old/r", Number: 13})
+	if !errors.Is(err, ErrRefGone) || errors.As(err, &ge) {
+		t.Fatalf("err = %v, want plain ErrRefGone for a deletion at the address asked", err)
+	}
+}

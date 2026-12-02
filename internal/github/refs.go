@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 
 	"github.com/jackfrancis/gofer/internal/worklist"
@@ -14,6 +15,18 @@ import (
 // stored summary of it should go. Any other error is transient, and a stored summary
 // stands.
 var ErrRefGone = errors.New("referenced item is not public or not found")
+
+// RefGoneError is ErrRefGone for a reference GitHub redirected (a transfer) to an
+// issue that then answered 404 or 410: Resolved names that destination, which passed
+// the public-only gate, so the deletion is recorded against the issue that was
+// actually gone, not only the address asked. A failure at the address asked, before
+// any redirect, is plain ErrRefGone.
+type RefGoneError struct {
+	Resolved worklist.RefKey
+}
+
+func (e *RefGoneError) Error() string        { return ErrRefGone.Error() }
+func (e *RefGoneError) Is(target error) bool { return target == ErrRefGone }
 
 // RefSummary reads what the radar shows of a referenced issue or pull request
 // (worklist.RefSummary), through the public-only gate like every per-repository
@@ -29,6 +42,15 @@ func (c *Client) RefSummary(ctx context.Context, token string, ref worklist.RefK
 	}
 	body, err := c.getIssue(ctx, token, repo, ref.Number)
 	if err != nil {
+		var se *statusError
+		if errors.As(err, &se) && se.at != nil && (se.status == http.StatusNotFound || se.status == http.StatusGone) {
+			if r, n, ok := c.issueAt(ctx, token, se.at); ok {
+				dest := worklist.RefKey{Repo: r, Number: n}
+				if !strings.EqualFold(dest.Repo, ref.Repo) || dest.Number != ref.Number {
+					return worklist.RefSummary{}, &RefGoneError{Resolved: dest}
+				}
+			}
+		}
 		return worklist.RefSummary{}, refErr(err)
 	}
 	var is struct {

@@ -97,7 +97,7 @@ func TestSelectionsDedupeCopies(t *testing.T) {
 func TestThreadAttachesReferences(t *testing.T) {
 	a, b := refFixture()
 	out := renderPage(t, pageData{View: "thread", User: &session.User{ID: "u1"}, ConvEnabled: true, Item: a,
-		RefIndex: map[string]worklist.WorkItem{worklist.RefIndexKey(b.ID): b}})
+		RefIndex: threadRefs(a, []worklist.WorkItem{a, b}, time.Now())})
 	head := out[strings.Index(out, `zz-thread-head`):]
 	head = head[:strings.Index(head, `zz-refs`)]
 	if strings.Contains(head, "Discuss") {
@@ -170,12 +170,66 @@ func TestAttachmentsSettleMovedAliasesInAnyOrder(t *testing.T) {
 	}
 	gone := worklist.RefSummary{Repo: "new/r", Number: 37, Gone: true, CheckedAt: time.Unix(200, 0)}
 	for _, refs := range [][]worklist.RefKey{{old, dest}, {dest, old}} {
-		if rows := newItemRow(parent([]worklist.RefSummary{alias, gone}, refs...), true, true, nil, nil).Attachments(); len(rows) != 0 {
+		p := parent([]worklist.RefSummary{alias, gone}, refs...)
+		if rows := newItemRow(p, true, true, nil, refIndex([]worklist.WorkItem{p})).Attachments(); len(rows) != 0 {
 			t.Errorf("refs %v: attachments = %+v, want none (the new address was found gone later)", refs, rows)
 		}
-		rows := newItemRow(parent([]worklist.RefSummary{alias}, refs...), true, true, nil, nil).Attachments()
+		p = parent([]worklist.RefSummary{alias}, refs...)
+		rows := newItemRow(p, true, true, nil, refIndex([]worklist.WorkItem{p})).Attachments()
 		if len(rows) != 1 || !rows[0].ReadOnly || rows[0].Item.ID != "github:new/r#37" {
 			t.Errorf("refs %v: attachments = %+v, want the alias's details once", refs, rows)
 		}
+	}
+}
+
+func refParent(id string, n int, refs []worklist.RefKey, info ...worklist.RefSummary) worklist.WorkItem {
+	return worklist.WorkItem{ID: id, Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: n,
+		BodyRefs: &worklist.RefList{Refs: refs}, RefInfo: info}}
+}
+
+// The latest conclusive check of an item counts wherever the item is named: a
+// deletion one parent saw hides the details another parent holds, a deletion found
+// at a transfer's destination hides the destination's cached details, and aliases
+// are followed through every transfer to an item the owner hid.
+func TestAttachmentsUseTheOwnersLatestCheck(t *testing.T) {
+	old, dest := worklist.RefKey{Repo: "old/r", Number: 12}, worklist.RefKey{Repo: "new/r", Number: 37}
+	t1, t2 := time.Unix(100, 0), time.Unix(200, 0)
+	alias := worklist.RefSummary{Repo: "old/r", Number: 12, Type: worklist.TypeIssue, Title: "Moved", State: "open", Resolved: &dest, CheckedAt: t1}
+
+	// Another parent saw the destination gone later.
+	p1 := refParent("github:o/r#1", 1, []worklist.RefKey{old}, alias)
+	p2 := refParent("github:o/r#2", 2, []worklist.RefKey{dest}, worklist.RefSummary{Repo: "new/r", Number: 37, Gone: true, CheckedAt: t2})
+	if rows := newItemRow(p1, true, true, nil, refIndex([]worklist.WorkItem{p1, p2})).Attachments(); len(rows) != 0 {
+		t.Errorf("another parent's later deletion: attachments = %+v, want none", rows)
+	}
+
+	// The old address redirected to a destination that answered 410; the parent's
+	// cached details of the destination are older.
+	p := refParent("github:o/r#1", 1, []worklist.RefKey{dest, old},
+		worklist.RefSummary{Repo: "new/r", Number: 37, Type: worklist.TypeIssue, Title: "Deleted", State: "open", CheckedAt: t1},
+		worklist.RefSummary{Repo: "old/r", Number: 12, Gone: true, Resolved: &dest, CheckedAt: t2})
+	if rows := newItemRow(p, true, true, nil, refIndex([]worklist.WorkItem{p})).Attachments(); len(rows) != 0 {
+		t.Errorf("gone at the destination: attachments = %+v, want none", rows)
+	}
+
+	// Two transfers: old -> new (this parent's check), new -> final (another's).
+	final := worklist.RefKey{Repo: "final/r", Number: 5}
+	hidden := worklist.WorkItem{ID: "github:final/r#5", Source: "github", GitHub: worklist.GitHubRef{Repo: "final/r", Number: 5, Title: "Final"}}
+	hidden.Meta.HiddenAt = time.Unix(1, 0)
+	p2 = refParent("github:o/r#2", 2, []worklist.RefKey{dest},
+		worklist.RefSummary{Repo: "new/r", Number: 37, Type: worklist.TypeIssue, Title: "Moved again", State: "open", Resolved: &final, CheckedAt: t2})
+	if rows := newItemRow(p1, true, true, nil, refIndex([]worklist.WorkItem{p1, p2, hidden})).Attachments(); len(rows) != 0 {
+		t.Errorf("hidden final destination: attachments = %+v, want none", rows)
+	}
+	hidden.Meta.HiddenAt = time.Time{}
+	rows := newItemRow(p1, true, true, nil, refIndex([]worklist.WorkItem{p1, p2, hidden})).Attachments()
+	if len(rows) != 1 || rows[0].ReadOnly || rows[0].Item.ID != hidden.ID {
+		t.Errorf("final destination on the radar: attachments = %+v, want its own row", rows)
+	}
+	// Not on the radar: the latest details, linked where the item is now.
+	rows = newItemRow(p1, true, true, nil, refIndex([]worklist.WorkItem{p1, p2})).Attachments()
+	if len(rows) != 1 || !rows[0].ReadOnly || rows[0].Item.ID != "github:final/r#5" || rows[0].Item.GitHub.Title != "Moved again" ||
+		rows[0].Item.GitHub.URL != "https://github.com/final/r/issues/5" {
+		t.Errorf("final destination off the radar: attachments = %+v", rows)
 	}
 }
