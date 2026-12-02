@@ -483,3 +483,120 @@ func TestClosedSearchHitReadRules(t *testing.T) {
 		}
 	})
 }
+
+// A direct read decides only what it can: a merge is final, an answer older than
+// the evidence in dispute settles nothing, an added item stays wanted as another
+// contributor's draft, and the read's decision survives relocation and renames.
+func TestClosedSearchHitReadLimits(t *testing.T) {
+	const key = "github:o/r#1"
+	hit := func(id int64, when string) string { return moveHit(id, "o/r", 1, "Search or issue", when) }
+	direct := func(id int64, when string, draft bool) map[string]string {
+		return map[string]string{"/repos/o/r/issues/1": hit(id, when), "/repos/o/r/pulls/1": withIssueID(tiePull(1, "Direct", tieOpened, when, draft), id+1000)}
+	}
+	// An archived close and a direct open read at the same second: the read wins the
+	// return, and relocation against that archive does not undo it.
+	t.Run("a verified return survives relocation", func(t *testing.T) {
+		a := prItem(1, worklist.Message{ID: "a", Role: worklist.RoleUser, Content: "A conversation"})
+		a.GitHub.IssueID = 101
+		a.GitHub.State = "closed"
+		a.GitHub.UpdatedAt = mustTime(tieAt)
+		a.Meta.CompletedAt = mustTime(tieAt)
+		a.Signals.OpenedAt = mustTime(tieOpened)
+		a.ID = worklist.ArchivedID(a)
+		b := prItem(1)
+		b.GitHub.IssueID = 202
+		s := worklist.NewMemoryStore()
+		s.Seed("owner", a, b)
+		runMoveRefresh(t, s, []string{closeHit(hit(101, tieAt))}, nil, nil, direct(101, tieAt, false))
+		if g := getItem(s, key); g.GitHub.IssueID != 101 || !g.OnRadar() || g.GitHub.State != "open" {
+			t.Errorf("id=%d onRadar=%v state=%s, want 101 open", g.GitHub.IssueID, g.OnRadar(), g.GitHub.State)
+		}
+	})
+	// An added PR, stored open (a closed hit ties it) or closed (an open hit ties
+	// it); the read shows another contributor's open draft. The owner asked for it.
+	t.Run("an added item stays wanted as a draft", func(t *testing.T) {
+		for _, wasClosed := range []bool{false, true} {
+			s := worklist.NewMemoryStore()
+			old := addedPR(1, mustTime(tieEarlier))
+			old.GitHub.IssueID = 101
+			old.GitHub.UpdatedAt = mustTime(tieAt)
+			h := closeHit(hit(101, tieAt))
+			if wasClosed {
+				old.GitHub.State = "closed"
+				h = hit(101, tieAt)
+			}
+			s.Seed("owner", old)
+			runMoveRefresh(t, s, []string{h}, nil, nil, direct(101, tieLater, true))
+			if g := getItem(s, key); !g.OnRadar() || !g.GitHub.Draft || !g.IsAdded() {
+				t.Errorf("stored closed=%v: onRadar=%v draft=%v added=%v, want an open added draft", wasClosed, g.OnRadar(), g.GitHub.Draft, g.IsAdded())
+			}
+		}
+	})
+	// The stored row is 101; the search closes 101; the read proves the path serves
+	// 202. 101 is displaced: retired, its conversation kept.
+	t.Run("a known displaced item is retired", func(t *testing.T) {
+		a := prItem(1, worklist.Message{ID: "a", Role: worklist.RoleUser, Content: "A's discussion"})
+		a.GitHub.IssueID = 101
+		a.GitHub.UpdatedAt = mustTime(tieAt)
+		a.Signals.OpenedAt = mustTime(tieOpened)
+		s := worklist.NewMemoryStore()
+		s.Seed("owner", a)
+		runMoveRefresh(t, s, []string{closeHit(hit(101, tieAt))}, nil, nil, direct(202, tieLater, false))
+		if g := getItem(s, key); g.OnRadar() || len(g.Thread) != 1 {
+			t.Errorf("id=%d onRadar=%v thread=%d, want 101 retired with its thread", g.GitHub.IssueID, g.OnRadar(), len(g.Thread))
+		}
+	})
+	// Read closed at T0, search closed at T1, added (read open) at T2: the older close
+	// contradicts the add and confirms nothing.
+	t.Run("a close older than the add confirms nothing", func(t *testing.T) {
+		b := addedPR(1, mustTime(tieLater))
+		b.GitHub.IssueID = 101
+		b.GitHub.UpdatedAt = mustTime(tieAt)
+		s := worklist.NewMemoryStore()
+		s.Seed("owner", b)
+		m := direct(101, tieEarlier, false)
+		for p, v := range m {
+			m[p] = closeHit(v)
+		}
+		runMoveRefresh(t, s, []string{closeHit(hit(101, tieAt))}, nil, nil, m)
+		if g := getItem(s, key); !g.OnRadar() {
+			t.Errorf("retired at %s, want the added item kept", g.GitHub.UpdatedAt)
+		}
+	})
+	// A recorded close ties an open hit; the read shows a merge with an older time.
+	// The merge is final, and a later open hit cannot revive the PR.
+	t.Run("a direct merge is final whatever its time", func(t *testing.T) {
+		b := prItem(1)
+		b.GitHub.IssueID = 101
+		b.GitHub.State = "closed"
+		b.GitHub.UpdatedAt = mustTime(tieAt)
+		b.Meta.CompletedAt = mustTime(tieAt)
+		s := worklist.NewMemoryStore()
+		s.Seed("owner", b)
+		m := direct(101, tieEarlier, false)
+		m["/repos/o/r/issues/1"] = strings.Replace(closeHit(m["/repos/o/r/issues/1"]), `"pull_request":{`, `"pull_request":{"merged_at":"`+tieEarlier+`",`, 1)
+		m["/repos/o/r/pulls/1"] = strings.Replace(closeHit(m["/repos/o/r/pulls/1"]), `"state":"closed"`, `"state":"closed","merged_at":"`+tieEarlier+`"`, 1)
+		runMoveRefresh(t, s, []string{hit(101, tieAt)}, nil, nil, m)
+		if g := getItem(s, key); !g.GitHub.Merged || g.OnRadar() {
+			t.Errorf("merged=%v onRadar=%v, want retired merged", g.GitHub.Merged, g.OnRadar())
+		}
+		runMoveRefresh(t, s, []string{hit(101, tieLater)}, nil, nil, m)
+		if g := getItem(s, key); g.OnRadar() {
+			t.Error("a later open hit revived the merged PR")
+		}
+	})
+	// An added PR whose repository was renamed: the direct read at the new address is
+	// open (T2), the search's copy there closed (T1). The read wins the new path.
+	t.Run("a renamed added item's open read beats a lagging close", func(t *testing.T) {
+		s, a := seedMoved(t, false, false)
+		a.GitHub.UpdatedAt = mustTime(tieEarlier)
+		a.AddedAt = mustTime(tieLater)
+		s.Seed("owner", a)
+		next := moveHit(101, "o/new", 1, "Reopened", tieLater)
+		stale := closeHit(moveHit(101, "o/new", 1, "Closed before add", tieAt))
+		runMoveRefresh(t, s, []string{stale}, nil, map[string]string{"o/r": "o/new"}, map[string]string{"/repos/o/r/issues/1": next, "/repos/o/new/issues/1": next})
+		if g := getItem(s, "github:o/new#1"); !g.OnRadar() || !g.IsAdded() || g.GitHub.State != "open" || len(g.Thread) != 1 {
+			t.Errorf("new path onRadar=%v added=%v state=%s thread=%d, want open, added, with the conversation", g.OnRadar(), g.IsAdded(), g.GitHub.State, len(g.Thread))
+		}
+	})
+}

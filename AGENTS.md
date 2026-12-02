@@ -124,11 +124,18 @@ merge is final, otherwise only a strictly later update time beats the read, whic
 settles a same-second tie (`agent.overRead`, in `returning`). An unmerged close that
 ties a stored open state, or for an added item predates the add (Add Work read it
 open but stores no update time), is read directly first (`agent.resolveTies`, the
-reverse of its reopen tie): open and no older than the hit, it stays; an older open
-answer confirms nothing, and an unconfirmed close is held as stored; a read naming
-another GitHub issue ID than the hit is a path conflict, and the hit is dropped.
-Every tie read ends in one write per item, the hit replaced by what the read showed,
-never a retirement beside a live copy, so the add and owner state ride on it.
+reverse of its reopen tie): a merged read is final whatever its time; an answer
+older than the evidence in dispute (an open read older than the close, a close older
+than the add) settles nothing and the item is held as stored; open and no older than
+the hit, it stays; a read naming another GitHub issue ID than the hit is a path
+conflict: a stored row known to be the hit's item is displaced and retired, one of
+unknown identity stays and the hit is dropped. An added item stays wanted when a
+read shows another contributor's draft, in either tie direction. Every tie read ends
+in one write per item, the hit replaced by what the read showed, never a retirement
+beside a live copy, so the add and owner state ride on it. Relocation keeps a direct
+read's decision (`AtPath`): only a newer state than the read (`overRead`) supersedes
+it there. An added item read open at a renamed repository's new path replaces a
+lagging search hit there unless the hit is newer (`agent.withMovedReads`).
 Whatever the reconciliation leaves closed or merged is then retired, partial fetch
 or not, keeping a retired copy's retirement time (`agent.retireClosed`); no write
 retires with a zero time (`agent.retiredSince`), and a stored close or merge never

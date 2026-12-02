@@ -299,7 +299,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	if n := len(added.open) + len(added.retired) + added.unread; n > 0 {
 		log.Info("ingest: read added items", "open", len(added.open), "retired", len(added.retired), "unread", added.unread)
 	}
-	items = append(slices.Clone(items), added.open...)
+	items = withMovedReads(append(slices.Clone(items), added.open...), added.moved)
 	// A hit older than the stored state does not write its GitHub fields
 	// (keepNewerState), only its review-request membership, and it still proves its
 	// item open, so retirement counts every hit.
@@ -828,24 +828,24 @@ const tieReserve = enrichReserve
 
 // resolveTies settles, by a direct read (github.Client.FetchItem), each search hit
 // whose state the times cannot decide against the stored copy of the same item. A
-// merge is final and needs no read. Every outcome is one write per item: the hit,
-// replaced by what the read showed (named in settled, which keepNewerState takes as
-// it is), or the stored state (named in held), never a second write beside the hit,
-// so the rest of the reconciliation (the owner state, the add, the thread) applies
-// to the one that lands. A read naming another GitHub issue ID than the hit is a
-// path conflict, not a copy of that item. Two cases:
+// merged hit is final and needs no read; a merged read is final too, whatever its
+// time. Every outcome is one write per item: the hit, replaced by what the read
+// showed (named in settled, which keepNewerState takes as it is), or the stored state
+// (named in held), never a second write beside the hit, so the rest of the
+// reconciliation (the owner state, the add, the thread) applies to the one that
+// lands. Another contributor's draft is off the radar unless the owner added the item
+// by name: then the draft read is open work like any other. Two cases:
 //
 // A recorded close ties with an open hit: equal update times, so newerState keeps
 // the close. GitHub can close and reopen an item within one second, and a search can
 // lag a close by less than one, so the tie alone cannot decide, and what the read
 // shows is what is written, never the hit (with the hit's review-request membership,
 // which only the search knows):
-//   - open, no older than the recorded close, and not another contributor's draft: a
-//     genuine reopen;
-//   - another contributor's open draft: retired with the draft state read, keeping
-//     the retirement time;
-//   - closed with a newer state (a merge since, a later close): that state, retired
-//     (retireClosed), so a later search lagging it cannot undo it either;
+//   - merged: the merge, retired (retireClosed);
+//   - open, no older than the recorded close: a genuine reopen, or for another
+//     contributor's draft the owner did not add, retired with the draft state read,
+//     keeping the retirement time;
+//   - closed with a newer state (a later close): that state, retired;
 //   - anything else (closed no newer, older than the recorded close, another item,
 //     unreadable): the close stands (a stale hit must never undo a real close), and
 //     the next refresh asks again.
@@ -855,15 +855,18 @@ const tieReserve = enrichReserve
 // added, a close no later than the add, which Add Work made only after reading the
 // item open (it records no update time). The close must not remove work GitHub may
 // still show open:
+//   - merged: the merge stands;
+//   - older than the evidence in dispute (an open answer older than the close, or a
+//     close older than the add, which contradicts what Add Work read): it settles
+//     nothing, and the item stays as stored (held);
 //   - closed: the close stands, the read's state written when newer;
-//   - open, no older than the hit (not another contributor's draft): the hit lagged a
-//     reopen, and the read is written;
-//   - another contributor's open draft, no older than the hit: retired as
+//   - open (no older than the hit): the hit lagged a reopen, and the read is written,
+//     or for another contributor's draft the owner did not add, retired as
 //     retireDrafts retires one;
-//   - another GitHub item: the hit is dropped (it is not what holds the path);
-//   - open but older than the hit, unreadable or not reached: an older answer
-//     confirms nothing, so the item stays as stored (held), and the next refresh
-//     asks again.
+//   - another GitHub item at the path: the hit is not a copy of it. A stored row
+//     positively known to be the hit's item is displaced, retired with its
+//     conversation kept; one of unknown identity stays, and the hit is dropped;
+//   - unreadable or not reached: held, and the next refresh asks again.
 //
 // The reads run inside the run's time less tieReserve, at most maxTieReads of them.
 // fetched is not changed.
@@ -928,10 +931,16 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 		it := read.Item
 		it.ID, it.GitHub.Repo = old.ID, old.GitHub.Repo
 		if hit.GitHub.IssueID != 0 && it.GitHub.IssueID != 0 && hit.GitHub.IssueID != it.GitHub.IssueID {
-			// Another GitHub item holds the path: the hit is not a copy of it.
+			// Another GitHub item holds the path: the hit is not a copy of it. A stored
+			// row positively known to be the hit's item is displaced from the path, and
+			// retired (its conversation kept); one of unknown identity stays as stored.
 			if closing[i] {
-				drop[i] = true
-				delete(held, hit.ID)
+				if old.GitHub.IssueID == hit.GitHub.IssueID {
+					settle(i, retire(old, now))
+				} else {
+					drop[i] = true
+					delete(held, hit.ID)
+				}
 			}
 			continue
 		}
@@ -939,18 +948,31 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 			continue
 		}
 		it = withHitMembership(it, hit)
+		// Another contributor's draft is off the radar, unless the owner added it by
+		// name: then the draft read is open work like any other.
+		othersDraft := read.OthersDraft && !old.IsAdded()
 		if closing[i] {
-			older := it.GitHub.UpdatedAt.Before(hit.GitHub.UpdatedAt)
+			// A merge is final. Otherwise an answer older than the evidence in dispute
+			// (the close, and the add, which Add Work made after reading the item open)
+			// settles nothing.
+			evidence := hit.GitHub.UpdatedAt
+			if old.IsAdded() && old.AddedAt.After(evidence) {
+				evidence = old.AddedAt
+			}
 			switch {
+			case it.GitHub.Merged:
+				settle(i, it)
+			case it.GitHub.UpdatedAt.Before(hit.GitHub.UpdatedAt),
+				isClosed(it) && it.GitHub.UpdatedAt.Before(evidence):
+				// An older open answer confirms neither the close nor a reopen, and a
+				// close older than the add contradicts what Add Work read.
 			case isClosed(it):
 				if newerState(it, hit) {
 					settle(i, it)
 				} else {
 					delete(held, hit.ID) // the hit's close stands
 				}
-			case older:
-				// An open answer from before the close confirms neither it nor a reopen.
-			case read.OthersDraft:
+			case othersDraft:
 				if d := retireDrafts(map[string]worklist.WorkItem{it.ID: it}, []worklist.WorkItem{old}, now); len(d) == 1 {
 					settle(i, d[0])
 				}
@@ -960,6 +982,8 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 			continue
 		}
 		switch {
+		case it.GitHub.Merged:
+			settle(i, it) // a merge is final, whatever its time
 		case it.GitHub.UpdatedAt.Before(old.GitHub.UpdatedAt):
 		case isClosed(it):
 			// Recorded only if the read holds a newer state than the store; retired
@@ -967,7 +991,7 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 			if newerState(it, old) {
 				settle(i, it)
 			}
-		case read.OthersDraft:
+		case othersDraft:
 			// Still retired, as retireDrafts keeps one: the retirement time stands.
 			settle(i, retire(it, retiredSince(old, now)))
 		default:
@@ -1019,7 +1043,8 @@ func retiredSince(old worklist.WorkItem, now time.Time) time.Time {
 //     read, and whatever write-back chunk archived the row).
 //   - the move never rolls the state back: when such a row records a newer state of
 //     the item than the observation (newerState: a confirmed merge, then an older
-//     open hit under the new name), the write is that row's snapshot at the new path,
+//     open hit under the new name; for a direct read at its path, overRead, so the
+//     read keeps a same-second tie), the write is that row's snapshot at the new path,
 //     with what the payload proves (labels, author, assignee) and its radar
 //     eligibility (closed, or another contributor's draft, retires it) from that same
 //     snapshot, as a confirmed return is written (returning); a review request it
@@ -1071,7 +1096,15 @@ func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried m
 		if !others {
 			continue
 		}
-		if newerState(newest, it) {
+		// A write read directly at its path just now (AtPath: confirmReturns,
+		// confirmedClosures) has already been weighed against the snapshots known, the
+		// read settling a same-second tie; only a newer state than the read (overRead:
+		// a merge, a strictly later time) supersedes it here.
+		superseded := newerState(newest, it)
+		if it.GitHub.AtPath {
+			superseded = overRead(newest, it)
+		}
+		if superseded {
 			w, why := returning(it, newest, it, false, false, fetch.Viewer, fetch.ReviewRequestsComplete, now)
 			w.GitHub.Repo, w.GitHub.URL, w.GitHub.AtPath = it.GitHub.Repo, it.GitHub.URL, it.GitHub.AtPath
 			if why.carried {
