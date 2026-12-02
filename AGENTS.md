@@ -133,8 +133,8 @@ marks each observation whose issue ID a stored row under another ID records
 (`worklist.MergeRunItems`) moves the item's thread, read cursor, hidden flag and
 creation time to it from the row that holds them (what a refresh carries, such as a pending review
 request after a partial review search, comes from that item's live row by issue ID,
-and from its active row whenever the row at its new ID is a retired copy of it, a
-rename and back, `agent.reconcileFetched`), chosen by issue ID inside the
+from its active row before any retired copy, whether the new ID holds a retired
+copy of it, a rename and back, or no row, `agent.reconcileFetched`), chosen by issue ID inside the
 store's transaction (`worklist.HoldsOwnerState` on the full rows, never the run's
 threadless read; a live row before an archive, so a source archived by an earlier
 write-back chunk of the same refresh is still found; an empty archive of the item at
@@ -322,7 +322,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   legacy position key; the chained synthesis is dispatched for that row. A run's
   first read finds the turn the same way (`worklist.ReadItem`, `movedTurnCandidates`,
   only when the addressed row lacks it), so a run queued before the move answers the
-  turn where it is now, under that row's ID. A write-back that carries no model proposal or research
+  turn where it is now, under that row's ID; only a live row counts there, never an
+  archive, whose path another item took (a turn held only in an archive has no live
+  read, so the run answers nothing). A write-back that carries no model proposal or research
   adjustment (`Signals.Proposed` / `Signals.Research`) keeps the stored one
   (`worklist.KeepModelSignals`), and every workload pass sends only the model signal
   it derived (ingest and enrich none, rank only the proposal), never the copy it

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -224,7 +225,11 @@ const LatestUserTurn = "@latest-user"
 // conversation (a rename, MergeRunItems) after the run was dispatched: the read then
 // returns the row holding it among those recording the same GitHub issue ID
 // (movedTurnCandidates, as a reply is routed, replyTarget), under that row's ID, so
-// the run answers the turn where it is now. Only a missing turn costs the lookup.
+// the run answers the turn where it is now. Only a live row is such an address: an
+// archive (ArchivedID) still names the path another item took, so a run reading it
+// would read that item's GitHub context; a turn held only there is not found here
+// (the run has nothing to answer), though a reply already computed is still routed to
+// it. Only a missing turn costs the lookup.
 func ReadItem(ctx context.Context, store Store, ownerID, id, turn string) (WorkItem, bool, error) {
 	it, ok, err := store.Get(ctx, ownerID, id)
 	if err != nil {
@@ -245,14 +250,18 @@ func ReadItem(ctx context.Context, store Store, ownerID, id, turn string) (WorkI
 	return ThreadWindow(it, turn, MaxItemBytes), true, nil
 }
 
-// movedTurnRow finds the row holding turn among those a conversation addressed to id
-// may have moved to (movedTurnCandidates), reading rows without threads to find them.
+// movedTurnRow finds the live row holding turn among those a conversation addressed
+// to id may have moved to (movedTurnCandidates), reading rows without threads to find
+// them. Archives are skipped: their path is not the item's address.
 func movedTurnRow(ctx context.Context, store Store, ownerID, id, turn string) (WorkItem, bool, error) {
 	briefs, err := store.Briefs(ctx, ownerID, BriefQuery{})
 	if err != nil {
 		return WorkItem{}, false, err
 	}
 	for _, cand := range movedTurnCandidates(briefs, id) {
+		if strings.Contains(cand, "@") {
+			continue
+		}
 		it, ok, err := store.Get(ctx, ownerID, cand)
 		if err != nil {
 			return WorkItem{}, false, err

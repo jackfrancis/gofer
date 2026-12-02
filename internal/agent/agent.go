@@ -430,7 +430,13 @@ func reconcileFetched(fetched, existing []worklist.WorkItem, reviewsComplete boo
 			// whichever snapshot supplies the title and state. Otherwise new work, or
 			// a different GitHub item at a reused ID: nothing of the stored item's
 			// carries over (the merge archives it).
-			old, ok = live[fetched[i].GitHub.IssueID]
+			// The item's active row, when it has one, holds its current evidence: a
+			// retired copy under a former name (left behind by an earlier move) may
+			// sort as recent, a rename leaving updated_at unchanged.
+			old, ok = active[fetched[i].GitHub.IssueID]
+			if !ok {
+				old, ok = live[fetched[i].GitHub.IssueID]
+			}
 			if !ok || fetched[i].GitHub.IssueID == 0 || old.ID == fetched[i].ID {
 				continue
 			}

@@ -1733,3 +1733,74 @@ func TestRunIngestItemPullWithoutANodeID(t *testing.T) {
 		t.Fatalf("merge attributed to issue %d when the second response had no node ID", got.GitHub.IssueID)
 	}
 }
+
+// A and B have used the same path. A has a queued question, but after B
+// replaces it the only row with A's turn is the (retired) archive, not a
+// current address for A. Live data from B must never be given to A's question.
+func TestConverseArchivedTurnGetsNoReplacementContext(t *testing.T) {
+	s, a := returnFixture(t, false)
+	if b := getItem(s, a.ID); b.GitHub.IssueID != 202 {
+		t.Fatal("fixture didn't establish the new occupant")
+	}
+	const body = "This description belongs only to replacement PR B."
+	issue := strings.Replace(moveHit(202, "o/r", 1, "Current B", tieLater), `"id":202`, `"id":202,"node_id":"PR_B","body":"`+body+`"`, 1)
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case "/repos/o/r/issues/1":
+			fmt.Fprint(w, issue)
+		case "/repos/o/r/pulls/1":
+			fmt.Fprint(w, `{"id":1202,"node_id":"PR_B","number":1,"state":"open","base":{"ref":"main","repo":{"full_name":"o/r"}},"head":{"sha":"0123456789012345678901234567890123456789"}}`)
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	defer srv.Close()
+	model := &fakeConverser{reply: "An answer"}
+	if err := Run(context.Background(), Params{JobType: JobConverse, ItemID: a.ID, Turn: a.TurnKey(0), GitHubBaseURL: srv.URL, Client: srv.Client(), Converser: model}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(model.gotSource, body) {
+		t.Fatalf("model for archived item %s (issue %d) received the description of current issue 202: %q", model.gotItem.ID, model.gotItem.GitHub.IssueID, model.gotSource)
+	}
+}
+
+// Review requests belong to the active row by issue ID even when moving to a
+// previously unseen path. Repo renames need not change the issue's updated_at.
+func TestRunIngestSecondMoveCarriesTheActiveRequest(t *testing.T) {
+	s, a := seedMoved(t, false, false)
+	a.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested}
+	a.Signals.ReviewRequestedBy = "bob"
+	s.Seed("owner", a)
+	// The retired o/r alias sorts before active o/z, both with the same timestamp.
+	z := moveHit(101, "o/z", 1, "A", tieAt)
+	runMoveRefresh(t, s, []string{z}, []string{z}, nil, nil)
+	if r, z := getItem(s, a.ID), getItem(s, "github:o/z#1"); r.OnRadar() || !z.OnRadar() || !slices.Contains(z.Signals.Reasons, worklist.ReasonReviewRequested) || !r.GitHub.UpdatedAt.Equal(z.GitHub.UpdatedAt) {
+		t.Fatal("failed to establish the first move and pending request")
+	}
+	// Only the involves search found the item; nothing says the request ended.
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+			fmt.Fprint(w, `{"total_count":0,"items":[],"incomplete_results":true}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "is:pr") && strings.Contains(q, "involves:@me"):
+			fmt.Fprint(w, moveSearch([]string{moveHit(101, "o/new", 1, "A", tieAt)}))
+		case r.URL.Path == "/search/issues":
+			fmt.Fprint(w, moveSearch(nil))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	got := getItem(s, "github:o/new#1")
+	if !slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested) {
+		t.Fatalf("active PR %d lost the pending review request under new path; reasons=%v", got.GitHub.IssueID, got.Signals.Reasons)
+	}
+}
