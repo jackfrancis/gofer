@@ -10,23 +10,29 @@ import "time"
 //   - an alias, per address some item's latest conclusive check of it found GitHub
 //     answering from elsewhere (a transfer or rename: RefSummary.Shown, a Gone
 //     result's destination and a superseded check's included), and when that check
-//     was made;
+//     was made. An alias is retired once any check, of any address, found GitHub
+//     answering from the aliased address itself later (served): it had not moved on
+//     by then, wherever the walk to it began;
 //   - Final, an address with its aliases followed forward in time: from an alias
 //     observed at t, only an alias of the next address observed after t is followed,
 //     since GitHub answering from that address at t means it had not moved on by
 //     then. So a repository renamed and renamed back settles on the latest rename
 //     from whichever address the walk begins at. The walk stops at an item the caller
 //     holds (stop);
-//   - Latest, per final item, the latest check of any address of it by any item kept
-//     current (current: enrich settles only items on the radar, so another item's
-//     details may be older than a check it never saw): details, Gone, or Superseded.
-//     Only details are shown, so a deletion or a superseded check hides whatever
-//     older details another item holds.
+//   - Latest, per final item, the latest evidence of what it shows (RefSummary.Evidence,
+//     ordered by ObservedAt) from any address of it, by any item kept current
+//     (current: enrich settles only items on the radar, so another item's details
+//     may be older than a check it never saw): details, Gone, or details superseded
+//     by a later observation. Only details are shown, so a deletion or a
+//     supersession hides whatever older details another item holds. A supersession
+//     that is no evidence (an item back on the radar, asked to check again) counts
+//     against nothing.
 //
 // A nil resolver knows nothing: every address is its own final item.
 type RefResolver struct {
 	stop   func(key string) bool
 	alias  map[string]refHop
+	served map[string]time.Time
 	latest map[string]RefSummary
 }
 
@@ -45,7 +51,7 @@ func ResolveRefs(stop func(key string) bool, current func(WorkItem) bool, lists 
 	if stop == nil {
 		stop = func(string) bool { return false }
 	}
-	v := &RefResolver{stop: stop, alias: map[string]refHop{}, latest: map[string]RefSummary{}}
+	v := &RefResolver{stop: stop, alias: map[string]refHop{}, served: map[string]time.Time{}, latest: map[string]RefSummary{}}
 	byAddr := map[string]RefSummary{}
 	var content []RefSummary
 	for _, items := range lists {
@@ -56,63 +62,88 @@ func ResolveRefs(stop func(key string) bool, current func(WorkItem) bool, lists 
 					continue // an attempt that read nothing
 				}
 				k := s.Ref().key()
-				if old, ok := byAddr[k]; !ok || laterCheck(s, old) {
+				if old, ok := byAddr[k]; !ok || s.CheckedAt.After(old.CheckedAt) {
 					byAddr[k] = s
 				}
-				if cur {
+				if sh := s.Shown().key(); s.CheckedAt.After(v.served[sh]) {
+					v.served[sh] = s.CheckedAt
+				}
+				if cur && s.Evidence() {
 					content = append(content, s)
 				}
 			}
 		}
 	}
 	for k, s := range byAddr {
-		if sh := s.Shown(); sh.key() != k {
+		if sh := s.Shown(); sh.key() != k && !v.served[k].After(s.CheckedAt) {
 			v.alias[k] = refHop{to: sh, at: s.CheckedAt}
 		}
 	}
 	for _, s := range content {
 		f := v.Final(s.Ref()).key()
-		if old, ok := v.latest[f]; !ok || laterCheck(s, old) {
+		if old, ok := v.latest[f]; !ok || outranks(s, old) {
 			v.latest[f] = s
 		}
 	}
 	return v
 }
 
-// laterCheck reports whether s outranks old: checked later, or at the same time
-// without details where old has them (a deletion or supersession is not undone by
-// the same moment's details).
-func laterCheck(s, old RefSummary) bool {
-	if !s.CheckedAt.Equal(old.CheckedAt) {
-		return s.CheckedAt.After(old.CheckedAt)
+// outranks reports whether evidence s outranks old: observed later (ObservedAt), or
+// at the same moment and more decisive: a deletion over details, details over a
+// supersession (whose evidence is most likely those very details).
+func outranks(s, old RefSummary) bool {
+	if t, u := s.ObservedAt(), old.ObservedAt(); !t.Equal(u) {
+		return t.After(u)
 	}
-	return !s.Displayable() && old.Displayable()
+	return weight(s) > weight(old)
+}
+
+func weight(s RefSummary) int {
+	switch {
+	case s.Gone:
+		return 2
+	case s.Displayable():
+		return 1
+	}
+	return 0
 }
 
 // Final is the item r names now: r with its aliases followed forward in time,
 // stopping at an address the caller holds an item for.
 func (v *RefResolver) Final(r RefKey) RefKey {
+	f, _ := v.FinalAt(r)
+	return f
+}
+
+// FinalAt is Final, with the time of the latest observation the walk relied on: the
+// last alias it followed, or a later check that found GitHub answering from the
+// address it ended at (zero when it followed none and none did).
+func (v *RefResolver) FinalAt(r RefKey) (RefKey, time.Time) {
 	if v == nil {
-		return r
+		return r, time.Time{}
 	}
 	var since time.Time
 	seen := map[string]bool{}
 	for first := true; ; first = false {
 		k := r.key()
 		if v.stop(k) || seen[k] {
-			return r
+			return r, since
 		}
 		seen[k] = true
 		hop, ok := v.alias[k]
 		if !ok || (!first && !hop.at.After(since)) {
-			return r // no later move observed
+			// no later move observed
+			if t := v.served[k]; t.After(since) {
+				since = t
+			}
+			return r, since
 		}
 		r, since = hop.to, hop.at
 	}
 }
 
-// Latest is the latest check of final item f (any address of it, by any item kept
-// current), as recorded: keyed by the address that check asked.
+// Latest is the latest evidence of what final item f shows (any address of it, by
+// any item kept current), as recorded: keyed by the address that check asked.
 func (v *RefResolver) Latest(f RefKey) (RefSummary, bool) {
 	if v == nil {
 		return RefSummary{}, false

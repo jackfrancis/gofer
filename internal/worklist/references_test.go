@@ -249,10 +249,14 @@ func TestRefResolverSettlesCycles(t *testing.T) {
 	if s, ok := v.Latest(a); !ok || s.Title != "new" {
 		t.Fatalf("Latest = %+v, %v; want the later check", s, ok)
 	}
-	// A stop on the cycle still wins.
+	// GitHub answered from a at 200, which retires a's older redirect to b.
+	if _, ok := v.alias[a.key()]; ok {
+		t.Fatalf("a's redirect to b, older than a answering itself, is still followed")
+	}
+	// A stop on the walk still wins.
 	v = ResolveRefs(func(k string) bool { return k == b.key() }, nil, items)
-	if f := v.Final(a); f != b {
-		t.Fatalf("Final(a) with b held = %v, want b/r#5", f)
+	if f := v.Final(b); f != b {
+		t.Fatalf("Final(b) with b held = %v, want b/r#5", f)
 	}
 }
 
@@ -264,7 +268,7 @@ func TestSupersededReferences(t *testing.T) {
 	dest := RefKey{Repo: "new/r", Number: 3}
 	t1, t2 := time.Unix(100, 0).UTC(), time.Unix(150, 0).UTC()
 	det := RefSummary{Repo: "old/r", Number: 3, Type: TypeIssue, Title: "x", State: "open", Resolved: &dest, CheckedAt: t1, TriedAt: t2}
-	sup := det.Supersede()
+	sup := det.Supersede(time.Time{})
 	if sup.Displayable() || !sup.Superseded || sup.Title != "" || sup.Shown() != dest || !sup.CheckedAt.Equal(t1) || !sup.LastTried().Equal(t2) {
 		t.Fatalf("Supersede = %+v", sup)
 	}
@@ -309,7 +313,7 @@ func TestSupersededReferences(t *testing.T) {
 // count.
 func TestRefResolverContentFromCurrentItems(t *testing.T) {
 	x, y := RefKey{Repo: "o/x", Number: 1}, RefKey{Repo: "o/y", Number: 1}
-	sup := RefSummary{Repo: "o/x", Number: 1, Superseded: true, CheckedAt: time.Unix(100, 0)}
+	sup := RefSummary{Repo: "o/x", Number: 1, Superseded: true, CheckedAt: time.Unix(100, 0), SupersededAt: time.Unix(160, 0)}
 	old := RefSummary{Repo: "o/x", Number: 1, Type: TypeIssue, Title: "deleted", State: "open", Resolved: &y, CheckedAt: time.Unix(150, 0)}
 	items := []WorkItem{
 		{ID: "github:o/r#1", GitHub: GitHubRef{RefInfo: []RefSummary{sup}}},
@@ -321,5 +325,57 @@ func TestRefResolverContentFromCurrentItems(t *testing.T) {
 	}
 	if s, ok := v.Latest(y); !ok || s.Displayable() {
 		t.Fatalf("Latest = %+v, %v; want the current item's superseded check, not the retired item's later details", s, ok)
+	}
+}
+
+// A supersession is ordered by the evidence that made it: a delayed read made before
+// that evidence restores nothing, in the item's own merge or against another item's
+// copy, and only a read after it does. A supersession that is no evidence counts
+// against nothing.
+func TestSupersessionEvidence(t *testing.T) {
+	x := RefKey{Repo: "ext/r", Number: 9}
+	at := func(m int) time.Time { return time.Date(2026, 1, 1, 10, m, 0, 0, time.UTC) }
+	det := func(m int) RefSummary {
+		return RefSummary{Repo: "ext/r", Number: 9, Type: TypeIssue, Title: "deleted", State: "open", CheckedAt: at(m)}
+	}
+	sup := det(0).Supersede(at(10))
+	refs := &RefList{Refs: []RefKey{x}}
+	stored := WorkItem{GitHub: GitHubRef{BodyRefs: refs, RefInfo: []RefSummary{sup}}}
+	in := WorkItem{GitHub: GitHubRef{RefInfo: []RefSummary{det(5)}}}
+	KeepReferences(&in, stored)
+	if got := in.GitHub.RefInfo[0]; got.Displayable() || !got.SupersededAt.Equal(at(10)) || !got.CheckedAt.Equal(at(5)) {
+		t.Fatalf("a delayed 10:05 read = %+v, want it superseded by the 10:10 evidence, its redirect time kept", got)
+	}
+	in = WorkItem{GitHub: GitHubRef{RefInfo: []RefSummary{det(15)}}}
+	KeepReferences(&in, stored)
+	if got := in.GitHub.RefInfo[0]; !got.Displayable() {
+		t.Fatalf("a 10:15 read = %+v, want its details", got)
+	}
+
+	p1 := WorkItem{ID: "github:o/r#1", GitHub: GitHubRef{RefInfo: []RefSummary{sup}}}
+	p2 := WorkItem{ID: "github:o/r#2", GitHub: GitHubRef{RefInfo: []RefSummary{det(5)}}}
+	if s, _ := ResolveRefs(nil, nil, []WorkItem{p1, p2}).Latest(x); s.Displayable() {
+		t.Fatalf("another item's delayed read outranked the evidence: %+v", s)
+	}
+	p1.GitHub.RefInfo = []RefSummary{det(5).Supersede(time.Time{})}
+	if s, _ := ResolveRefs(nil, nil, []WorkItem{p1, p2}).Latest(x); !s.Displayable() {
+		t.Fatalf("a supersession with no evidence hid another item's details: %+v", s)
+	}
+}
+
+// A check that found GitHub answering from B itself retires B's older redirect, from
+// whichever address the walk begins.
+func TestRefResolverServedRetiresRedirect(t *testing.T) {
+	a, b, c := RefKey{Repo: "a/r", Number: 5}, RefKey{Repo: "b/r", Number: 5}, RefKey{Repo: "c/r", Number: 5}
+	items := []WorkItem{{GitHub: GitHubRef{RefInfo: []RefSummary{
+		{Repo: "b/r", Number: 5, Title: "obsolete", State: "open", Resolved: &c, CheckedAt: time.Unix(100, 0)},
+		{Repo: "a/r", Number: 5, Title: "current", State: "open", Resolved: &b, CheckedAt: time.Unix(200, 0)},
+	}}}}
+	v := ResolveRefs(nil, nil, items)
+	if fa, fb := v.Final(a), v.Final(b); fa != b || fb != b {
+		t.Fatalf("Final(a) = %v, Final(b) = %v; want both b/r#5", fa, fb)
+	}
+	if s, _ := v.Latest(b); s.Title != "current" {
+		t.Fatalf("Latest(b) = %+v, want the later check", s)
 	}
 }

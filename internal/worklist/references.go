@@ -124,6 +124,28 @@ type RefSummary struct {
 	// and when (CheckedAt, TriedAt), so the redirect still counts and rotation still
 	// orders it by its own attempts. Nothing shows it until this item checks it again.
 	Superseded bool `json:"superseded,omitempty"`
+	// SupersededAt is when the observation that superseded the details was made (the
+	// later check that contradicted them): only details read after it restore them
+	// (ObservedAt), and it stands as that evidence against other items' older details
+	// after the check itself is gone. Zero for a supersession that is no evidence
+	// (an item back on the radar only needs to check again).
+	SupersededAt time.Time `json:"superseded_at,omitempty"`
+}
+
+// ObservedAt is the latest observation the summary stands for: its check, or the
+// later evidence that superseded it.
+func (s RefSummary) ObservedAt() time.Time {
+	if s.Superseded && s.SupersededAt.After(s.CheckedAt) {
+		return s.SupersededAt
+	}
+	return s.CheckedAt
+}
+
+// Evidence reports whether the summary says anything about what the issue shows
+// now: details, Gone, or details superseded by a later observation (SupersededAt).
+// A supersession with no evidence (SupersedeRefInfo) only asks for a new check.
+func (s RefSummary) Evidence() bool {
+	return !s.Unread && (!s.Superseded || !s.SupersededAt.IsZero())
 }
 
 // Displayable reports whether the summary holds details to show.
@@ -133,14 +155,15 @@ func (s RefSummary) Displayable() bool { return !s.Gone && !s.Unread && !s.Super
 // details, Gone, or details since superseded (whose redirect still stands).
 func (s RefSummary) Conclusive() bool { return !s.Unread }
 
-// Supersede is s with its details dropped (Superseded), keeping where and when its
-// check observed GitHub answering. Only details are superseded: any other summary is
+// Supersede is s with its details dropped (Superseded) by an observation made at
+// (zero: no evidence, only a call for a new check), keeping where and when its check
+// observed GitHub answering. Only details are superseded: any other summary is
 // returned as it is.
-func (s RefSummary) Supersede() RefSummary {
+func (s RefSummary) Supersede(at time.Time) RefSummary {
 	if !s.Displayable() {
 		return s
 	}
-	t := RefSummary{Repo: s.Repo, Number: s.Number, CheckedAt: s.CheckedAt, TriedAt: s.TriedAt, Superseded: true}
+	t := RefSummary{Repo: s.Repo, Number: s.Number, CheckedAt: s.CheckedAt, TriedAt: s.TriedAt, Superseded: true, SupersededAt: at}
 	if r := s.Resolved; r != nil {
 		v := *r
 		t.Resolved = &v
@@ -157,7 +180,7 @@ func SupersedeRefInfo(g *GitHubRef) {
 	}
 	out := make([]RefSummary, len(g.RefInfo))
 	for i, s := range g.RefInfo {
-		out[i] = cloneRefSummary(s).Supersede()
+		out[i] = cloneRefSummary(s).Supersede(time.Time{})
 	}
 	g.RefInfo = out
 }
@@ -247,6 +270,25 @@ func (g GitHubRef) RefSummaryFor(r RefKey) (RefSummary, bool) {
 	return RefSummary{}, false
 }
 
+// settleChecks is what one item keeps of two conclusive summaries of a reference
+// (stored, incoming), whatever order they arrived in: the one standing for the later
+// observation (ObservedAt; on a tie the incoming one, unless it has details and
+// the stored one has none: a deletion or a supersession is not undone by the same
+// moment's details), so a delayed read made before the evidence that superseded
+// details does not restore them. A supersession that wins over this
+// item's own later check (made before the evidence) supersedes that check instead,
+// keeping its newer redirect.
+func settleChecks(stored, incoming RefSummary) RefSummary {
+	win, lose := incoming, stored
+	if t, u := incoming.ObservedAt(), stored.ObservedAt(); t.Before(u) || (t.Equal(u) && incoming.Displayable() && !stored.Displayable()) {
+		win, lose = stored, incoming
+	}
+	if win.Superseded && lose.Displayable() && lose.CheckedAt.After(win.CheckedAt) {
+		return lose.Supersede(win.SupersededAt)
+	}
+	return win
+}
+
 // KeepReferences settles an item's references in a write-back's merge (stored is the
 // zero item for a new one). A list the write-back does not carry is kept from the
 // store; a partial CommentRefs (Partial) is joined with the stored one, the found
@@ -256,8 +298,8 @@ func (g GitHubRef) RefSummaryFor(r RefKey) (RefSummary, bool) {
 // details unless the stored check is later (arrival order is not observation
 // order), and a Gone one removes them. An Unread one (a failure or timeout) never
 // touches the stored details or their CheckedAt, so it cannot make an older
-// result outrank a later deletion. A Superseded one replaces the same check's
-// details, and the same check's details never undo it. Then only summaries of a reference either list
+// result outrank a later deletion. Superseded ones are ordered by the evidence that
+// superseded them (settleChecks), so only details read after it undo one. Then only summaries of a reference either list
 // still names are kept, in the lists' order.
 func KeepReferences(incoming *WorkItem, stored WorkItem) {
 	g, s := &incoming.GitHub, stored.GitHub
@@ -298,15 +340,17 @@ func KeepReferences(incoming *WorkItem, stored WorkItem) {
 				r.CheckedAt = time.Time{}
 			}
 			info[k] = r
-		case r.Unread, !old.Unread && r.CheckedAt.Before(old.CheckedAt),
-			old.Superseded && r.Displayable() && r.CheckedAt.Equal(old.CheckedAt):
-			// Only an attempt, an older check, or the same check superseded since the
-			// write-back's run read it: the stored summary stands.
+		case r.Unread:
+			// only an attempt: the stored summary stands
 			old.TriedAt = tried
 			info[k] = old
-		default:
+		case old.Unread:
 			r.TriedAt = tried
 			info[k] = r
+		default:
+			v := settleChecks(old, r)
+			v.TriedAt = tried
+			info[k] = v
 		}
 	}
 	var kept []RefSummary
@@ -353,6 +397,9 @@ func BoundReferences(g *GitHubRef) {
 		if r.Gone || r.Unread || r.Superseded {
 			t := RefSummary{Repo: r.Repo, Number: r.Number, Gone: r.Gone, Unread: r.Unread && !r.Gone,
 				Superseded: r.Superseded && !r.Gone && !r.Unread, CheckedAt: r.CheckedAt, TriedAt: r.TriedAt}
+			if t.Superseded {
+				t.SupersededAt = r.SupersededAt
+			}
 			if t.Unread {
 				t.CheckedAt = time.Time{}
 			}

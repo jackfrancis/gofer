@@ -345,8 +345,9 @@ func TestSettleRefInfoSupersedesOutdatedDetails(t *testing.T) {
 		t.Fatalf("updates = %+v, want one, for the first parent", upd)
 	}
 	got := upd[0][0]
-	if got.Ref() != old || !got.Superseded || got.Displayable() || got.Shown() != dest || !got.CheckedAt.Equal(t1) || !got.LastTried().Equal(tried) {
-		t.Fatalf("update = %+v, want old/r#12 superseded, its redirect, check and attempt times its own", got)
+	if got.Ref() != old || !got.Superseded || got.Displayable() || got.Shown() != dest || !got.CheckedAt.Equal(t1) || !got.LastTried().Equal(tried) ||
+		!got.SupersededAt.Equal(t2) {
+		t.Fatalf("update = %+v, want old/r#12 superseded by the t2 deletion, its redirect, check and attempt times its own", got)
 	}
 	if _, upd := settled(t, after...); len(upd[0])+len(upd[1]) != 0 {
 		t.Fatalf("settled items written again: %+v", upd)
@@ -397,5 +398,23 @@ func TestSettleRefInfoMovedOn(t *testing.T) {
 	}
 	if s, ok := v.Latest(b); ok && s.Displayable() {
 		t.Fatalf("Latest(b) = %+v, want nothing to show", s)
+	}
+}
+
+// A→B→C where C has its own radar row: the details found at B are still superseded,
+// so if C is later hidden and the link that recorded B→C removed, B shows nothing.
+func TestSettleRefInfoMovedOnToRadarItem(t *testing.T) {
+	a, b, c := worklist.RefKey{Repo: "a/r", Number: 5}, worklist.RefKey{Repo: "b/r", Number: 5}, worklist.RefKey{Repo: "c/r", Number: 5}
+	p1 := parent(1, a, worklist.RefSummary{Repo: "a/r", Number: 5, Type: worklist.TypeIssue, Title: "t", State: "open", Resolved: &b, CheckedAt: time.Unix(100, 0).UTC()})
+	p2 := parent(2, b, worklist.RefSummary{Repo: "b/r", Number: 5, Type: worklist.TypeIssue, Title: "t", State: "open", Resolved: &c, CheckedAt: time.Unix(200, 0).UTC()})
+	cItem := worklist.WorkItem{ID: "github:c/r#5", Source: "github", GitHub: worklist.GitHubRef{Repo: "c/r", Number: 5}}
+	after, upd := settled(t, p1, p2, cItem)
+	if len(upd[0]) != 1 || !upd[0][0].Superseded || !upd[0][0].SupersededAt.Equal(time.Unix(200, 0).UTC()) {
+		t.Fatalf("updates = %+v, want the first parent's check superseded at 200", upd)
+	}
+	cItem.Meta.HiddenAt = time.Unix(300, 0)
+	v := worklist.ResolveRefs(nil, worklist.WorkItem.OnRadar, []worklist.WorkItem{after[0], dropLinks(after[1]), cItem})
+	if s, ok := v.Latest(v.Final(a)); ok && s.Displayable() {
+		t.Fatalf("Latest = %+v, want nothing to show at b", s)
 	}
 }

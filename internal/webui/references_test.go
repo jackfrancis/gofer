@@ -264,10 +264,40 @@ func TestAttachmentsIgnoreUnsettledParents(t *testing.T) {
 		t.Fatalf("unhidden parent: attachments = %+v, want none before a new check", rows)
 	}
 
-	sup := refParent("github:o/r#3", 3, []worklist.RefKey{x}, det.Supersede())
+	sup := refParent("github:o/r#3", 3, []worklist.RefKey{x}, det.Supersede(time.Unix(200, 0)))
 	retired := refParent("github:o/r#4", 4, []worklist.RefKey{x}, worklist.RefSummary{Repo: "ext/r", Number: 9, Type: worklist.TypeIssue, Title: "Deleted", State: "open", CheckedAt: time.Unix(150, 0)})
 	retired.Meta.CompletedAt = time.Unix(160, 0)
 	if rows := newItemRow(sup, true, true, nil, refIndex([]worklist.WorkItem{sup, retired})).Attachments(); len(rows) != 0 {
 		t.Fatalf("a retired parent's details: attachments = %+v, want none", rows)
+	}
+}
+
+// Two parents share one lookup of an issue; unhiding one asks it to check again,
+// which is no evidence against the other's details: they still show under both.
+func TestAttachmentsUnhideIsNoEvidence(t *testing.T) {
+	x := worklist.RefKey{Repo: "ext/r", Number: 9}
+	det := worklist.RefSummary{Repo: "ext/r", Number: 9, Type: worklist.TypeIssue, Title: "Live", State: "open", CheckedAt: time.Unix(100, 0)}
+	p1 := refParent("github:o/r#1", 1, []worklist.RefKey{x}, det)
+	p1.Meta.HiddenAt = time.Unix(50, 0)
+	p2 := refParent("github:o/r#2", 2, []worklist.RefKey{x}, det)
+	worklist.UnhideItem(&p1)
+	view := refIndex([]worklist.WorkItem{p1, p2})
+	for _, p := range []worklist.WorkItem{p1, p2} {
+		if rows := newItemRow(p, true, true, nil, view).Attachments(); len(rows) != 1 || rows[0].Item.GitHub.Title != "Live" {
+			t.Fatalf("%s: attachments = %+v, want the live details", p.ID, rows)
+		}
+	}
+}
+
+// B once redirected to C, but a later lookup of A found GitHub answering from B: a
+// parent naming A and B shows the issue once, at B, with the later details.
+func TestAttachmentsServedDestination(t *testing.T) {
+	a, b, c := worklist.RefKey{Repo: "a/r", Number: 5}, worklist.RefKey{Repo: "b/r", Number: 5}, worklist.RefKey{Repo: "c/r", Number: 5}
+	p := refParent("github:o/r#1", 1, []worklist.RefKey{a, b},
+		worklist.RefSummary{Repo: "b/r", Number: 5, Type: worklist.TypeIssue, Title: "obsolete", State: "open", Resolved: &c, CheckedAt: time.Unix(100, 0)},
+		worklist.RefSummary{Repo: "a/r", Number: 5, Type: worklist.TypeIssue, Title: "current", State: "open", Resolved: &b, CheckedAt: time.Unix(200, 0)})
+	rows := newItemRow(p, true, true, nil, refIndex([]worklist.WorkItem{p})).Attachments()
+	if len(rows) != 1 || rows[0].Item.GitHub.Title != "current" || rows[0].Item.GitHub.Repo != "b/r" {
+		t.Fatalf("attachments = %+v, want one row: b/r#5, titled current", rows)
 	}
 }

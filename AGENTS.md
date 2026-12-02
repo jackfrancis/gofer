@@ -752,13 +752,18 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`agent.settleRefInfo`, `RefSummary.Supersede`): a reference's details are dropped
   (`Superseded`) when a later check of what it names now, by any item on the radar,
   found it gone or found other details, or the issue moved on from where its check
-  found it. Never copy one item's check into another: a superseded summary keeps its
-  own redirect (`Resolved`), `CheckedAt` and `TriedAt`, so redirects keep their own
-  observation times and rotation each address's own attempts, and nothing shows it
-  until that item checks it again, so removing the link that held a deletion revives
-  nothing. Enrich reads no hidden or retired item, so an item coming back onto the
-  radar (`UnhideItem`, a reopen in `MergeRunItems`) has its details superseded
-  (`SupersedeRefInfo`). A reference on the radar (by its key or `Resolved`) is
+  found it, even when it now has its own radar row. Never copy one item's check into
+  another: a superseded summary keeps its own redirect (`Resolved`), `CheckedAt` and
+  `TriedAt`, so redirects keep their own observation times and rotation each
+  address's own attempts, and nothing shows it until that item checks it again, so
+  removing the link that held a deletion revives nothing. It records when the
+  contradicting observation was made (`SupersededAt`): checks are ordered by
+  `ObservedAt` (the merge's `settleChecks`), so a delayed read made before that
+  evidence restores nothing, and the supersession stands as that evidence against
+  other items' older details. Enrich reads no hidden or retired item, so an item
+  coming back onto the radar (`UnhideItem`, a reopen in `MergeRunItems`) has its
+  details superseded with no evidence (`SupersedeRefInfo`): it only asks for a new
+  check and counts against no other item's details (`RefSummary.Evidence`). A reference on the radar (by its key or `Resolved`) is
   shown as its own full row (`itemRow.Attachments`), every control included; one the
   owner hid is not shown at all; any other is shown read-only from a `Displayable`
   summary (`refItem`, link built by `RefSummary.URL`), only under an item on the radar
@@ -768,10 +773,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   one parent never contradicts another: each address is followed through the alias
   any item's latest check of it recorded, forward in time only (from an alias seen at
   t, only a later alias of the next address; so a repository renamed and renamed back
-  settles on the latest rename whichever address the walk began at), to an item on
+  settles on the latest rename whichever address the walk began at; an alias is
+  retired once any check found GitHub answering from that address itself later), to an item on
   the radar or hidden (stop there) or the end of the chain (`RefResolver.Final`), and
   a read-only row shows the latest check of any address of that item by any item on
-  the radar (`refView.summary`; a Gone or superseded one shows nothing; a hidden or
+  the radar, superseded ones only with evidence (`refView.summary`; a Gone or
+  superseded one shows nothing, and on a tie a deletion beats details, which beat a
+  supersession; a hidden or
   retired item's redirects count, its details never), linked where it is
   now. Addresses naming one item are
   settled first, so their order never changes the result: it is attached once, at

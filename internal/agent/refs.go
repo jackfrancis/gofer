@@ -206,8 +206,11 @@ func refInfoUpdate(it worklist.WorkItem, cl *worklist.RefList, fresh map[string]
 // it observed GitHub answering, so every redirect keeps its own observation time and
 // rotation its own attempts. Nothing shows the reference under that item until it
 // checks it again, so removing the link that holds a deletion later cannot bring the
-// deleted details back. A reference that names an item on the radar is shown as that
-// item's row, so it is left as it is.
+// deleted details back. The supersession records when the contradicting observation
+// was made (SupersededAt), so a delayed read made before it restores nothing, and
+// it stands as that evidence against other items' older details after the
+// observation itself is gone. This holds for a reference that now names an item on
+// the radar too, which is shown as that item's row while it stays there.
 func settleRefInfo(items []worklist.WorkItem, commentRefs []*worklist.RefList, upd [][]worklist.RefSummary) {
 	onRadar := map[string]bool{}
 	for _, it := range items {
@@ -226,8 +229,7 @@ func settleRefInfo(items []worklist.WorkItem, commentRefs []*worklist.RefList, u
 		after[i].GitHub.BodyRefs, after[i].GitHub.CommentRefs, after[i].GitHub.RefInfo =
 			inc.GitHub.BodyRefs, inc.GitHub.CommentRefs, inc.GitHub.RefInfo
 	}
-	stop := func(k string) bool { return onRadar[k] }
-	v := worklist.ResolveRefs(stop, worklist.WorkItem.OnRadar, after)
+	v := worklist.ResolveRefs(func(k string) bool { return onRadar[k] }, worklist.WorkItem.OnRadar, after)
 	for i, it := range after {
 		if it.Source != "github" || !it.OnRadar() {
 			continue
@@ -237,17 +239,23 @@ func settleRefInfo(items []worklist.WorkItem, commentRefs []*worklist.RefList, u
 			if !ok || !own.Displayable() {
 				continue
 			}
-			f := v.Final(r)
-			if stop(worklist.RefIndexKey(f.ID())) {
+			// Even when the issue now has its own radar row (shown instead), outdated
+			// details are superseded: that row may be hidden or retire later, and the
+			// details must not stand in for it.
+			f, movedAt := v.FinalAt(r)
+			var at time.Time
+			if !sameRef(own.Shown(), f) {
+				at = movedAt // the issue moved on from where this check found it
+			} else if l, ok := v.Latest(f); ok && l.ObservedAt().After(own.CheckedAt) && !sameDetails(l, own) {
+				at = l.ObservedAt() // a later check contradicts the details
+			} else {
 				continue
 			}
-			l, ok := v.Latest(f)
-			moved := !sameRef(own.Shown(), f)
-			if !moved && (!ok || !l.CheckedAt.After(own.CheckedAt) || sameDetails(l, own)) {
-				continue
+			if !at.After(own.CheckedAt) {
+				at = own.CheckedAt
 			}
 			upd[i] = slices.DeleteFunc(upd[i], func(s worklist.RefSummary) bool { return sameRef(s.Ref(), r) })
-			upd[i] = append(upd[i], own.Supersede())
+			upd[i] = append(upd[i], own.Supersede(at))
 		}
 	}
 }
