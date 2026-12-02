@@ -138,6 +138,12 @@ type GitHubRef struct {
 	// item's owner state here from the row that holds it (MergeRunItems), chosen
 	// inside the store's transaction, where threads and archives are visible.
 	Relocate bool `json:"relocate,omitempty"`
+	// Direct is set by the run, never sent or stored: these GitHub fields are a direct
+	// read the run made just now (github.Client.FetchItem, Item, the contested-path
+	// read), not a search hit or a stored copy. It travels with the snapshot, so
+	// whichever stage replaces the fields replaces it too. A direct read is current:
+	// it wins a same-second tie with any other copy (agent.newerState).
+	Direct bool `json:"-"`
 }
 
 // CISummary is the CI picture of one pull request's head commit: how many jobs
@@ -396,7 +402,13 @@ type WorkItem struct {
 	// for an item only the searches found. It is the owner's state, like the thread:
 	// a run never sets or clears it (MergeRunItems). While the item is open, ingest
 	// reads it directly instead of retiring it when the searches do not return it.
-	AddedAt   time.Time `json:"added_at,omitzero"`
+	AddedAt time.Time `json:"added_at,omitzero"`
+	// AddedSeen is GitHub's update time of the open snapshot Add Work read before
+	// the owner's add (worklist.AddItem), owner state like AddedAt and moving with
+	// it: the version the owner saw open, on GitHub's clock. Ingest compares GitHub
+	// states with it, never with AddedAt (gofer's clock, saved after the read
+	// returned). Zero for an add saved before it was recorded.
+	AddedSeen time.Time `json:"added_seen,omitzero"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	// Projected is set only on an item a run read cut to size (Project): it names

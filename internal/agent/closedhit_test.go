@@ -104,6 +104,15 @@ func TestRunIngestRetiresClosedSearchHit(t *testing.T) {
 	}
 }
 
+// addWorkRead is PR #1 as Add Work reads it: open at GitHub version seen, which the
+// add records as AddedSeen (webui.addedItem), its GitHub fields carrying no update
+// time.
+func addWorkRead(seen time.Time) worklist.WorkItem {
+	it := prItem(1)
+	it.AddedSeen = seen
+	return it
+}
+
 // closeHit and mergeHit turn a fixture hit (moveHit) into one whose payload says
 // closed, or records a merge at tieAt, as a lagging index returns it.
 func closeHit(h string) string { return strings.Replace(h, `"state":"open"`, `"state":"closed"`, 1) }
@@ -380,12 +389,12 @@ func TestClosedSearchHitIsConfirmed(t *testing.T) {
 	})
 }
 
-// Add Work stores an item only after reading it open, though not GitHub's update
-// time: a search close from before the add is read directly, and GitHub showing it
-// open keeps it on the radar.
+// Add Work stores an item only after reading it open, and records the GitHub version
+// it read (AddedSeen): a search close older than that version leaves the item, and
+// GitHub showing it open keeps it on the radar.
 func TestClosedSearchHitBeforeTheAddIsConfirmed(t *testing.T) {
 	s := worklist.NewMemoryStore()
-	rows, outcome := worklist.AddItem(nil, prItem(1), mustTime(tieLater))
+	rows, outcome := worklist.AddItem(nil, addWorkRead(mustTime(tieLater)), mustTime(tieLater))
 	if outcome != worklist.AddNew {
 		t.Fatal(outcome)
 	}
@@ -426,7 +435,7 @@ func TestClosedSearchHitReadRules(t *testing.T) {
 	// older open answer confirms nothing, and the add stands.
 	t.Run("an older open read does not confirm a close", func(t *testing.T) {
 		s := worklist.NewMemoryStore()
-		rows, _ := worklist.AddItem(nil, prItem(1), mustTime(tieLater))
+		rows, _ := worklist.AddItem(nil, addWorkRead(mustTime(tieLater)), mustTime(tieLater))
 		s.Seed("owner", rows...)
 		runMoveRefresh(t, s, []string{closeHit(hit(101, tieAt))}, nil, nil, direct(101, tieEarlier, false))
 		if g := getItem(s, key); !g.OnRadar() {
@@ -680,11 +689,12 @@ func TestClosedSearchHitStateSources(t *testing.T) {
 			t.Errorf("onRadar=%v state=%q, want open", g.OnRadar(), g.GitHub.State)
 		}
 	})
-	// Added at 00:00:00.100, closed later that second: GitHub dates the close
-	// 00:00:00, which is not before the add at its precision, so the close retires it.
+	// Add Work read version 00:00:00 open and saved the add at 00:00:00.100; the PR
+	// closed later that second, which GitHub also dates 00:00:00. The fresh read ties
+	// the version the owner saw and, current, decides: the close retires it.
 	t.Run("a close in the add's second retires", func(t *testing.T) {
 		s := worklist.NewMemoryStore()
-		rows, _ := worklist.AddItem(nil, prItem(1), mustTime(tieAt).Add(100*time.Millisecond))
+		rows, _ := worklist.AddItem(nil, addWorkRead(mustTime(tieAt)), mustTime(tieAt).Add(100*time.Millisecond))
 		s.Seed("owner", rows...)
 		closed := closeHit(moveHit(101, "o/r", 1, "Closed after the add, same second", tieAt))
 		direct := map[string]string{"/repos/o/r/issues/1": closed, "/repos/o/r/pulls/1": closeHit(withIssueID(tiePull(1, "Closed after the add, same second", tieOpened, tieAt, false), 1101))}
@@ -699,11 +709,136 @@ func TestClosedSearchHitStateSources(t *testing.T) {
 	// before the add: Add Work read it open after that, so it stays.
 	t.Run("a direct close before the add leaves it", func(t *testing.T) {
 		s := worklist.NewMemoryStore()
-		rows, _ := worklist.AddItem(nil, prItem(1), mustTime(tieLater))
+		rows, _ := worklist.AddItem(nil, addWorkRead(mustTime(tieLater)), mustTime(tieLater))
 		s.Seed("owner", rows...)
 		runMoveRefresh(t, s, nil, nil, nil, map[string]string{"/repos/o/r/issues/1": closeHit(moveHit(101, "o/r", 1, "Closed before the add", tieAt))})
 		if g := getItem(s, rows[0].ID); !g.OnRadar() {
 			t.Errorf("added %s, retired by a close dated %s", g.AddedAt, g.GitHub.UpdatedAt)
+		}
+	})
+}
+
+// One order decides every copy, whichever stage meets it, and a snapshot's source
+// travels with it: a direct read keeps a same-second tie only while its own fields
+// are the ones written. The owner's add counts as GitHub's open version Add Work
+// read (AddedSeen), never as gofer's save time.
+func TestClosedSearchHitOneOrder(t *testing.T) {
+	const dest = "github:o/new#1"
+	aliases := map[string]string{"o/r": "o/new"}
+	draft := func(raw string) string { return strings.Replace(raw, `"draft":false`, `"draft":true`, 1) }
+	merge := func(raw string) string {
+		return strings.Replace(raw, `"pull_request":{`, `"pull_request":{"merged_at":"`+tieAt+`",`, 1)
+	}
+	pull := func(repo string, id int64, when string, isDraft bool) string {
+		return strings.ReplaceAll(withIssueID(tiePull(1, "Direct", tieOpened, when, isDraft), id+1000), "o/r", repo)
+	}
+	reads := func(raw string) map[string]string {
+		return map[string]string{"/repos/o/r/issues/1": raw, "/repos/o/new/issues/1": raw}
+	}
+	seedAdded := func(t *testing.T, seen string) (*worklist.MemoryStore, worklist.WorkItem) {
+		s, a := seedMoved(t, false, false)
+		a.GitHub.UpdatedAt = mustTime(tieEarlier)
+		a.AddedAt = mustTime(seen)
+		a.AddedSeen = mustTime(seen)
+		s.Seed("owner", a)
+		return s, a
+	}
+	// Search open at T0, the redirected read a close at T1, Add Work read it open at
+	// T2: the rename does not make the older close authoritative.
+	t.Run("a renamed item's add beats an older redirected close", func(t *testing.T) {
+		s, a := seedAdded(t, tieLater)
+		runMoveRefresh(t, s, []string{moveHit(101, "o/new", 1, "Open from before the close", tieEarlier)}, nil, aliases,
+			reads(closeHit(moveHit(101, "o/new", 1, "Closed before the add", tieAt))))
+		if g := getItem(s, dest); g.ID == "" || !g.OnRadar() || !g.IsAdded() || len(g.Thread) != 1 {
+			t.Errorf("exists=%v onRadar=%v state=%q added=%v thread=%d; former live=%v", g.ID != "", g.OnRadar(), g.GitHub.State, g.IsAdded(), len(g.Thread), getItem(s, a.ID).OnRadar())
+		}
+	})
+	// A contested path's read is open at the same second as the search's close and
+	// the stored close at the old path: it keeps the tie through relocation.
+	t.Run("a contested read keeps its tie through relocation", func(t *testing.T) {
+		a := prItem(1, worklist.Message{ID: "a", Role: worklist.RoleUser, Content: "A discussion"})
+		a.GitHub.IssueID = 101
+		a.GitHub.State = "closed"
+		a.GitHub.UpdatedAt = mustTime(tieAt)
+		a.Meta.CompletedAt = mustTime(tieAt)
+		a.Signals.OpenedAt = mustTime(tieOpened)
+		s := worklist.NewMemoryStore()
+		s.Seed("owner", a)
+		obs := moveHit(101, "o/new", 1, "A", tieAt)
+		runMoveRefresh(t, s, []string{closeHit(obs)}, []string{moveHit(202, "o/new", 1, "Stale B", tieEarlier)}, nil, map[string]string{"/repos/o/new/issues/1": obs})
+		if g := getItem(s, dest); g.GitHub.IssueID != 101 || !g.OnRadar() {
+			t.Errorf("id=%d state=%q onRadar=%v, want 101 open", g.GitHub.IssueID, g.GitHub.State, g.OnRadar())
+		}
+	})
+	// The moved read (open, T0) loses to a stored close at T1; the archive's open
+	// copy at T1 ties that close. Neither stored copy is a direct read, so the close
+	// wins the tie: the read's source does not pass to a snapshot that replaced it.
+	t.Run("a read's source leaves with its snapshot", func(t *testing.T) {
+		s, a := seedAdded(t, tieEarlier)
+		a.GitHub.State = "closed"
+		a.GitHub.UpdatedAt = mustTime(tieAt)
+		arch := prItem(1)
+		arch.ID, arch.GitHub.Repo = dest, "o/new"
+		arch.GitHub.IssueID = 101
+		arch.GitHub.UpdatedAt = mustTime(tieAt)
+		arch.Signals.OpenedAt = mustTime(tieOpened)
+		arch.Meta.CompletedAt = mustTime(tieAt)
+		arch.ID = worklist.ArchivedID(arch)
+		b := prItem(1)
+		b.ID, b.GitHub.Repo = dest, "o/new"
+		b.GitHub.IssueID = 202
+		s.Seed("owner", a, arch, b)
+		early := moveHit(101, "o/new", 1, "Earlier open A", tieEarlier)
+		m := reads(early)
+		m["/repos/o/new/pulls/1"] = pull("o/new", 101, tieEarlier, false)
+		runMoveRefresh(t, s, []string{early}, nil, aliases, m)
+		if g := getItem(s, dest); g.GitHub.IssueID != 101 || g.OnRadar() || g.GitHub.State != "closed" {
+			t.Errorf("id=%d state=%q onRadar=%v, want 101 closed", g.GitHub.IssueID, g.GitHub.State, g.OnRadar())
+		}
+	})
+	// The contested path's read shows the added item merged; the redirected read of
+	// its old path is an older close. The merge is recorded at the new path, added.
+	t.Run("a contested merge carries the add", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		a := addedPR(1, mustTime(tieEarlier))
+		a.GitHub.IssueID = 101
+		a.GitHub.UpdatedAt = mustTime(tieEarlier)
+		s.Seed("owner", a)
+		m := map[string]string{"/repos/o/new/issues/1": merge(closeHit(moveHit(101, "o/new", 1, "A merged", tieLater))), "/repos/o/r/issues/1": closeHit(moveHit(101, "o/new", 1, "Older A", tieAt))}
+		runMoveRefresh(t, s, []string{moveHit(101, "o/new", 1, "A", tieEarlier)}, []string{moveHit(202, "o/new", 1, "Stale B", tieEarlier)}, aliases, m)
+		if g := getItem(s, dest); g.ID == "" || !g.GitHub.Merged || g.OnRadar() || !g.IsAdded() {
+			t.Errorf("exists=%v merged=%v onRadar=%v added=%v, want retired merged and added", g.ID != "", g.GitHub.Merged, g.OnRadar(), g.IsAdded())
+		}
+	})
+	// The added item's path now serves PR 202, merged: the added row is displaced,
+	// never given 202's merge, so its real copy reopens freely at its new address.
+	t.Run("a replacement's merge is not recorded on the added item", func(t *testing.T) {
+		s, a := seedAdded(t, tieEarlier)
+		b := merge(closeHit(moveHit(202, "o/r", 1, "B now owns this number", tieAt)))
+		bp := strings.Replace(closeHit(pull("o/r", 202, tieAt, false)), `"state":"closed"`, `"state":"closed","merged_at":"`+tieAt+`"`, 1)
+		runMoveRefresh(t, s, nil, nil, nil, map[string]string{"/repos/o/r/issues/1": b, "/repos/o/r/pulls/1": bp})
+		if g := getItem(s, a.ID); g.GitHub.IssueID == 101 && g.GitHub.Merged {
+			t.Errorf("202's merge stored on 101 (title %q)", g.GitHub.Title)
+		}
+		runMoveRefresh(t, s, []string{moveHit(101, "o/new", 1, "Real A is open", tieLater)}, nil, nil, nil)
+		if g := getItem(s, dest); g.GitHub.IssueID != 101 || !g.OnRadar() || g.GitHub.Merged {
+			t.Errorf("id=%d onRadar=%v merged=%v, want 101 open", g.GitHub.IssueID, g.OnRadar(), g.GitHub.Merged)
+		}
+	})
+	// The new path held 202; the search and both reads show the added 101 there as
+	// another contributor's draft. The owner added it, so it stays on the radar.
+	t.Run("an added draft displaces another occupant", func(t *testing.T) {
+		s, a := seedAdded(t, tieEarlier)
+		b := prItem(1)
+		b.ID, b.GitHub.Repo = dest, "o/new"
+		b.GitHub.IssueID = 202
+		s.Seed("owner", a, b)
+		actual := draft(moveHit(101, "o/new", 1, "A is Alice's draft", tieLater))
+		m := reads(actual)
+		m["/repos/o/new/pulls/1"] = pull("o/new", 101, tieLater, true)
+		runMoveRefresh(t, s, []string{actual}, nil, aliases, m)
+		if g := getItem(s, dest); g.GitHub.IssueID != 101 || !g.IsAdded() || !g.GitHub.Draft || !g.OnRadar() {
+			t.Errorf("id=%d added=%v draft=%v onRadar=%v, want the added 101 draft live", g.GitHub.IssueID, g.IsAdded(), g.GitHub.Draft, g.OnRadar())
 		}
 	})
 }

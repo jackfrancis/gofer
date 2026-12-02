@@ -323,7 +323,7 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 				continue
 			}
 			cands = kept
-			if h := cands[0].h; readSettles(read, h.item) {
+			if h := cands[0].h; newerState(read, h.item) {
 				read.RepositoryURL = h.item.RepositoryURL // the search's spelling; the path is canonical below
 				if read.closed() {
 					// Not open work: no hit stands for it. The confirmed close is
@@ -401,20 +401,24 @@ func (c *Client) issueAt(ctx context.Context, token, repo string, number int) (i
 	if json.Unmarshal(body, &it) != nil || it.Number != number || it.IssueID == 0 || it.State == "" {
 		return searchItem{}, false
 	}
+	it.direct = true
 	if at := c.repoFromAPIURL(it.RepositoryURL); at == "" || !strings.EqualFold(at, repo) {
 		return searchItem{}, false
 	}
 	return it, true
 }
 
-// newerState reports whether search hit a, for the same item as b, is its newer
-// state. A merge is final (a merged pull request never reopens), so a merged copy is
-// newer than an unmerged one whatever the times say. Otherwise the newer updated_at
-// wins. GitHub reports timestamps to the second, so two states can share one: on
-// such a tie a closed copy beats an open one, then a draft beats a ready copy, so the
-// answer never depends on which search returned first, and the item stays off the
-// worklist until a later read shows it open or ready. agent.newerState applies the
-// same order to stored copies.
+// newerState reports whether copy a of an item, for the same item as b, holds its
+// newer state, by the one order every stage applies (agent.newerState mirrors it):
+//  1. a merge is final: a merged copy beats an unmerged one, whatever the times;
+//  2. otherwise the later updated_at wins;
+//  3. on a same-second tie (GitHub reports times to the second) a direct read
+//     (issueAt) beats a search copy, since it is current: it tells a close the
+//     search lagged from a reopen within the second, and confirms a close itself;
+//  4. between two copies of one kind, a closed copy beats an open one, then a draft
+//     beats a ready copy, so the answer never depends on which search returned
+//     first, and the item stays off the worklist until a later read shows it open
+//     or ready.
 func newerState(a, b searchItem) bool {
 	if am, bm := a.merged(), b.merged(); am != bm {
 		return am
@@ -422,24 +426,13 @@ func newerState(a, b searchItem) bool {
 	if c := a.UpdatedAt.Compare(b.UpdatedAt); c != 0 {
 		return c > 0
 	}
+	if a.direct != b.direct {
+		return a.direct
+	}
 	if ac, bc := a.closed(), b.closed(); ac != bc {
 		return ac
 	}
 	return a.Draft && !b.Draft
-}
-
-// readSettles reports whether read, a direct read of a contested path naming the
-// same item as search copy hit, is the item's state to keep: when it is newer
-// (newerState), and on a same-second tie (the same merge flag) whenever either copy
-// is closed. Between two search copies the closed one wins that tie (newerState), but
-// a direct read is current, so it tells a close the search lagged from a reopen
-// within the second; and when both say closed, the read is the confirmed close, so
-// the path needs no second read. Two open copies at one second keep the search's.
-func readSettles(read, hit searchItem) bool {
-	if read.merged() == hit.merged() && read.UpdatedAt.Equal(hit.UpdatedAt) && (read.closed() || hit.closed()) {
-		return true
-	}
-	return newerState(read, hit)
 }
 
 // merged reports a pull request hit whose payload records a merge.
@@ -502,6 +495,9 @@ type searchResponse struct {
 }
 
 type searchItem struct {
+	// direct marks a direct read of the item (issueAt, FetchItem, Item), not a search
+	// hit: its work item carries GitHubRef.Direct.
+	direct bool
 	// IssueID is GitHub's immutable ID for the issue (a pull request's issue): the
 	// item's identity (worklist.Identity). A pull's own "id" is another number.
 	IssueID       int64     `json:"id"`
@@ -623,6 +619,7 @@ func (it searchItem) workItem(reasons []worklist.Reason, now time.Time) worklist
 		Source: "github",
 		Type:   itemType,
 		GitHub: worklist.GitHubRef{
+			Direct:      it.direct,
 			IssueID:     it.IssueID,
 			Number:      it.Number,
 			Repo:        repo,
@@ -1031,6 +1028,7 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 			}
 		}
 	}
+	it.direct = true
 	wi := it.workItem(reasonsFor(from, it, viewer), time.Now().UTC())
 	// The canonical name the gate confirmed, not repository_url, which names the API
 	// host it was served from.
@@ -1043,6 +1041,7 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 // now (repo, confirmed public): its ID and repository name where it is, never the path
 // that was read.
 func movedRead(it searchItem, repo, viewer string) ItemRead {
+	it.direct = true
 	wi := it.workItem(reasonsFor(worklist.ReasonInvolved, it, viewer), time.Now().UTC())
 	wi.ID = "github:" + repo + "#" + strconv.Itoa(it.Number)
 	wi.GitHub.Repo = repo

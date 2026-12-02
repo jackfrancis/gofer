@@ -107,54 +107,41 @@ github-ingest, github-enrich, llm-rank, github-converse, github-research.
 
 Ingest leaves out another contributor's draft pull request, whatever the user's
 relationship to it (`github.searchItem.othersDraft`); the user's own drafts stay.
-Hits are reconciled by ID first: a merged copy beats an unmerged one (a merge is
-final), otherwise the copy with the newest `updated_at` decides the state, since the
-searches are walked at different moments; GitHub's timestamps are to the second, so
-on a tie a closed copy wins, then a draft (`github.newerState`), though a direct read
-of a contested path settles a same-second tie whenever either copy is closed (it is
-the confirmed close, or the reopen the search lagged; `github.readSettles`). A hit
-whose payload says closed or merged (`github.searchItem.closed`: GitHub's index can
-keep matching an item as `is:open` for a while after it closed, while the payload is
-current) stays a hit, as the payload shows it, so every rule below applies to it as
-to an open hit (a contested path read, a newer stored state with the hit's review
-membership, a rename's move, an added item not read again). Once a direct read has
-confirmed which item holds a path, its state is compared with every snapshot known
-(the search's observation, an archive) by one rule, with an archive or without: a
-merge is final, otherwise only a strictly later update time beats the read, which
-settles a same-second tie (`agent.overRead`, in `returning`). An unmerged close that
-ties a stored open state, or for an added item predates the add (Add Work read it
-open but stores no update time), is read directly first (`agent.resolveTies`, the
-reverse of its reopen tie): a merged read is final whatever its time; an answer
-older than the evidence in dispute (an open read older than the close, a close older
-than the add) settles nothing and the item is held as stored; open and no older than
-the hit, it stays; a read naming another GitHub issue ID than the hit is a path
-conflict: a stored row known to be the hit's item is displaced and retired, one of
-unknown identity stays and the hit is dropped. An added item stays wanted when a
-read shows another contributor's draft, in either tie direction. Every tie read ends
-in one write per item, the hit replaced by what the read showed, never a retirement
-beside a live copy, so the add and owner state ride on it. Relocation keeps a direct
-read's decision: only a newer state than the read (`overRead`) supersedes it there.
-Which writes carry a read's state is tracked apart from `AtPath`
-(`agent.runIngest`'s `readState`), since `AtPath` proves which item holds a path,
-not which snapshot supplied its state. The add is compared at GitHub's precision
-(`agent.addedSecond`: `updated_at` is to the second), and an answer with no time
-proves no order; this trusts gofer's clock against GitHub's to within that second.
-An added item read at a renamed repository's new path, open or closed, settles the
-search's observation there, a hit or another contributor's draft, unless that is
-newer (`agent.withMovedReads`), and only when the read names the item's own issue
-ID.
-Whatever the reconciliation leaves closed or merged is then retired, partial fetch
-or not, keeping a retired copy's retirement time (`agent.retireClosed`); no write
-retires with a zero time (`agent.retiredSince`), and a stored close or merge never
-retired is retired as stored whenever a read confirms it (`confirmedClosures`,
-`readAdded`). A hit's write carries the owner's add as the run read it
-(`reconcileFetched`), so a closed added item's retirement passes `StaleRetirement`,
-and a move whose write would be a stale retirement is dropped whole, moving nothing,
-writing nothing at its destination, and not counting as a write there, so a valid
-move out of that row still retires it (`MergeRunItems`, web tier). A direct read of
-an added item applies the same rules: a merge is closed whatever `state` says, and a
-close older than a stored reopen leaves the item as stored (`agent.readAdded`).
-Copies are
+Every copy of an item, a search hit, a direct read, a stored row, an archive, is
+weighed by one order (`agent.newerState`, mirrored by `github.newerState` for the
+fetch's own copies): a merge is final (a merged copy beats an unmerged one, whatever
+the times); otherwise the later `updated_at` wins; on a same-second tie (GitHub's
+timestamps are to the second) a direct read this run made beats any other copy,
+since it is current; between copies of one kind a closed copy beats an open one,
+then a draft a ready one. Whether a snapshot is a direct read travels with its
+fields (`GitHubRef.Direct`, set by the GitHub client on `FetchItem`, `Item` and the
+contested-path read, never sent or stored), so whichever stage keeps or replaces a
+snapshot keeps or replaces its source with it; `AtPath` proves only which item
+holds a path. The owner's add is one such copy: Add Work records the GitHub version
+it read open (`WorkItem.AddedSeen`, owner state moving with `AddedAt`), and ingest
+weighs an open added row as open at that version (`agent.withAddedViews`), never
+against `AddedAt`, gofer's save time. A hit whose payload says closed or merged
+(`github.searchItem.closed`: GitHub's index can keep matching an item as `is:open`
+for a while after it closed, while the payload is current) stays a hit, so every
+rule below applies to it as to an open hit, and whatever the reconciliation leaves
+closed or merged is retired, partial fetch or not, keeping a retired copy's
+retirement time (`agent.retireClosed`, `agent.retiredSince`). A same-second tie
+between a stored state and a hit of the other kind is read directly first
+(`agent.resolveTies`, both directions), and every read ends in one write per item
+(the hit replaced by the read, or the stored state held), so the add and owner
+state ride on it; a read naming another GitHub issue ID than the hit is a path
+conflict (a stored row known to be the hit's item is displaced and retired, one of
+unknown identity stays and the hit is dropped), and an unconfirmed close is held as
+stored. The draft exclusion applies only to items the owner did not add, matched by
+immutable issue ID (`agent.addedIssues`). A read of an added item that names
+another issue ID displaces the stored row without recording the other item's state
+on it, and one at a renamed repository's new path settles the search's observation
+there, a hit or another contributor's draft, by the same order
+(`agent.withMovedReads`). A write's own retirement carries the owner's add as the
+run read it (`reconcileFetched`, also for a contested read's close), so it passes
+`StaleRetirement`, and a move whose write would be a stale retirement is dropped
+whole, moving nothing, writing nothing at its destination, and not counting as a
+write there (`MergeRunItems`, web tier). Copies are
 grouped by GitHub item (issue ID), across searches and paths, and reasons are merged
 only within one item; the review search's membership is recorded by issue ID, so it
 follows its item and never lands on another. Each item is kept under its
@@ -238,7 +225,10 @@ coming back is flagged `AwaitingRefresh` with no score, and a refresh is asked f
 Unhide asks (`RefreshFollowUp`); an item already on the radar only gains the mark; a
 hidden one in the hidden section is left alone (Unhide brings it back), and a hidden
 one gofer retired is put back in the hidden section, still hidden, now that GitHub
-shows it open, with its last known CI (`AddHiddenReopened`). `WorkItem.AddedAt` is the owner's state:
+shows it open, with its last known CI (`AddHiddenReopened`). The add records the
+GitHub version it read open (`WorkItem.AddedSeen`, which ingest compares states
+with; its GitHub fields carry no update time, so the refresh always writes its own).
+`WorkItem.AddedAt` is the owner's state:
 `MergeRunItems` keeps the stored one and clears a run's claim, so no run adds or
 untracks an item, and derives `ReasonAdded` from it whatever the run sent
 (`SyncAddedReason`). A write that would retire an added item is dropped unless its

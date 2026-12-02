@@ -366,18 +366,19 @@ func TestRelocateMovesTheAdd(t *testing.T) {
 	s := NewMemoryStore()
 	a := pathItem(101, "A", 1, 2)
 	a.AddedAt = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	a.AddedSeen = time.Date(2026, 10, 31, 23, 59, 0, 0, time.UTC)
 	SyncAddedReason(&a)
 	s.Seed("owner", a)
 	b := a
 	b.ID = "github:o/new#1"
 	b.GitHub.Repo = "o/new"
 	b.GitHub.Relocate = true
-	b.AddedAt = time.Time{}
+	b.AddedAt, b.AddedSeen = time.Time{}, time.Time{}
 	writeRun(t, s, b)
-	if got := mustGet(t, s, b.ID); !got.IsAdded() {
-		t.Errorf("renamed added item: added %v, reasons %v", got.IsAdded(), got.Signals.Reasons)
+	if got := mustGet(t, s, b.ID); !got.IsAdded() || !got.AddedSeen.Equal(a.AddedSeen) {
+		t.Errorf("renamed added item: added %v, seen %v, reasons %v", got.IsAdded(), got.AddedSeen, got.Signals.Reasons)
 	}
-	if old := mustGet(t, s, a.ID); old.IsAdded() || old.Meta.CompletedAt.IsZero() {
+	if old := mustGet(t, s, a.ID); old.IsAdded() || !old.AddedSeen.IsZero() || old.Meta.CompletedAt.IsZero() {
 		t.Errorf("former address: added %v, retired %v", old.IsAdded(), !old.Meta.CompletedAt.IsZero())
 	}
 }

@@ -163,7 +163,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			continue
 		}
 		atPath := it.GitHub.AtPath
-		it.GitHub.AtPath, it.GitHub.Relocate = false, false // write-only: never stored
+		it.GitHub.AtPath, it.GitHub.Relocate, it.GitHub.Direct = false, false, false // write-only: never stored
 		old, ok := stored[it.ID]
 		if movedOut[it.ID] {
 			old = emptyArchive(old) // its owner state moved to another ID in this batch
@@ -198,7 +198,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.ThreadReadAt = time.Time{}
 			it.ThreadReadThrough = ""
 			it.Meta.HiddenAt = time.Time{}
-			it.AddedAt = time.Time{}
+			it.AddedAt, it.AddedSeen = time.Time{}, time.Time{}
 			SyncAddedReason(&it)
 			it.Projected = nil
 			read, readBase, readRev := carriedCIRead(&it)
@@ -215,7 +215,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		it.ThreadReadAt = old.ThreadReadAt
 		it.ThreadReadThrough = old.ThreadReadThrough
 		it.Meta.HiddenAt = old.Meta.HiddenAt
-		it.AddedAt = old.AddedAt
+		it.AddedAt, it.AddedSeen = old.AddedAt, old.AddedSeen
 		if it.IsAdded() && !old.Meta.CompletedAt.IsZero() && it.Meta.CompletedAt.IsZero() {
 			// A retired added item reopened, found by a search: it is tracked again
 			// only while the owner has room for another added item. Past the limit it
@@ -228,7 +228,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			case it.othersDraft():
 				it.Meta.CompletedAt = old.Meta.CompletedAt
 			default:
-				it.AddedAt = time.Time{}
+				it.AddedAt, it.AddedSeen = time.Time{}, time.Time{}
 			}
 		}
 		SyncAddedReason(&it)
@@ -279,7 +279,7 @@ func emptyArchive(a WorkItem) WorkItem {
 	a.ThreadReadAt = time.Time{}
 	a.ThreadReadThrough = ""
 	a.Meta.HiddenAt = time.Time{}
-	a.AddedAt = time.Time{}
+	a.AddedAt, a.AddedSeen = time.Time{}, time.Time{}
 	SyncAddedReason(&a)
 	return a
 }

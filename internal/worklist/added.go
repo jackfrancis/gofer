@@ -62,7 +62,8 @@ func (o AddOutcome) Changed() bool {
 // AddItem applies the owner's Add Work to their current items, for Store.Update:
 // fresh is the item as GitHub showed it a moment ago (open, on a public repository,
 // with its ID from GitHubItemID), carrying its GitHub fields and the reasons and
-// labels its payload proves. It returns the items to write (none when nothing
+// labels its payload proves, and in AddedSeen GitHub's update time of that open
+// snapshot, which the add records beside AddedAt. It returns the items to write (none when nothing
 // changed) and what it did.
 //
 // A new item, or a retired one coming back, is stored with no score, flagged
@@ -94,7 +95,7 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 		if !(it.IsAdded() && it.Meta.CompletedAt.IsZero()) && open >= MaxAddedItems {
 			return nil, AddFull
 		}
-		it.AddedAt = at
+		it.AddedAt, it.AddedSeen = at, fresh.AddedSeen
 		if it.IsHidden() {
 			// Hidden and retired, now confirmed open: back in the hidden section, so
 			// the Unhide the notice points to is there. Hiding stays the owner's.
