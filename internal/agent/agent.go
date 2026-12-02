@@ -13,6 +13,7 @@ package agent
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -84,7 +85,17 @@ type Sink interface {
 	// the item it read. A reading is dropped, without error, if its item is gone,
 	// hidden, or its last word is no longer the one the reading names.
 	Turns(ctx context.Context, turns []worklist.ItemTurn) error
+	// Refs sets items' referenced-item details and nothing else, in one write (see
+	// worklist.ApplyRefInfo), so a pass's results and the supersessions they call for
+	// land together or not at all. An update for an item that is gone, or is now
+	// another GitHub item, is dropped without error. ErrRefsTooLarge says the updates
+	// do not fit one write, and nothing was written.
+	Refs(ctx context.Context, updates []worklist.ItemRefInfo) error
 }
+
+// ErrRefsTooLarge is Sink.Refs refusing updates that do not fit one write: none was
+// written, and the next pass tries again.
+var ErrRefsTooLarge = errors.New("referenced-item details do not fit one write")
 
 // Params configures a single runtime invocation.
 type Params struct {

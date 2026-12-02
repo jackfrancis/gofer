@@ -55,11 +55,15 @@ func addedPR(n int, at time.Time) worklist.WorkItem {
 	it := prItem(n)
 	it.AddedAt = at
 	it.Signals.Reasons = []worklist.Reason{worklist.ReasonAdded}
+	it.GitHub.IssueID = issueID(n) // recorded by Add Work
 	return it
 }
 
+// issueID is the GitHub issue ID the fixtures give number n.
+func issueID(n int) int64 { return int64(1000 + n) }
+
 func issueJSON(n int, state, extra string) string {
-	return fmt.Sprintf(`{"number":%d,"title":"Added %d","html_url":"https://github.com/o/r/pull/%d","state":%q,"repository_url":"https://api.github.com/repos/o/r","user":{"login":"someone"},"pull_request":{"url":"x"%s},"updated_at":"2026-11-30T10:00:00Z"}`, n, n, n, state, extra)
+	return fmt.Sprintf(`{"id":%d,"number":%d,"title":"Added %d","html_url":"https://github.com/o/r/pull/%d","state":%q,"repository_url":"https://api.github.com/repos/o/r","user":{"login":"someone"},"pull_request":{"url":"x"%s},"updated_at":"2026-11-30T10:00:00Z"}`, issueID(n), n, n, n, state, extra)
 }
 
 // An added item the searches do not return is read directly: an open one stays on
@@ -359,6 +363,14 @@ func TestReadAddedClosedBodyRefs(t *testing.T) {
 	}
 	if r := got.retired[0]; r.GitHub.BodyRefs != nil || r.GitHub.Title == "Replacement" || r.GitHub.IssueID != 100 {
 		t.Fatalf("replacement: retired = %+v, want nothing of the replacement on it", r.GitHub)
+	}
+	// A row stored with no identity (before Add Work recorded one): no answer can be
+	// shown to be the same issue, so none is copied onto it.
+	legacy := stored
+	legacy.GitHub.IssueID, legacy.Signals.OpenedAt = 0, time.Time{}
+	got = readAdded(context.Background(), read(100), "tok", "me", nil, nil, []worklist.WorkItem{legacy}, now)
+	if len(got.retired) != 1 || got.retired[0].GitHub.Title == "Replacement" || got.retired[0].GitHub.BodyRefs != nil {
+		t.Fatalf("no identity: retired = %+v, want it retired with nothing copied", got.retired)
 	}
 }
 

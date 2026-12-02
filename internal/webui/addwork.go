@@ -141,6 +141,7 @@ func addedItem(is ghcomment.Issue, login string) worklist.WorkItem {
 		Source: "github",
 		Type:   typ,
 		GitHub: worklist.GitHubRef{
+			IssueID:      is.ID, // its identity from the start, before any refresh
 			Number:       is.Number,
 			Repo:         is.Repo,
 			Title:        is.Title,
@@ -153,7 +154,7 @@ func addedItem(is ghcomment.Issue, login string) worklist.WorkItem {
 			AuthorAvatar: avatarPathOf(is.AuthorAvatar),
 			LabelColors:  colors,
 		},
-		Signals: worklist.Signals{Reasons: reasons, Labels: labels},
+		Signals: worklist.Signals{Reasons: reasons, Labels: labels, OpenedAt: is.CreatedAt.UTC()},
 	}
 }
 

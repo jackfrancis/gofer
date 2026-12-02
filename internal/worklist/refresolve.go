@@ -1,6 +1,9 @@
 package worklist
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // RefResolver is what the owner's items know of their references together, so one
 // item's check never contradicts another's. Both the page (each parent's
@@ -153,4 +156,61 @@ func (v *RefResolver) Latest(f RefKey) (RefSummary, bool) {
 		return RefSummary{}, false
 	}
 	return cloneRefSummary(s), true
+}
+
+// ItemRefInfo is one item's referenced-item details as an enrich pass settled them
+// (its lookups' results and the supersessions RefResolver called for), named by the
+// item's ID and its GitHub identity (SameGitHubItem: issue ID, type, creation time).
+type ItemRefInfo struct {
+	ID       string       `json:"id"`
+	IssueID  int64        `json:"issue_id,omitempty"`
+	Type     ItemType     `json:"type,omitempty"`
+	OpenedAt time.Time    `json:"opened_at,omitempty"`
+	RefInfo  []RefSummary `json:"ref_info"`
+}
+
+// RefInfoFor is the ItemRefInfo of it carrying info.
+func RefInfoFor(it WorkItem, info []RefSummary) ItemRefInfo {
+	return ItemRefInfo{ID: it.ID, IssueID: it.GitHub.IssueID, Type: it.Type, OpenedAt: it.Signals.OpenedAt, RefInfo: info}
+}
+
+// MaxRefInfoBatch bounds the items one ApplyRefInfo call (one agent-plane request)
+// carries.
+const MaxRefInfoBatch = 5000
+
+// ApplyRefInfo folds each update's details into the stored row of ownerID's item
+// with its ID (KeepReferences, after BoundReferences), and changes nothing else, all
+// in one Store.Update: a pass's results and the supersessions they call for, across
+// every item naming the issue, land together or not at all, so no partial write can
+// leave one item holding a deletion while another still shows older details. An
+// update for an item that is gone, or whose row is now another GitHub item (a path
+// reused), is dropped without error.
+func ApplyRefInfo(ctx context.Context, store Store, ownerID string, updates []ItemRefInfo) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	byID := make(map[string]ItemRefInfo, len(updates))
+	for _, u := range updates {
+		byID[u.ID] = u
+	}
+	return store.Update(ctx, ownerID, func(current []WorkItem) ([]WorkItem, error) {
+		var changed []WorkItem
+		for _, it := range current {
+			u, ok := byID[it.ID]
+			if !ok {
+				continue
+			}
+			who := WorkItem{Type: u.Type, Signals: Signals{OpenedAt: u.OpenedAt}, GitHub: GitHubRef{IssueID: u.IssueID}}
+			if !SameGitHubItem(it, who) {
+				continue
+			}
+			g := GitHubRef{RefInfo: u.RefInfo}
+			BoundReferences(&g)
+			inc := WorkItem{GitHub: GitHubRef{RefInfo: g.RefInfo}}
+			KeepReferences(&inc, it)
+			it.GitHub.RefInfo = inc.GitHub.RefInfo
+			changed = append(changed, it)
+		}
+		return changed, nil
+	})
 }

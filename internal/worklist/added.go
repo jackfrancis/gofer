@@ -148,13 +148,14 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 }
 
 // addedSignals keeps of s what an item awaiting its refresh carries: the reasons,
-// with ReasonAdded among them, and the labels (display data).
+// with ReasonAdded among them, the labels (display data), and its creation time,
+// part of its identity (SameGitHubItem).
 func addedSignals(s Signals) Signals {
 	reasons := slices.Clone(s.Reasons)
 	if !slices.Contains(reasons, ReasonAdded) {
 		reasons = append(reasons, ReasonAdded)
 	}
-	return Signals{Reasons: reasons, Labels: slices.Clone(s.Labels)}
+	return Signals{Reasons: reasons, Labels: slices.Clone(s.Labels), OpenedAt: s.OpenedAt}
 }
 
 // SyncAddedReason makes ReasonAdded match the item's AddedAt: present on an item

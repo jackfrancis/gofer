@@ -959,8 +959,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   redirect's destination, is an attempt that read nothing (Unread). All three
   are kept like CI (`worklist.KeepReferences`): only the refresh sends `BodyRefs` (a retirement from a fresh read too,
   `agent.retireRead`, an empty list included, and an existing pull request found a
-  draft, `retireDrafts`; one inferred from absence sends none, and nothing of a
-  different GitHub issue at a reused path is copied onto the stored item), only
+  draft, `retireDrafts`; one inferred from absence sends none, and nothing of an
+  answer not positively the same GitHub issue, `KnownSameGitHubItem`, is copied
+  onto a stored added item; Add Work records the issue ID and creation time, so an
+  added row has an identity from the start), only
   enrich the other two, and `RefInfo` carries only what that enrich checked, folded into
   the stored summaries per reference by `CheckedAt` (an older check is dropped, the
   later `TriedAt` always kept) and
@@ -982,12 +984,16 @@ Wired on the web-tier side; they define what a runtime must respect:
   move) advances it on details already superseded, their own check and attempt times
   untouched. A one-item enrich (a per-item refresh) still judges references against
   the whole radar (`withRadar`): it looks up only the item's own references, never
-  one on the radar, and settles every other item's copies. Those writes are
-  reference-only (`GitHubRef.RefsOnly`, write-only): the merge applies their
-  `RefInfo` to the current stored row of the same GitHub item and nothing else, so
-  an override, a hide or unhide, or signals written since stand. If the radar cannot
-  be read (within the write-back reserve), the pass leaves references to a later one
-  rather than record a result on the item alone.
+  one on the radar, and settles every other item's copies. If the radar cannot be
+  read (within the write-back reserve), the pass leaves references to a later one
+  rather than record a result on the item alone. Every enrich writes the referenced
+  items' details apart from the item write-back, after it, all in ONE write
+  (`Sink.Refs`, `POST /agent/worklist/refs`, `worklist.ApplyRefInfo`, one store
+  update): each to the current stored row of the same GitHub item (`SameGitHubItem`)
+  and nothing else of it, so an override, a hide or unhide, or signals written since
+  stand, and a partial write can never leave one item holding a result while another
+  still shows the details it contradicts. Never split it; updates too large for one
+  request (`agent.ErrRefsTooLarge`) are not written, and a later pass tries again.
   Enrich reads no hidden or retired item, so an item
   coming back onto the radar (`UnhideItem`, a reopen in `MergeRunItems`) has its
   details superseded with no evidence (`SupersedeRefInfo`): it only asks for a new

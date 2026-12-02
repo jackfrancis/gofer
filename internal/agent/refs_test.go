@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -562,5 +563,47 @@ func TestRetireKeepsReadBodyRefs(t *testing.T) {
 	}
 	if got := retire(stored, now).GitHub.BodyRefs; got != nil {
 		t.Fatalf("retired from absence: BodyRefs = %+v, want none sent", got)
+	}
+}
+
+// Every item's referenced-item details from one pass land in one write, however many
+// items the item write-back takes batches for, so a failure partway can never leave
+// one parent holding the deletion while another still shows the deleted details; a
+// failed write records none of them.
+func TestRunEnrichWritesRefsAtomically(t *testing.T) {
+	srv, _, _ := oneItemRefs(t)
+	x := worklist.RefKey{Repo: "ext/r", Number: 9}
+	cached := worklist.RefSummary{Repo: "ext/r", Number: 9, Type: worklist.TypeIssue, Title: "Deleted", State: "open", CheckedAt: time.Unix(100, 0).UTC()}
+	parents := func() []worklist.WorkItem {
+		var items []worklist.WorkItem
+		for n := 1; n <= writeBackChunk+5; n++ {
+			items = append(items, worklist.WorkItem{ID: fmt.Sprintf("github:o/r#%d", n), Source: "github",
+				GitHub: worklist.GitHubRef{Repo: "o/r", Number: n, BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{x}}, RefInfo: []worklist.RefSummary{cached}}})
+		}
+		return items
+	}
+	params := Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()}
+
+	failing := &memSink{items: parents(), refsErr: errors.New("store unavailable")}
+	if err := Run(context.Background(), params, fakeVendor{token: "t"}, failing); err == nil {
+		t.Fatal("a failed details write was reported as success")
+	}
+	for _, it := range failing.items {
+		if s, _ := it.GitHub.RefSummaryFor(x); !s.Displayable() || !s.CheckedAt.Equal(cached.CheckedAt) {
+			t.Fatalf("%s: ext/r#9 = %+v after a failed write, want it as stored", it.ID, s)
+		}
+	}
+
+	sink := &memSink{items: parents()}
+	if err := Run(context.Background(), params, fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if sink.refWrites != 1 {
+		t.Errorf("details written in %d writes, want one", sink.refWrites)
+	}
+	for _, it := range sink.items {
+		if s, _ := it.GitHub.RefSummaryFor(x); s.Displayable() {
+			t.Errorf("%s: ext/r#9 = %+v, want the deletion", it.ID, s)
+		}
 	}
 }

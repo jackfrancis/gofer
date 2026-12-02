@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -227,11 +228,13 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 		// Details another item's later check contradicts are superseded.
 		settleRefInfo(all, allRefs, upd)
 	}
-	infoChanged := make([]bool, len(items))
-	for i := range items {
+	// The referenced items' details go in their own single write, after the rest
+	// (refUpdates, below): every item's, so one partial write can never leave one item
+	// holding a result while another still shows the details it contradicts.
+	var refUpdates []worklist.ItemRefInfo
+	for i := range all {
 		if len(upd[i]) > 0 {
-			items[i].GitHub.RefInfo = upd[i]
-			changed[i], infoChanged[i] = true, true
+			refUpdates = append(refUpdates, worklist.RefInfoFor(all[i], upd[i]))
 		}
 	}
 	if rerr := holder.Reconnect(); rerr != nil {
@@ -251,9 +254,7 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 			} else {
 				items[i].GitHub.CommentRefs = nil
 			}
-			if !infoChanged[i] {
-				items[i].GitHub.RefInfo = nil
-			}
+			items[i].GitHub.RefInfo = nil // written alone, below
 			if !ciChanged[i] {
 				items[i].GitHub.CI = nil
 			}
@@ -266,18 +267,20 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 			out = append(out, items[i])
 		}
 	}
-	for i := len(items); i < len(all); i++ {
-		if len(upd[i]) > 0 {
-			out = append(out, refsOnly(all[i], upd[i]))
-		}
-	}
 	p.logger().Info("enrich: updated work items", "changed", len(out),
 		"skipped_out_of_time", skipped, "ci_skipped_out_of_time", ciSkipped, "refs_skipped", refSkipped)
-	if len(out) == 0 {
-		return nil
+	if len(out) > 0 {
+		if err := writeBack(ctx, sink, out); err != nil {
+			return fmt.Errorf("ingest: %w", err)
+		}
 	}
-	if err := writeBack(ctx, sink, out); err != nil {
-		return fmt.Errorf("ingest: %w", err)
+	// After the items' own write, which may carry new comment references the details
+	// must not be pruned against. Too large for one write: none is written, and a
+	// later pass tries again.
+	if err := sink.Refs(ctx, refUpdates); errors.Is(err, ErrRefsTooLarge) {
+		p.logger().Warn("enrich: referenced-item details do not fit one write; leaving them to a later pass", "items", len(refUpdates))
+	} else if err != nil {
+		return fmt.Errorf("enrich: write referenced-item details: %w", err)
 	}
 	return nil
 }

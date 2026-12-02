@@ -1,6 +1,7 @@
 package worklist
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"slices"
@@ -381,11 +382,13 @@ func TestRefResolverServedRetiresRedirect(t *testing.T) {
 	}
 }
 
-// A reference-only write applies its referenced items' details to the stored row of
-// the same GitHub item and nothing else: the override, the awaiting-refresh flag,
-// the signals and the GitHub fields stored since stand. One for another GitHub item
-// at that ID, or for no stored row, writes nothing.
-func TestMergeRefsOnly(t *testing.T) {
+// ApplyRefInfo folds referenced-item details into the stored rows of the same
+// GitHub items, all in one update, and nothing else: the override, the
+// awaiting-refresh flag, the signals, the thread and the GitHub fields stored since
+// stand. An update for another GitHub item at that ID, or for no stored row, writes
+// nothing.
+func TestApplyRefInfo(t *testing.T) {
+	ctx := context.Background()
 	x := RefKey{Repo: "ext/r", Number: 9}
 	stored := WorkItem{ID: "github:o/r#2", Source: "github", Type: TypeIssue,
 		Meta:    Metadata{Origin: OriginUser, Priority: "P0", AwaitingRefresh: true},
@@ -393,30 +396,35 @@ func TestMergeRefsOnly(t *testing.T) {
 		Thread:  []Message{{ID: "t1", Role: RoleUser, Content: "hi"}},
 		GitHub: GitHubRef{Repo: "o/r", Number: 2, IssueID: 7, Title: "Now", BodyRefs: &RefList{Refs: []RefKey{x}},
 			RefInfo: []RefSummary{{Repo: "ext/r", Number: 9, Type: TypeIssue, Title: "Deleted", State: "open", CheckedAt: time.Unix(100, 0)}}}}
-	write := stored
-	write.Meta, write.Signals, write.Thread = Metadata{Origin: OriginAgent}, Signals{Labels: []string{"old"}}, nil
-	write.GitHub.Title, write.GitHub.BodyRefs = "Then", nil
-	write.GitHub.RefInfo = []RefSummary{{Repo: "ext/r", Number: 9, Gone: true, CheckedAt: time.Unix(200, 0)}}
-	write.GitHub.RefsOnly = true
-
-	out := MergeRunItems([]WorkItem{stored}, []WorkItem{write})
-	if len(out) != 1 {
-		t.Fatalf("out = %+v, want one row", out)
+	gone := []RefSummary{{Repo: "ext/r", Number: 9, Gone: true, CheckedAt: time.Unix(200, 0)}}
+	store := NewMemoryStore()
+	if err := store.Upsert(ctx, "o", stored); err != nil {
+		t.Fatal(err)
 	}
-	got := out[0]
-	if !reflect.DeepEqual(got.Meta, stored.Meta) || !slices.Equal(got.Signals.Labels, []string{"fresh"}) || got.GitHub.Title != "Now" || len(got.Thread) != 1 || got.GitHub.RefsOnly {
-		t.Fatalf("merged = %+v, want the stored row with only its references' details changed", got)
+	read := stored
+	read.Meta, read.Signals = Metadata{}, Signals{}
+	if err := ApplyRefInfo(ctx, store, "o", []ItemRefInfo{RefInfoFor(read, gone), {ID: "github:o/r#404", RefInfo: gone}}); err != nil {
+		t.Fatal(err)
+	}
+	all, _ := store.List(ctx, "o")
+	if len(all) != 1 {
+		t.Fatalf("rows = %+v, want the one stored", all)
+	}
+	got := all[0]
+	if !reflect.DeepEqual(got.Meta, stored.Meta) || !slices.Equal(got.Signals.Labels, []string{"fresh"}) || got.GitHub.Title != "Now" || len(got.Thread) != 1 {
+		t.Fatalf("stored = %+v, want only its references' details changed", got)
 	}
 	if s, ok := got.GitHub.RefSummaryFor(x); !ok || !s.Gone {
 		t.Fatalf("ext/r#9 = %+v, want the deletion", s)
 	}
 
-	other := write
-	other.GitHub.IssueID = 8 // another GitHub item at the path now
-	if out := MergeRunItems([]WorkItem{stored}, []WorkItem{other}); len(out) != 0 {
-		t.Fatalf("another item's write = %+v, want nothing", out)
+	other := RefInfoFor(stored, []RefSummary{{Repo: "ext/r", Number: 9, Type: TypeIssue, Title: "Other", State: "open", CheckedAt: time.Unix(300, 0)}})
+	other.IssueID = 8 // another GitHub item at the path now
+	if err := ApplyRefInfo(ctx, store, "o", []ItemRefInfo{other}); err != nil {
+		t.Fatal(err)
 	}
-	if out := MergeRunItems(nil, []WorkItem{write}); len(out) != 0 {
-		t.Fatalf("a write with no stored row = %+v, want nothing", out)
+	all, _ = store.List(ctx, "o")
+	if s, _ := all[0].GitHub.RefSummaryFor(x); !s.Gone {
+		t.Fatalf("another item's update was applied: %+v", s)
 	}
 }

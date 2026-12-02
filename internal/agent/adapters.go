@@ -159,6 +159,14 @@ func (s *StoreSink) Turns(ctx context.Context, turns []worklist.ItemTurn) error 
 	return worklist.ApplyTurns(ctx, s.store, s.ownerID, turns)
 }
 
+// Refs writes items' referenced-item details alone, in one store update.
+func (s *StoreSink) Refs(ctx context.Context, updates []worklist.ItemRefInfo) error {
+	if len(updates) > worklist.MaxRefInfoBatch {
+		return ErrRefsTooLarge
+	}
+	return worklist.ApplyRefInfo(ctx, s.store, s.ownerID, updates)
+}
+
 // PlaneClient is the out-of-process Vendor and Sink: it reaches gofer's agent plane
 // over HTTP, authenticating every call with the run credential (the audience-bound
 // token the runtime carries). The owner is implied by that credential, so — unlike
@@ -338,6 +346,35 @@ func (c *PlaneClient) Turns(ctx context.Context, turns []worklist.ItemTurn) erro
 	}
 	return nil
 }
+
+// Refs writes items' referenced-item details alone, in ONE request (POST
+// /agent/worklist/refs, one store update): never split, since a partial write could
+// leave one item holding a deletion while another still shows older details.
+// Updates that do not fit one request are ErrRefsTooLarge, and nothing is sent.
+func (c *PlaneClient) Refs(ctx context.Context, updates []worklist.ItemRefInfo) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	if len(updates) > worklist.MaxRefInfoBatch {
+		return ErrRefsTooLarge
+	}
+	body := RefsRequest{Updates: updates}
+	if b, err := json.Marshal(body); err != nil {
+		return err
+	} else if len(b) > MaxRefsBody {
+		return ErrRefsTooLarge
+	}
+	return c.post(ctx, "/agent/worklist/refs", "referenced-item details", body)
+}
+
+// RefsRequest is the body of POST /agent/worklist/refs.
+type RefsRequest struct {
+	Updates []worklist.ItemRefInfo `json:"updates"`
+}
+
+// MaxRefsBody bounds a POST /agent/worklist/refs body; the plane refuses a larger
+// one.
+const MaxRefsBody = 8 << 20
 
 // TurnsRequest is the body of POST /agent/worklist/turns.
 type TurnsRequest struct {
