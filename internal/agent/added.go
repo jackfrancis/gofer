@@ -123,7 +123,8 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				if got.GitHub.UpdatedAt.After(it.GitHub.UpdatedAt) {
 					it.GitHub.UpdatedAt = got.GitHub.UpdatedAt
 				}
-				out.retired = append(out.retired, retire(it, now))
+				it.GitHub.BodyRefs = got.GitHub.BodyRefs // the body as read now
+				out.retired = append(out.retired, retireRead(it, now))
 			}
 		}()
 	}

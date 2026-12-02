@@ -954,8 +954,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`github.RefGoneError`: a redirect's destination through the gate, or its number in
   the canonical repository the gate resolved a rename to) is Gone with that issue as
   `Resolved`, so the deletion counts against the item actually gone; a failure at the
-  address asked names none. All three
-  are kept like CI (`worklist.KeepReferences`): only the refresh sends `BodyRefs`, only
+  address asked names none. Only answers GitHub settled are Gone (`github.refErr`: a
+  repository confirmed private, a 404 or 410); a 403, at the address asked or at a
+  redirect's destination, is an attempt that read nothing (Unread). All three
+  are kept like CI (`worklist.KeepReferences`): only the refresh sends `BodyRefs` (a retirement from a fresh read too,
+  `agent.retireRead`, an empty list included; one inferred from absence sends none), only
   enrich the other two, and `RefInfo` carries only what that enrich checked, folded into
   the stored summaries per reference by `CheckedAt` (an older check is dropped, the
   later `TriedAt` always kept) and
@@ -973,7 +976,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   contradicting observation was made (`SupersededAt`): checks are ordered by
   `ObservedAt` (the merge's `settleChecks`), so a delayed read made before that
   evidence restores nothing, and the supersession stands as that evidence against
-  other items' older details. Enrich reads no hidden or retired item, so an item
+  other items' older details; newer evidence (a deletion, a later supersession or
+  move) advances it on details already superseded, their own check and attempt times
+  untouched. A one-item enrich (a per-item refresh) still judges references against
+  the whole radar (`withRadar`): it looks up only the item's own references, never
+  one on the radar, and settles every other item's copies (`refsOnly` write-backs).
+  Enrich reads no hidden or retired item, so an item
   coming back onto the radar (`UnhideItem`, a reopen in `MergeRunItems`) has its
   details superseded with no evidence (`SupersedeRefInfo`): it only asks for a new
   check and counts against no other item's details (`RefSummary.Evidence`). A reference on the radar (by its key or `Resolved`) is
@@ -1000,7 +1008,7 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`selectionOn` names the copy, `comment.Target.Via`, display only), the same item
   checked twice is one target (`parseSelections` keeps the first), a comment offered
   back re-checks only the copy that was checked, and `comment.js` counts items, not
-  boxes. On the radar an attached copy gets the item's refresh button too, but never its anchor (`itemAnchor`, only on the item's own row). Atop a thread the attached copies have Discuss but no checkbox, Hide or refresh button. The
+  boxes. On the radar an attached copy gets the item's refresh button too, but never its anchor (`itemAnchor`, only on the item's own row): it has its own (`copyAnchor`), and its refresh form names the parent (`via`) so the redirect returns to that copy, which a filter may leave as the item's only row. Atop a thread the attached copies have Discuss but no checkbox, Hide or refresh button. The
   title search matches the group by the item's own title. The runtime must ship with
   the web tier for `CommentRefs` and `RefInfo` to appear.
 - The bulk comment (ADR 0009) is on only with `GITHUB_WRITE_CLIENT_ID`/`_SECRET`,

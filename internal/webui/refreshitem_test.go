@@ -352,3 +352,31 @@ func TestRefreshItemRefusedIsShown(t *testing.T) {
 		t.Fatal("the refusal shows on a plain radar")
 	}
 }
+
+// An attached copy of an item on the radar offers the item's refresh, naming the
+// copy, and the click returns to that copy (copyAnchor), the row a filter may leave
+// as the only one of it on the page; the item refreshed is the same.
+func TestAttachedCopyRefreshReturnsToIt(t *testing.T) {
+	one, two := ghItem(1, "First PR"), ghItem(2, "Second PR")
+	one.GitHub.Repo, two.GitHub.Repo = "o/r", "o/r"
+	one.GitHub.BodyRefs = &worklist.RefList{Refs: []worklist.RefKey{{Repo: "o/r", Number: 2}}}
+	x := newItemHarness(t, one, two)
+	page := x.radar()
+	for _, want := range []string{
+		`id="` + copyAnchor(two.ID, one.ID) + `"`,
+		`<input type="hidden" name="via" value="` + one.ID + `">`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("radar lacks %q", want)
+		}
+	}
+	if n := strings.Count(page, `id="`+itemAnchor(two.ID)+`"`); n != 1 {
+		t.Errorf("the item's own anchor appears %d times, want once", n)
+	}
+	if loc := x.refresh(url.Values{"id": {two.ID}, "via": {one.ID}}); loc != "/#"+copyAnchor(two.ID, one.ID) {
+		t.Fatalf("redirect = %q, want the copy clicked", loc)
+	}
+	if got := x.d.items(); len(got) != 1 || got[0] != two.ID {
+		t.Fatalf("dispatched %v, want one run for %s", got, two.ID)
+	}
+}

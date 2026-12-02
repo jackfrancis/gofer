@@ -61,7 +61,10 @@ func effectiveRefs(it worklist.WorkItem, cl *worklist.RefList) []worklist.RefKey
 // its ID) and how many references it did not check. A lookup cut short by the run's
 // own deadline is an attempt that read nothing (unread), so a slow reference goes
 // to the back of the line; only a lookup never started records nothing.
-func readRefInfo(ctx context.Context, gh *github.Client, token string, items []worklist.WorkItem, commentRefs []*worklist.RefList) (map[string]refRead, int) {
+//
+// Only the first targets items' references are looked up; the rest only say which
+// items are on the radar (a one-item refresh's view of the owner's radar).
+func readRefInfo(ctx context.Context, gh *github.Client, token string, items []worklist.WorkItem, commentRefs []*worklist.RefList, targets int) (map[string]refRead, int) {
 	onRadar := make(map[string]bool, len(items))
 	for _, it := range items {
 		if it.OnRadar() {
@@ -74,7 +77,7 @@ func readRefInfo(ctx context.Context, gh *github.Client, token string, items []w
 	}
 	var want []candidate
 	at := map[string]int{}
-	for i, it := range items {
+	for i, it := range items[:targets] {
 		if it.Source != "github" || !it.OnRadar() {
 			continue
 		}
@@ -236,17 +239,39 @@ func settleRefInfo(items []worklist.WorkItem, commentRefs []*worklist.RefList, u
 		}
 		for _, r := range it.GitHub.References() {
 			own, ok := it.GitHub.RefSummaryFor(r)
-			if !ok || !own.Displayable() {
+			if !ok || (!own.Displayable() && !own.Superseded) {
 				continue
 			}
 			// Even when the issue now has its own radar row (shown instead), outdated
 			// details are superseded: that row may be hidden or retire later, and the
 			// details must not stand in for it.
 			f, movedAt := v.FinalAt(r)
+			moved := !sameRef(own.Shown(), f)
+			l, hasLatest := v.Latest(f)
+			if own.Superseded {
+				// Its details are gone already, but newer evidence against them (a
+				// deletion, a later supersession, a later move) advances when they were
+				// superseded, so a delayed read made before that evidence still cannot
+				// restore them once the evidence's holder drops its link. Its own
+				// check and attempt times stay.
+				at := own.SupersededAt
+				if moved && movedAt.After(at) {
+					at = movedAt
+				}
+				if hasLatest && !l.Displayable() && l.ObservedAt().After(at) {
+					at = l.ObservedAt()
+				}
+				if !at.After(own.SupersededAt) || !at.After(own.CheckedAt) {
+					continue
+				}
+				own.SupersededAt = at
+				upd[i] = replaceRef(upd[i], r, own)
+				continue
+			}
 			var at time.Time
-			if !sameRef(own.Shown(), f) {
+			if moved {
 				at = movedAt // the issue moved on from where this check found it
-			} else if l, ok := v.Latest(f); ok && l.ObservedAt().After(own.CheckedAt) && !sameDetails(l, own) {
+			} else if hasLatest && l.ObservedAt().After(own.CheckedAt) && !sameDetails(l, own) {
 				at = l.ObservedAt() // a later check contradicts the details
 			} else {
 				continue
@@ -254,10 +279,15 @@ func settleRefInfo(items []worklist.WorkItem, commentRefs []*worklist.RefList, u
 			if !at.After(own.CheckedAt) {
 				at = own.CheckedAt
 			}
-			upd[i] = slices.DeleteFunc(upd[i], func(s worklist.RefSummary) bool { return sameRef(s.Ref(), r) })
-			upd[i] = append(upd[i], own.Supersede(at))
+			upd[i] = replaceRef(upd[i], r, own.Supersede(at))
 		}
 	}
+}
+
+// replaceRef is upd with s as the summary of r, in place of any it held.
+func replaceRef(upd []worklist.RefSummary, r worklist.RefKey, s worklist.RefSummary) []worklist.RefSummary {
+	upd = slices.DeleteFunc(upd, func(o worklist.RefSummary) bool { return sameRef(o.Ref(), r) })
+	return append(upd, s)
 }
 
 // sameDetails reports whether a and b show the same thing: both details, alike in
@@ -266,6 +296,34 @@ func sameDetails(a, b worklist.RefSummary) bool {
 	return a.Displayable() && b.Displayable() && a.Type == b.Type && a.Title == b.Title && a.State == b.State &&
 		a.StateReason == b.StateReason && a.Draft == b.Draft && a.Merged == b.Merged && a.Author == b.Author &&
 		a.AuthorAvatar == b.AuthorAvatar && slices.Equal(a.Labels, b.Labels) && maps.Equal(a.LabelColors, b.LabelColors)
+}
+
+// withRadar is the items a pass judges references against: its targets (items, with
+// the comment references it read) first, then every other item on the radar, which
+// no read of this pass touched (nil comment references).
+func withRadar(items []worklist.WorkItem, commentRefs []*worklist.RefList, radar []worklist.WorkItem) ([]worklist.WorkItem, []*worklist.RefList) {
+	all, refs := slices.Clone(items), slices.Clone(commentRefs)
+	have := make(map[string]bool, len(items))
+	for _, it := range items {
+		have[it.ID] = true
+	}
+	for _, it := range radar {
+		if !have[it.ID] {
+			all, refs = append(all, it), append(refs, nil)
+		}
+	}
+	return all, refs
+}
+
+// refsOnly is the write-back of an item this pass did not enrich, carrying only the
+// referenced items' details it settled (upd): nothing else it read (the signals the
+// store merges stand as read, as for any enrich write-back), and no references,
+// CI, review mark or model signal, so the merge keeps the stored ones.
+func refsOnly(it worklist.WorkItem, upd []worklist.RefSummary) worklist.WorkItem {
+	clearModelSignals(&it.Signals)
+	it.GitHub.BodyRefs, it.GitHub.CommentRefs, it.GitHub.RefInfo = nil, nil, upd
+	it.GitHub.CI, it.GitHub.MyReview = nil, nil
+	return it
 }
 
 // sameRefs reports whether writing the comments' references l over the stored list

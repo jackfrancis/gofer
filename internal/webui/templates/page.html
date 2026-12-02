@@ -632,7 +632,8 @@
 {{/* An item's refresh button (refreshControl): GitHub's sync icon, posting a refresh of that item alone. Disabled while any refresh runs (the page says so and reloads once it ends; reload.js makes every poll decide it, disabled while a run is in flight, idle once none is); spinning while that refresh is this item's. */}}
 {{define "refreshItem"}}<form method="post" action="/items/refresh-item">
                 <input type="hidden" name="id" value="{{.ID}}">{{with .Back}}
-                <input type="hidden" name="back" value="{{.}}">{{end}}
+                <input type="hidden" name="back" value="{{.}}">{{end}}{{with .Via}}
+                <input type="hidden" name="via" value="{{.}}">{{end}}
                 <button class="btn btn-sm zz-refresh{{if .Running}} zz-refresh--running{{end}}" type="submit" data-refresh-item{{if .Busy}} disabled{{end}} title="{{if .Running}}Refreshing this item from GitHub…{{else if .Busy}}A refresh from GitHub is already running{{else}}Refresh this item from GitHub{{end}}" aria-label="{{if .Running}}Refreshing this item from GitHub{{else}}Refresh this item from GitHub{{end}}">{{syncIcon}}</button>
               </form>{{end}}
 {{/* An item's row with the rows of the items it references attached below it, no gap between them (itemRow.Attachments): on the radar, and atop its thread (Thread). The title search matches the item's own title and shows or hides the whole group. */}}
@@ -659,9 +660,9 @@
           </div>
         </div>
 {{end}}{{end}}
-{{/* An item's row on the radar, and the same row atop its thread (Thread), where the radar's own controls (the comment checkbox, Discuss) are left out. Only the item's own row on the radar carries its anchor (itemAnchor), which a refresh of it returns to. An attached copy (Attached) of an item on the radar keeps every control, its checkbox naming the copy (selectionOn) so it is independent of the item's own row; atop a thread (NoHide) it has no checkbox and no Hide. */}}
+{{/* An item's row on the radar, and the same row atop its thread (Thread), where the radar's own controls (the comment checkbox, Discuss) are left out. Only the item's own row on the radar carries its anchor (itemAnchor), which a refresh of it returns to; an attached copy carries its own (copyAnchor), which a refresh from it returns to. An attached copy (Attached) of an item on the radar keeps every control, its checkbox naming the copy (selectionOn) so it is independent of the item's own row; atop a thread (NoHide) it has no checkbox and no Hide. */}}
 {{define "item"}}{{with .Item}}
-        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}{{if $.Attached}} zz-item--attached{{end}}"{{if not (or $.Thread $.Attached)}} id="{{itemAnchor .ID}}"{{end}}>
+        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}{{if $.Attached}} zz-item--attached{{end}}"{{if $.Attached}} id="{{copyAnchor .ID $.Attached}}"{{else if not $.Thread}} id="{{itemAnchor .ID}}"{{end}}>
           <div class="zz-item-head">
             {{if $.CommentConnected}}<input class="zz-select" type="checkbox" name="item" value="{{selectionOn . $.Attached}}" form="zz-bulk-comment" data-comment-item data-item-id="{{.ID}}" data-repo="{{.GitHub.Repo}}"{{if $.Checked}} checked{{end}} aria-label="Select {{.GitHub.Repo}} #{{.GitHub.Number}} for a comment">{{end}}
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a>{{template "reviewed" .}}</div>

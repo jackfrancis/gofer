@@ -154,7 +154,9 @@ func (r itemRow) Attachments() []itemRow {
 				row.Checked = true
 			}
 			if r.refresh != nil {
-				row.Refresh = r.refresh(it)
+				if row.Refresh = r.refresh(it); row.Refresh != nil {
+					row.Refresh.Via = r.Item.ID // returns to this copy (copyAnchor)
+				}
 			}
 			out = append(out, row)
 		case hasSum && s.Displayable() && s.URL() != "" && r.Item.OnRadar():

@@ -196,13 +196,25 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	}
 	// The referenced items not on the radar are read last, display-only like CI, with
 	// whatever time the passes above left.
-	fresh, refSkipped := readRefInfo(ctx, gh, token, items, commentRefs)
-	upd := make([][]worklist.RefSummary, len(items))
-	for i := range items {
-		upd[i] = refInfoUpdate(items[i], commentRefs[i], fresh)
+	// References are judged owner-wide even when this pass enriches one item (a
+	// one-item refresh): which referenced items are on the radar, and every other
+	// item's copy of what this pass reads, which it settles too (others), though
+	// only the targets' references are looked up.
+	all, allRefs := items, commentRefs
+	if p.ItemID != "" {
+		radar, err := readAll(ctx, p, sink, worklist.Selection{Open: true})
+		if err != nil {
+			p.logger().Warn("enrich: could not read the radar for references; judging the item's alone", "err", err)
+		}
+		all, allRefs = withRadar(items, commentRefs, radar)
+	}
+	fresh, refSkipped := readRefInfo(ctx, gh, token, all, allRefs, len(items))
+	upd := make([][]worklist.RefSummary, len(all))
+	for i := range all {
+		upd[i] = refInfoUpdate(all[i], allRefs[i], fresh)
 	}
 	// Details another item's later check contradicts are superseded.
-	settleRefInfo(items, commentRefs, upd)
+	settleRefInfo(all, allRefs, upd)
 	infoChanged := make([]bool, len(items))
 	for i := range items {
 		if len(upd[i]) > 0 {
@@ -240,6 +252,11 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 				items[i].GitHub.CIRead, items[i].GitHub.CIReadRev, items[i].GitHub.CIReadBase = &ciRead[i], ciReadRev[i], ciReadBase[i]
 			}
 			out = append(out, items[i])
+		}
+	}
+	for i := len(items); i < len(all); i++ {
+		if len(upd[i]) > 0 {
+			out = append(out, refsOnly(all[i], upd[i]))
 		}
 	}
 	p.logger().Info("enrich: updated work items", "changed", len(out),

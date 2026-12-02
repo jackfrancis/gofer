@@ -602,7 +602,7 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 		d := drafts[id]
 		it, ok := stored[id]
 		if !ok {
-			out = append(out, retire(d, now))
+			out = append(out, retireRead(d, now))
 			continue
 		}
 		// The owner asked for an added item by name, another contributor's draft or
@@ -614,7 +614,7 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 			// Another GitHub item at the path (a reused number), not an older copy of
 			// the stored one: it is the item there now, recorded retired (never on the
 			// radar), and the merge archives the stored item (worklist.MergeRunItems).
-			out = append(out, retire(d, now))
+			out = append(out, retireRead(d, now))
 			continue
 		}
 		if readyAfterDraft(it, d) {
@@ -853,13 +853,13 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 			// Still retired, the retirement time standing; recorded only if the read
 			// holds a newer state than the store.
 			if newerState(it, old) {
-				retired = append(retired, retire(it, old.Meta.CompletedAt))
+				retired = append(retired, retireRead(it, old.Meta.CompletedAt))
 			}
 			continue
 		}
 		if read.OthersDraft {
 			// Still retired, as retireDrafts keeps one: the retirement time stands.
-			retired = append(retired, retire(it, old.Meta.CompletedAt))
+			retired = append(retired, retireRead(it, old.Meta.CompletedAt))
 			continue
 		}
 		if slices.Contains(hit.Signals.Reasons, worklist.ReasonReviewRequested) {
@@ -1007,7 +1007,7 @@ func confirmedClosures(closed map[string]worklist.WorkItem, existing []worklist.
 		cur, ok := stored[c.ID]
 		switch {
 		case !ok || !sameItem(cur, c):
-			out = append(out, retire(c, now))
+			out = append(out, retireRead(c, now))
 		case newerState(c, cur):
 			completed := now
 			if !cur.Meta.CompletedAt.IsZero() {
@@ -1248,7 +1248,7 @@ func returning(it, arch, obs worklist.WorkItem, othersDraft bool, login string, 
 	it.Signals.Reasons = reasons
 	it.GitHub.AtPath = true
 	if isClosed(it) || othersDraft {
-		return retire(it, completed), why
+		return retireRead(it, completed), why
 	}
 	return it, why
 }
@@ -1324,6 +1324,18 @@ func retire(it worklist.WorkItem, now time.Time) worklist.WorkItem {
 	it.GitHub.CI = nil
 	it.GitHub.MyReview = nil
 	clearRefs(&it.GitHub)
+	return it
+}
+
+// retireRead is retire for an item this run read from GitHub (a closed or draft
+// hit, a direct read), whose body references were parsed from that read: they are
+// kept (an empty list included, which removes the stored ones), since the body may
+// have changed since the store's copy. A retirement inferred from absence reads no
+// body, so it uses retire, which sends none and lets the merge keep the stored list.
+func retireRead(it worklist.WorkItem, now time.Time) worklist.WorkItem {
+	body := it.GitHub.BodyRefs
+	it = retire(it, now)
+	it.GitHub.BodyRefs = body
 	return it
 }
 

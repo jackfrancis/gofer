@@ -111,14 +111,32 @@ func (c *Client) RefSummary(ctx context.Context, token string, ref worklist.RefK
 	return s, nil
 }
 
-// refErr reports a refusal that means the reference cannot be shown as ErrRefGone:
-// a repository that is not public, an issue or repository not found (404), or an
-// issue deleted (410, GitHub's answer for an issue deleted from a repository the
-// caller can read). The gate and get word both with their status; anything else (a
-// 403, a timeout, an answer gofer could not judge) may pass, so it is returned as it
-// is.
+// refErr reports a refusal that means the reference cannot be shown as ErrRefGone,
+// only when GitHub settled it: the repository asked is private, a repository a
+// redirect led to is private or answered 404 or 410 (confirmedHiddenError), or the
+// issue or repository answered 404, or 410 (GitHub's answer for an issue deleted from
+// a repository the caller can read). The gate and get word those with their status.
+// Anything else is returned as it is, an attempt that read nothing: a 403 (at the
+// address asked or at a redirect's destination, which the gate refuses as
+// ErrNotPublic without learning anything about the repository), a redirect gofer
+// would not follow, a timeout, an answer gofer could not judge.
 func refErr(err error) error {
-	if msg := err.Error(); errors.Is(err, ErrNotPublic) || strings.Contains(msg, "status 404") || strings.Contains(msg, "status 410") {
+	var private *confirmedPrivateError
+	var hidden *confirmedHiddenError
+	if errors.As(err, &private) || errors.As(err, &hidden) {
+		return ErrRefGone
+	}
+	var se *StatusError
+	if errors.As(err, &se) {
+		if se.Code == http.StatusNotFound || se.Code == http.StatusGone {
+			return ErrRefGone
+		}
+		return err
+	}
+	if errors.Is(err, ErrNotPublic) {
+		return err
+	}
+	if msg := err.Error(); strings.Contains(msg, "status 404") || strings.Contains(msg, "status 410") {
 		return ErrRefGone
 	}
 	return err

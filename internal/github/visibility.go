@@ -76,7 +76,7 @@ func (r gateResult) errFor(asked string) error {
 	case verdictPublic:
 		return nil
 	case verdictPrivate:
-		return fmt.Errorf("%s is private: %w", asked, ErrNotPublic)
+		return &confirmedPrivateError{fmt.Errorf("%s is private: %w", asked, ErrNotPublic)}
 	case verdictInaccessible:
 		if r.invalid {
 			return fmt.Errorf("repo must be owner/name")
@@ -119,6 +119,13 @@ type confirmedHiddenError struct{ err error }
 
 func (e *confirmedHiddenError) Error() string { return e.err.Error() }
 func (e *confirmedHiddenError) Unwrap() error { return e.err }
+
+// confirmedPrivateError is a refusal of the repository the caller named that GitHub
+// itself settled: it answered "private": true.
+type confirmedPrivateError struct{ err error }
+
+func (e *confirmedPrivateError) Error() string { return e.err.Error() }
+func (e *confirmedPrivateError) Unwrap() error { return e.err }
 
 // repoGate caches definite answers for the life of the Client (one run). Unknown
 // answers are not cached, so a later call in the run asks again.

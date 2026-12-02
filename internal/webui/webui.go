@@ -973,9 +973,16 @@ func (h *Handler) RefreshItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.FormValue("id")
+	// The row clicked: the item's own, or a copy of it attached to another item's
+	// references (form "via"), which may be the only row of it the page shows (a
+	// filter can leave out its own). Only the return anchor depends on it.
+	anchor := itemAnchor(id)
+	if via := r.FormValue("via"); via != "" && len(via) <= maxPinIDBytes {
+		anchor = copyAnchor(id, via)
+	}
 	back := "/"
 	if id != "" {
-		back = "/#" + itemAnchor(id)
+		back = "/#" + anchor
 		if r.FormValue("back") == "thread" {
 			back = "/items/thread?id=" + url.QueryEscape(id) + threadEnd
 		}
@@ -987,7 +994,7 @@ func (h *Handler) RefreshItem(w http.ResponseWriter, r *http.Request) {
 				// move, so the page says so and offers the button again. Another
 				// refresh already running, or an unknown acceptance, starts nothing to
 				// report: the page's own refresh state shows those.
-				back = "/?" + refreshRefused + "=1#" + itemAnchor(id)
+				back = "/?" + refreshRefused + "=1#" + anchor
 				if r.FormValue("back") == "thread" {
 					back = "/items/thread?id=" + url.QueryEscape(id) + "&" + refreshRefused + "=1" + threadEnd
 				}
@@ -1010,11 +1017,18 @@ func itemAnchor(id string) string {
 	return "item-" + hex.EncodeToString([]byte(id))
 }
 
+// copyAnchor is the HTML id of the copy of the item's row attached to the references
+// of item via: an item is attached at most once to each parent, so it is unique.
+func copyAnchor(id, via string) string {
+	return itemAnchor(id) + "-in-" + hex.EncodeToString([]byte(via))
+}
+
 // refreshControl is an item's refresh button (the "refreshItem" template): the item,
 // where its form returns, and whether a refresh is in flight, of this item or any.
 type refreshControl struct {
 	ID      string
 	Back    string // "thread" returns to the item's thread; "" to the radar
+	Via     string // the parent of the attached copy clicked, "" for the item's own row
 	Busy    bool   // a refresh of the owner's is in flight: the button is disabled
 	Running bool   // that refresh is this item's own (it spins)
 }
@@ -1754,6 +1768,7 @@ var funcs = template.FuncMap{
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,
 	"itemAnchor":             itemAnchor,
+	"copyAnchor":             copyAnchor,
 	"syncIcon":               syncIcon,
 	"threadRow":              threadRow,
 	"hiddenRow":              hiddenRow,

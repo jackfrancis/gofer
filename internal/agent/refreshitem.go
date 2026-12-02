@@ -156,7 +156,7 @@ func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkI
 func retireItem(fresh, stored worklist.WorkItem, now time.Time) worklist.WorkItem {
 	// A closed item awaits no review: nothing pending is carried over.
 	items, _ := reconcileFetched([]worklist.WorkItem{fresh}, []worklist.WorkItem{stored}, true)
-	return retire(items[0], now)
+	return retireRead(items[0], now) // the read's body references stand
 }
 
 // readTargets reads the items sel names, a bounded page at a time (readAll), or, for

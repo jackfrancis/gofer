@@ -121,6 +121,12 @@ func TestRefSummaryGoneAtDestination(t *testing.T) {
 		case "/repos/old/r/issues/13":
 			http.Error(w, "deleted", http.StatusGone)
 			return
+		case "/repos/old/r/issues/14":
+			http.Redirect(w, r, "http://"+r.Host+"/repositories/79/issues/14", http.StatusMovedPermanently)
+			return
+		case "/repositories/79":
+			http.Error(w, "forbidden", http.StatusForbidden) // this token only: says nothing
+			return
 		case "/repos/old/project":
 			// Renamed: the gate learns the canonical name before the issue is asked.
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 78, "full_name": "new/project", "private": false})
@@ -141,6 +147,11 @@ func TestRefSummaryGoneAtDestination(t *testing.T) {
 	_, err = c.RefSummary(context.Background(), "tok", worklist.RefKey{Repo: "old/r", Number: 13})
 	if !errors.Is(err, ErrRefGone) || errors.As(err, &ge) {
 		t.Fatalf("err = %v, want plain ErrRefGone for a deletion at the address asked", err)
+	}
+	// A redirect to a repository that refuses this token (403) is unread, not gone.
+	_, err = c.RefSummary(context.Background(), "tok", worklist.RefKey{Repo: "old/r", Number: 14})
+	if err == nil || errors.Is(err, ErrRefGone) {
+		t.Fatalf("err = %v, want a refusal that is not ErrRefGone", err)
 	}
 	// A repository renamed before the issue was asked: gone under its canonical name.
 	_, err = c.RefSummary(context.Background(), "tok", worklist.RefKey{Repo: "old/project", Number: 12})

@@ -218,7 +218,7 @@ func TestReadRefInfoStampsEachLookup(t *testing.T) {
 	})
 	defer srv.Close()
 	it := refItem(1, 2)
-	out, _ := readRefInfo(context.Background(), github.NewClient(srv.Client(), srv.URL), "t", []worklist.WorkItem{it}, []*worklist.RefList{nil})
+	out, _ := readRefInfo(context.Background(), github.NewClient(srv.Client(), srv.URL), "t", []worklist.WorkItem{it}, []*worklist.RefList{nil}, 1)
 	fast, slow := out["github:ext/r#1"], out["github:ext/r#2"]
 	if fast.at.IsZero() || slow.at.Sub(fast.at) < 200*time.Millisecond {
 		t.Fatalf("fast at %v, slow at %v: want each its own time", fast.at, slow.at)
@@ -252,7 +252,7 @@ func TestReadRefInfoRotatesPastTimeouts(t *testing.T) {
 	for pass := 1; pass <= 2; pass++ {
 		looked = nil
 		ctx, cancel := context.WithTimeout(context.Background(), enrichReserve+400*time.Millisecond)
-		out, _ := readRefInfo(ctx, gh, "t", []worklist.WorkItem{it}, []*worklist.RefList{nil})
+		out, _ := readRefInfo(ctx, gh, "t", []worklist.WorkItem{it}, []*worklist.RefList{nil}, 1)
 		cancel()
 		in := worklist.WorkItem{GitHub: worklist.GitHubRef{RefInfo: refInfoUpdate(it, nil, out)}}
 		worklist.KeepReferences(&in, it)
@@ -290,7 +290,7 @@ func TestReadRefInfoRecordsGoneDestination(t *testing.T) {
 	}))
 	defer srv.Close()
 	it := refItem(12)
-	out, _ := readRefInfo(context.Background(), github.NewClient(srv.Client(), srv.URL), "t", []worklist.WorkItem{it}, []*worklist.RefList{nil})
+	out, _ := readRefInfo(context.Background(), github.NewClient(srv.Client(), srv.URL), "t", []worklist.WorkItem{it}, []*worklist.RefList{nil}, 1)
 	upd := refInfoUpdate(it, nil, out)
 	if len(upd) != 1 || !upd[0].Gone || upd[0].Resolved == nil || *upd[0].Resolved != (worklist.RefKey{Repo: "new/r", Number: 37}) ||
 		upd[0].Ref() != (worklist.RefKey{Repo: "ext/r", Number: 12}) || upd[0].CheckedAt.IsZero() {
@@ -416,5 +416,107 @@ func TestSettleRefInfoMovedOnToRadarItem(t *testing.T) {
 	v := worklist.ResolveRefs(nil, worklist.WorkItem.OnRadar, []worklist.WorkItem{after[0], dropLinks(after[1]), cItem})
 	if s, ok := v.Latest(v.Final(a)); ok && s.Displayable() {
 		t.Fatalf("Latest = %+v, want nothing to show at b", s)
+	}
+}
+
+// A one-item enrich judges references owner-wide: a referenced item on the radar is
+// not looked up, and what the item's lookups find reaches every other item naming
+// the same issue, so a deletion found there leaves no other parent's cached details
+// standing. Only the item's own references are looked up.
+func TestRunEnrichOneItemSettlesOwnerWide(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		lookups []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+			return
+		case strings.Contains(r.URL.Path, "/timeline"):
+			_, _ = w.Write([]byte(`[]`))
+			return
+		case strings.Contains(r.URL.Path, "/issues/"):
+			mu.Lock()
+			lookups = append(lookups, r.URL.Path)
+			mu.Unlock()
+			http.Error(w, "deleted", http.StatusGone)
+			return
+		}
+		githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`[]`)) }).ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	x, b := worklist.RefKey{Repo: "ext/r", Number: 9}, worklist.RefKey{Repo: "o/r", Number: 2}
+	cached := worklist.RefSummary{Repo: "ext/r", Number: 9, Type: worklist.TypeIssue, Title: "Deleted", State: "open", CheckedAt: time.Unix(100, 0).UTC()}
+	sink := &memSink{items: []worklist.WorkItem{
+		{ID: "github:o/r#1", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1,
+			BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{x, b}}, RefInfo: []worklist.RefSummary{cached}}},
+		{ID: "github:o/r#2", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 2, Title: "B",
+			BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{x, {Repo: "ext/r", Number: 10}}}, RefInfo: []worklist.RefSummary{cached}}},
+	}}
+	if err := Run(context.Background(),
+		Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(), ItemID: "github:o/r#1"},
+		fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	for i, it := range sink.items {
+		if s, ok := it.GitHub.RefSummaryFor(x); !ok || s.Displayable() {
+			t.Errorf("item %d: ext/r#9 = %+v, want the deletion to have reached it", i, s)
+		}
+	}
+	if sink.items[1].GitHub.Title != "B" {
+		t.Errorf("the other item's write-back changed its GitHub fields: %+v", sink.items[1].GitHub)
+	}
+	for _, p := range lookups {
+		if strings.HasSuffix(p, "/issues/2") || strings.HasSuffix(p, "/issues/10") {
+			t.Errorf("looked up %s: on the radar, or not the item's own reference", p)
+		}
+	}
+}
+
+// Newer evidence against details already superseded advances SupersededAt, its
+// check and attempt times untouched, so a delayed read made before that evidence
+// cannot restore them after the evidence's holder drops its link.
+func TestSettleRefInfoAdvancesSupersession(t *testing.T) {
+	x := worklist.RefKey{Repo: "ext/r", Number: 9}
+	at := func(m int) time.Time { return time.Date(2026, 1, 1, 10, m, 0, 0, time.UTC) }
+	det := worklist.RefSummary{Repo: "ext/r", Number: 9, Type: worklist.TypeIssue, Title: "Old", State: "open", CheckedAt: at(-10), TriedAt: at(-5)}
+	p1 := parent(1, x, det.Supersede(at(0))) // a title change, at 10:00
+	p2 := parent(2, x, worklist.RefSummary{Repo: "ext/r", Number: 9, Gone: true, CheckedAt: at(10)})
+	after, upd := settled(t, p1, p2)
+	if len(upd[0]) != 1 || !upd[0][0].SupersededAt.Equal(at(10)) || !upd[0][0].CheckedAt.Equal(at(-10)) || !upd[0][0].LastTried().Equal(at(-5)) {
+		t.Fatalf("updates = %+v, want the supersession advanced to 10:10, check and attempt times kept", upd)
+	}
+	if _, upd := settled(t, after...); len(upd[0])+len(upd[1]) != 0 {
+		t.Fatalf("written again: %+v", upd)
+	}
+	delayed := det
+	delayed.CheckedAt, delayed.TriedAt, delayed.Title = at(5), at(5), "Old"
+	inc := worklist.WorkItem{GitHub: worklist.GitHubRef{RefInfo: []worklist.RefSummary{delayed}}}
+	worklist.KeepReferences(&inc, after[0])
+	if s := inc.GitHub.RefInfo[0]; s.Displayable() {
+		t.Fatalf("a delayed 10:05 read restored the details: %+v", s)
+	}
+}
+
+// A retirement from a fresh read keeps the body references that read parsed (an
+// empty list too, which clears the stored ones); one inferred from absence sends
+// none, so the merge keeps the stored list.
+func TestRetireKeepsReadBodyRefs(t *testing.T) {
+	now := time.Now().UTC()
+	stored := worklist.WorkItem{ID: "github:o/r#1", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, State: "open",
+		BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{{Repo: "o/r", Number: 2}}}}}
+	fresh := stored
+	fresh.GitHub.State = "closed"
+	fresh.GitHub.BodyRefs = &worklist.RefList{Refs: []worklist.RefKey{{Repo: "o/r", Number: 3}}}
+	if got := retireItem(fresh, stored, now).GitHub.BodyRefs; got == nil || !reflect.DeepEqual(got.Refs, fresh.GitHub.BodyRefs.Refs) {
+		t.Fatalf("retired from a read: BodyRefs = %+v, want the read's", got)
+	}
+	fresh.GitHub.BodyRefs = &worklist.RefList{Refs: []worklist.RefKey{}}
+	if got := retireItem(fresh, stored, now).GitHub.BodyRefs; got == nil || len(got.Refs) != 0 {
+		t.Fatalf("retired from a read naming none: BodyRefs = %+v, want an empty list", got)
+	}
+	if got := retire(stored, now).GitHub.BodyRefs; got != nil {
+		t.Fatalf("retired from absence: BodyRefs = %+v, want none sent", got)
 	}
 }

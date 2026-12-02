@@ -39,7 +39,7 @@ func TestRadarAttachesReferences(t *testing.T) {
 	group = group[:strings.Index(group, `data-search-title="Referenced PR"`)]
 	for _, want := range []string{
 		`<div class="zz-refs" role="group"`,
-		`<div class="zz-item zz-item--attached">`,
+		`<div class="zz-item zz-item--attached" id="` + copyAnchor(b.ID, a.ID) + `">`,
 		`value="` + strings.ReplaceAll(selectionOn(b, a.ID), "&", "&amp;") + `"`,
 		`data-item-id="github:o/r#2"`,
 		`/items/thread?id=github%3Ao%2Fr%232`,
