@@ -119,8 +119,11 @@ contested-path read, never sent or stored), so whichever stage keeps or replaces
 snapshot keeps or replaces its source with it; `AtPath` proves only which item
 holds a path. The owner's add is one such copy: Add Work records the GitHub version
 it read open (`WorkItem.AddedSeen`, owner state moving with `AddedAt`), and ingest
-weighs an open added row as open at that version (`agent.withAddedViews`), never
-against `AddedAt`, gofer's save time. A hit whose payload says closed or merged
+weighs an open added row as open at that version (`agent.withAddedViews`, in the
+full refresh and the single-item refresh alike), never against `AddedAt`, gofer's
+save time. A version dates only the fields it supplied: an add on a row already on
+the radar records the state, title and version it read together, when newer than
+the stored version (`worklist.AddItem`). A hit whose payload says closed or merged
 (`github.searchItem.closed`: GitHub's index can keep matching an item as `is:open`
 for a while after it closed, while the payload is current) stays a hit, so every
 rule below applies to it as to an open hit, and whatever the reconciliation leaves
@@ -137,7 +140,11 @@ immutable issue ID (`agent.addedIssues`). A read of an added item that names
 another issue ID displaces the stored row without recording the other item's state
 on it, and one at a renamed repository's new path settles the search's observation
 there, a hit or another contributor's draft, by the same order
-(`agent.withMovedReads`). A write's own retirement carries the owner's add as the
+(`agent.withMovedReads`); the read proves where the item is even when its state is
+older, and relocation weighs it against the stored row. Several stages can each
+produce a write for one item; one winner per item is chosen by the same order
+before relocation and the write-back (`agent.oneWritePerItem`), so batch order,
+which only frees add slots first, never decides GitHub state. A write's own retirement carries the owner's add as the
 run read it (`reconcileFetched`, also for a contested read's close), so it passes
 `StaleRetirement`, and a move whose write would be a stale retirement is dropped
 whole, moving nothing, writing nothing at its destination, and not counting as a

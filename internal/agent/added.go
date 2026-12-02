@@ -178,11 +178,12 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				// What it answers is the added item at its new path only when it names the
 				// same immutable issue ID (another item may hold the path the read was
 				// redirected to); then the answer, open or closed, is a verified snapshot.
-				// It is kept unless what the store records (the owner's add read as an
-				// observation, withAddedViews) is newer: a rename never makes an older
-				// close authoritative.
+				// It proves where the item is now even when its state is older than the
+				// store's: withMovedReads weighs it against the search there, and relocation
+				// against the stored row (the owner's add read as an observation,
+				// withAddedViews), so a rename never makes an older close authoritative.
 				if got.GitHub.IssueID != 0 && got.GitHub.IssueID == stored.GitHub.IssueID &&
-					(isClosed(got) || got.GitHub.State == "open") && !newerState(stored, got) {
+					(isClosed(got) || got.GitHub.State == "open") {
 					out.moved = append(out.moved, got)
 				}
 			case knownOther(got, stored):

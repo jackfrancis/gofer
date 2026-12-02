@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -841,4 +842,68 @@ func TestClosedSearchHitOneOrder(t *testing.T) {
 			t.Errorf("id=%d added=%v draft=%v onRadar=%v, want the added 101 draft live", g.GitHub.IssueID, g.IsAdded(), g.GitHub.Draft, g.OnRadar())
 		}
 	})
+}
+
+// The same immutable PR has two producers in one run: the read settling two search
+// candidates at its path, and readAdded's own read. Only the former saw its merge,
+// and one write per item is chosen by the one order, never by batch order.
+func TestClosedSearchHitOneWinnerAcrossWrites(t *testing.T) {
+	s := worklist.NewMemoryStore()
+	a := addedPR(1, mustTime(tieEarlier))
+	a.GitHub.IssueID = 101
+	a.GitHub.UpdatedAt = mustTime(tieEarlier)
+	s.Seed("owner", a)
+	aHit := moveHit(101, "o/r", 1, "A from search", tieAt)
+	bHit := moveHit(202, "o/r", 1, "B from search", tieEarlier)
+	merge := strings.Replace(strings.Replace(moveHit(101, "o/r", 1, "A is merged", tieLater), `"state":"open"`, `"state":"closed"`, 1), `"pull_request":{`, `"pull_request":{"merged_at":"`+tieLater+`",`, 1)
+	var issueReads atomic.Int32
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+			fmt.Fprint(w, moveSearch([]string{bHit}))
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "is:pr"):
+			fmt.Fprint(w, moveSearch([]string{aHit}))
+		case r.URL.Path == "/search/issues":
+			fmt.Fprint(w, moveSearch(nil))
+		case r.URL.Path == "/repos/o/r/issues/1":
+			if issueReads.Add(1) == 1 {
+				fmt.Fprint(w, merge)
+			} else {
+				fmt.Fprint(w, aHit)
+			}
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	defer srv.Close()
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	g := getItem(s, a.ID)
+	if g.OnRadar() || !g.GitHub.Merged {
+		t.Fatalf("direct reads=%d; returned merge(%s) and earlier open(%s) for 101; stored ID=%d live=%v merged=%v title=%s", issueReads.Load(), tieLater, tieAt, g.GitHub.IssueID, g.OnRadar(), g.GitHub.Merged, g.GitHub.Title)
+	}
+}
+
+// A redirected read establishes where an added item moved even when its state is
+// older than the store's; the search has the newest snapshot there, and the owner's
+// add and conversation move to it.
+func TestClosedSearchHitMovedReadProvesIdentity(t *testing.T) {
+	s, a := seedMoved(t, false, false)
+	a.GitHub.Draft = true
+	a.GitHub.UpdatedAt = mustTime(tieAt)
+	a.AddedAt = mustTime(tieEarlier)
+	s.Seed("owner", a)
+	draftAt := func(at string) string {
+		return strings.Replace(moveHit(101, "o/new", 1, "A remains a draft", at), `"draft":false`, `"draft":true`, 1)
+	}
+	stale, latest := draftAt(tieEarlier), draftAt(tieLater)
+	runMoveRefresh(t, s, []string{latest}, nil, map[string]string{"o/r": "o/new"}, map[string]string{"/repos/o/r/issues/1": stale, "/repos/o/new/issues/1": stale})
+	dest, former := getItem(s, "github:o/new#1"), getItem(s, a.ID)
+	if dest.ID == "" || !dest.OnRadar() || !dest.GitHub.Draft || !dest.IsAdded() || len(dest.Thread) != 1 || former.OnRadar() {
+		t.Fatalf("always open/draft for same ID 101: new exists=%v active=%v added=%v draft=%v thread=%d; old active=%v added=%v", dest.ID != "", dest.ID != "" && dest.OnRadar(), dest.IsAdded(), dest.GitHub.Draft, len(dest.Thread), former.OnRadar(), former.IsAdded())
+	}
 }

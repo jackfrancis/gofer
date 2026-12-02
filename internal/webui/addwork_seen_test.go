@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,4 +74,79 @@ func TestAddWorkComparesGitHubVersionNotSaveTime(t *testing.T) {
 	if g.OnRadar() {
 		t.Fatalf("open snapshot %s; genuine close %s; add saved %s; two fresh closed reads left the PR on the radar", t0, t1, g.AddedAt)
 	}
+}
+
+// Add Work's observation is one GitHub snapshot: its version dates only the fields it
+// read (an add on an existing row records them together), and the single-item
+// refresh weighs it exactly as a full refresh does. (Reproduced in the PR #82
+// review.)
+func TestAddWorkObservationIsOneSnapshot(t *testing.T) {
+	ctx := context.Background()
+	const owner = "github:1"
+	const id = "github:o/r#1"
+	t0 := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Hour)
+	collect := func(t *testing.T, s *worklist.MemoryStore, readState, search string, at time.Time, itemID string) {
+		t.Helper()
+		raw := fmt.Sprintf(`{"id":101,"number":1,"repository_url":"https://api.github.com/repos/o/r","title":"Ready now","state":%q,"updated_at":%q,"created_at":"2026-01-01T00:00:00Z","user":{"login":"me"},"draft":false,"pull_request":{"url":"x"}}`, readState, at.Format(time.RFC3339))
+		srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query().Get("q")
+			switch {
+			case r.URL.Path == "/user":
+				fmt.Fprint(w, `{"login":"me"}`)
+			case r.URL.Path == "/search/issues" && search != "" && strings.Contains(q, "is:pr") && strings.Contains(q, "involves:@me"):
+				fmt.Fprintf(w, `{"total_count":1,"items":[%s]}`, raw)
+			case r.URL.Path == "/search/issues":
+				fmt.Fprint(w, `{"total_count":0,"items":[]}`)
+			case r.URL.Path == "/repos/o/r/issues/1":
+				fmt.Fprint(w, raw)
+			case r.URL.Path == "/repos/o/r/pulls/1":
+				fmt.Fprintf(w, `{"id":1101,"number":1,"state":%q,"updated_at":%q,"draft":false,"title":"Ready now","user":{"login":"me"},"base":{"repo":{"full_name":"o/r"}}}`, readState, at.Format(time.RFC3339))
+			default:
+				fmt.Fprint(w, `[]`)
+			}
+		}))
+		defer srv.Close()
+		if err := agent.Run(ctx, agent.Params{JobType: agent.JobIngest, ItemID: itemID, GitHubBaseURL: srv.URL, Client: srv.Client()}, seenVendor{}, agent.NewStoreSink(s, owner)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add := func(t *testing.T, s *worklist.MemoryStore) {
+		t.Helper()
+		f := &fakeFinder{issue: ghcomment.Issue{Repo: "o/r", Number: 1, Title: "Ready now", State: "open", PullRequest: true, Author: "me", Draft: false, UpdatedAt: t1}}
+		rec := postAdd(addHandler(s, f, &recordPipeline{}, t1.Add(time.Minute)), "o/r#1", "Sec-Fetch-Site", "same-origin")
+		if rec.Code != http.StatusSeeOther {
+			t.Fatal(rec.Code)
+		}
+	}
+	t.Run("add on an existing row must not upgrade the previous draft to the ready version", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		old := worklist.WorkItem{ID: id, Source: "github", Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{IssueID: 101, Repo: "o/r", Number: 1, Title: "Old draft", Author: "me", State: "open", Draft: true, UpdatedAt: t0}, Signals: worklist.Signals{Reasons: []worklist.Reason{worklist.ReasonAuthor}}}
+		s.Seed(owner, old)
+		add(t, s)
+		for range 2 {
+			collect(t, s, "open", "hit", t1, "")
+		}
+		g, ok, err := s.Get(ctx, owner, id)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if g.GitHub.Draft || g.GitHub.Title != "Ready now" {
+			t.Errorf("Add Work and two searches returned ready at %s; stored draft=%v title=%q version=%s", t1, g.GitHub.Draft, g.GitHub.Title, g.GitHub.UpdatedAt)
+		}
+	})
+	t.Run("per-item and full refresh agree on an unmerged close older than Add Work's open read", func(t *testing.T) {
+		for _, itemID := range []string{"", id} {
+			s := worklist.NewMemoryStore()
+			add(t, s)
+			collect(t, s, "closed", "", t0, itemID)
+			g, ok, err := s.Get(ctx, owner, id)
+			if !ok || err != nil {
+				t.Fatal(ok, err)
+			}
+			if !g.OnRadar() {
+				t.Errorf("item filter %q: stale close %s beat Add Work's open snapshot %s", itemID, g.GitHub.UpdatedAt, t1)
+			}
+		}
+	})
 }

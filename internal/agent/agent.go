@@ -375,6 +375,11 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	items = append(items, occupantRetired...)
 	items = append(items, confirmedClosures(fetch.Closed, existing, now)...)
 	items = append(items, added.retired...)
+	// Several stages can each produce a write for one item (a contested path's read
+	// and an added item's own read, say): one winner per item by the one order,
+	// before anything else reads the batch, so write order never decides GitHub state
+	// (oneWritePerItem). The sort below only frees add slots first.
+	items = oneWritePerItem(items)
 	// An item now kept under another path than the rows that hold it (its repository
 	// renamed) takes its owner state from whichever holds it, and never an older
 	// state; a row a rename left holding another item's former address is retired
@@ -1488,6 +1493,30 @@ func withoutKeys(m map[string]worklist.WorkItem, ids map[string]bool) map[string
 	out := maps.Clone(m)
 	for id := range ids {
 		delete(out, id)
+	}
+	return out
+}
+
+// oneWritePerItem keeps one write per ID: of several writes of the same GitHub item,
+// the one holding the newer state (newerState: a merge is final, then the later time,
+// a direct read keeping a tie), and of equal states, or writes of different items at
+// one ID (a reused path, which the merge archives), the later in the batch, as the
+// store would apply them. The kept writes stay in batch order.
+func oneWritePerItem(items []worklist.WorkItem) []worklist.WorkItem {
+	best := make(map[string]int, len(items))
+	for i, it := range items {
+		if j, ok := best[it.ID]; !ok || !newerState(items[j], it) {
+			best[it.ID] = i
+		}
+	}
+	if len(best) == len(items) {
+		return items
+	}
+	out := make([]worklist.WorkItem, 0, len(best))
+	for i, it := range items {
+		if best[it.ID] == i {
+			out = append(out, it)
+		}
 	}
 	return out
 }

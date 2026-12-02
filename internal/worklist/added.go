@@ -117,6 +117,14 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 			if !slices.Contains(it.Signals.Reasons, ReasonAdded) {
 				it.Signals.Reasons = append(slices.Clone(it.Signals.Reasons), ReasonAdded)
 			}
+			if fresh.AddedSeen.After(it.GitHub.UpdatedAt) && !it.GitHub.Merged {
+				// The add read a newer version than the one stored: its state, title and
+				// version are recorded together, so no stored field is ever dated by a
+				// version that did not supply it. An older read changes nothing.
+				it.GitHub.State, it.GitHub.StateReason = fresh.GitHub.State, fresh.GitHub.StateReason
+				it.GitHub.Draft, it.GitHub.Title = fresh.GitHub.Draft, fresh.GitHub.Title
+				it.GitHub.UpdatedAt = fresh.AddedSeen
+			}
 			return []WorkItem{it}, AddKept
 		}
 		// Retired: back on the radar with GitHub's current fields and no judgment
