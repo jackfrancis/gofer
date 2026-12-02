@@ -16,7 +16,7 @@ import (
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
-var _ ItemRefresher = (*ingest.Ingestor)(nil)
+var _ FollowUpItemsRefresher = (*ingest.Ingestor)(nil)
 
 // recorder returns h's recording pipeline, with background work run inline.
 func recorder(t *testing.T, h *Handler) *recordPipeline {

@@ -30,7 +30,7 @@ func addedServer(t *testing.T, incomplete bool, issues map[int]any, reads map[in
 				_, _ = w.Write([]byte(`{"items":[]}`))
 				return
 			}
-			fmt.Fprintf(w, `{"incomplete_results":%v,"items":[{"number":7,"title":"T","html_url":"u","state":"open","repository_url":"https://api.github.com/repos/o/r","pull_request":{"url":"x"}}]}`, incomplete)
+			fmt.Fprintf(w, `{"incomplete_results":%v,"items":[{"number":7,"title":"T","html_url":"u","state":"open","repository_url":"https://api.github.com/repos/o/r","pull_request":{"url":"x"},"updated_at":"2026-11-30T10:00:00Z"}]}`, incomplete)
 		case strings.HasPrefix(r.URL.Path, "/repos/o/r/issues/") && strings.Count(r.URL.Path, "/") == 5:
 			var n int
 			fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/repos/o/r/issues/"), "%d", &n)

@@ -877,13 +877,15 @@ func (h *Handler) connectedNow(ctx context.Context, userID string) bool {
 	return connected
 }
 
-// selectionValue is a radar checkbox's value: the item and the destination the row
-// showed, so a write-back that changes the item's repository or number under the
-// same ID is caught, never followed (pinnedTargets), and, for a pull request whose
-// revision gofer knows (approvalRevision), that revision: the head commit and base
-// branch Approve PR may approve, which the row shows beside it (revision).
+// selectionValue is a radar checkbox's value: the item, its GitHub identity
+// (worklist.Identity) and the destination the row showed, so a write-back that
+// changes the item's repository or number under the same ID, or another GitHub item
+// stored at a reused ID (worklist.MergeRunItems), is caught, never followed
+// (pinnedTargets), and, for a pull request whose revision gofer knows
+// (approvalRevision), that revision: the head commit and base branch Approve PR may
+// approve, which the row shows beside it (revision).
 func selectionValue(it worklist.WorkItem) string {
-	v := url.Values{"id": {it.ID}, "repo": {it.GitHub.Repo}, "n": {strconv.Itoa(it.GitHub.Number)}}
+	v := url.Values{"id": {it.ID}, "key": {worklist.Identity(it)}, "repo": {it.GitHub.Repo}, "n": {strconv.Itoa(it.GitHub.Number)}}
 	if head, base := approvalRevision(it); head != "" {
 		v.Set("head", head)
 		v.Set("base", base)
@@ -966,9 +968,9 @@ func parseSelections(values []string) (pins []comment.Target, ok bool) {
 	for _, v := range values {
 		q, err := url.ParseQuery(v)
 		n, nerr := strconv.Atoi(q.Get("n"))
-		id, repo, head, base := q.Get("id"), q.Get("repo"), q.Get("head"), q.Get("base")
+		id, key, repo, head, base := q.Get("id"), q.Get("key"), q.Get("repo"), q.Get("head"), q.Get("base")
 		badRev := head == "" && base != "" || head != "" && (!commitSHA(head) || worklist.BoundCIBase(base) == "")
-		if err != nil || nerr != nil || id == "" || len(id) > maxPinIDBytes || len(repo) > maxPinRepoBytes || badRev {
+		if err != nil || nerr != nil || id == "" || len(id) > maxPinIDBytes || len(key) > maxPinIDBytes || len(repo) > maxPinRepoBytes || badRev {
 			ok = false
 			continue
 		}
@@ -980,7 +982,7 @@ func parseSelections(values []string) (pins []comment.Target, ok bool) {
 			break
 		}
 		// Copied, like the comment: these are kept in receipts and drafts.
-		pins = append(pins, comment.Target{ID: strings.Clone(id), Repo: strings.Clone(repo), Number: n,
+		pins = append(pins, comment.Target{ID: strings.Clone(id), Key: strings.Clone(key), Repo: strings.Clone(repo), Number: n,
 			Head: strings.Clone(strings.ToLower(head)), Base: strings.Clone(base)})
 	}
 	return pins, ok
@@ -1007,7 +1009,7 @@ func capPins(pins []comment.Target) []comment.Target {
 // That is all a comment goes by; refillRows also holds an Approve PR's rows to the
 // revision they showed.
 func pinMatches(pin comment.Target, it worklist.WorkItem) bool {
-	return pin.ID == it.ID && strings.EqualFold(pin.Repo, it.GitHub.Repo) && pin.Number == it.GitHub.Number
+	return pin.ID == it.ID && pin.Key == worklist.Identity(it) && strings.EqualFold(pin.Repo, it.GitHub.Repo) && pin.Number == it.GitHub.Number
 }
 
 // refillRows is the rows a refilled comment box shows checked again (by item id),
@@ -1041,9 +1043,11 @@ func refillRows(view *commentView, lists ...[]worklist.WorkItem) (checked map[st
 }
 
 // pinnedTargets resolves the checked rows against the owner's stored items now. A
-// row is kept only if its item is still on the radar AND still names the repository
-// and number the row showed: a write-back may have changed an item's GitHub fields
-// under the same ID, and the user checked the destination, not the ID.
+// row is kept only if its item is still on the radar AND is still the GitHub item the
+// row showed (its identity) AND still names the repository and number the row showed:
+// a write-back may have changed an item's GitHub fields under the same ID, or stored
+// another GitHub item there (a reused path and number), and the user checked the item
+// and its destination, not the ID.
 func (h *Handler) pinnedTargets(ctx context.Context, ownerID string, pins []comment.Target) ([]comment.Target, []skippedTarget, error) {
 	current, skipped, err := h.commentTargets(ctx, ownerID, pinIDs(pins))
 	if err != nil {
@@ -1059,6 +1063,11 @@ func (h *Handler) pinnedTargets(ctx context.Context, ownerID string, pins []comm
 		switch {
 		case !ok:
 			// skipped by commentTargets already (gone, hidden, closed)
+		case t.Key != p.Key:
+			skipped = append(skipped, skippedTarget{
+				Label:  p.Repo + " #" + itoa(p.Number),
+				Reason: "now a different item on GitHub; not the item you checked",
+			})
 		case !strings.EqualFold(t.Repo, p.Repo) || t.Number != p.Number:
 			skipped = append(skipped, skippedTarget{
 				Label:  p.Repo + " #" + itoa(p.Number),
@@ -1180,7 +1189,7 @@ func (h *Handler) commentTargets(ctx context.Context, ownerID string, ids []stri
 			skipped = append(skipped, skippedTarget{Label: itemLabel(it), Reason: "not a GitHub issue or pull request"})
 		default:
 			targets = append(targets, comment.Target{
-				ID: it.ID, Repo: it.GitHub.Repo, Number: it.GitHub.Number,
+				ID: it.ID, Key: worklist.Identity(it), Repo: it.GitHub.Repo, Number: it.GitHub.Number,
 				Title: it.GitHub.Title, URL: it.GitHub.URL,
 				PullRequest: it.Type == worklist.TypePullRequest, Author: it.GitHub.Author,
 			})

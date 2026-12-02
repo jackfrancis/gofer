@@ -52,6 +52,27 @@ import (
 // state: a run cannot create a thread. A field the run read cut to size (Project)
 // and returned unchanged takes its stored value again.
 //
+// The owner's state belongs to one GitHub item, not to its ID (identity.go). A
+// write-back of another GitHub item than the stored one (SameGitHubItem) is the item
+// at that path now, whenever either was created, unless it is a write about an item
+// already archived from this ID (FindArchive): a run that read that item before it
+// was replaced, or a search lagging the path. That write is dropped unless the run
+// read the item directly at its path just now (GitHubRef.AtPath); neither a later
+// update time (activity proves nothing about the path) nor an unchanged one (a
+// repository moved back onto a path updates none of its items) decides it. Otherwise the
+// stored item is archived, its conversation and hidden flag with it, under
+// ArchivedID, retired, and the incoming one takes the ID: as new, or, when it is an
+// archived item returning (read at its path, AtPath), with its own owner state moved back from
+// its archive (thread, read cursor, hidden flag, creation time), the archive left
+// empty, so one conversation is never in two places nor lost to a later archiving.
+// A write marked Relocate (GitHubRef.Relocate: its repository renamed, and maybe
+// back) takes its item's owner state the same way from the stored row under another
+// ID that holds it, found by GitHub issue ID here, in the store's transaction, when
+// the write's own row holds no conversation of that item; the row is left retired
+// and empty, or, when another item is written at its ID in the same batch (the path
+// reused), archived empty. Whether the owner added the item (AddedAt) is owner
+// state too, and moves with the rest.
+//
 // Whether the owner added an item (AddedAt) is theirs, and the "added" reason is
 // derived from it here, whatever the run sent (SyncAddedReason). Two rules guard it:
 // a write that would retire an added item stands only if its run read the add now
@@ -78,8 +99,85 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		}
 	}
 	out := make([]WorkItem, 0, len(incoming))
+	// moves are the owner-state moves the batch's Relocate writes get, by destination
+	// ID: the source is the stored row, under another ID, of the same GitHub issue ID
+	// that holds its conversation (HoldsOwnerState: the full rows are here, threads
+	// and archives included, so a source archived by an earlier write-back of the
+	// same refresh is found too), a live row before an archive, then the newest; the
+	// destination holds no conversation of that item. A write about an item archived
+	// from its own ID, while another item holds it, is left to the archive rules
+	// below, unless that archive is empty (its state moved on), when the state comes
+	// from the row holding it. movedOut names the sources, each given up once;
+	// written names every ID the batch writes.
+	moves := make(map[string]WorkItem)
+	movedOut := make(map[string]bool)
+	written := make(map[string]bool, len(incoming))
 	for _, it := range incoming {
+		written[it.ID] = true
+	}
+	for _, it := range incoming {
+		if !it.GitHub.Relocate || it.GitHub.IssueID == 0 {
+			continue
+		}
+		if dest, ok := stored[it.ID]; ok {
+			if SameGitHubItem(it, dest) && HoldsOwnerState(dest) {
+				continue // one conversation is never overwritten by another
+			}
+			if a, was := FindArchive(current, it); was && !SameGitHubItem(it, dest) && (!it.GitHub.AtPath || HoldsOwnerState(a)) {
+				// A write about the item archived from this ID: dropped unless read at
+				// its path (below), and then its archive gives the owner state back,
+				// unless the archive is empty (its state moved on): the archive
+				// confirms the identity, and the state comes from the row holding it.
+				continue
+			}
+		}
+		var src WorkItem
+		found := false
+		for _, r := range current {
+			if r.ID == it.ID || r.GitHub.IssueID != it.GitHub.IssueID || movedOut[r.ID] || !HoldsOwnerState(r) {
+				continue
+			}
+			live, srcLive := !strings.Contains(r.ID, "@"), !strings.Contains(src.ID, "@")
+			if !found || live && !srcLive || live == srcLive && r.GitHub.UpdatedAt.After(src.GitHub.UpdatedAt) {
+				src, found = r, true
+			}
+		}
+		if found {
+			moves[it.ID], movedOut[src.ID] = src, true
+		}
+	}
+	for _, it := range incoming {
+		atPath := it.GitHub.AtPath
+		it.GitHub.AtPath, it.GitHub.Relocate = false, false // write-only: never stored
 		old, ok := stored[it.ID]
+		if movedOut[it.ID] {
+			old = emptyArchive(old) // its owner state moved to another ID in this batch
+		}
+		if ok && !SameGitHubItem(it, old) {
+			a, was := FindArchive(current, it)
+			if was && !atPath {
+				continue // about the item archived from this ID, not read at its path now
+			}
+			out = append(out, archive(old))
+			ok = false
+			if was {
+				// That item, back at its path: its owner state comes home, and the
+				// archive keeps none of it.
+				out = append(out, emptyArchive(a))
+				a.ID = it.ID
+				old, ok = a, true
+			}
+		}
+		if src, move := moves[it.ID]; move && (!ok || !HoldsOwnerState(old)) {
+			// The item at its new path: its owner state comes from the row that held
+			// it under another, which keeps none of it, retired, unless another item
+			// written at that ID in this batch takes the row (archived empty above).
+			if !written[src.ID] {
+				out = append(out, movedAway(src))
+			}
+			src.ID = it.ID
+			old, ok = src, true
+		}
 		if !ok {
 			it.Thread = nil
 			it.ThreadReadAt = time.Time{}
@@ -138,6 +236,49 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		out = append(out, it)
 	}
 	return out
+}
+
+// HoldsOwnerState reports whether a stored row holds a conversation or the owner's
+// choices about it: a thread, a read cursor, a hidden flag, or the owner's add
+// (AddedAt).
+func HoldsOwnerState(it WorkItem) bool {
+	return len(it.Thread) > 0 || it.ThreadReadThrough != "" || !it.ThreadReadAt.IsZero() || it.IsHidden() || it.IsAdded()
+}
+
+// movedAway returns the row src after its item moved to a new path and took its owner
+// state: retired under its former ID (no refresh finds it there again), with no
+// conversation or hidden flag of its own.
+func movedAway(src WorkItem) WorkItem {
+	src = emptyArchive(src)
+	if src.Meta.CompletedAt.IsZero() {
+		src.Meta.CompletedAt = time.Now().UTC()
+	}
+	src.Meta.AwaitingRefresh = false
+	return src
+}
+
+// emptyArchive returns the archive a after its item returned to its path and took its
+// owner state back: still retired, with no conversation, hidden flag or add of its own.
+func emptyArchive(a WorkItem) WorkItem {
+	a.Thread = nil
+	a.ThreadReadAt = time.Time{}
+	a.ThreadReadThrough = ""
+	a.Meta.HiddenAt = time.Time{}
+	a.AddedAt = time.Time{}
+	SyncAddedReason(&a)
+	return a
+}
+
+// archive returns the stored item it, replaced at its ID by a later GitHub item, as it
+// is kept: under ArchivedID, retired (no refresh finds it again), with everything
+// else, its conversation included, as stored.
+func archive(it WorkItem) WorkItem {
+	it.ID = ArchivedID(it)
+	if it.Meta.CompletedAt.IsZero() {
+		it.Meta.CompletedAt = time.Now().UTC()
+	}
+	it.Meta.AwaitingRefresh = false
+	return it
 }
 
 // lastPerID keeps, of several writes of one item, only the last, as the store would
@@ -435,29 +576,99 @@ func ApplyReply(ctx context.Context, store Store, ownerID, itemID, replyTo strin
 
 // applyReply is ApplyReply, chaining the review panel's synthesis when chain is set
 // (ApplyReplyAndChain).
-func applyReply(ctx context.Context, store Store, ownerID, itemID, replyTo string, reply Message, chain bool, at time.Time) (string, error) {
-	var synth string
+func applyReply(ctx context.Context, store Store, ownerID, itemID, replyTo string, reply Message, chain bool, at time.Time) (TurnRef, error) {
+	var synth TurnRef
 	err := store.Update(ctx, ownerID, func(current []WorkItem) ([]WorkItem, error) {
-		synth = ""
+		synth = TurnRef{}
+		target := replyTarget(current, itemID, replyTo)
 		for i := range current {
-			if current[i].ID != itemID {
+			if current[i].ID != target {
 				continue
 			}
 			changed, err := AppendReply(&current[i], replyTo, reply)
 			if err != nil || !changed {
 				return nil, err
 			}
-			if chain {
-				synth, _ = ChainSynthesis(&current[i], replyTo, at)
+			// A reply that landed on an archive is kept, but chains no synthesis: its run
+			// would read GitHub at a path another item took (IsArchivedID).
+			if chain && !IsArchivedID(target) {
+				if key, _ := ChainSynthesis(&current[i], replyTo, at); key != "" {
+					synth = TurnRef{Item: target, Turn: key}
+				}
 			}
 			return current[i : i+1], nil
 		}
 		return nil, nil // item gone
 	})
 	if err != nil {
-		return "", err
+		return TurnRef{}, err
 	}
 	return synth, nil
+}
+
+// replyTarget is the ID of the row a reply to turn replyTo, addressed to itemID,
+// belongs on: itemID, unless its row does not hold that turn and the turn, named by
+// its own ID, is in the thread of a row movedTurnCandidates names: the conversation
+// moved there (MergeRunItems, Relocate) while the run that answers it was in flight.
+// One conversation is in one place, and a reply is never attached to another item,
+// whatever took the path since.
+func replyTarget(current []WorkItem, itemID, replyTo string) string {
+	for _, it := range current {
+		if it.ID == itemID {
+			if _, ok := it.TurnIndex(replyTo); ok {
+				return itemID
+			}
+		}
+	}
+	if !movableTurn(replyTo) {
+		return itemID
+	}
+	byID := make(map[string]WorkItem, len(current))
+	for _, it := range current {
+		byID[it.ID] = it
+	}
+	for _, id := range movedTurnCandidates(current, itemID) {
+		if holdsTurnID(byID[id], replyTo) {
+			return id
+		}
+	}
+	return itemID
+}
+
+// movableTurn reports whether turn names a turn by its own ID, so it can be looked
+// for in another row (never a legacy position key, which every thread repeats, nor
+// the LatestUserTurn placeholder).
+func movableTurn(turn string) bool {
+	return turn != "" && turn != LatestUserTurn && !strings.HasPrefix(turn, "pos:")
+}
+
+// holdsTurnID reports whether it's thread holds a turn whose own ID is turn.
+func holdsTurnID(it WorkItem, turn string) bool {
+	for _, m := range it.Thread {
+		if m.ID == turn {
+			return true
+		}
+	}
+	return false
+}
+
+// movedTurnCandidates names the rows a conversation addressed to itemID may have moved
+// to: every other row recording a GitHub issue ID that itemID's row, or an item
+// archived from it, records. rows need not carry threads.
+func movedTurnCandidates(rows []WorkItem, itemID string) []string {
+	issues := make(map[int64]bool)
+	for _, it := range rows {
+		if (it.ID == itemID || strings.HasPrefix(it.ID, itemID+"@")) && it.GitHub.IssueID != 0 {
+			issues[it.GitHub.IssueID] = true
+		}
+	}
+	var out []string
+	for _, it := range rows {
+		if it.ID != itemID && issues[it.GitHub.IssueID] {
+			out = append(out, it.ID)
+		}
+	}
+	return out
 }
 
 // carriedCIRead takes the write-only CIRead, CIReadBase and CIReadRev off a

@@ -29,7 +29,7 @@ import (
 // runtime consumes this; NoopDispatcher discards it.
 type RunSpec struct {
 	TaskRef    string            // github-ingest | github-converse | github-research
-	Parameters map[string]string // owner, gofer_url, ai_endpoint, ai_model, ai_auth, bots, item, independent
+	Parameters map[string]string // owner, gofer_url, ai_endpoint, ai_model, ai_auth, bots, item (converse, research, a one-item ingest), independent
 	Subject    string            // the acting user id
 	Scopes     []string          // capability scopes the run is authorized for
 	Audience   string            // binds the run credential to gofer's agent plane
@@ -167,6 +167,12 @@ const (
 	retryAfter = ingestDeadline
 )
 
+// itemRefreshDeadline bounds a one-item github-ingest run (RefreshItem): two reads of
+// the item, its timeline and CI, and at most one model call each for the turn reading
+// and the ranking. The gate still holds it for the ingest ttl at most, since the
+// backend's status frees it as soon as it ends.
+const itemRefreshDeadline = 5 * time.Minute
+
 // Ingestor turns web-tier actions into agent run requests and submits them through a
 // Dispatcher. It implements worklist.Ingestor and worklist.BackfillProber.
 type Ingestor struct {
@@ -286,6 +292,41 @@ func (i *Ingestor) EnsureBackfill(ctx context.Context, ownerID string) error {
 func (i *Ingestor) Refresh(ctx context.Context, ownerID string) error {
 	_, err := i.dispatchIngest(ctx, ownerID, refreshGate, true)
 	return err
+}
+
+// RefreshItem requests a github-ingest run that refreshes one item, itemID, alone:
+// the runtime reads that issue or pull request directly from GitHub, then its
+// timeline and CI, and rescores it (agent.runIngestItem). It goes through the same
+// gate as Refresh, on the owner's ingest key, so it starts nothing while any ingest
+// run for the owner is in flight (that run may already cover the item), a refresh or
+// tick starts nothing while it runs, and two runs never write one owner's worklist at
+// once. It takes the owner's next generation like any ingest run, so the radar
+// reloads once it ends (RefreshState). It never pays a follow-up debt
+// (RefreshFollowUp): a run that reads one item does not refresh the others.
+func (i *Ingestor) RefreshItem(ctx context.Context, ownerID, itemID string) error {
+	if itemID == "" {
+		return errors.New("ingest: an item refresh requires an item")
+	}
+	_, err := i.dispatchIngestItem(ctx, ownerID, refreshGate, true, nil, itemID)
+	return err
+}
+
+// LocalItemRefresh names the item an in-flight one-item refresh (RefreshItem) of
+// ownerID's covers, as far as gofer knows without asking the backend (like
+// LocalRefreshState), or "" when the ingest run in flight, if any, is a whole
+// refresh. A run restored from the ledger after a restart counts as a whole refresh.
+func (i *Ingestor) LocalItemRefresh(ownerID string) string {
+	now := time.Now()
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	cur := i.runs[ingestKey(ownerID)]
+	if cur == nil || cur.item == "" || cur.expired(now) {
+		return ""
+	}
+	if cur.pending || cur.uncertain || (cur.id != "" && !cur.failed && !cur.succeeded) {
+		return cur.item
+	}
+	return ""
 }
 
 // RefreshFollowUp is Refresh for a change the next ingest run must see, such as an
@@ -450,9 +491,10 @@ const (
 )
 
 // payFollowUpLocked settles ownerID's debt (RefreshFollowUp) when the backend has
-// accepted r, an ingest run reserved after it was owed. The caller holds i.mu.
+// accepted r, a whole-worklist ingest run reserved after it was owed. A one-item
+// refresh (run.item) pays nothing. The caller holds i.mu.
 func (i *Ingestor) payFollowUpLocked(key runKey, r *run) {
-	if f := i.followUps[key.owner]; key.task == taskIngest && f != nil && r.gen > f.after {
+	if f := i.followUps[key.owner]; key.task == taskIngest && r.item == "" && f != nil && r.gen > f.after {
 		delete(i.followUps, key.owner)
 	}
 }
@@ -617,6 +659,12 @@ func (i *Ingestor) dispatchIngest(ctx context.Context, ownerID string, g gate, d
 // want, the run's chat-model work covers only those items (run parameter
 // focus_items); "" covers the worklist as any refresh does.
 func (i *Ingestor) dispatchIngestIf(ctx context.Context, ownerID string, g gate, detach bool, want func() (bool, string)) (bool, error) {
+	return i.dispatchIngestItem(ctx, ownerID, g, detach, want, "")
+}
+
+// dispatchIngestItem is dispatchIngestIf for a run that refreshes item alone, or the
+// whole worklist when item is empty. Either way it holds the owner's ingest key.
+func (i *Ingestor) dispatchIngestItem(ctx context.Context, ownerID string, g gate, detach bool, want func() (bool, string), item string) (bool, error) {
 	key := ingestKey(ownerID)
 	var rank string
 	var reserveIf func() bool
@@ -631,6 +679,14 @@ func (i *Ingestor) dispatchIngestIf(ctx context.Context, ownerID string, g gate,
 	if !ok {
 		return false, nil
 	}
+	params, deadline := i.runParams(ownerID), ingestDeadline
+	if item != "" {
+		params["item"] = item
+		deadline = itemRefreshDeadline
+		i.mu.Lock()
+		mine.item = item
+		i.mu.Unlock()
+	}
 	if err := i.persist(ownerID); err != nil {
 		i.settle(key, mine, "", ErrNotAccepted)
 		return false, fmt.Errorf("ingest: record the reservation before dispatch: %w", err)
@@ -641,7 +697,6 @@ func (i *Ingestor) dispatchIngestIf(ctx context.Context, ownerID string, g gate,
 	}
 	sctx, cancel := context.WithTimeout(parent, submitTimeout)
 	defer cancel()
-	params := i.runParams(ownerID)
 	if rank != "" {
 		params[FocusItemsParam] = rank
 	}
@@ -651,7 +706,7 @@ func (i *Ingestor) dispatchIngestIf(ctx context.Context, ownerID string, g gate,
 		Subject:    ownerID,
 		Scopes:     []string{"signals:read", "metadata:write"},
 		Audience:   i.audience,
-		Deadline:   ingestDeadline,
+		Deadline:   deadline,
 	})
 	i.settle(key, mine, id, err)
 	_ = i.persist(ownerID) // accepted, rolled back, or uncertain: record what the gate now holds

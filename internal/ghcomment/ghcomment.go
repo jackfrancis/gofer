@@ -224,9 +224,70 @@ func onlyPublicRepo(header string) bool {
 	return len(scopes) == 1 && scopes[0] == "public_repo"
 }
 
+// ErrItemChanged reports that the issue or pull request at a write's repository and
+// number is no longer the one the user chose (Expect): the path was reused. Nothing
+// was written.
+var ErrItemChanged = errors.New("github serves another item at that repository and number")
+
+// ErrItemUnknown reports a write whose item gofer cannot identify (Expect carries no
+// issue ID or creation time): a row from before identities were recorded. Nothing was
+// written; a refresh records the identity, and the user selects the item again.
+var ErrItemUnknown = errors.New("gofer cannot confirm which item the write is for")
+
+// Expect names the GitHub item a write is for, so a reused repository path and number
+// never redirect it to another: GitHub's immutable issue ID when known, else the
+// item's creation time, and whether it is a pull request when known. The type alone
+// identifies nothing: an Expect with neither an issue ID nor a creation time is
+// refused (ErrItemUnknown). NodeID, when set, is the node an earlier check of this
+// write's batch verified (Approvable), which the item must still have: a creation
+// time can be shared by a replacement, a node ID never.
+type Expect struct {
+	IssueID     int64
+	CreatedAt   time.Time
+	PullRequest *bool
+	NodeID      string
+}
+
+// checkItem reads issue number in the public repository canon and returns its node
+// ID, the address of the write that follows (addComment), unless it is not the item
+// want names (ErrItemChanged) or want names none (ErrItemUnknown). A read that fails
+// is returned as is: nothing is written on an unconfirmed item.
+func (c *Client) checkItem(ctx context.Context, token, canon string, number int, want Expect) (string, error) {
+	if want.IssueID == 0 && want.CreatedAt.IsZero() {
+		return "", ErrItemUnknown
+	}
+	raw, err := c.do(ctx, token, http.MethodGet, "/repos/"+canon+"/issues/"+strconv.Itoa(number), nil, http.StatusOK)
+	if err != nil {
+		return "", err
+	}
+	var got struct {
+		ID          int64           `json:"id"`
+		NodeID      string          `json:"node_id"`
+		CreatedAt   time.Time       `json:"created_at"`
+		PullRequest json.RawMessage `json:"pull_request"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		return "", fmt.Errorf("github: decode issue: %w", err)
+	}
+	isPR := len(got.PullRequest) > 0 && string(got.PullRequest) != "null"
+	switch {
+	case want.IssueID != 0 && got.ID != want.IssueID,
+		want.IssueID == 0 && !got.CreatedAt.Equal(want.CreatedAt),
+		want.PullRequest != nil && *want.PullRequest != isPR,
+		want.NodeID != "" && got.NodeID != want.NodeID:
+		return "", ErrItemChanged
+	case got.NodeID == "":
+		return "", errors.New("github: the item has no node id to address the comment to")
+	}
+	return got.NodeID, nil
+}
+
 // Comment posts body as a new comment on issue or pull request number in repo, after
-// checking repo is public, and returns the new comment's web URL.
-func (c *Client) Comment(ctx context.Context, token, repo string, number int, body string) (string, error) {
+// checking repo is public and that the item there is the one want names (checkItem),
+// and returns the new comment's web URL. The comment is addressed to the item that
+// passed the check, by its node ID (addComment), never by the repository and number
+// again, which a reuse in between could point at another item.
+func (c *Client) Comment(ctx context.Context, token, repo string, number int, want Expect, body string) (string, error) {
 	if number <= 0 {
 		return "", errors.New("github: no issue number")
 	}
@@ -237,23 +298,161 @@ func (c *Client) Comment(ctx context.Context, token, repo string, number int, bo
 	if err != nil {
 		return "", err
 	}
-	payload, err := json.Marshal(map[string]string{"body": body})
+	node, err := c.checkItem(ctx, token, canon, number, want)
 	if err != nil {
 		return "", err
 	}
-	resp, err := c.do(ctx, token, http.MethodPost, "/repos/"+canon+"/issues/"+strconv.Itoa(number)+"/comments", payload, http.StatusCreated)
-	if err != nil && !errors.Is(err, errBodyLost) {
+	return c.addComment(ctx, token, node, body)
+}
+
+// addCommentMutation adds a comment to the issue or pull request with node ID $id.
+const addCommentMutation = `mutation($id: ID!, $body: String!) { addComment(input: {subjectId: $id, body: $body}) { commentEdge { node { url } } } }`
+
+// addComment posts body as a comment on the issue or pull request with node ID node,
+// through GitHub's GraphQL API, and returns its web URL. GraphQL answers with a 200
+// whatever happened, so the outcome is read from the body (graphQLOutcome): posted
+// only when the answer names the created comment, not posted only on a definite
+// refusal, and otherwise unknown (ErrOutcomeUnknown), as is a 200 whose body was lost
+// or cannot be read. A retry after an unknown outcome could post a duplicate.
+func (c *Client) addComment(ctx context.Context, token, node, body string) (string, error) {
+	payload, err := json.Marshal(map[string]any{"query": addCommentMutation, "variables": map[string]string{"id": node, "body": body}})
+	if err != nil {
 		return "", err
 	}
-	// A 201 is posted, even if its body (the link) was lost on the way.
+	resp, hdr, err := c.doHeader(ctx, token, http.MethodPost, "/graphql", payload, http.StatusOK, maxResponseBytes)
+	if errors.Is(err, errBodyLost) {
+		return "", ErrOutcomeUnknown
+	}
+	if err != nil {
+		return "", err
+	}
+	return graphQLOutcome(resp, hdr, time.Now(), "addComment", createdComment)
+}
+
+// createdComment reads an addComment payload: done when it names the created
+// comment, unknown otherwise.
+func createdComment(payload json.RawMessage) (link string, done bool, err error) {
+	var p struct {
+		CommentEdge *struct {
+			Node *struct {
+				URL string `json:"url"`
+			} `json:"node"`
+		} `json:"commentEdge"`
+	}
+	if json.Unmarshal(payload, &p) != nil || p.CommentEdge == nil || p.CommentEdge.Node == nil {
+		return "", false, nil
+	}
+	return p.CommentEdge.Node.URL, true, nil
+}
+
+// graphQLError is one entry of a GraphQL answer's errors list. Whether the mutation
+// ran is told by the answer's data entry, not by Path (graphQLOutcome).
+type graphQLError struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	Path    []any  `json:"path"`
+}
+
+// graphQLOutcome reads the answer to a mutation whose payload is the data entry
+// field, which created reads (createdComment, approvedReview):
+//   - the payload names what was written (created says done): written, with its link
+//     when it is an https URL; created's error, for a write in an unwanted state;
+//   - a payload that does not: unknown (ErrOutcomeUnknown), since the mutation
+//     returned and the write may exist; joined with a RateLimitError when a rate
+//     limit (below) is why the rest could not be read, so the batch still stops and
+//     waits;
+//   - a rate limit (type RATE_LIMITED, or a message naming one, whatever the type, as
+//     GitHub's secondary limits arrive as FORBIDDEN), with no payload: a
+//     RateLimitError, with the wait the headers ask for, which stops a batch;
+//   - a definite refusal: a typed one (FORBIDDEN, NOT_FOUND, UNPROCESSABLE), or any
+//     error when the answer has no data entry at all, which GraphQL omits only when
+//     the request was refused before execution began: not written, worded as the
+//     REST client's errors are;
+//   - anything else (INTERNAL, an unknown type, an untyped execution error with data
+//     present, even null, no errors): ErrOutcomeUnknown, since the mutation may have
+//     committed.
+func graphQLOutcome(raw []byte, hdr http.Header, now time.Time, field string, created func(json.RawMessage) (string, bool, error)) (string, error) {
 	var out struct {
-		HTMLURL string `json:"html_url"`
+		Data   json.RawMessage `json:"data"` // nil when the answer has no data entry; "null" when it is null
+		Errors []graphQLError  `json:"errors"`
 	}
-	_ = json.Unmarshal(resp, &out)
-	if u, perr := url.Parse(out.HTMLURL); perr != nil || u.Scheme != "https" {
-		out.HTMLURL = "" // posted, but no link worth showing
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", ErrOutcomeUnknown
 	}
-	return out.HTMLURL, nil
+	var data map[string]json.RawMessage
+	if len(out.Data) > 0 {
+		if err := json.Unmarshal(out.Data, &data); err != nil {
+			return "", ErrOutcomeUnknown
+		}
+	}
+	if payload := data[field]; len(payload) > 0 && string(payload) != "null" {
+		link, done, err := created(payload)
+		if err != nil {
+			return "", err
+		}
+		if done {
+			if u, perr := url.Parse(link); perr != nil || u.Scheme != "https" {
+				link = "" // written, but no link worth showing
+			}
+			return link, nil
+		}
+		// The mutation returned, but not what it wrote: it may exist.
+		if rl := graphQLRateLimit(out.Errors, hdr, now); rl != nil {
+			return "", errors.Join(ErrOutcomeUnknown, rl)
+		}
+		return "", ErrOutcomeUnknown
+	}
+	if rl := graphQLRateLimit(out.Errors, hdr, now); rl != nil {
+		return "", rl
+	}
+	executed := out.Data != nil // a data entry, even null, means execution began
+	for _, e := range out.Errors {
+		if err := graphQLRefusal(e, executed); err != nil {
+			return "", err
+		}
+	}
+	return "", ErrOutcomeUnknown
+}
+
+// graphQLRateLimit is the RateLimitError errs report (type RATE_LIMITED, or a
+// message naming a rate limit), with the wait hdr asks for, or nil.
+func graphQLRateLimit(errs []graphQLError, hdr http.Header, now time.Time) *RateLimitError {
+	for _, e := range errs {
+		if e.Type == "RATE_LIMITED" || strings.Contains(strings.ToLower(e.Message), "rate limit") {
+			return &RateLimitError{RetryAfter: retryAfter(hdr, now)}
+		}
+	}
+	return nil
+}
+
+// graphQLRefusal words a definite refusal as the REST client's errors, so the caller
+// words it the same way, or returns nil for an error that does not say nothing was
+// written. executed says the answer had a data entry: execution began, so an untyped
+// error is no proof the mutation did not run.
+func graphQLRefusal(e graphQLError, executed bool) error {
+	m := e.Message
+	if len(m) > 200 {
+		m = m[:200]
+	}
+	switch e.Type {
+	case "FORBIDDEN":
+		// An organization's OAuth App restriction can arrive here as well as on a
+		// REST 403: worded the same way either way.
+		if ar := appRestricted(http.StatusForbidden, e.Message); ar != nil {
+			return ar
+		}
+		return &StatusError{Status: http.StatusForbidden, Message: m}
+	case "NOT_FOUND":
+		return &StatusError{Status: http.StatusNotFound, Message: m}
+	case "UNPROCESSABLE":
+		return &StatusError{Status: http.StatusUnprocessableEntity, Message: m}
+	}
+	if !executed {
+		// No data entry: refused before execution began (parse, validation), so
+		// nothing was written.
+		return &StatusError{Status: http.StatusUnprocessableEntity, Message: m}
+	}
+	return nil
 }
 
 // Assignees lists the logins that can be assigned in repo (public only), up to
@@ -400,15 +599,21 @@ func rateLimit(resp *http.Response, message string, now time.Time) *RateLimitErr
 	if !limited {
 		return nil
 	}
-	rl := &RateLimitError{}
-	if secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && secs > 0 {
-		rl.RetryAfter = time.Duration(secs) * time.Second
-	} else if resp.Header.Get("X-RateLimit-Remaining") == "0" {
-		if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+	return &RateLimitError{RetryAfter: retryAfter(resp.Header, now)}
+}
+
+// retryAfter is how long GitHub's headers ask gofer to wait: Retry-After, or the
+// time to X-RateLimit-Reset when none remain; 0 when they say nothing.
+func retryAfter(h http.Header, now time.Time) time.Duration {
+	if secs, err := strconv.Atoi(strings.TrimSpace(h.Get("Retry-After"))); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if h.Get("X-RateLimit-Remaining") == "0" {
+		if reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); err == nil {
 			if d := time.Unix(reset, 0).Sub(now); d > 0 {
-				rl.RetryAfter = d
+				return d
 			}
 		}
 	}
-	return rl
+	return 0
 }

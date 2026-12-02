@@ -170,6 +170,8 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 	mux.Handle("POST /items/review-all", http.HandlerFunc(webHandler.ReviewAllPRs))
 	// Force a re-ingest to pull newly created or updated work onto the radar.
 	mux.Handle("POST /items/refresh", http.HandlerFunc(webHandler.Refresh))
+	// Refresh one item alone from GitHub (its row's, or its thread's, refresh button).
+	mux.Handle("POST /items/refresh-item", http.HandlerFunc(webHandler.RefreshItem))
 	// Add Work: store any open issue or pull request on a public repository, read
 	// once with the user's read credential, and keep it on the radar while it is open.
 	mux.Handle("POST /items/add", http.HandlerFunc(webHandler.AddWork))

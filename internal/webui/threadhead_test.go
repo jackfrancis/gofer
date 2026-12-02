@@ -78,7 +78,7 @@ func TestThreadHeaderHiddenItem(t *testing.T) {
 		Signals: worklist.Signals{Labels: []string{"kind/bug"}},
 		Meta:    worklist.Metadata{HiddenAt: time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)},
 	}
-	head := threadHead(t, renderPage(t, pageData{View: "thread", Item: pr, ItemHidden: true, Assistant: true}))
+	head := threadHead(t, renderPage(t, pageData{View: "thread", Item: pr, ReadOnly: true, Assistant: true}))
 	for _, want := range []string{`zz-item zz-item--hidden`, `<span class="Label zz-ghlabel">kind/bug</span>`, `name="hidden" value="false"`, `name="back" value="thread"`, ">Unhide</button>", "Hidden from your radar until you unhide it"} {
 		if !strings.Contains(head, want) {
 			t.Errorf("hidden thread header lacks %s:\n%s", want, head)

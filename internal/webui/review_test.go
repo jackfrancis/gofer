@@ -30,7 +30,7 @@ type recordPipeline struct {
 	reviewModel       string
 	refreshed         int
 	followUps         int        // RefreshFollowUp calls (FollowUpRefresher)
-	itemRefreshes     [][]string // RefreshFollowUpItems calls (ItemRefresher), by the items each named
+	itemRefreshes     [][]string // RefreshFollowUpItems calls (FollowUpItemsRefresher), by the items each named
 	converses         []string
 	converseModels    []string
 	converseEndpoints []string

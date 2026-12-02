@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/jackfrancis/gofer/internal/auth"
 	"github.com/jackfrancis/gofer/internal/ghcomment"
 	"github.com/jackfrancis/gofer/internal/vault"
+	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
 // Bounds.
@@ -54,13 +56,14 @@ type Credentials interface {
 
 // GitHub is the GitHub client (ghcomment.Client).
 type GitHub interface {
-	Comment(ctx context.Context, token, repo string, number int, body string) (string, error)
+	Comment(ctx context.Context, token, repo string, number int, want ghcomment.Expect, body string) (string, error)
 	Assignees(ctx context.Context, token, repo string) ([]string, bool, error)
 }
 
 // Target is one item a comment goes to.
 type Target struct {
 	ID     string // the worklist item id
+	Key    string // the item's GitHub identity (worklist.Identity), so a reused id is not followed to another item
 	Repo   string
 	Number int
 	Title  string
@@ -74,6 +77,10 @@ type Target struct {
 	// GitHub still has both.
 	Head string
 	Base string
+	// node is the pull request node Approve PR's first check verified for this
+	// target, which every later check, the comment and the approval are held to
+	// (expect): never stored, never taken from a form.
+	node string
 }
 
 // Result is what happened to one target: Posted, Unknown (the request reached
@@ -195,14 +202,17 @@ func (s *Service) Post(ctx context.Context, userID string, targets []Target, bod
 	return s.run(ctx, userID, cred, targets, body, nil), nil
 }
 
-// approvable is Approve PR's check of one target right before its comment posts.
-type approvable func(Target) error
+// approvable is Approve PR's check of one target (ghcomment.Client.Approvable): it
+// returns the node ID of the pull request it verified is the one the row was checked
+// for, which the approval is addressed to.
+type approvable func(Target) (string, error)
 
 // run is the batch's writes under cred: for each target in order, the comment and,
 // when check is set (Approve PR), first that check, then, once the comment certainly
 // posted and after the pause, that check again (a push or retarget during the pause
-// would otherwise reach the approval, whose commit_id pins the head but not the
-// base), and an APPROVE review pinned to the target's Head. Every write waits out the
+// would otherwise reach the approval, whose commit pins the head but not the base),
+// and an APPROVE review pinned to the target's Head, addressed to the pull request
+// node that last check verified is the item the row was checked for (Target.Key). Every write waits out the
 // spacing after the first (pause) and, right before it is sent, reads the grant
 // again (granted): after the target's check, which pages through GitHub, and for the
 // first write of an Approve PR batch too, since its checks ran after the grant was
@@ -267,7 +277,7 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 		if approve {
 			// The comment is a Prow command with no commit: check the head (and the
 			// rest) again right before it, not only before the batch.
-			if err := check(t); err != nil {
+			if _, err := check(t); err != nil {
 				if msg := refusal(err); msg != "" {
 					out[i].Error = "Not posted: " + msg
 				} else {
@@ -282,13 +292,23 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 			continue
 		}
 		writes++
-		link, err := s.gh.Comment(ctx, cred.AccessToken, t.Repo, t.Number, body)
+		link, err := s.gh.Comment(ctx, cred.AccessToken, t.Repo, t.Number, expect(t), body)
 		switch {
 		case err == nil:
 			out[i].Posted, out[i].CommentURL = true, link
+		case errors.Is(err, ghcomment.ErrItemUnknown):
+			out[i].Error = "Not posted: gofer cannot confirm which item " + t.Repo + " #" + strconv.Itoa(t.Number) + " is. Refresh the radar and select it again."
+		case errors.Is(err, ghcomment.ErrItemChanged):
+			out[i].Error = "Not posted: GitHub now has a different item at " + t.Repo + " #" + strconv.Itoa(t.Number) + "; not the item you checked."
 		case errors.Is(err, ghcomment.ErrOutcomeUnknown):
 			out[i].Unknown = true
 			out[i].Error = "Unknown: GitHub's answer was lost, so this may have been posted. Check the item before posting again."
+			var rl *ghcomment.RateLimitError
+			if errors.As(err, &rl) {
+				// The comment may exist, and GitHub also asked gofer to wait: the rest
+				// of the batch waits too.
+				halt = "GitHub is rate-limiting gofer. Try again in " + waitFor(rl) + "."
+			}
 		default:
 			out[i].Error, halt = s.failure(ctx, userID, cred, "Not posted", err)
 		}
@@ -307,7 +327,8 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 			out[i].ApproveError = "Not approved: " + halt
 			continue
 		}
-		if err := check(t); err != nil {
+		node, err := check(t)
+		if err != nil {
 			// The comment stands; only the approval is skipped.
 			if msg := refusal(err); msg != "" {
 				out[i].ApproveError = "Not approved: " + msg
@@ -321,13 +342,21 @@ func (s *Service) run(ctx context.Context, userID string, cred vault.Credential,
 			continue
 		}
 		writes++
-		link, err = ap.Approve(ctx, cred.AccessToken, t.Repo, t.Number, t.Head)
+		// Addressed to the pull request the check just verified, never by repository
+		// and number, which another pull request with the same revision could take.
+		link, err = ap.Approve(ctx, cred.AccessToken, t.Repo, node, t.Head)
 		switch {
 		case err == nil:
 			out[i].Approved, out[i].ReviewURL = true, link
 		case errors.Is(err, ghcomment.ErrOutcomeUnknown):
 			out[i].ApproveUnknown = true
 			out[i].ApproveError = "Unknown: GitHub's answer was lost, so this pull request may have been approved. Check it on GitHub."
+			var rl *ghcomment.RateLimitError
+			if errors.As(err, &rl) {
+				// The approval may exist, and GitHub also asked gofer to wait: the
+				// rest of the batch waits too, as after an unknown comment.
+				halt = "GitHub is rate-limiting gofer. Try again in " + waitFor(rl) + "."
+			}
 		default:
 			out[i].ApproveError, halt = s.failure(ctx, userID, cred, "Not approved", err)
 		}
@@ -350,18 +379,35 @@ func (s *Service) failure(ctx context.Context, userID string, cred vault.Credent
 	case errors.Is(err, ghcomment.ErrScopesUnknown):
 		stop = scopesUnknown
 	case errors.As(err, &rl):
-		wait := "a while"
-		if rl.RetryAfter > 0 {
-			wait = rl.RetryAfter.Round(time.Minute).String()
-			if rl.RetryAfter < time.Minute {
-				wait = "a minute"
-			}
-		}
-		stop = "GitHub is rate-limiting gofer. Try again in " + wait + "."
+		stop = "GitHub is rate-limiting gofer. Try again in " + waitFor(rl) + "."
 	default:
 		return describeAs(outcome, err), ""
 	}
 	return outcome + ": " + stop, stop
+}
+
+// waitFor words how long a rate limit asks gofer to wait.
+func waitFor(rl *ghcomment.RateLimitError) string {
+	switch {
+	case rl.RetryAfter <= 0:
+		return "a while"
+	case rl.RetryAfter < time.Minute:
+		return "a minute"
+	}
+	return rl.RetryAfter.Round(time.Minute).String()
+}
+
+// expect is what a target's identity (Target.Key, worklist.Identity), and the node an
+// earlier check of the batch verified for it, say GitHub must serve at its repository
+// and number for the write to go ahead.
+func expect(t Target) ghcomment.Expect {
+	id, typ, created := worklist.ParseIdentity(t.Key)
+	e := ghcomment.Expect{IssueID: id, CreatedAt: created, NodeID: t.node}
+	if typ != "" {
+		pr := typ == worklist.TypePullRequest
+		e.PullRequest = &pr
+	}
+	return e
 }
 
 // scopesChanged explains ghcomment.ErrTokenScopes. It says gofer's copy was deleted

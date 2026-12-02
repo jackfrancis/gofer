@@ -303,8 +303,10 @@ func TestRefreshKeepsWholeStoredCI(t *testing.T) {
 		t.Errorf("refresh must keep the stored CI whole, got %d names, %d omitted",
 			len(merged[0].GitHub.CI.Failed), merged[0].GitHub.CI.FailedOmitted)
 	}
-	if merged[1].GitHub.CI != nil {
-		t.Errorf("only a pull request carries CI, got %+v", merged[1].GitHub.CI)
+	// A pull request never becomes an issue: this is another GitHub item at the ID,
+	// so the old one is archived (worklist.ArchivedID), and the issue carries no CI.
+	if was := itemByID(t, merged, "was-pr"); was.GitHub.CI != nil {
+		t.Errorf("only a pull request carries CI, got %+v", was.GitHub.CI)
 	}
 }
 

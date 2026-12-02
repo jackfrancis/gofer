@@ -227,8 +227,8 @@ func TestHideItemControls(t *testing.T) {
 	}
 
 	pr.Meta.HiddenAt = time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
-	// Thread disables the conversation controls for a hidden item (ItemHidden).
-	out = renderPage(t, pageData{View: "thread", Item: pr, ItemHidden: true, Assistant: true, User: &session.User{ID: "u1"}})
+	// Thread disables the conversation controls for a hidden item (ReadOnly).
+	out = renderPage(t, pageData{View: "thread", Item: pr, ReadOnly: true, Assistant: true, User: &session.User{ID: "u1"}})
 	if strings.Contains(out, ">Hide</button>") || !strings.Contains(out, `name="back" value="thread"`) || !strings.Contains(out, "Hidden from your radar until you unhide it") {
 		t.Fatalf("a hidden item's thread offers Unhide instead, got:\n%s", out)
 	}
@@ -244,7 +244,7 @@ func TestHideItemControls(t *testing.T) {
 		{ID: "q", Role: worklist.RoleUser, Content: "q"},
 		{ID: "a", Role: worklist.RoleAgent, Content: "a", ReplyTo: "q", Hidden: true},
 	}
-	out = renderPage(t, pageData{View: "thread", Item: pr, ItemHidden: true, User: &session.User{ID: "u1"}})
+	out = renderPage(t, pageData{View: "thread", Item: pr, ReadOnly: true, User: &session.User{ID: "u1"}})
 	if strings.Contains(out, `action="/items/thread/hide"`) || !strings.Contains(out, "Hidden reply") {
 		t.Fatalf("a hidden item's turns offer no Hide or Unhide, got:\n%s", out)
 	}
