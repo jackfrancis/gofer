@@ -111,6 +111,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	// written names every ID the batch writes.
 	moves := make(map[string]WorkItem)
 	movedOut := make(map[string]bool)
+	staleMove := make(map[string]bool) // destinations whose write is dropped
 	written := make(map[string]bool, len(incoming))
 	for _, it := range incoming {
 		written[it.ID] = true
@@ -143,13 +144,20 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			}
 		}
 		// A write the move would make a stale retirement (it retires the added item
-		// without the add stored now) is dropped below, so it moves nothing: the source
-		// keeps its owner state rather than give it to a row never written.
-		if found && !StaleRetirement(it, src) {
+		// without the add stored now) is dropped whole: it moves nothing, so the source
+		// keeps its owner state, and writes nothing at its destination, which stays as
+		// stored (absent, or another item's live row).
+		switch {
+		case found && StaleRetirement(it, src):
+			staleMove[it.ID] = true
+		case found:
 			moves[it.ID], movedOut[src.ID] = src, true
 		}
 	}
 	for _, it := range incoming {
+		if staleMove[it.ID] {
+			continue
+		}
 		atPath := it.GitHub.AtPath
 		it.GitHub.AtPath, it.GitHub.Relocate = false, false // write-only: never stored
 		old, ok := stored[it.ID]

@@ -114,6 +114,10 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				out.open = append(out.open, got) // a merge is closed whatever state says
 			case !isClosed(got):
 				out.unread++ // no state GitHub would retire it for
+			case newerState(stored, got) && isClosed(stored):
+				// The store already records a newer close or merge it was never retired
+				// for: retired as stored, its time not rolled back.
+				out.retired = append(out.retired, retire(stored, now))
 			case newerState(stored, got):
 				// The store records a newer state (a reopen GitHub updated later than
 				// this close): the answer lagged it, and the item stays as stored.

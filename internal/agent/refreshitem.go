@@ -136,7 +136,7 @@ func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkI
 	default:
 		// No review search ran: reconcile as after a partial one, which keeps a stored
 		// request (carried) for the timeline to confirm.
-		kept, pinned := keepNewerState([]worklist.WorkItem{fresh}, existing, nil)
+		kept, pinned := keepNewerState([]worklist.WorkItem{fresh}, existing, nil, nil)
 		kept, carried = reconcileFetched(kept, existing, false)
 		items = settlePins(kept, existing, pinned)
 		open = true

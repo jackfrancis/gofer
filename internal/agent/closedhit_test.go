@@ -266,3 +266,134 @@ func TestReadAddedStateRules(t *testing.T) {
 		}
 	}
 }
+
+// A close that the times cannot tell from a reopen is read directly before it
+// removes work GitHub may still show open, and a direct read's close is recorded
+// over a stored snapshot that already said closed but was never retired.
+func TestClosedSearchHitIsConfirmed(t *testing.T) {
+	merged := func(s string) string { return mergeHit(closeHit(s)) }
+	hit := func(id int64, when string) string { return moveHit(id, "o/r", 1, "PR", when) }
+	pull := func(when string) string { return tiePull(1, "PR", tieOpened, when, false) }
+	const key = "github:o/r#1"
+	// Stored open, the search closed at the same second, GitHub open: a reopen.
+	t.Run("a same-second close GitHub shows reopened", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		old := prItem(1)
+		old.GitHub.IssueID = 101
+		old.GitHub.UpdatedAt = mustTime(tieAt)
+		s.Seed("owner", old)
+		runMoveRefresh(t, s, []string{closeHit(hit(101, tieAt))}, nil, nil, map[string]string{"/repos/o/r/issues/1": hit(101, tieAt), "/repos/o/r/pulls/1": pull(tieAt)})
+		if g := getItem(s, key); !g.OnRadar() {
+			t.Errorf("state=%s onRadar=%v, want the reopen GitHub shows kept", g.GitHub.State, g.OnRadar())
+		}
+	})
+	// An added PR stored merged but never retired, read merged at an older time: it is
+	// retired as stored, its time not rolled back.
+	t.Run("an added item's stored merge is retired as stored", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		b := addedPR(1, mustTime(tieEarlier))
+		b.GitHub.IssueID = 101
+		b.GitHub.State, b.GitHub.Merged = "closed", true
+		b.GitHub.UpdatedAt = mustTime(tieLater)
+		s.Seed("owner", b)
+		runMoveRefresh(t, s, nil, nil, nil, map[string]string{"/repos/o/r/issues/1": merged(hit(101, tieAt))})
+		if g := getItem(s, key); g.OnRadar() || !g.GitHub.Merged || !g.GitHub.UpdatedAt.Equal(b.GitHub.UpdatedAt) {
+			t.Errorf("state=%s merged=%v onRadar=%v updated=%s", g.GitHub.State, g.GitHub.Merged, g.OnRadar(), g.GitHub.UpdatedAt)
+		}
+	})
+	// Two items claim the path; the direct read confirms the stored merge, which an
+	// earlier version stored as open work: it is retired.
+	t.Run("a contested read confirms a stored merge never retired", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		b := prItem(1)
+		b.GitHub.IssueID = 101
+		b.GitHub.State, b.GitHub.Merged = "closed", true
+		b.GitHub.UpdatedAt = mustTime(tieAt)
+		s.Seed("owner", b)
+		runMoveRefresh(t, s, []string{closeHit(hit(101, tieEarlier))}, []string{hit(202, tieEarlier)}, nil, map[string]string{"/repos/o/r/issues/1": merged(hit(101, tieAt))})
+		if g := getItem(s, key); g.OnRadar() {
+			t.Errorf("state=%s merged=%v onRadar=%v, want retired", g.GitHub.State, g.GitHub.Merged, g.OnRadar())
+		}
+	})
+	// A stored close never retired ties an open hit; the tie read shows a merge since.
+	// The write records the merge retired, never with a zero retirement time.
+	t.Run("a tie read retires a close stored as open work", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		b := prItem(1)
+		b.GitHub.IssueID = 101
+		b.GitHub.State = "closed"
+		b.GitHub.UpdatedAt = mustTime(tieAt)
+		s.Seed("owner", b)
+		mergedPull := strings.Replace(closeHit(pull(tieLater)), `"state":"closed"`, `"state":"closed","merged_at":"`+tieLater+`"`, 1)
+		runMoveRefresh(t, s, []string{hit(101, tieAt)}, nil, nil, map[string]string{"/repos/o/r/issues/1": merged(hit(101, tieLater)), "/repos/o/r/pulls/1": mergedPull})
+		if g := getItem(s, key); g.OnRadar() || !g.GitHub.Merged {
+			t.Errorf("state=%s merged=%v onRadar=%v, want retired merged", g.GitHub.State, g.GitHub.Merged, g.OnRadar())
+		}
+	})
+	// Two items claim the path; the issue read confirms the search's close of 101 at
+	// the same second. That read settles the path: no second read is needed, so a pull
+	// read GitHub refuses changes nothing.
+	t.Run("a same-second close the path read confirms", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		b := prItem(1)
+		b.GitHub.IssueID = 202
+		s.Seed("owner", b)
+		a := closeHit(hit(101, tieAt))
+		srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query().Get("q")
+			switch {
+			case r.URL.Path == "/user":
+				fmt.Fprint(w, `{"login":"me"}`)
+			case r.URL.Path == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+				fmt.Fprint(w, moveSearch([]string{hit(202, tieAt)}))
+			case r.URL.Path == "/search/issues" && strings.Contains(q, "is:pr"):
+				fmt.Fprint(w, moveSearch([]string{a}))
+			case r.URL.Path == "/search/issues":
+				fmt.Fprint(w, moveSearch(nil))
+			case r.URL.Path == "/repos/o/r/issues/1":
+				fmt.Fprint(w, a)
+			case r.URL.Path == "/repos/o/r/pulls/1":
+				w.WriteHeader(http.StatusForbidden)
+			default:
+				fmt.Fprint(w, `[]`)
+			}
+		}))
+		defer srv.Close()
+		if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+			t.Fatal(err)
+		}
+		if g := getItem(s, key); g.GitHub.IssueID != 101 || g.OnRadar() {
+			t.Errorf("id=%d onRadar=%v, want 101 retired at the path", g.GitHub.IssueID, g.OnRadar())
+		}
+	})
+	// The search shows 101 merged at a path 202 held; the path read names 101 but
+	// lags, open and older. It proves which item is there, and the merge stands.
+	t.Run("a path read keeps the search's newer merge", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		b := prItem(1)
+		b.GitHub.IssueID = 202
+		s.Seed("owner", b)
+		runMoveRefresh(t, s, []string{merged(hit(101, tieAt))}, nil, nil, map[string]string{"/repos/o/r/issues/1": hit(101, tieEarlier), "/repos/o/r/pulls/1": pull(tieEarlier)})
+		if g := getItem(s, key); g.GitHub.IssueID != 101 || g.OnRadar() || !g.GitHub.Merged {
+			t.Errorf("id=%d onRadar=%v merged=%v, want 101 retired merged", g.GitHub.IssueID, g.OnRadar(), g.GitHub.Merged)
+		}
+	})
+}
+
+// Add Work stores an item only after reading it open, though not GitHub's update
+// time: a search close from before the add is read directly, and GitHub showing it
+// open keeps it on the radar.
+func TestClosedSearchHitBeforeTheAddIsConfirmed(t *testing.T) {
+	s := worklist.NewMemoryStore()
+	rows, outcome := worklist.AddItem(nil, prItem(1), mustTime(tieLater))
+	if outcome != worklist.AddNew {
+		t.Fatal(outcome)
+	}
+	s.Seed("owner", rows...)
+	open := moveHit(101, "o/r", 1, "reopened", tieLater)
+	stale := closeHit(moveHit(101, "o/r", 1, "closed before the user added it", tieAt))
+	runMoveRefresh(t, s, []string{stale}, nil, nil, map[string]string{"/repos/o/r/issues/1": open, "/repos/o/r/pulls/1": tiePull(1, "reopened", tieOpened, tieLater, false)})
+	if g := getItem(s, rows[0].ID); !g.OnRadar() {
+		t.Errorf("added at %v, closed by the search at %s: state=%q onRadar=%v, want kept", g.AddedAt, tieAt, g.GitHub.State, g.OnRadar())
+	}
+}

@@ -383,24 +383,37 @@ func TestRelocateMovesTheAdd(t *testing.T) {
 }
 
 // A move whose write retires the added item without the add stored now is a stale
-// retirement, dropped: it moves nothing, so the row it would have emptied keeps its
-// conversation and add rather than give them to a row never written.
+// retirement, dropped whole: the row it would have emptied keeps its conversation and
+// add, and its destination stays as stored, absent or another item's live row.
 func TestRelocateDroppedStaleRetirementMovesNothing(t *testing.T) {
-	s := NewMemoryStore()
-	a := pathItem(101, "A", 1, 2)
-	a.AddedAt = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-	a.Thread = []Message{{ID: "q", Role: RoleUser, Content: "Open question"}}
-	SyncAddedReason(&a)
-	s.Seed("owner", a)
-	b := a
-	b.ID = "github:o/new#1"
-	b.GitHub.Repo = "o/new"
-	b.GitHub.Relocate = true
-	b.AddedAt = time.Time{}
-	b.Thread = nil
-	b.Meta.CompletedAt = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	writeRun(t, s, b)
-	if old := mustGet(t, s, a.ID); !old.IsAdded() || len(old.Thread) != 1 || !old.Meta.CompletedAt.IsZero() {
-		t.Errorf("source: added %v, thread %d, retired %v; want it as stored", old.IsAdded(), len(old.Thread), !old.Meta.CompletedAt.IsZero())
+	for _, occupied := range []bool{false, true} {
+		a := pathItem(101, "A", 1, 2)
+		a.AddedAt = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+		a.Thread = []Message{{ID: "q", Role: RoleUser, Content: "Open question"}}
+		SyncAddedReason(&a)
+		b := a
+		b.ID = "github:o/new#1"
+		b.GitHub.Repo = "o/new"
+		b.GitHub.State = "closed"
+		b.GitHub.Relocate = true
+		b.AddedAt = time.Time{}
+		b.Thread = nil
+		b.Meta.CompletedAt = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		seed := []WorkItem{a}
+		if occupied {
+			other := pathItem(202, "B", 1, 2)
+			other.ID, other.GitHub.Repo = b.ID, b.GitHub.Repo
+			seed = append(seed, other)
+		}
+		s := NewMemoryStore()
+		s.Seed("owner", seed...) // Seed replaces the owner's items
+		writeRun(t, s, b)
+		if old := mustGet(t, s, a.ID); !old.IsAdded() || len(old.Thread) != 1 || !old.Meta.CompletedAt.IsZero() {
+			t.Errorf("occupied=%v source: added %v, thread %d, retired %v; want it as stored", occupied, old.IsAdded(), len(old.Thread), !old.Meta.CompletedAt.IsZero())
+		}
+		dest, ok, _ := s.Get(context.Background(), "owner", b.ID)
+		if ok != occupied || ok && (dest.GitHub.IssueID != 202 || !dest.Meta.CompletedAt.IsZero()) {
+			t.Errorf("occupied=%v destination: found %v, issue %d, retired %v; want it as stored", occupied, ok, dest.GitHub.IssueID, !dest.Meta.CompletedAt.IsZero())
+		}
 	}
 }

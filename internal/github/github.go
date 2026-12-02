@@ -429,13 +429,14 @@ func newerState(a, b searchItem) bool {
 }
 
 // readSettles reports whether read, a direct read of a contested path naming the
-// same item as search copy hit, is the item's state to keep. It is unless hit holds a
-// newer one (newerState), with one exception: on a same-second tie between an open
-// and a closed state, the read decides whichever it shows. Between two search copies
-// the closed one wins that tie (newerState), but a direct read is current, so it
-// tells a close the search lagged from a reopen within the second.
+// same item as search copy hit, is the item's state to keep: when it is newer
+// (newerState), and on a same-second tie (the same merge flag) whenever either copy
+// is closed. Between two search copies the closed one wins that tie (newerState), but
+// a direct read is current, so it tells a close the search lagged from a reopen
+// within the second; and when both say closed, the read is the confirmed close, so
+// the path needs no second read. Two open copies at one second keep the search's.
 func readSettles(read, hit searchItem) bool {
-	if read.merged() == hit.merged() && read.UpdatedAt.Equal(hit.UpdatedAt) && read.closed() != hit.closed() {
+	if read.merged() == hit.merged() && read.UpdatedAt.Equal(hit.UpdatedAt) && (read.closed() || hit.closed()) {
 		return true
 	}
 	return newerState(read, hit)
