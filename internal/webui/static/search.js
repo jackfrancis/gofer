@@ -43,7 +43,9 @@
       return {
         el: el,
         title: el.getAttribute("data-search-title").toLowerCase(),
-        box: el.querySelector("[data-comment-item]"),
+        // Every checkbox of the row: an item's group holds its references' rows too,
+        // and any of them checked keeps the group visible.
+        boxes: el.querySelectorAll("[data-comment-item]"),
       };
     });
     var sections = Array.prototype.map.call(document.querySelectorAll("[data-search-section]"), function (el) {
@@ -55,6 +57,15 @@
     var empty = document.querySelector("[data-search-empty]");
     var scope = document.querySelector("[data-search-scope]");
 
+    function anyChecked(boxes) {
+      for (var i = 0; i < boxes.length; i++) {
+        if (boxes[i].checked) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     function apply() {
       var q = input.value.trim().toLowerCase();
       var shown = 0;
@@ -64,7 +75,7 @@
         if (hit) {
           shown++;
         }
-        r.el.hidden = !(hit || (r.box && r.box.checked));
+        r.el.hidden = !(hit || anyChecked(r.boxes));
       }
       sections.forEach(function (s) {
         var n = s.el.querySelectorAll("[data-search-title]:not([hidden])").length;

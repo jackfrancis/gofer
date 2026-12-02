@@ -110,6 +110,10 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	ciRead := make([]string, len(items))
 	ciReadRev := make([]uint64, len(items))
 	ciReadBase := make([]string, len(items))
+	// commentRefs holds the references each item's comments make, as its timeline
+	// read found them (nil when it was not read): only those are written back, and
+	// a timeline read in part is marked so the merge keeps the stored ones too.
+	commentRefs := make([]*worklist.RefList, len(items))
 	for i := range items {
 		if c := items[i].GitHub.CI; c != nil {
 			ciRead[i], ciReadRev[i], ciReadBase[i] = c.SHA, c.ContestRev, c.Base
@@ -147,6 +151,7 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 		// best-effort: an unreadable timeline leaves the item's signals unchanged
 		if err == nil {
 			evidence[i] = act.MyReview
+			commentRefs[i] = &worklist.RefList{Refs: act.References, Partial: !act.TimelineComplete}
 			if applyActivity(&items[i].Signals, act, carried[items[i].ID]) {
 				changed[i] = true
 			}
@@ -183,11 +188,42 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 			changed[i], reviewChanged[i] = true, true
 		}
 	}
+	refsChanged := make([]bool, len(items))
+	for i := range items {
+		if l := commentRefs[i]; l != nil && !sameRefs(l, items[i].GitHub.CommentRefs) {
+			changed[i], refsChanged[i] = true, true
+		}
+	}
+	// The referenced items not on the radar are read last, display-only like CI, with
+	// whatever time the passes above left.
+	fresh, refSkipped := readRefInfo(ctx, gh, token, items, commentRefs)
+	infoChanged := make([]bool, len(items))
+	for i := range items {
+		if upd := refInfoUpdate(items[i], commentRefs[i], fresh); len(upd) > 0 {
+			items[i].GitHub.RefInfo = upd
+			changed[i], infoChanged[i] = true, true
+		}
+	}
+	if rerr := holder.Reconnect(); rerr != nil {
+		return fmt.Errorf("enrich: %w", rerr)
+	}
 	var out []worklist.WorkItem
 	for i := range items {
 		if changed[i] {
 			// Enrich derives no model signals; leave them to the store.
 			clearModelSignals(&items[i].Signals)
+			// Nor the body's references (the refresh's), and it sends the comments'
+			// references and the referenced items' details only as it read them: the
+			// copies it read may have been replaced since (worklist.KeepReferences).
+			items[i].GitHub.BodyRefs = nil
+			if refsChanged[i] {
+				items[i].GitHub.CommentRefs = commentRefs[i]
+			} else {
+				items[i].GitHub.CommentRefs = nil
+			}
+			if !infoChanged[i] {
+				items[i].GitHub.RefInfo = nil
+			}
 			if !ciChanged[i] {
 				items[i].GitHub.CI = nil
 			}
@@ -201,7 +237,7 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 		}
 	}
 	p.logger().Info("enrich: updated work items", "changed", len(out),
-		"skipped_out_of_time", skipped, "ci_skipped_out_of_time", ciSkipped)
+		"skipped_out_of_time", skipped, "ci_skipped_out_of_time", ciSkipped, "refs_skipped", refSkipped)
 	if len(out) == 0 {
 		return nil
 	}

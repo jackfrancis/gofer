@@ -35,6 +35,10 @@ import (
 // and no badge shows beside a contested summary; only a write whose run read the
 // contest clears it.
 //
+// An item's references (GitHubRef.BodyRefs, CommentRefs, RefInfo) are kept the same
+// way (KeepReferences): only the refresh sends BodyRefs, only enrich the other two,
+// and the details enrich sends are folded into the stored ones per reference.
+//
 // The model-derived signals are the exception to "the run owns its signals": a
 // GitHub fetch cannot produce them, so a refresh sends none, and a scoring pass that
 // failed for an item sends none either. A write-back that carries no model proposal
@@ -66,6 +70,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			read, readBase, readRev := carriedCIRead(&it)
 			SettleCI(&it, WorkItem{}, read, readBase, readRev)
 			KeepReviewMark(&it, WorkItem{}) // a mark made over one never stored is dropped
+			KeepReferences(&it, WorkItem{})
 			out = append(out, it)
 			continue
 		}
@@ -82,6 +87,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		SettleCI(&it, old, read, readBase, readRev)
 		KeepCI(&it, old)
 		KeepReviewMark(&it, old)
+		KeepReferences(&it, old)
 		if it.IsHidden() {
 			StripScoring(&it) // GitHub fields, the CI summary among them, stay
 		}

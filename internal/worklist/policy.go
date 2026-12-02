@@ -64,6 +64,7 @@ func (p RunPolicy) Apply(items []WorkItem) {
 		BoundTurnSignals(&items[i].Signals)
 		items[i].GitHub.AuthorAvatar = NormalizeAvatarPath(items[i].GitHub.AuthorAvatar)
 		items[i].GitHub.MyReview = boundReviewMark(items[i].GitHub.MyReview)
+		BoundReferences(&items[i].GitHub)
 		items[i].GitHub.CIRead = boundCIRead(items[i].GitHub.CIRead)
 		items[i].GitHub.CIReadBase = BoundCIBase(items[i].GitHub.CIReadBase)
 		if ci := items[i].GitHub.CI; ci != nil && ci.Base != "" {

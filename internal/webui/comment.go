@@ -871,11 +871,19 @@ func (h *Handler) connectedNow(ctx context.Context, userID string) bool {
 // same ID is caught, never followed (pinnedTargets), and, for a pull request whose
 // revision gofer knows (approvalRevision), that revision: the head commit and base
 // branch Approve PR may approve, which the row shows beside it (revision).
-func selectionValue(it worklist.WorkItem) string {
+func selectionValue(it worklist.WorkItem) string { return selectionOn(it, "") }
+
+// selectionOn is selectionValue for the copy of the item's row shown with the
+// references of item via ("" for the item's own row), which the selection names so a
+// comment offered back checks the same copy again (comment.Target.Via).
+func selectionOn(it worklist.WorkItem, via string) string {
 	v := url.Values{"id": {it.ID}, "repo": {it.GitHub.Repo}, "n": {strconv.Itoa(it.GitHub.Number)}}
 	if head, base := approvalRevision(it); head != "" {
 		v.Set("head", head)
 		v.Set("base", base)
+	}
+	if via != "" {
+		v.Set("via", via)
 	}
 	return v.Encode()
 }
@@ -955,14 +963,17 @@ func parseSelections(values []string) (pins []comment.Target, ok bool) {
 	for _, v := range values {
 		q, err := url.ParseQuery(v)
 		n, nerr := strconv.Atoi(q.Get("n"))
-		id, repo, head, base := q.Get("id"), q.Get("repo"), q.Get("head"), q.Get("base")
+		id, repo, head, base, via := q.Get("id"), q.Get("repo"), q.Get("head"), q.Get("base"), q.Get("via")
 		badRev := head == "" && base != "" || head != "" && (!commitSHA(head) || worklist.BoundCIBase(base) == "")
 		if err != nil || nerr != nil || id == "" || len(id) > maxPinIDBytes || len(repo) > maxPinRepoBytes || badRev {
 			ok = false
 			continue
 		}
 		if seen[id] {
-			continue
+			continue // the same item checked on another copy of its row: one target
+		}
+		if len(via) > maxPinIDBytes {
+			via = "" // a copy gofer cannot name: refilled on the item's own row
 		}
 		seen[id] = true
 		if len(pins) > comment.MaxTargets {
@@ -970,7 +981,7 @@ func parseSelections(values []string) (pins []comment.Target, ok bool) {
 		}
 		// Copied, like the comment: these are kept in receipts and drafts.
 		pins = append(pins, comment.Target{ID: strings.Clone(id), Repo: strings.Clone(repo), Number: n,
-			Head: strings.Clone(strings.ToLower(head)), Base: strings.Clone(base)})
+			Head: strings.Clone(strings.ToLower(head)), Base: strings.Clone(base), Via: strings.Clone(via)})
 	}
 	return pins, ok
 }

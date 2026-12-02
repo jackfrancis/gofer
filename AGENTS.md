@@ -713,6 +713,32 @@ Wired on the web-tier side; they define what a runtime must respect:
   enrich's sends none, never the copy it read. `RunPolicy.Apply` keeps a mark only
   when it names two commit SHAs. Unhiding clears it until enrich reads it again.
   Display-only: nothing scores on it.
+- An item's references (`internal/worklist/references.go`): the issues and pull
+  requests it refers to, shown attached below its row (the `group` template, no gap
+  between them) on the radar and atop its thread. They are context only: the item's
+  rank and place are its own, and a reference never joins the worklist. The refresh
+  parses the search hit's body (`GitHubRef.BodyRefs`, `worklist.ParseReferences`:
+  links, `owner/name#N`, `#N`, outside quotes and code, the item itself left out); the
+  body is not stored. Enrich parses the comments and review summaries of the timeline
+  it reads anyway, a bot's left out (`CommentRefs`, `github.Activity.References`; a
+  timeline cut short is `Partial`, joined with the stored list), then reads the
+  referenced items not on the radar (`github.Client.RefSummary`, public-only gate, at
+  most `maxRefLookups` a pass, those with no stored details first) into `RefInfo`;
+  one not public or not found is `Gone` (`ErrRefGone`) and its details go. All three
+  are kept like CI (`worklist.KeepReferences`): only the refresh sends `BodyRefs`, only
+  enrich the other two, and `RefInfo` carries only what that enrich read, folded into
+  the stored details per reference and pruned to what the lists name; every other
+  pass sends none (`agent.clearRefs`). `RunPolicy.Apply` bounds them
+  (`BoundReferences`). A reference on the radar is shown as its own full row
+  (`itemRow.Attachments`), every control included; one that is not is shown read-only
+  from `RefInfo` (`refItem`, link built by `RefSummary.URL`), and not at all without
+  it. The same item may then be listed twice: each copy's checkbox is independent
+  (`selectionOn` names the copy, `comment.Target.Via`, display only), the same item
+  checked twice is one target (`parseSelections` keeps the first), a comment offered
+  back re-checks only the copy that was checked, and `comment.js` counts items, not
+  boxes. Atop a thread the attached copies have Discuss but no checkbox or Hide. The
+  title search matches the group by the item's own title. The runtime must ship with
+  the web tier for `CommentRefs` and `RefInfo` to appear.
 - The bulk comment (ADR 0009) is on only with `GITHUB_WRITE_CLIENT_ID`/`_SECRET`,
   which config requires to name a different OAuth app from sign-in (a classic grant
   accumulates scopes per user and app, which would put `public_repo` on the token runs

@@ -491,6 +491,7 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 			clearModelSignals(&it.Signals)
 			it.GitHub.CI = nil
 			it.GitHub.MyReview = nil
+			clearRefs(&it.GitHub)
 		}
 		it.GitHub.Draft = true
 		if seen.After(it.GitHub.UpdatedAt) {
@@ -561,6 +562,7 @@ func withReviewMembership(old, hit worklist.WorkItem) worklist.WorkItem {
 	it.Signals.ReviewRequestedByBot = false
 	it.GitHub.CI = nil
 	it.GitHub.MyReview = nil
+	clearRefs(&it.GitHub)
 	return it
 }
 
@@ -631,6 +633,7 @@ func retire(it worklist.WorkItem, now time.Time) worklist.WorkItem {
 	clearModelSignals(&it.Signals)
 	it.GitHub.CI = nil
 	it.GitHub.MyReview = nil
+	clearRefs(&it.GitHub)
 	return it
 }
 
@@ -667,6 +670,14 @@ func carryPendingRequest(fetched *worklist.Signals, stored worklist.Signals, rev
 		fetched.TeamConfirmed = stored.TeamConfirmed
 	}
 	return inferred
+}
+
+// clearRefs drops an item's references (GitHubRef.BodyRefs, CommentRefs, RefInfo)
+// from a write-back that did not derive them: one that carries none keeps the stored
+// ones (worklist.KeepReferences), so a pass never restores the copy it read. Only a
+// fresh search hit carries BodyRefs, and only enrich the other two.
+func clearRefs(g *worklist.GitHubRef) {
+	g.BodyRefs, g.CommentRefs, g.RefInfo = nil, nil, nil
 }
 
 // clearModelSignals drops the model proposal, research adjustment and turn reading
@@ -764,6 +775,7 @@ func runRank(ctx context.Context, p Params, sink Sink) error {
 			// stored one).
 			items[i].GitHub.CI = nil
 			items[i].GitHub.MyReview = nil
+			clearRefs(&items[i].GitHub)
 			mu.Lock()
 			changed = append(changed, items[i])
 			mu.Unlock()

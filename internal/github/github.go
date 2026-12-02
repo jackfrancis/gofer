@@ -298,6 +298,7 @@ type searchResponse struct {
 type searchItem struct {
 	Number        int       `json:"number"`
 	Title         string    `json:"title"`
+	Body          string    `json:"body"` // read only for the references it holds (worklist.ParseReferences)
 	HTMLURL       string    `json:"html_url"`
 	State         string    `json:"state"`
 	StateReason   string    `json:"state_reason"`
@@ -428,6 +429,10 @@ func (it searchItem) workItem(reasons []worklist.Reason, now time.Time) worklist
 			Author:      author,
 
 			AuthorAvatar: avatar,
+
+			// The body is not stored; only what it refers to is (an empty list when it
+			// names nothing, so a body edited to drop a reference drops it).
+			BodyRefs: &worklist.RefList{Refs: worklist.ParseReferences(it.Body, repo, it.Number)},
 		},
 		Signals: sig,
 		Meta:    worklist.Metadata{Origin: worklist.OriginAgent},

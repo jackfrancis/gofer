@@ -1,0 +1,113 @@
+package webui
+
+import (
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/jackfrancis/gofer/internal/comment"
+	"github.com/jackfrancis/gofer/internal/session"
+	"github.com/jackfrancis/gofer/internal/worklist"
+)
+
+// refFixture is an item on the radar that references another item on the radar
+// (b), one that is not but whose details enrich read (o/r#9), and one with no
+// details (o/r#10), which is not shown.
+func refFixture() (a, b worklist.WorkItem) {
+	b = worklist.WorkItem{ID: "github:o/r#2", Source: "github", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 2, Title: "Referenced PR", URL: "https://github.com/o/r/pull/2"}}
+	a = worklist.WorkItem{ID: "github:o/r#1", Source: "github", Type: worklist.TypeIssue,
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Title: "Parent issue", URL: "https://github.com/o/r/issues/1",
+			BodyRefs:    &worklist.RefList{Refs: []worklist.RefKey{{Repo: "O/R", Number: 2}, {Repo: "o/r", Number: 10}}},
+			CommentRefs: &worklist.RefList{Refs: []worklist.RefKey{{Repo: "o/r", Number: 9}}},
+			RefInfo: []worklist.RefSummary{{Repo: "o/r", Number: 9, Type: worklist.TypeIssue, Title: "Context <issue>", State: "closed",
+				Labels: []string{"kind/bug"}, LabelColors: map[string]string{"kind/bug": "d73a4a"}}}}}
+	return a, b
+}
+
+// An item's references are attached below its row in one group: one on the radar as
+// its own full row, checkbox and all (naming the copy it is on), one that is not
+// read-only from its details, with no controls.
+func TestRadarAttachesReferences(t *testing.T) {
+	a, b := refFixture()
+	idx := refIndex([]worklist.WorkItem{a, b})
+	out := renderPage(t, pageData{View: "worklist", User: &session.User{ID: "u1"}, ConvEnabled: true, CommentConnected: true,
+		Items: []worklist.WorkItem{a, b}, RefIndex: idx})
+
+	group := out[strings.Index(out, `data-search-title="Parent issue"`):]
+	group = group[:strings.Index(group, `data-search-title="Referenced PR"`)]
+	for _, want := range []string{
+		`<div class="zz-refs" role="group"`,
+		`<div class="zz-item zz-item--attached">`,
+		`value="` + strings.ReplaceAll(selectionOn(b, a.ID), "&", "&amp;") + `"`,
+		`data-item-id="github:o/r#2"`,
+		`/items/thread?id=github%3Ao%2Fr%232`,
+		`<div class="zz-item zz-item--attached zz-item--context">`,
+		`href="https://github.com/o/r/issues/9"`,
+		`Context &lt;issue&gt;`,
+		`Not on your radar`,
+		`ghl-d73a4a`,
+	} {
+		if !strings.Contains(group, want) {
+			t.Errorf("group lacks %q", want)
+		}
+	}
+	if strings.Contains(group, "o/r/issues/10") || strings.Contains(group, "#10") {
+		t.Error("a reference with no details is shown")
+	}
+	// The read-only row has no checkbox and no Hide: three Hide buttons would mean it
+	// had one (the parent and the attached copy each have theirs).
+	ctx := group[strings.Index(group, "zz-item--context"):]
+	if strings.Contains(ctx, "data-comment-item") || strings.Contains(ctx, "/items/hide") || strings.Contains(ctx, "Discuss") {
+		t.Error("the read-only reference row has controls")
+	}
+	// The referenced item still has its own row, unchanged.
+	if !strings.Contains(out, `<div class="zz-group" data-search-title="Referenced PR">`) {
+		t.Error("the referenced item lost its own row")
+	}
+}
+
+// The same item checked on two copies of its row is one target, and the copy checked
+// first is the one a comment offered back checks again.
+func TestSelectionsDedupeCopies(t *testing.T) {
+	a, b := refFixture()
+	pins, ok := parseSelections([]string{selectionOn(b, a.ID), selectionValue(b), selectionValue(a)})
+	if !ok || len(pins) != 2 || pins[0].ID != b.ID || pins[0].Via != a.ID || pins[1].Via != "" {
+		t.Fatalf("pins = %+v ok=%v", pins, ok)
+	}
+	checked := map[string]comment.Target{b.ID: pins[0]}
+	idx := refIndex([]worklist.WorkItem{a, b})
+	if newItemRow(b, true, true, checked, idx).Checked {
+		t.Error("the item's own row is checked again, but the copy was checked")
+	}
+	rows := newItemRow(a, true, true, checked, idx).Attachments()
+	if len(rows) != 2 || !rows[0].Checked || rows[0].Item.ID != b.ID {
+		t.Fatalf("attachments = %+v, want the checked copy first", rows)
+	}
+	// A copy name too long to keep is refilled on the item's own row.
+	long := url.Values{"id": {b.ID}, "repo": {"o/r"}, "n": {"2"}, "via": {strings.Repeat("x", maxPinIDBytes+1)}}
+	if pins, ok := parseSelections([]string{long.Encode()}); !ok || pins[0].Via != "" {
+		t.Fatalf("pins = %+v ok=%v", pins, ok)
+	}
+}
+
+// Atop a thread, the item's references are attached as on the radar, with Discuss
+// but no checkbox and no Hide on the attached copies, and none on the header row.
+func TestThreadAttachesReferences(t *testing.T) {
+	a, b := refFixture()
+	out := renderPage(t, pageData{View: "thread", User: &session.User{ID: "u1"}, ConvEnabled: true, Item: a,
+		RefIndex: map[string]worklist.WorkItem{worklist.RefIndexKey(b.ID): b}})
+	head := out[strings.Index(out, `zz-thread-head`):]
+	head = head[:strings.Index(head, `zz-refs`)]
+	if strings.Contains(head, "Discuss") {
+		t.Error("the thread's own row offers Discuss")
+	}
+	refs := out[strings.Index(out, `<div class="zz-refs"`):]
+	if !strings.Contains(refs, `/items/thread?id=github%3Ao%2Fr%232`) || !strings.Contains(refs, "Not on your radar") {
+		t.Error("the thread's attachments are missing")
+	}
+	attached := refs[:strings.Index(refs, "zz-item--context")]
+	if strings.Contains(attached, "data-comment-item") || strings.Contains(attached, "/items/hide") {
+		t.Error("an attached copy atop a thread has a checkbox or Hide")
+	}
+}

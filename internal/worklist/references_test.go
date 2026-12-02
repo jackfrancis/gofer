@@ -1,0 +1,156 @@
+package worklist
+
+import (
+	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestParseReferences(t *testing.T) {
+	text := strings.Join([]string{
+		"Fixes #12 and relates to kubernetes/kubernetes#99.",
+		"See https://github.com/other/repo/pull/7#issuecomment-1 and https://github.com/o/r/issues/12.",
+		"(#13), #14.",
+		"Not refs: abc#15, x/y#16abc, &#17;, #18abc, issue#19, `#20`, http://example.com/a#21",
+		"> quoted #22",
+		"```",
+		"#23 in code",
+		"```",
+		"Self: #5 and o/r#5 are this item; O/R#12 repeats #12.",
+	}, "\n")
+	got := ParseReferences(text, "o/r", 5)
+	want := []RefKey{
+		{"o/r", 12}, {"kubernetes/kubernetes", 99}, {"other/repo", 7}, {"o/r", 13}, {"o/r", 14},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ParseReferences = %v, want %v", got, want)
+	}
+}
+
+func TestParseReferencesBounded(t *testing.T) {
+	var b strings.Builder
+	for i := 1; i <= 3*MaxRefs; i++ {
+		fmt.Fprintf(&b, "#%d ", i)
+	}
+	if got := ParseReferences(b.String(), "o/r", 0); len(got) != MaxRefs || got[0].Number != 1 {
+		t.Fatalf("got %d refs starting %v, want the first %d", len(got), got[:1], MaxRefs)
+	}
+}
+
+func refList(refs ...RefKey) *RefList { return &RefList{Refs: refs} }
+
+// A write-back that carries no references keeps the stored ones: only the refresh
+// sends the body's and only enrich the comments' and the details.
+func TestKeepReferencesKeepsWhatIsNotSent(t *testing.T) {
+	stored := WorkItem{GitHub: GitHubRef{
+		BodyRefs:    refList(RefKey{"o/r", 1}),
+		CommentRefs: refList(RefKey{"o/r", 2}),
+		RefInfo:     []RefSummary{{Repo: "o/r", Number: 1, Title: "one"}, {Repo: "o/r", Number: 2, Title: "two"}},
+	}}
+	in := WorkItem{}
+	KeepReferences(&in, stored)
+	if !reflect.DeepEqual(in.GitHub.BodyRefs, stored.GitHub.BodyRefs) || !reflect.DeepEqual(in.GitHub.CommentRefs, stored.GitHub.CommentRefs) ||
+		!reflect.DeepEqual(in.GitHub.RefInfo, stored.GitHub.RefInfo) {
+		t.Fatalf("kept %+v, want the stored references", in.GitHub)
+	}
+}
+
+// A fresh body list replaces the stored one, and details of a reference no list names
+// any more go.
+func TestKeepReferencesReplacesAndPrunes(t *testing.T) {
+	stored := WorkItem{GitHub: GitHubRef{
+		BodyRefs: refList(RefKey{"o/r", 1}),
+		RefInfo:  []RefSummary{{Repo: "o/r", Number: 1, Title: "one"}},
+	}}
+	in := WorkItem{GitHub: GitHubRef{BodyRefs: refList(RefKey{"o/r", 3})}}
+	KeepReferences(&in, stored)
+	if got := in.GitHub.References(); !reflect.DeepEqual(got, []RefKey{{"o/r", 3}}) {
+		t.Fatalf("references = %v", got)
+	}
+	if len(in.GitHub.RefInfo) != 0 {
+		t.Fatalf("details of a dropped reference kept: %v", in.GitHub.RefInfo)
+	}
+}
+
+// A partial comment read adds to the stored list; details are folded in per
+// reference, a Gone entry removes them.
+func TestKeepReferencesPartialAndDetails(t *testing.T) {
+	stored := WorkItem{GitHub: GitHubRef{
+		CommentRefs: refList(RefKey{"o/r", 2}, RefKey{"o/r", 4}),
+		RefInfo:     []RefSummary{{Repo: "o/r", Number: 2, Title: "old"}, {Repo: "o/r", Number: 4, Title: "four"}},
+	}}
+	in := WorkItem{GitHub: GitHubRef{
+		CommentRefs: &RefList{Refs: []RefKey{{"o/r", 9}, {"O/R", 2}}, Partial: true},
+		RefInfo:     []RefSummary{{Repo: "o/r", Number: 2, Title: "new"}, {Repo: "o/r", Number: 4, Gone: true}, {Repo: "o/r", Number: 9, Title: "nine"}},
+	}}
+	KeepReferences(&in, stored)
+	if got := in.GitHub.CommentRefs; got.Partial || !reflect.DeepEqual(got.Refs, []RefKey{{"o/r", 9}, {"O/R", 2}, {"o/r", 4}}) {
+		t.Fatalf("comment refs = %+v", got)
+	}
+	want := []RefSummary{{Repo: "o/r", Number: 9, Title: "nine"}, {Repo: "o/r", Number: 2, Title: "new"}}
+	if !reflect.DeepEqual(in.GitHub.RefInfo, want) {
+		t.Fatalf("details = %+v, want %+v", in.GitHub.RefInfo, want)
+	}
+}
+
+// The merge applies KeepReferences to every write-back, a new item's included.
+func TestMergeRunItemsKeepsReferences(t *testing.T) {
+	stored := WorkItem{ID: "a", GitHub: GitHubRef{BodyRefs: refList(RefKey{"o/r", 1})}}
+	out := MergeRunItems([]WorkItem{stored}, []WorkItem{{ID: "a"}, {ID: "b", GitHub: GitHubRef{CommentRefs: &RefList{Refs: []RefKey{{"o/r", 2}}, Partial: true}}}})
+	if got := out[0].GitHub.References(); !reflect.DeepEqual(got, []RefKey{{"o/r", 1}}) {
+		t.Fatalf("existing item's references = %v", got)
+	}
+	if got := out[1].GitHub.CommentRefs; got == nil || got.Partial || len(got.Refs) != 1 {
+		t.Fatalf("new item's comment refs = %+v", got)
+	}
+}
+
+// RunPolicy.Apply holds what a run writes to the stored bounds and the forms the page
+// admits.
+func TestBoundReferences(t *testing.T) {
+	var refs []RefKey
+	for i := 1; i <= MaxRefs+5; i++ {
+		refs = append(refs, RefKey{"o/r", i})
+	}
+	refs = append([]RefKey{{"bad repo", 1}, {"o/r", 0}, {"o/r", 1}}, refs...)
+	g := GitHubRef{
+		BodyRefs: &RefList{Refs: refs},
+		RefInfo: []RefSummary{
+			{Repo: "o/r", Number: 1, Type: "weird", State: "merged", Draft: true, Title: strings.Repeat("t", 2*MaxRefTitleBytes),
+				AuthorAvatar: "https://evil.example/x", Labels: []string{"bug", "bug", ""}, LabelColors: map[string]string{"bug": "url(x)"}},
+			{Repo: "../x", Number: 2},
+			{Repo: "o/r", Number: 3, Gone: true, Title: "dropped"},
+		},
+	}
+	items := []WorkItem{{GitHub: g}}
+	RunPolicy{}.Apply(items)
+	b := items[0].GitHub
+	if len(b.BodyRefs.Refs) != MaxRefs || b.BodyRefs.Refs[0] != (RefKey{"o/r", 1}) {
+		t.Fatalf("body refs = %v", b.BodyRefs.Refs)
+	}
+	if len(b.RefInfo) != 2 {
+		t.Fatalf("details = %+v", b.RefInfo)
+	}
+	s := b.RefInfo[0]
+	if s.Type != TypeIssue || s.Draft || s.State != "open" || len(s.Title) != MaxRefTitleBytes || s.AuthorAvatar != "" ||
+		!reflect.DeepEqual(s.Labels, []string{"bug"}) || s.LabelColors != nil {
+		t.Fatalf("bounded summary = %+v", s)
+	}
+	if g := b.RefInfo[1]; !g.Gone || g.Title != "" {
+		t.Fatalf("gone entry = %+v", g)
+	}
+}
+
+func TestRefSummaryURLAndItem(t *testing.T) {
+	s := RefSummary{Repo: "o/r", Number: 7, Type: TypePullRequest, Title: "t", State: "open", Labels: []string{"x"}}
+	if got := s.URL(); got != "https://github.com/o/r/pull/7" {
+		t.Fatalf("URL = %q", got)
+	}
+	if it := s.Item(); it.ID != "github:o/r#7" || it.GitHub.URL != s.URL() || it.Type != TypePullRequest || it.OnRadar() && it.Meta.Rank != 0 {
+		t.Fatalf("Item = %+v", it)
+	}
+	if (RefSummary{Repo: "o/r/../x", Number: 1}).URL() != "" {
+		t.Fatal("URL built from an invalid repository")
+	}
+}

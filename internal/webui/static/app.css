@@ -141,6 +141,28 @@ body {
   padding: 14px 16px; margin-bottom: 12px;
 }
 .zz-item-head { display: flex; justify-content: space-between; gap: 12px; }
+/* An item with the items it references attached below it (zz-group--refs): no gap
+   between them, and the references sit on an accent rail, so the item and its
+   references read as one unit. */
+.zz-group { margin-bottom: 12px; }
+.zz-group > .zz-item { margin-bottom: 0; }
+.zz-group--refs > .zz-item { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.zz-refs {
+  margin-left: 20px; border: 1px solid var(--border); border-top: 0;
+  border-left: 3px solid var(--accent); border-radius: 0 0 8px 8px;
+  background: var(--bg-subtle); overflow: hidden;
+}
+.zz-refs-head {
+  padding: 4px 14px; font-size: 11px; font-weight: 600; color: var(--muted);
+  text-transform: uppercase; letter-spacing: 0.04em;
+}
+.zz-item.zz-item--attached {
+  margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0;
+  padding: 10px 14px; background: #fff;
+}
+.zz-item.zz-item--attached.zz-item--waiting { background: var(--bg-subtle); }
+.zz-item--context .zz-title a { font-weight: 500; }
+.zz-context-note { color: var(--muted); font-style: italic; }
 .zz-title { display: flex; align-items: flex-start; gap: 6px; }
 .zz-title a { color: var(--accent); text-decoration: none; font-weight: 600; }
 /* GitHub's state icon: the Octicon and colour github.com draws the item in. */
@@ -450,7 +472,7 @@ body {
 /* Radar title search (search.js): hidden until the script reveals it; it hides
    non-matching rows and emptied sections with the hidden attribute, which .zz-item's
    own display rules must not override. */
-.zz-search[hidden], .zz-item[hidden], .zz-waiting[hidden], .zz-hidden-list[hidden], .zz-search-empty[hidden], .zz-search-scope[hidden] { display: none; }
+.zz-search[hidden], .zz-item[hidden], .zz-group[hidden], .zz-waiting[hidden], .zz-hidden-list[hidden], .zz-search-empty[hidden], .zz-search-scope[hidden] { display: none; }
 .zz-search { margin: 0; flex: 1 1 200px; max-width: 280px; }
 .zz-search-input {
   width: 100%; padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px;

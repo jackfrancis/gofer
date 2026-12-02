@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -111,6 +112,12 @@ type Activity struct {
 	// for the next refresh's Confirmed; nil otherwise. Unset, like RequestedByLogin,
 	// when the timeline is incomplete.
 	TeamConfirmed *worklist.TeamConfirmation
+	// References are the issues and pull requests the comments and review summaries
+	// read refer to (worklist.ParseReferences), newest comment first, each once, at
+	// most worklist.MaxRefs; a bot's words are left out. Unlike the signals above
+	// they are read from an incomplete timeline too: TimelineComplete then says the
+	// newer comments were not read, so more may exist.
+	References []worklist.RefKey
 	// MyReview is what the timeline showed of login's own latest submitted review,
 	// for the review button (worklist.ReviewMark). It costs no request: the head it
 	// is judged against is read later, by the display pass (see ReviewEvidence).
@@ -300,6 +307,7 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 		lastActivityAt, lastActor, lastActivityDecisive, lastEvent = answeredAt, "", false, nil
 	}
 	a := Activity{Participants: len(participants), InboundRefs: inbound, OtherReviewers: len(otherReviewers)}
+	a.References = commentRefs(events, repo, number, isBot)
 	a.Commented = !myLastActivityAt.IsZero()
 	if opts.PullRequest && !isAuthor {
 		a.MyReview = ReviewEvidence{Applies: true, Complete: complete}
@@ -558,4 +566,28 @@ func eventLogin(e timelineEvent) string {
 		return e.User.Login
 	}
 	return ""
+}
+
+// commentRefs returns the references in the comments and review summaries of events
+// (oldest first, as the timeline is read), newest first, leaving out a bot's words
+// (isBot): the item's own discussion, not automation's notices.
+func commentRefs(events []timelineEvent, repo string, number int, isBot func(*timelineUser) bool) []worklist.RefKey {
+	var refs []worklist.RefKey
+	for i := len(events) - 1; i >= 0 && len(refs) < worklist.MaxRefs; i-- {
+		e := events[i]
+		if (e.Event != "commented" && e.Event != "reviewed") || e.Body == "" || isBot(eventUser(e)) {
+			continue
+		}
+		for _, r := range worklist.ParseReferences(e.Body, repo, number) {
+			if !slices.ContainsFunc(refs, func(k worklist.RefKey) bool {
+				return strings.EqualFold(k.Repo, r.Repo) && k.Number == r.Number
+			}) {
+				refs = append(refs, r)
+			}
+		}
+	}
+	if len(refs) > worklist.MaxRefs {
+		refs = refs[:worklist.MaxRefs]
+	}
+	return refs
 }

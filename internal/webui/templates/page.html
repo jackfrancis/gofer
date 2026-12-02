@@ -94,7 +94,7 @@
     {{else if eq .View "thread"}}
       <p><a href="/">&larr; Back to radar</a></p>
       {{/* The item as its radar row shows it (hidden or not), without the radar's own controls. */}}
-      <div class="zz-thread-head">{{if .Item.Meta.HiddenAt.IsZero}}{{template "item" (threadRow .Item)}}{{else}}{{template "hiddenItem" (threadRow .Item)}}{{end}}</div>
+      <div class="zz-thread-head">{{if .Item.Meta.HiddenAt.IsZero}}{{template "group" (threadRow .Item .RefIndex .ConvEnabled)}}{{else}}{{template "hiddenItem" (threadRow .Item .RefIndex false)}}{{end}}</div>
       {{/* What became of the confirmation this page was reached from. It holds the redirect's anchor then, so the browser lands here, not on whatever receipt the thread shows now. */}}
       {{with .ReceiptNote}}<div class="zz-stalled" id="pending-review" role="alert">
         <p>{{.}}</p>
@@ -566,7 +566,7 @@
       {{end}}
       {{end}}{{end}}
       {{range .Items}}
-        {{template "item" (row . $.ConvEnabled $.CommentConnected $.CommentChecked)}}
+        {{template "group" (row . $.ConvEnabled $.CommentConnected $.CommentChecked $.RefIndex)}}
       {{else}}
         <div class="zz-empty"><p>{{if .Waiting}}Nothing{{template "filterScope" .}} needs you right now.{{else if or .LabelsFiltered .AuthorsFiltered}}No {{if .HiddenItems}}ranked {{end}}items match the selected {{.MatchedFilters}}{{if .HiddenItems}}; only hidden ones do{{end}}.{{else if .ProjectsFiltered}}No {{if .HiddenItems}}ranked {{end}}items in the selected projects{{if .HiddenItems}}; only hidden ones{{end}}.{{else}}Nothing on your radar right now.{{end}}</p></div>
       {{end}}
@@ -576,7 +576,7 @@
         <h2 id="zz-waiting-head" class="zz-section-head">Waiting on others <span class="zz-section-count" data-search-section-count>{{len .}}</span></h2>
         <p class="zz-meta">Your last word is the latest, or a review left the next step to the author. These come back up when someone answers.</p>
         {{range .}}
-          {{template "item" (row . $.ConvEnabled $.CommentConnected $.CommentChecked)}}
+          {{template "group" (row . $.ConvEnabled $.CommentConnected $.CommentChecked $.RefIndex)}}
         {{end}}
       </section>
       {{end}}
@@ -617,21 +617,45 @@
 {{define "projectScope"}}{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}{{end}}
 {{/* Words naming what a bulk action covers under the page's filters, for its tooltip. */}}
 {{define "filterScope"}}{{if .ProjectsFiltered}} in the selected projects{{end}}{{if .LabelsFiltered}} with the selected labels{{end}}{{if .AuthorsFiltered}} by the selected authors{{end}}{{end}}
-{{/* An item's row on the radar, and the same row atop its thread (Thread), where the radar's own controls (the comment checkbox, Discuss) are left out. */}}
-{{define "item"}}{{with .Item}}
-        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}"{{if not $.Thread}} data-search-title="{{.GitHub.Title}}"{{end}}>
+{{/* An item's row with the rows of the items it references attached below it, no gap between them (itemRow.Attachments): on the radar, and atop its thread (Thread). The title search matches the item's own title and shows or hides the whole group. */}}
+{{define "group"}}{{$refs := .Attachments}}
+        <div class="zz-group{{if $refs}} zz-group--refs{{end}}"{{if not .Thread}} data-search-title="{{.Item.GitHub.Title}}"{{end}}>
+          {{template "item" .}}{{if $refs}}
+          <div class="zz-refs" role="group" aria-label="Issues and pull requests {{.Item.GitHub.Repo}} #{{.Item.GitHub.Number}} references">
+            <div class="zz-refs-head">References</div>
+            {{range $refs}}{{if .ReadOnly}}{{template "refItem" .}}{{else}}{{template "item" .}}{{end}}{{end}}
+          </div>{{end}}
+        </div>
+{{end}}
+{{/* A referenced issue or pull request that is not on the radar, attached to the item that references it: what enrich last read of it (worklist.RefSummary), read-only, with no score and no controls. Its link is built from its repository and number. */}}
+{{define "refItem"}}{{with .Item}}
+        <div class="zz-item zz-item--attached zz-item--context">
           <div class="zz-item-head">
-            {{if $.CommentConnected}}<input class="zz-select" type="checkbox" name="item" value="{{selection .}}" form="zz-bulk-comment" data-comment-item data-repo="{{.GitHub.Repo}}"{{if $.Checked}} checked{{end}} aria-label="Select {{.GitHub.Repo}} #{{.GitHub.Number}} for a comment">{{end}}
+            <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a></div>
+          </div>
+          <div class="zz-meta">
+            <span>{{.GitHub.Repo}} #{{.GitHub.Number}}</span>
+            {{template "author" .}}
+            <span class="zz-context-note" title="Shown for context: this item is not on your radar">Not on your radar</span>
+            {{with ghLabels .}}<span class="zz-labels">{{range .}}<span class="Label zz-ghlabel{{with .Class}} {{.}}{{end}}">{{.Name}}</span>{{end}}</span>{{end}}
+          </div>
+        </div>
+{{end}}{{end}}
+{{/* An item's row on the radar, and the same row atop its thread (Thread), where the radar's own controls (the comment checkbox, Discuss) are left out. An attached copy (Attached) of an item on the radar keeps every control, its checkbox naming the copy (selectionOn) so it is independent of the item's own row; atop a thread (NoHide) it has no checkbox and no Hide. */}}
+{{define "item"}}{{with .Item}}
+        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}{{if $.Attached}} zz-item--attached{{end}}">
+          <div class="zz-item-head">
+            {{if $.CommentConnected}}<input class="zz-select" type="checkbox" name="item" value="{{selectionOn . $.Attached}}" form="zz-bulk-comment" data-comment-item data-item-id="{{.ID}}" data-repo="{{.GitHub.Repo}}"{{if $.Checked}} checked{{end}} aria-label="Select {{.GitHub.Repo}} #{{.GitHub.Number}} for a comment">{{end}}
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a>{{template "reviewed" .}}</div>
             <div class="zz-item-actions">
               {{if $.ConvEnabled}}
               <a class="btn btn-sm zz-discuss{{if .HasUnreadReply}} zz-discuss--unread{{end}}" href="/items/thread?id={{.ID | urlquery}}"{{with discussTitle .}} title="{{.}}"{{end}}>{{with discussBadge .}}{{.}} {{end}}Discuss</a>
-              {{end}}
+              {{end}}{{if not $.NoHide}}
               <form method="post" action="/items/hide">
                 <input type="hidden" name="id" value="{{.ID}}">{{if $.Thread}}
                 <input type="hidden" name="back" value="thread">{{end}}
                 <button class="btn btn-sm" type="submit" title="Move this item to the hidden section at the bottom of your radar until you unhide it">Hide</button>
-              </form>
+              </form>{{end}}
             </div>
           </div>
           <div class="zz-meta">

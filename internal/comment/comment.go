@@ -74,6 +74,11 @@ type Target struct {
 	// GitHub still has both.
 	Head string
 	Base string
+	// Via is which copy of the item's row was checked, for the radar to check that
+	// copy again when it offers a comment back: "" for the item's own row, else the ID
+	// of the item whose references it was shown with. Display only: it never decides
+	// a target, and the same item checked twice is one target.
+	Via string
 }
 
 // Result is what happened to one target: Posted, Unknown (the request reached
