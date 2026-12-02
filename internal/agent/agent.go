@@ -315,7 +315,14 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 		// An observation a direct read proved is not at its path (the path redirects)
 		// is no evidence the path is in use; the item displaced there is retired by
 		// confirmReturns, complete fetch or not.
-		retired := retireMissing(withoutIDs(fetch.Items, rr.redirected), withoutIDs(existing, rr.redirected), withoutKeys(fetch.OthersDrafts, rr.redirected), now)
+		// A path a direct read found closed (fetch.Closed) is recorded with that
+		// state below (confirmedClosures), not retired as merely missing.
+		gone := make(map[string]bool, len(rr.redirected)+len(fetch.Closed))
+		maps.Copy(gone, rr.redirected)
+		for id := range fetch.Closed {
+			gone[id] = true
+		}
+		retired := retireMissing(withoutIDs(fetch.Items, rr.redirected), withoutIDs(existing, gone), withoutKeys(fetch.OthersDrafts, rr.redirected), now)
 		if len(retired) > 0 {
 			log.Info("ingest: retired items no longer open on GitHub", "count", len(retired))
 			items = append(items, retired...)
@@ -331,10 +338,12 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	}
 	items = append(items, tiedRetired...)
 	items = append(items, occupantRetired...)
-	// An item now kept under another path than the row that holds its conversation
-	// (its repository renamed) takes that row's owner state; a row a rename left
-	// holding another item's former address is retired (relocate).
-	items = relocate(items, existing, fetch.Renamed, now)
+	items = append(items, confirmedClosures(fetch.Closed, existing, now)...)
+	// An item now kept under another path than the rows that hold it (its repository
+	// renamed) takes its owner state from whichever holds it, and never an older
+	// state; a row a rename left holding another item's former address is retired
+	// (relocate).
+	items = relocate(items, existing, fetch, carried, now)
 	// An empty write-back does not mean there is nothing to enrich: a live item the
 	// search found as an older copy is left out when nothing about it changed
 	// (settlePins), yet its CI may have moved on the same commit, and a request kept
@@ -799,33 +808,38 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 	return items, reopened, retired
 }
 
-// relocate settles the rows a move left behind (a repository renamed, an item seen at
-// another path than the row that holds it), given the write batch, the stored items
-// and github.Fetch.Renamed:
-//   - an item in the batch whose owner state (thread, read cursor, hidden flag) a
-//     stored row under another ID holds, found by GitHub issue ID, is written with
-//     MovedFrom naming that row, whose owner state the merge moves to it
-//     (worklist.MergeRunItems), when its own row is absent, another GitHub item, or
-//     the same item holding no owner state (left empty by an earlier move: a rename
-//     and back). With no row holding owner state, a row of that item under another
-//     path still gives up its place (retired by the merge). The live row is preferred
-//     to an archive, then the newest. The source's own writes in the batch (its
-//     "missing" retirement) are dropped, since the merge retires it; another GitHub
-//     item written at the source's ID (the path reused in the same refresh) still
-//     takes it, and the merge archives the source empty. An archive of the item's own
-//     ID is left to the merge (FindArchive).
-//   - the moved state never rolls back: when the source records a newer state of the
-//     item than the write (newerState: a confirmed merge, then an older open hit under
-//     the new name), the write carries the source's GitHub state at the new path,
-//     retired if that state is closed.
+// relocate settles what a move left behind (a repository renamed, an item seen at
+// another path than the rows the store holds for it), given the write batch, the
+// stored items (read without threads) and the fetch:
+//   - each item the fetch observed (a hit, another contributor's draft, a confirmed
+//     close) whose GitHub issue ID a stored row under another ID records is written
+//     with Relocate: the merge (worklist.MergeRunItems) moves the item's owner state
+//     to it from whichever stored row holds it, chosen inside the store's
+//     transaction, where threads and archives are visible (not from this threadless
+//     read, and whatever write-back chunk archived the row).
+//   - the move never rolls the state back: when such a row records a newer state of
+//     the item than the observation (newerState: a confirmed merge, then an older
+//     open hit under the new name), the write is that row's snapshot at the new path,
+//     with what the payload proves (labels, author, assignee) and its radar
+//     eligibility (closed, or another contributor's draft, retires it) from that same
+//     snapshot, as a confirmed return is written (returning); a review request it
+//     carries over is named in carried.
 //   - a stored row, not yet retired, under a repository's former name, whose
 //     canonical path the batch writes for another GitHub item, is retired: that
 //     address now names the other item, partial fetch or not.
-func relocate(items, existing []worklist.WorkItem, renamed map[string]string, now time.Time) []worklist.WorkItem {
-	stored := make(map[string]worklist.WorkItem, len(existing))
+func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried map[string]bool, now time.Time) []worklist.WorkItem {
+	observed := make(map[string]bool, len(fetch.Items)+len(fetch.OthersDrafts)+len(fetch.Closed))
+	for _, it := range fetch.Items {
+		observed[it.ID] = true
+	}
+	for id := range fetch.OthersDrafts {
+		observed[id] = true
+	}
+	for id := range fetch.Closed {
+		observed[id] = true
+	}
 	byIssue := make(map[int64][]worklist.WorkItem)
 	for _, it := range existing {
-		stored[it.ID] = it
 		if it.GitHub.IssueID != 0 {
 			byIssue[it.GitHub.IssueID] = append(byIssue[it.GitHub.IssueID], it)
 		}
@@ -834,67 +848,37 @@ func relocate(items, existing []worklist.WorkItem, renamed map[string]string, no
 	for _, it := range items {
 		writes[it.ID] = append(writes[it.ID], it)
 	}
-	sources := make(map[string]bool)
 	for i, it := range items {
-		if it.GitHub.IssueID == 0 {
+		if it.GitHub.IssueID == 0 || !observed[it.ID] {
 			continue
 		}
-		cur, has := stored[it.ID]
-		own := has && sameItem(cur, it)
-		if own && worklist.HoldsOwnerState(cur) {
-			continue // its conversation is here already
-		}
-		var src worklist.WorkItem
-		found := false
-		better := func(r worklist.WorkItem) bool {
-			if !found {
-				return true
-			}
-			if a, b := worklist.HoldsOwnerState(r), worklist.HoldsOwnerState(src); a != b {
-				return a
-			}
-			if a, b := !strings.Contains(r.ID, "@"), !strings.Contains(src.ID, "@"); a != b {
-				return a
-			}
-			return r.GitHub.UpdatedAt.After(src.GitHub.UpdatedAt)
-		}
+		var newest worklist.WorkItem
+		others := false
 		for _, r := range byIssue[it.GitHub.IssueID] {
-			switch {
-			case r.ID == it.ID, strings.HasPrefix(r.ID, it.ID+"@"), sources[r.ID]:
-			case own && !worklist.HoldsOwnerState(r):
-				// The item has its own row: only a row holding its conversation moves.
-			case better(r):
-				src, found = r, true
+			if r.ID == it.ID {
+				continue
 			}
+			if !others || newerState(r, newest) {
+				newest = r
+			}
+			others = true
 		}
-		if !found {
+		if !others {
 			continue
 		}
-		sources[src.ID] = true
-		if newerState(src, it) {
-			gh := src.GitHub
-			gh.Repo, gh.URL, gh.AtPath = it.GitHub.Repo, it.GitHub.URL, it.GitHub.AtPath
-			gh.CI, gh.MyReview = nil, nil // the merge keeps the stored ones
-			items[i].GitHub = gh
-			if isClosed(src) {
-				completed := src.Meta.CompletedAt
-				if completed.IsZero() {
-					completed = now
-				}
-				items[i] = retire(items[i], completed)
+		if newerState(newest, it) {
+			w, why := returning(it, newest, it, false, fetch.Viewer, fetch.ReviewRequestsComplete, now)
+			w.GitHub.Repo, w.GitHub.URL, w.GitHub.AtPath = it.GitHub.Repo, it.GitHub.URL, it.GitHub.AtPath
+			if why.carried {
+				carried[it.ID] = true
 			}
+			items[i] = w
 		}
-		items[i].GitHub.MovedFrom = src.ID
-	}
-	if len(sources) > 0 {
-		items = slices.DeleteFunc(items, func(w worklist.WorkItem) bool {
-			src, ok := stored[w.ID]
-			return sources[w.ID] && ok && sameItem(w, src) && w.GitHub.MovedFrom == "" // the source's own write
-		})
+		items[i].GitHub.Relocate = true
 	}
 	for _, r := range existing {
-		canon, ok := renamed[strings.ToLower(r.GitHub.Repo)]
-		if !ok || sources[r.ID] || !r.Meta.CompletedAt.IsZero() || strings.Contains(r.ID, "@") {
+		canon, ok := fetch.Renamed[strings.ToLower(r.GitHub.Repo)]
+		if !ok || !r.Meta.CompletedAt.IsZero() || strings.Contains(r.ID, "@") {
 			continue
 		}
 		path := "github:" + canon + "#" + strconv.Itoa(r.GitHub.Number)
@@ -914,6 +898,37 @@ func relocate(items, existing []worklist.WorkItem, renamed map[string]string, no
 		}
 	}
 	return items
+}
+
+// confirmedClosures is the write for each close a direct read confirmed at a
+// contested path (github.Fetch.Closed): the item retired with the state and time the
+// read showed, over a stored copy of the same item unless that records a newer state
+// (newerState), and stored retired when the path held no row or another item (which
+// the merge archives), so a later, older open hit cannot put it back.
+func confirmedClosures(closed map[string]worklist.WorkItem, existing []worklist.WorkItem, now time.Time) []worklist.WorkItem {
+	if len(closed) == 0 {
+		return nil
+	}
+	stored := make(map[string]worklist.WorkItem, len(existing))
+	for _, it := range existing {
+		stored[it.ID] = it
+	}
+	var out []worklist.WorkItem
+	for _, c := range closed {
+		cur, ok := stored[c.ID]
+		switch {
+		case !ok || !sameItem(cur, c):
+			out = append(out, retire(c, now))
+		case newerState(c, cur):
+			completed := now
+			if !cur.Meta.CompletedAt.IsZero() {
+				completed = cur.Meta.CompletedAt
+			}
+			out = append(out, retireItem(c, cur, completed))
+		}
+	}
+	slices.SortFunc(out, func(a, b worklist.WorkItem) int { return strings.Compare(a.ID, b.ID) })
+	return out
 }
 
 // returnsResult is what confirmReturns settled: the hits and drafts to go on with,

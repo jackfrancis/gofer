@@ -236,10 +236,10 @@ func TestAtPathBringsBackAnUnchangedItem(t *testing.T) {
 }
 
 // A write of an item at its new path (its repository renamed) naming the row under its
-// former path (MovedFrom) takes that row's owner state when the row records the same
+// former path (Relocate, the source found by issue ID) takes that row's owner state when the row records the same
 // GitHub issue ID, and the row keeps none of it, retired; a row of another issue, or
 // one recording no issue ID, gives up nothing.
-func TestMergeRunItemsMovedFrom(t *testing.T) {
+func TestMergeRunItemsRelocate(t *testing.T) {
 	hidden := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	src := WorkItem{ID: "github:o/r#1", Source: "github", Type: TypePullRequest, CreatedAt: created,
@@ -247,7 +247,7 @@ func TestMergeRunItemsMovedFrom(t *testing.T) {
 		Thread: []Message{{ID: "m1", Role: RoleUser, Content: "notes"}},
 		Meta:   Metadata{HiddenAt: hidden}}
 	moved := WorkItem{ID: "github:o/new#1", Source: "github", Type: TypePullRequest,
-		GitHub: GitHubRef{Repo: "o/new", Number: 1, IssueID: 101, MovedFrom: src.ID}}
+		GitHub: GitHubRef{Repo: "o/new", Number: 1, IssueID: 101, Relocate: true}}
 
 	out := MergeRunItems([]WorkItem{src}, []WorkItem{moved})
 	if len(out) != 2 {
@@ -257,7 +257,7 @@ func TestMergeRunItemsMovedFrom(t *testing.T) {
 	if former.ID != src.ID || former.Meta.CompletedAt.IsZero() || len(former.Thread) != 0 || former.IsHidden() {
 		t.Fatalf("the former row kept owner state or stayed open: %+v", former)
 	}
-	if at.ID != moved.ID || len(at.Thread) != 1 || !at.Meta.HiddenAt.Equal(hidden) || !at.CreatedAt.Equal(created) || at.GitHub.MovedFrom != "" {
+	if at.ID != moved.ID || len(at.Thread) != 1 || !at.Meta.HiddenAt.Equal(hidden) || !at.CreatedAt.Equal(created) || at.GitHub.Relocate {
 		t.Fatalf("the moved item did not take its owner state: %+v", at)
 	}
 
@@ -276,7 +276,7 @@ func TestMergeRunItemsMovedFrom(t *testing.T) {
 // rename and back), and when another item takes the source's ID in the same batch
 // (the path reused): the source is then archived empty, its conversation moved. A
 // destination holding its own conversation is never overwritten.
-func TestMergeRunItemsMovedFromAtomic(t *testing.T) {
+func TestMergeRunItemsRelocateAtomic(t *testing.T) {
 	hidden := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	held := WorkItem{ID: "github:o/new#1", Source: "github", Type: TypePullRequest,
 		GitHub: GitHubRef{Repo: "o/new", Number: 1, IssueID: 101},
@@ -287,7 +287,7 @@ func TestMergeRunItemsMovedFromAtomic(t *testing.T) {
 	emptied := WorkItem{ID: "github:o/r#1", Source: "github", Type: TypePullRequest,
 		GitHub: GitHubRef{Repo: "o/r", Number: 1, IssueID: 101}, Meta: Metadata{CompletedAt: hidden}}
 	back := WorkItem{ID: emptied.ID, Source: "github", Type: TypePullRequest,
-		GitHub: GitHubRef{Repo: "o/r", Number: 1, IssueID: 101, MovedFrom: held.ID}}
+		GitHub: GitHubRef{Repo: "o/r", Number: 1, IssueID: 101, Relocate: true}}
 	out := MergeRunItems([]WorkItem{held, emptied}, []WorkItem{back})
 	if len(out) != 2 || out[0].ID != held.ID || len(out[0].Thread) != 0 || out[1].ID != back.ID || len(out[1].Thread) != 1 || !out[1].IsHidden() {
 		t.Fatalf("rename and back: %+v", out)
@@ -297,7 +297,7 @@ func TestMergeRunItemsMovedFromAtomic(t *testing.T) {
 	src := held
 	src.ID, src.GitHub.Repo = "github:o/r#1", "o/r"
 	moved := WorkItem{ID: "github:o/new#1", Source: "github", Type: TypePullRequest,
-		GitHub: GitHubRef{Repo: "o/new", Number: 1, IssueID: 101, MovedFrom: src.ID}}
+		GitHub: GitHubRef{Repo: "o/new", Number: 1, IssueID: 101, Relocate: true}}
 	other := WorkItem{ID: src.ID, Source: "github", Type: TypePullRequest, GitHub: GitHubRef{Repo: "o/r", Number: 1, IssueID: 202}}
 	for _, batch := range [][]WorkItem{{moved, other}, {other, moved}} {
 		out := MergeRunItems([]WorkItem{src}, batch)

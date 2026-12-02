@@ -1230,3 +1230,142 @@ func TestRunIngestContestedPathReadsLeaveWriteTime(t *testing.T) {
 		t.Fatalf("probes=%d; unrelated verified issue #3 never persisted: %v", probes, err)
 	})
 }
+
+// The read offered to the workload in production has no threads. A visible
+// conversation may not have a read receipt, e.g. a user turn awaits an answer.
+func TestRunIngestUnreadConversationMovesBack(t *testing.T) {
+	s, a := seedMoved(t, false, false)
+	old := moveHit(101, "o/r", 1, "A", tieAt)
+	next := moveHit(101, "o/new", 1, "A", tieAt)
+	runMoveRefresh(t, s, []string{next}, []string{old}, map[string]string{"o/r": "o/new"}, nil)
+	f := getItem(s, "github:o/new#1")
+	if !f.OnRadar() || len(f.Thread) != 1 || f.ThreadReadThrough != "" || !f.ThreadReadAt.IsZero() {
+		t.Fatalf("initial move did not set up a live, unread conversation: %+v", f)
+	}
+	runMoveRefresh(t, s, []string{old}, []string{next}, map[string]string{"o/new": "o/r"}, nil)
+	got := getItem(s, a.ID)
+	if !got.OnRadar() || len(got.Thread) != 1 || got.Thread[0].ID != "q" {
+		former := getItem(s, "github:o/new#1")
+		t.Fatalf("issue %d at its original path: active=%v turns=%d; retired former path still has %d turn(s)", got.GitHub.IssueID, got.OnRadar(), len(got.Thread), len(former.Thread))
+	}
+}
+
+// The path replacement (and 24 other items) lands in the first 25-row write;
+// the same PR at its new path is the next row by GitHub updated_at.
+func TestRunIngestMoveAcrossWriteChunks(t *testing.T) {
+	s, a := seedMoved(t, true, false)
+	hits := []string{moveHit(202, "o/r", 1, "New occupant B", tieLater)}
+	for n := 2; n <= writeBackChunk; n++ {
+		hits = append(hits, moveHit(1000+int64(n), "o/r", n, fmt.Sprintf("Filler #%d", n), tieLater))
+	}
+	hits = append(hits, moveHit(101, "o/new", 1, "A at its new path", tieAt))
+	if len(hits) != writeBackChunk+1 {
+		t.Fatal("wrong setup")
+	}
+	runMoveRefresh(t, s, hits, nil, nil, nil)
+	moved, b := getItem(s, "github:o/new#1"), getItem(s, a.ID)
+	if moved.GitHub.IssueID != 101 || b.GitHub.IssueID != 202 {
+		t.Fatal("both hits must be present")
+	}
+	if !moved.IsHidden() || len(moved.Thread) != 1 {
+		arch, _, _ := s.Get(context.Background(), "owner", worklist.ArchivedID(a))
+		t.Fatalf("%d items: moved PR hidden=%v turns=%d; source was archived with hidden=%v turns=%d before the second chunk", len(hits), moved.IsHidden(), len(moved.Thread), arch.IsHidden(), len(arch.Thread))
+	}
+}
+
+func TestRunIngestMovedDraftFollowsTheWinningSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		storedDraft, hitDraft bool
+	}{{"newer archived draft", true, false}, {"newer ready PR", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, a := seedMoved(t, false, false)
+			a.GitHub.Draft = tc.storedDraft
+			a.GitHub.Author = "alice"
+			if tc.storedDraft {
+				a.Meta.CompletedAt = mustTime(tieAt)
+			}
+			s.Seed("owner", a)
+			hit := moveHit(101, "o/new", 1, "Older snapshot", tieEarlier)
+			if tc.hitDraft {
+				hit = strings.Replace(hit, `"draft":false`, `"draft":true`, 1)
+			}
+			runMoveRefresh(t, s, []string{hit}, nil, nil, nil)
+			got := getItem(s, "github:o/new#1")
+			if got.GitHub.IssueID != 101 || got.GitHub.Draft != tc.storedDraft || !got.GitHub.UpdatedAt.Equal(a.GitHub.UpdatedAt) {
+				t.Fatal("newer source snapshot was not selected")
+			}
+			if got.OnRadar() == tc.storedDraft {
+				t.Fatalf("selected source state: other author's draft=%t; radar=%t, time=%s", got.GitHub.Draft, got.OnRadar(), got.Meta.CompletedAt)
+			}
+		})
+	}
+}
+
+// The winning contested-path lookup finds a PR closed after both search snapshots.
+// A subsequent search snapshot dated between the stored open and direct closure
+// must not resurrect it.
+func TestRunIngestContestedPathClosureIsRecorded(t *testing.T) {
+	s := worklist.NewMemoryStore()
+	b := prItem(1)
+	b.GitHub.IssueID = 202
+	b.GitHub.Title = "B"
+	b.Signals.OpenedAt = mustTime(tieOpened)
+	b.GitHub.UpdatedAt = mustTime(tieEarlier)
+	s.Seed("owner", b)
+	aHit := moveHit(101, "o/r", 1, "A, outdated address", tieEarlier)
+	bHit := moveHit(202, "o/r", 1, "B from search", tieAt)
+	closed := strings.Replace(moveHit(202, "o/r", 1, "B now closed", tieLater), `"state":"open"`, `"state":"closed"`, 1)
+	pull := strings.Replace(withIssueID(tiePull(1, "B now closed", tieOpened, tieLater, false), 1202), `"state":"open"`, `"state":"closed"`, 1)
+	direct := map[string]string{"/repos/o/r/issues/1": closed, "/repos/o/r/pulls/1": pull}
+	runMoveRefresh(t, s, []string{bHit}, []string{aHit}, nil, direct)
+	got := getItem(s, b.ID)
+	if got.GitHub.State != "closed" || !got.GitHub.UpdatedAt.Equal(mustTime(tieLater)) {
+		t.Errorf("direct REST read confirmed B closed at %s; saved state=%q updated=%s retired=%t", tieLater, got.GitHub.State, got.GitHub.UpdatedAt, !got.OnRadar())
+	}
+	runMoveRefresh(t, s, []string{bHit}, nil, nil, direct)
+	got = getItem(s, b.ID)
+	if got.OnRadar() {
+		t.Fatalf("stale open hit dated %s put B back on the radar after its confirmed close at %s", tieAt, tieLater)
+	}
+}
+
+// A rename must not stamp a stale payload's scoring inputs with the later
+// GitHub timestamp of the source row. Labels affect ranking and filtering.
+func TestRunIngestMovedLabelsFollowTheWinningSnapshot(t *testing.T) {
+	s, a := seedMoved(t, false, false)
+	a.Signals.Labels = []string{"current-label"}
+	a.GitHub.LabelColors = map[string]string{"current-label": "112233"}
+	s.Seed("owner", a)
+	hit := strings.Replace(moveHit(101, "o/new", 1, "Older snapshot", tieEarlier), `"state":"open"`, `"state":"open","labels":[{"name":"obsolete-label","color":"ffffff"}]`, 1)
+	runMoveRefresh(t, s, []string{hit}, nil, nil, nil)
+	got := getItem(s, "github:o/new#1")
+	if !got.GitHub.UpdatedAt.Equal(a.GitHub.UpdatedAt) || got.GitHub.Title != a.GitHub.Title {
+		t.Fatal("setup: the source snapshot did not win")
+	}
+	if len(got.Signals.Labels) != 1 || got.Signals.Labels[0] != "current-label" {
+		t.Fatalf("restored source revision %s with its colors %v but the stale hit's labels %v", got.GitHub.UpdatedAt, got.GitHub.LabelColors, got.Signals.Labels)
+	}
+}
+
+// A contested-path read is an issue read like any other: an answer naming another
+// repository (here, one GitHub will not show) supplies nothing, and the path stays
+// unsettled, so the fetch is incomplete and nothing at the path is written or
+// retired from it. (Reproduced in the PR #70 review.)
+func TestRunIngestContestedPathReadNamesAnotherRepository(t *testing.T) {
+	s := worklist.NewMemoryStore()
+	b := prItem(1)
+	b.GitHub.IssueID = 202
+	b.GitHub.Title = "B as stored"
+	b.Signals.OpenedAt = mustTime(tieOpened)
+	b.GitHub.UpdatedAt = mustTime(tieEarlier)
+	s.Seed("owner", b)
+	aHit := moveHit(101, "o/r", 1, "A from search", tieEarlier)
+	bHit := moveHit(202, "o/r", 1, "B from search", tieAt)
+	elsewhere := strings.Replace(moveHit(202, "x/secret", 1, "Data from elsewhere", tieLater), `"state":"open"`, `"state":"closed"`, 1)
+	runMoveRefresh(t, s, []string{bHit}, []string{aHit}, map[string]string{"x/secret": ""}, map[string]string{"/repos/o/r/issues/1": elsewhere})
+	got := getItem(s, b.ID)
+	if got.GitHub.Title != "B as stored" || !got.OnRadar() {
+		t.Fatalf("an answer naming another repository was used: title=%q state=%q onRadar=%v", got.GitHub.Title, got.GitHub.State, got.OnRadar())
+	}
+}

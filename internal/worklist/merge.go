@@ -63,11 +63,11 @@ import (
 // archived item returning (read at its path, AtPath), with its own owner state moved back from
 // its archive (thread, read cursor, hidden flag, creation time), the archive left
 // empty, so one conversation is never in two places nor lost to a later archiving.
-// A write that names the row holding its item's conversation under another path
-// (GitHubRef.MovedFrom: its repository renamed, and maybe back) takes that row's
-// owner state the same way, when the row records the same GitHub issue ID and the
-// write's own row holds no conversation of that item; the row is left retired and
-// empty, or, when another item is written at its ID in the same batch (the path
+// A write marked Relocate (GitHubRef.Relocate: its repository renamed, and maybe
+// back) takes its item's owner state the same way from the stored row under another
+// ID that holds it, found by GitHub issue ID here, in the store's transaction, when
+// the write's own row holds no conversation of that item; the row is left retired
+// and empty, or, when another item is written at its ID in the same batch (the path
 // reused), archived empty.
 func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	stored := make(map[string]WorkItem, len(current))
@@ -75,28 +75,51 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		stored[it.ID] = it
 	}
 	out := make([]WorkItem, 0, len(incoming))
-	// moves are the owner-state moves the batch asks for (GitHubRef.MovedFrom) that
-	// hold, by destination ID: the source records the same GitHub issue ID, and the
-	// destination has no row holding that item's conversation. movedOut names their
-	// sources, each given up once; written names every ID the batch writes.
+	// moves are the owner-state moves the batch's Relocate writes get, by destination
+	// ID: the source is the stored row, under another ID, of the same GitHub issue ID
+	// that holds its conversation (HoldsOwnerState: the full rows are here, threads
+	// and archives included, so a source archived by an earlier write-back of the
+	// same refresh is found too), a live row before an archive, then the newest; the
+	// destination holds no conversation of that item. A write about an item archived
+	// from its own ID, while another item holds it, is left to the archive rules
+	// below. movedOut names the sources, each given up once; written names every ID
+	// the batch writes.
 	moves := make(map[string]WorkItem)
 	movedOut := make(map[string]bool)
 	written := make(map[string]bool, len(incoming))
 	for _, it := range incoming {
 		written[it.ID] = true
-		from := it.GitHub.MovedFrom
-		src, found := stored[from]
-		if from == "" || from == it.ID || movedOut[from] || !found || src.GitHub.IssueID == 0 || src.GitHub.IssueID != it.GitHub.IssueID {
+	}
+	for _, it := range incoming {
+		if !it.GitHub.Relocate || it.GitHub.IssueID == 0 {
 			continue
 		}
-		if dest, ok := stored[it.ID]; ok && SameGitHubItem(it, dest) && HoldsOwnerState(dest) {
-			continue // one conversation is never overwritten by another
+		if dest, ok := stored[it.ID]; ok {
+			if SameGitHubItem(it, dest) && HoldsOwnerState(dest) {
+				continue // one conversation is never overwritten by another
+			}
+			if _, was := FindArchive(current, it); was && !SameGitHubItem(it, dest) {
+				continue
+			}
 		}
-		moves[it.ID], movedOut[from] = src, true
+		var src WorkItem
+		found := false
+		for _, r := range current {
+			if r.ID == it.ID || r.GitHub.IssueID != it.GitHub.IssueID || movedOut[r.ID] || !HoldsOwnerState(r) {
+				continue
+			}
+			live, srcLive := !strings.Contains(r.ID, "@"), !strings.Contains(src.ID, "@")
+			if !found || live && !srcLive || live == srcLive && r.GitHub.UpdatedAt.After(src.GitHub.UpdatedAt) {
+				src, found = r, true
+			}
+		}
+		if found {
+			moves[it.ID], movedOut[src.ID] = src, true
+		}
 	}
 	for _, it := range incoming {
 		atPath := it.GitHub.AtPath
-		it.GitHub.AtPath, it.GitHub.MovedFrom = false, "" // write-only: never stored
+		it.GitHub.AtPath, it.GitHub.Relocate = false, false // write-only: never stored
 		old, ok := stored[it.ID]
 		if movedOut[it.ID] {
 			old = emptyArchive(old) // its owner state moved to another ID in this batch

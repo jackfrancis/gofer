@@ -153,6 +153,12 @@ type Fetch struct {
 	// are kept. A stored row under the former name is that item's old address
 	// (agent.relocate).
 	Renamed map[string]string
+	// Closed maps, by item ID, the paths a direct read settled (two GitHub items
+	// claimed them) to the item there, which the read found closed, newer than the
+	// search's copy: positive evidence, recorded as such by ingest (not an absence).
+	Closed map[string]worklist.WorkItem
+	// Viewer is the signed-in user's login the fetch judged relationships against.
+	Viewer string
 }
 
 // FetchWorklistDetail is FetchWorklist, also reporting whether the review-request
@@ -282,7 +288,7 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		defer cancel()
 	}
 	out := make([]worklist.WorkItem, 0, len(paths))
-	var drafts map[string]worklist.WorkItem
+	var drafts, closed map[string]worklist.WorkItem
 	reads := 0
 	for _, path := range paths {
 		cands := byPath[path]
@@ -311,12 +317,19 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 			}
 			cands = kept
 			if h := cands[0].h; newerState(read, h.item) || read.UpdatedAt.Equal(h.item.UpdatedAt) && read.State == "closed" {
+				read.RepositoryURL = h.item.RepositoryURL // the search's spelling; the path is canonical below
 				if read.State == "closed" {
-					// Not open work: no hit stands for it, and a stored copy is
-					// retired as one missing from a complete fetch is.
+					// Not open work: no hit stands for it. The confirmed close is
+					// reported (Fetch.Closed), so ingest records it and an older open
+					// hit later cannot undo it.
+					wi := read.workItem(h.reasons, now)
+					wi.ID, wi.GitHub.Repo = path, cands[0].repo
+					if closed == nil {
+						closed = make(map[string]worklist.WorkItem)
+					}
+					closed[path] = wi
 					continue
 				}
-				read.RepositoryURL = h.item.RepositoryURL // the search's spelling; the path is canonical below
 				h.item = read
 			}
 		}
@@ -349,7 +362,7 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
-	return Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts, Renamed: renamed}, nil
+	return Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts, Renamed: renamed, Closed: closed, Viewer: viewer}, nil
 }
 
 // maxPathReads caps the direct reads one fetch makes to settle a path two GitHub
@@ -357,14 +370,19 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 const maxPathReads = 20
 
 // issueAt reads the issue GitHub serves at repo's number now, as a search hit reads
-// it (its immutable ID, state and update time), or ok false when the read fails or
-// names another number or no ID.
+// it (its immutable ID, state and update time), through the gate every issue read
+// takes (getIssue, which refuses an answer naming another repository not confirmed
+// public), or ok false when the read fails, is refused, names another repository
+// (the item moved away: not what holds this path) or another number, or no ID.
 func (c *Client) issueAt(ctx context.Context, token, repo string, number int) (it searchItem, ok bool) {
-	body, err := c.get(ctx, token, "/repos/"+repo+"/issues/"+strconv.Itoa(number))
+	body, err := c.getIssue(ctx, token, repo, number)
 	if err != nil {
 		return searchItem{}, false
 	}
 	if json.Unmarshal(body, &it) != nil || it.Number != number || it.IssueID == 0 || it.State == "" {
+		return searchItem{}, false
+	}
+	if at := c.repoFromAPIURL(it.RepositoryURL); at == "" || !strings.EqualFold(at, repo) {
 		return searchItem{}, false
 	}
 	return it, true

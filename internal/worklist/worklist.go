@@ -128,10 +128,12 @@ type GitHubRef struct {
 	// same issue ID there (agent.confirmReturns), so the item is at that path even if
 	// GitHub has not updated it since it was archived from its ID (MergeRunItems).
 	AtPath bool `json:"at_path,omitempty"`
-	// MovedFrom travels only in a write-back, and is never stored: the ID of the
-	// stored row that held this GitHub item (the same issue ID) under its former path
-	// (its repository renamed), whose owner state moves here (MergeRunItems).
-	MovedFrom string `json:"moved_from,omitempty"`
+	// Relocate travels only in a write-back, and is never stored: the run observed
+	// this item at this path while the store holds rows of the same GitHub issue ID
+	// under other IDs (its repository renamed, maybe back), so the merge may move the
+	// item's owner state here from the row that holds it (MergeRunItems), chosen
+	// inside the store's transaction, where threads and archives are visible.
+	Relocate bool `json:"relocate,omitempty"`
 }
 
 // CISummary is the CI picture of one pull request's head commit: how many jobs

@@ -118,21 +118,30 @@ former name is that item at its new path, `github.Fetch.Renamed`). Every
 observation passes the gate before a copy is chosen, so a copy under a former name
 GitHub no longer serves never displaces a public copy of the same item. When two
 GitHub items claim one path, a direct read of the path decides which is there
-(`github.issueAt`, at most `maxPathReads` a fetch, stopping `gateTimeReserve` before
-the deadline so the rest of the fetch is written), never which was updated last, and
-the read is a copy of that item like any hit: newer, it wins, and closed, no hit
-stands for the path; unsettled, neither is kept and the fetch counts as incomplete
-(the review search too). Ingest then moves an item's owner state to the row it is
-written at from the stored row that holds it, found by issue ID
-(`agent.relocate`, `GitHubRef.MovedFrom`, write-only): whenever its own row is
+(`github.issueAt`, an issue read through `getIssue` like any other, so an answer
+naming another repository supplies nothing; at most `maxPathReads` a fetch, stopping
+`gateTimeReserve` before the deadline so the rest of the fetch is written), never
+which was updated last, and the read is a copy of that item like any hit: newer, it
+wins, and closed, no hit stands for the path and the close is reported
+(`github.Fetch.Closed`) and recorded with its state and time
+(`agent.confirmedClosures`), so an older open hit later cannot undo it; unsettled,
+neither is kept and the fetch counts as incomplete (the review search too). Ingest
+marks each observation whose issue ID a stored row under another ID records
+(`agent.relocate`, `GitHubRef.Relocate`, write-only), and the merge
+(`worklist.MergeRunItems`) moves the item's thread, read cursor, hidden flag and
+creation time to it from the row that holds them, chosen by issue ID inside the
+store's transaction (`worklist.HoldsOwnerState` on the full rows, never the run's
+threadless read; a live row before an archive, so a source archived by an earlier
+write-back chunk of the same refresh is still found), whenever its own row is
 absent, another item, or the same item holding no conversation (a rename and back),
-and even when another item takes the old path in the same refresh. The merge
-(`worklist.MergeRunItems`) moves the thread, read cursor, hidden flag and creation
-time only from a row recording the same issue ID, never over a conversation the
-destination holds (`worklist.HoldsOwnerState`), and leaves the source retired empty
-(archived empty when the path was reused). A move never rolls the state back: a
-source recording a newer state (a confirmed merge) is written at the new path in that
-state. A row under a former name whose canonical path now holds another GitHub item
+and even when another item takes the old path in the same batch; never over a
+conversation the destination holds, and the source is left retired empty (archived
+empty when the path was reused). A move never rolls the state back: when a stored
+row of the item records a newer state (a confirmed merge), the write is that row's
+snapshot at the new path, with its labels, relationships and radar eligibility (a
+close or another contributor's draft retires it), as a confirmed return is written
+(`agent.returning`). A row under a former name whose canonical path now holds
+another GitHub item
 is retired, partial fetch or not. The fetch still
 counts as complete, and it names the drafts it saw with their `updated_at`
 (`github.Fetch.OthersDrafts`), so a stored PR converted back to draft is retired
