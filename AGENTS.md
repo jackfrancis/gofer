@@ -114,7 +114,7 @@ the times); otherwise the later `updated_at` wins; on a same-second tie (GitHub'
 timestamps are to the second) a direct read this run made beats any other copy,
 since it is current; between copies of one kind a closed copy beats an open one,
 then a draft a ready one. Whether a snapshot is a direct read travels with its
-fields (`GitHubRef.Direct`, set by the GitHub client on `FetchItem`, `Item` and the
+fields (`GitHubRef.DirectAt`, set by the GitHub client on `FetchItem`, `Item` and the
 contested-path read, never sent or stored), so whichever stage keeps or replaces a
 snapshot keeps or replaces its source with it; `AtPath` proves only which item
 holds a path. The owner's add is one such copy: Add Work records the GitHub version
@@ -142,9 +142,12 @@ on it, and one at a renamed repository's new path settles the search's observati
 there, a hit or another contributor's draft, by the same order
 (`agent.withMovedReads`); the read proves where the item is even when its state is
 older, and relocation weighs it against the stored row. Several stages can each
-produce a write for one item; one winner per item is chosen by the same order
-before relocation and the write-back (`agent.oneWritePerItem`), so batch order,
-which only frees add slots first, never decides GitHub state. A write's own retirement carries the owner's add as the
+produce a write for one path; before relocation and the write-back the occupant is
+decided first, from the reads (the item the latest direct read names, by
+`GitHubRef.DirectAt`; writes of any other item there, a displaced item's retirement
+included, are dropped), and only then one version within that item by the same
+order (`agent.oneWritePerItem`), so batch order, which only frees add slots first,
+never decides which item holds a path or its state. A write's own retirement carries the owner's add as the
 run read it (`reconcileFetched`, also for a contested read's close), so it passes
 `StaleRetirement`, and a move whose write would be a stale retirement is dropped
 whole, moving nothing, writing nothing at its destination, and not counting as a
@@ -232,8 +235,11 @@ coming back is flagged `AwaitingRefresh` with no score, and a refresh is asked f
 Unhide asks (`RefreshFollowUp`); an item already on the radar only gains the mark; a
 hidden one in the hidden section is left alone (Unhide brings it back), and a hidden
 one gofer retired is put back in the hidden section, still hidden, now that GitHub
-shows it open, with its last known CI (`AddHiddenReopened`). The add records the
-GitHub version it read open (`WorkItem.AddedSeen`, which ingest compares states
+shows it open, with its last known CI (`AddHiddenReopened`). A path names where an
+item is, not which: Add Work reads the issue ID and creation time too, and when the
+row stored at the path is another GitHub item (`SameGitHubItem`), it archives that
+row with its conversation and stores the item as new, never writing one item's
+fields onto another. The add records the GitHub version it read open (`WorkItem.AddedSeen`, which ingest compares states
 with; its GitHub fields carry no update time, so the refresh always writes its own).
 `WorkItem.AddedAt` is the owner's state:
 `MergeRunItems` keeps the stored one and clears a run's claim, so no run adds or

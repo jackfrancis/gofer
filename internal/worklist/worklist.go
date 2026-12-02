@@ -138,12 +138,14 @@ type GitHubRef struct {
 	// item's owner state here from the row that holds it (MergeRunItems), chosen
 	// inside the store's transaction, where threads and archives are visible.
 	Relocate bool `json:"relocate,omitempty"`
-	// Direct is set by the run, never sent or stored: these GitHub fields are a direct
-	// read the run made just now (github.Client.FetchItem, Item, the contested-path
-	// read), not a search hit or a stored copy. It travels with the snapshot, so
-	// whichever stage replaces the fields replaces it too. A direct read is current:
-	// it wins a same-second tie with any other copy (agent.newerState).
-	Direct bool `json:"-"`
+	// DirectAt is set by the run, never sent or stored: when it read these GitHub
+	// fields directly (github.Client.FetchItem, Item, the contested-path read), zero
+	// for a search hit or a stored copy. It travels with the snapshot, so whichever
+	// stage replaces the fields replaces it too. A direct read is current: it wins a
+	// same-second tie with any other copy (agent.newerState), and of two direct reads
+	// naming different items at one path, the later one says which holds it
+	// (agent.oneWritePerItem).
+	DirectAt time.Time `json:"-"`
 }
 
 // CISummary is the CI picture of one pull request's head commit: how many jobs

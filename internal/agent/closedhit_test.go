@@ -907,3 +907,63 @@ func TestClosedSearchHitMovedReadProvesIdentity(t *testing.T) {
 		t.Fatalf("always open/draft for same ID 101: new exists=%v active=%v added=%v draft=%v thread=%d; old active=%v added=%v", dest.ID != "", dest.ID != "" && dest.OnRadar(), dest.IsAdded(), dest.GitHub.Draft, len(dest.Thread), former.OnRadar(), former.IsAdded())
 	}
 }
+
+// Two direct reads of one path can name different items (it changed hands between
+// them): the latest read says which item holds the path, and only then are versions
+// compared, within that item; the displaced item's retirement does not compete.
+func TestClosedSearchHitLatestReadDecidesThePath(t *testing.T) {
+	for _, name := range []string{"both reads identify the replacement", "last path read identifies the original"} {
+		t.Run(name, func(t *testing.T) {
+			s := worklist.NewMemoryStore()
+			a := addedPR(1, mustTime(tieEarlier))
+			a.GitHub.IssueID = 101
+			a.GitHub.Title = "Original"
+			a.GitHub.UpdatedAt = mustTime(tieEarlier)
+			a.Thread = []worklist.Message{{ID: "q", Role: worklist.RoleUser, Content: "A's original discussion"}}
+			s.Seed("owner", a)
+			aHit := moveHit(101, "o/r", 1, "A from search", tieEarlier)
+			bHit := moveHit(202, "o/r", 1, "B from search", tieAt)
+			closedB := strings.Replace(strings.Replace(moveHit(202, "o/r", 1, "B, merged", tieLater), `"state":"open"`, `"state":"closed"`, 1), `"pull_request":{`, `"pull_request":{"merged_at":"`+tieLater+`",`, 1)
+			currentA := moveHit(101, "o/r", 1, "A now at the path", "2026-03-01T00:00:00Z")
+			var reads atomic.Int32
+			srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query().Get("q")
+				switch {
+				case r.URL.Path == "/user":
+					fmt.Fprint(w, `{"login":"me"}`)
+				case r.URL.Path == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+					fmt.Fprint(w, moveSearch([]string{bHit}))
+				case r.URL.Path == "/search/issues" && strings.Contains(q, "is:pr"):
+					fmt.Fprint(w, moveSearch([]string{aHit}))
+				case r.URL.Path == "/search/issues":
+					fmt.Fprint(w, moveSearch(nil))
+				case r.URL.Path == "/repos/o/r/issues/1":
+					if reads.Add(1) == 1 || name == "both reads identify the replacement" {
+						fmt.Fprint(w, closedB)
+					} else {
+						fmt.Fprint(w, currentA)
+					}
+				default:
+					fmt.Fprint(w, `[]`)
+				}
+			}))
+			defer srv.Close()
+			if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+				t.Fatal(err)
+			}
+			g := getItem(s, a.ID)
+			if reads.Load() != 2 {
+				t.Fatalf("setup: expected two direct reads, got %d", reads.Load())
+			}
+			if name == "both reads identify the replacement" {
+				if g.GitHub.IssueID != 202 || !g.GitHub.Merged || g.OnRadar() {
+					t.Fatalf("both GETs returned merged 202; canonical row id=%d merged=%v live=%v thread=%d", g.GitHub.IssueID, g.GitHub.Merged, g.OnRadar(), len(g.Thread))
+				}
+			} else {
+				if g.GitHub.IssueID != 101 || !g.OnRadar() {
+					t.Fatalf("final GET returned current open 101; canonical row id=%d merged=%v live=%v", g.GitHub.IssueID, g.GitHub.Merged, g.OnRadar())
+				}
+			}
+		})
+	}
+}

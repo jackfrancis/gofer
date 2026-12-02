@@ -73,6 +73,12 @@ func (o AddOutcome) Changed() bool {
 // enrich reads it again. An item on the radar keeps everything but gains the mark.
 // A hidden item stays hidden: one in the hidden section is left alone, and one gofer
 // retired is put back there, open, since GitHub just showed it open.
+//
+// A path names where an item is, not which item: when the stored row at fresh's ID is
+// another GitHub item (SameGitHubItem: the issue ID, else type and creation time),
+// the path was reused. Nothing of fresh is written onto it: the stored item is
+// archived (archive: retired under ArchivedID, its conversation with it), and fresh is
+// stored as a new item.
 func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddOutcome) {
 	open := 0
 	idx := -1
@@ -83,6 +89,14 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 		if it.IsAdded() && it.Meta.CompletedAt.IsZero() {
 			open++
 		}
+	}
+	var displaced []WorkItem
+	if idx >= 0 && !SameGitHubItem(current[idx], fresh) {
+		prev := current[idx]
+		if prev.IsAdded() && prev.Meta.CompletedAt.IsZero() {
+			open-- // archived below: its add slot is free
+		}
+		displaced, idx = []WorkItem{archive(prev)}, -1
 	}
 	if idx >= 0 {
 		it := current[idx]
@@ -153,7 +167,7 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 	it.Meta = Metadata{AwaitingRefresh: true}
 	it.AddedAt = at
 	it.CreatedAt, it.UpdatedAt = at, at
-	return []WorkItem{it}, AddNew
+	return append(displaced, it), AddNew
 }
 
 // addedSignals keeps of s what an item awaiting its refresh carries: the reasons,
@@ -163,7 +177,8 @@ func addedSignals(s Signals) Signals {
 	if !slices.Contains(reasons, ReasonAdded) {
 		reasons = append(reasons, ReasonAdded)
 	}
-	return Signals{Reasons: reasons, Labels: slices.Clone(s.Labels)}
+	// The creation time is part of the item's identity (Identity), kept like the labels.
+	return Signals{Reasons: reasons, Labels: slices.Clone(s.Labels), OpenedAt: s.OpenedAt}
 }
 
 // SyncAddedReason makes ReasonAdded match the item's AddedAt: present on an item

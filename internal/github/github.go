@@ -401,7 +401,7 @@ func (c *Client) issueAt(ctx context.Context, token, repo string, number int) (i
 	if json.Unmarshal(body, &it) != nil || it.Number != number || it.IssueID == 0 || it.State == "" {
 		return searchItem{}, false
 	}
-	it.direct = true
+	it.directAt = time.Now()
 	if at := c.repoFromAPIURL(it.RepositoryURL); at == "" || !strings.EqualFold(at, repo) {
 		return searchItem{}, false
 	}
@@ -426,8 +426,8 @@ func newerState(a, b searchItem) bool {
 	if c := a.UpdatedAt.Compare(b.UpdatedAt); c != 0 {
 		return c > 0
 	}
-	if a.direct != b.direct {
-		return a.direct
+	if ad, bd := !a.directAt.IsZero(), !b.directAt.IsZero(); ad != bd {
+		return ad
 	}
 	if ac, bc := a.closed(), b.closed(); ac != bc {
 		return ac
@@ -495,9 +495,9 @@ type searchResponse struct {
 }
 
 type searchItem struct {
-	// direct marks a direct read of the item (issueAt, FetchItem, Item), not a search
-	// hit: its work item carries GitHubRef.Direct.
-	direct bool
+	// directAt is when the item was read directly (issueAt, FetchItem, Item), zero
+	// for a search hit: its work item carries it as GitHubRef.DirectAt.
+	directAt time.Time
 	// IssueID is GitHub's immutable ID for the issue (a pull request's issue): the
 	// item's identity (worklist.Identity). A pull's own "id" is another number.
 	IssueID       int64     `json:"id"`
@@ -619,7 +619,7 @@ func (it searchItem) workItem(reasons []worklist.Reason, now time.Time) worklist
 		Source: "github",
 		Type:   itemType,
 		GitHub: worklist.GitHubRef{
-			Direct:      it.direct,
+			DirectAt:    it.directAt,
 			IssueID:     it.IssueID,
 			Number:      it.Number,
 			Repo:        repo,
@@ -1028,7 +1028,7 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 			}
 		}
 	}
-	it.direct = true
+	it.directAt = time.Now()
 	wi := it.workItem(reasonsFor(from, it, viewer), time.Now().UTC())
 	// The canonical name the gate confirmed, not repository_url, which names the API
 	// host it was served from.
@@ -1041,7 +1041,7 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 // now (repo, confirmed public): its ID and repository name where it is, never the path
 // that was read.
 func movedRead(it searchItem, repo, viewer string) ItemRead {
-	it.direct = true
+	it.directAt = time.Now()
 	wi := it.workItem(reasonsFor(worklist.ReasonInvolved, it, viewer), time.Now().UTC())
 	wi.ID = "github:" + repo + "#" + strconv.Itoa(it.Number)
 	wi.GitHub.Repo = repo

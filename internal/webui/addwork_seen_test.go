@@ -150,3 +150,41 @@ func TestAddWorkObservationIsOneSnapshot(t *testing.T) {
 		}
 	})
 }
+
+// A renamed or recreated repository can serve a PR at the number of a stored issue.
+// Add Work verifies the item (issue ID, else type and creation time) before touching
+// the stored row: the predecessor is archived with its discussion, never given the
+// PR's fields. (Reproduced in the PR #82 review.)
+func TestAddWorkVerifiesTheItemAtThePath(t *testing.T) {
+	const owner = "github:1"
+	const key = "github:o/r#1"
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Hour)
+	t2 := t1.Add(time.Hour)
+	old := worklist.WorkItem{ID: key, Source: "github", Type: worklist.TypeIssue, GitHub: worklist.GitHubRef{IssueID: 101, Repo: "o/r", Number: 1, State: "open", Author: "alice", Title: "Original issue", UpdatedAt: t0}, Signals: worklist.Signals{OpenedAt: t0}, Thread: []worklist.Message{{ID: "q", Role: worklist.RoleUser, Content: "Original issue's discussion"}}}
+	s := worklist.NewMemoryStore()
+	s.Seed(owner, old)
+	finder := &fakeFinder{issue: ghcomment.Issue{Repo: "o/r", Number: 1, Title: "Replacement PR", State: "open", PullRequest: true, Draft: true, CreatedAt: t1, UpdatedAt: t2, Author: "bob"}}
+	rec := postAdd(addHandler(s, finder, &recordPipeline{}, t2.Add(time.Second)), "o/r#1", "Sec-Fetch-Site", "same-origin")
+	if rec.Code != http.StatusSeeOther {
+		t.Fatal(rec.Code)
+	}
+	g, ok, err := s.Get(context.Background(), owner, key)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if g.GitHub.IssueID == 101 && (g.GitHub.Title == finder.issue.Title || g.GitHub.Draft || g.GitHub.UpdatedAt.Equal(t2)) {
+		t.Fatalf("Add Work served Bob's replacement draft PR; stored original id=%d type=%s author=%s title=%q draft=%v updated=%v thread=%s", g.GitHub.IssueID, g.Type, g.GitHub.Author, g.GitHub.Title, g.GitHub.Draft, g.GitHub.UpdatedAt, g.Thread[0].Content)
+	}
+	if g.Type != worklist.TypePullRequest || g.GitHub.Title != finder.issue.Title || len(g.Thread) != 0 {
+		t.Errorf("path row: type=%s title=%q thread=%d, want the replacement PR, new", g.Type, g.GitHub.Title, len(g.Thread))
+	}
+	items, _ := s.List(context.Background(), owner)
+	kept := false
+	for _, it := range items {
+		kept = kept || (worklist.IsArchivedID(it.ID) && it.GitHub.IssueID == 101 && len(it.Thread) == 1)
+	}
+	if !kept {
+		t.Error("the original issue and its discussion were not archived")
+	}
+}

@@ -305,7 +305,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	}
 	// An added item read at its repository's new path settles the search's
 	// observation there (withMovedReads). Every direct read carries
-	// GitHubRef.Direct with its fields, so whichever stage keeps or replaces a
+	// GitHubRef.DirectAt with its fields, so whichever stage keeps or replaces a
 	// snapshot keeps or replaces its source with it (newerState).
 	items, drafts := withMovedReads(append(slices.Clone(items), added.open...), fetch.OthersDrafts, added.moved)
 	// A hit older than the stored state does not write its GitHub fields
@@ -812,7 +812,7 @@ func sameReasons(a, b []worklist.Reason) bool {
 // withAddedViews), an archive. For the same item, a merge is final (a merged pull
 // request never reopens), so a merged copy is newer than any unmerged one, whatever
 // the times say. Otherwise the later GitHub update time wins. On a tie (GitHub
-// reports timestamps to the second) a direct read this run made (GitHubRef.Direct,
+// reports timestamps to the second) a direct read this run made (GitHubRef.DirectAt,
 // which travels with the snapshot) beats any other copy, since it is current: it
 // tells a close the search lagged from a reopen within the second. Between copies of
 // one kind, a closed state beats an open one and a draft beats a ready copy: the
@@ -831,8 +831,8 @@ func newerState(a, b worklist.WorkItem) bool {
 	if c := a.GitHub.UpdatedAt.Compare(b.GitHub.UpdatedAt); c != 0 {
 		return c > 0
 	}
-	if a.GitHub.Direct != b.GitHub.Direct {
-		return a.GitHub.Direct
+	if ad, bd := !a.GitHub.DirectAt.IsZero(), !b.GitHub.DirectAt.IsZero(); ad != bd {
+		return ad
 	}
 	if ac, bc := isClosed(a), isClosed(b); ac != bc {
 		return ac
@@ -1497,14 +1497,32 @@ func withoutKeys(m map[string]worklist.WorkItem, ids map[string]bool) map[string
 	return out
 }
 
-// oneWritePerItem keeps one write per ID: of several writes of the same GitHub item,
-// the one holding the newer state (newerState: a merge is final, then the later time,
-// a direct read keeping a tie), and of equal states, or writes of different items at
-// one ID (a reused path, which the merge archives), the later in the batch, as the
-// store would apply them. The kept writes stay in batch order.
+// oneWritePerItem keeps one write per ID. A path says where an item is, not which
+// item is there, so the occupant is decided first, from the reads: when any write
+// at the ID is a direct read (GitHubRef.DirectAt), the item the latest one names
+// holds the path, and writes of any other item there are dropped (a displaced item's
+// retirement included: the merge archives the stored row when the occupant is
+// written, its conversation with it). Only then are versions compared, within that
+// item: the newer state wins (newerState: a merge is final, then the later time, a
+// direct read keeping a tie), and of equal states the later in the batch, as the
+// store would apply them. With no direct read at the ID, writes of different items
+// keep that batch order (the merge archives the stored one). The kept writes stay in
+// batch order.
 func oneWritePerItem(items []worklist.WorkItem) []worklist.WorkItem {
+	occupant := make(map[string]int, len(items))
+	for i, it := range items {
+		if it.GitHub.DirectAt.IsZero() {
+			continue
+		}
+		if j, ok := occupant[it.ID]; !ok || it.GitHub.DirectAt.After(items[j].GitHub.DirectAt) {
+			occupant[it.ID] = i
+		}
+	}
 	best := make(map[string]int, len(items))
 	for i, it := range items {
+		if o, ok := occupant[it.ID]; ok && !sameItem(it, items[o]) {
+			continue // another item holds the path
+		}
 		if j, ok := best[it.ID]; !ok || !newerState(items[j], it) {
 			best[it.ID] = i
 		}
@@ -1514,7 +1532,7 @@ func oneWritePerItem(items []worklist.WorkItem) []worklist.WorkItem {
 	}
 	out := make([]worklist.WorkItem, 0, len(best))
 	for i, it := range items {
-		if best[it.ID] == i {
+		if j, ok := best[it.ID]; ok && j == i {
 			out = append(out, it)
 		}
 	}

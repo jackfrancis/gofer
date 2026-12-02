@@ -17,6 +17,9 @@ var ErrIssueNotFound = errors.New("no such issue or pull request")
 
 // Issue is what Add Work reads of one issue or pull request (Client.Issue).
 type Issue struct {
+	// ID is GitHub's immutable issue ID (a pull request's issue's): which item the
+	// path holds now, which its repository and number alone do not say.
+	ID          int64
 	Repo        string // canonical owner/name, as GitHub answered
 	Number      int
 	Title       string
@@ -64,6 +67,7 @@ func (c *Client) Issue(ctx context.Context, token, repo string, number int) (Iss
 		return Issue{}, err
 	}
 	var raw struct {
+		ID            int64     `json:"id"`
 		Number        int       `json:"number"`
 		Title         string    `json:"title"`
 		HTMLURL       string    `json:"html_url"`
@@ -98,7 +102,7 @@ func (c *Client) Issue(ctx context.Context, token, repo string, number int) (Iss
 		return Issue{}, errors.New("github: answered with another item")
 	}
 	out := Issue{
-		Repo: canon, Number: raw.Number, Title: raw.Title, State: raw.State, StateReason: raw.StateReason,
+		ID: raw.ID, Repo: canon, Number: raw.Number, Title: raw.Title, State: raw.State, StateReason: raw.StateReason,
 		CreatedAt: raw.CreatedAt, UpdatedAt: raw.UpdatedAt, Comments: raw.Comments,
 	}
 	if strings.HasPrefix(raw.HTMLURL, "https://") {
