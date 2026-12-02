@@ -637,7 +637,7 @@ func TestReturningReviewMembership(t *testing.T) {
 		if tc.obsRequested {
 			o.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested}
 		}
-		got, _ := returning(read, arch, o, false, "me", tc.reviewsComplete, time.Now())
+		got, _ := returning(read, arch, o, true, false, "me", tc.reviewsComplete, time.Now())
 		if has := slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested); has != tc.want || (!has && got.Signals.ReviewRequestedBy != "") {
 			t.Errorf("%s: reasons %v requester %q; want requested=%v", tc.name, got.Signals.Reasons, got.Signals.ReviewRequestedBy, tc.want)
 		}

@@ -108,14 +108,10 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	// from its own ID, while another item holds it, is left to the archive rules
 	// below, unless that archive is empty (its state moved on), when the state comes
 	// from the row holding it. movedOut names the sources, each given up once;
-	// written names every ID the batch writes.
+	// written names every ID the batch writes (a dropped stale move writes none).
 	moves := make(map[string]WorkItem)
 	movedOut := make(map[string]bool)
 	staleMove := make(map[string]bool) // destinations whose write is dropped
-	written := make(map[string]bool, len(incoming))
-	for _, it := range incoming {
-		written[it.ID] = true
-	}
 	for _, it := range incoming {
 		if !it.GitHub.Relocate || it.GitHub.IssueID == 0 {
 			continue
@@ -152,6 +148,14 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			staleMove[it.ID] = true
 		case found:
 			moves[it.ID], movedOut[src.ID] = src, true
+		}
+	}
+	// Only the writes that land count as written: a dropped stale move leaves its
+	// destination as stored, so a valid move out of that row still retires it.
+	written := make(map[string]bool, len(incoming))
+	for _, it := range incoming {
+		if !staleMove[it.ID] {
+			written[it.ID] = true
 		}
 	}
 	for _, it := range incoming {

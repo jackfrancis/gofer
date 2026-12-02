@@ -417,3 +417,42 @@ func TestRelocateDroppedStaleRetirementMovesNothing(t *testing.T) {
 		}
 	}
 }
+
+// A dropped stale move writes nothing at its destination, so a valid move out of that
+// row in the same batch still retires it: one conversation is never live at two
+// paths, in either batch order.
+func TestRelocateStaleMoveLeavesAValidMoveWhole(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		a := pathItem(101, "A", 1, 2)
+		a.AddedAt = archiveDay(3)
+		a.Thread = []Message{{ID: "au", Role: RoleUser, Content: "A's thread"}}
+		b := pathItem(202, "B", 1, 2)
+		b.ID, b.GitHub.Repo = "github:o/middle#1", "o/middle"
+		b.Thread = []Message{{ID: "bu", Role: RoleUser, Content: "B's thread"}}
+		s := NewMemoryStore()
+		s.Seed("owner", a, b)
+		stale := a // retires A at B's old path without the add stored now
+		stale.ID, stale.GitHub.Repo = b.ID, b.GitHub.Repo
+		stale.GitHub.Relocate, stale.GitHub.AtPath = true, true
+		stale.GitHub.State = "closed"
+		stale.Meta.CompletedAt = archiveDay(4)
+		stale.AddedAt = time.Time{}
+		stale.Thread = nil
+		good := b // B moving on to its new path
+		good.ID, good.GitHub.Repo = "github:o/new#1", "o/new"
+		good.GitHub.Relocate = true
+		good.Thread = nil
+		batch := []WorkItem{stale, good}
+		if reverse {
+			batch[0], batch[1] = batch[1], batch[0]
+		}
+		if err := s.Update(context.Background(), "owner", func(cur []WorkItem) ([]WorkItem, error) { return MergeRunItems(cur, batch), nil }); err != nil {
+			t.Fatal(err)
+		}
+		a0, b0, b1 := mustGet(t, s, a.ID), mustGet(t, s, b.ID), mustGet(t, s, good.ID)
+		if !a0.IsAdded() || len(a0.Thread) != 1 || len(b1.Thread) != 1 || len(b0.Thread) != 0 || b0.Meta.CompletedAt.IsZero() {
+			t.Errorf("reversed=%v: A added=%v turns=%d; B old path active=%v turns=%d; B new path active=%v turns=%d",
+				reverse, a0.IsAdded(), len(a0.Thread), b0.OnRadar(), len(b0.Thread), b1.OnRadar(), len(b1.Thread))
+		}
+	}
+}

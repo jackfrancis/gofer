@@ -116,20 +116,28 @@ the confirmed close, or the reopen the search lagged; `github.readSettles`). A h
 whose payload says closed or merged (`github.searchItem.closed`: GitHub's index can
 keep matching an item as `is:open` for a while after it closed, while the payload is
 current) stays a hit, as the payload shows it, so every rule below applies to it as
-to an open hit (a contested path read, whose read proves the item but not a newer
-state the search showed, a newer stored state with the hit's review membership, a
-rename's move, an added item not read again). An unmerged close that ties a stored
-open state, or for an added item predates the add (Add Work read it open but stores
-no update time), is read directly first (`agent.resolveTies`, the reverse of its
-reopen tie): open, it stays; unconfirmed, it is held as stored. Whatever the
-reconciliation leaves closed or merged is then retired, partial fetch or not, keeping
-a retired copy's retirement time (`agent.retireClosed`); no later write in the batch
+to an open hit (a contested path read, a newer stored state with the hit's review
+membership, a rename's move, an added item not read again). Once a direct read has
+confirmed which item holds a path, its state is compared with every snapshot known
+(the search's observation, an archive) by one rule, with an archive or without: a
+merge is final, otherwise only a strictly later update time beats the read, which
+settles a same-second tie (`agent.overRead`, in `returning`). An unmerged close that
+ties a stored open state, or for an added item predates the add (Add Work read it
+open but stores no update time), is read directly first (`agent.resolveTies`, the
+reverse of its reopen tie): open and no older than the hit, it stays; an older open
+answer confirms nothing, and an unconfirmed close is held as stored; a read naming
+another GitHub issue ID than the hit is a path conflict, and the hit is dropped.
+Every tie read ends in one write per item, the hit replaced by what the read showed,
+never a retirement beside a live copy, so the add and owner state ride on it.
+Whatever the reconciliation leaves closed or merged is then retired, partial fetch
+or not, keeping a retired copy's retirement time (`agent.retireClosed`); no write
 retires with a zero time (`agent.retiredSince`), and a stored close or merge never
 retired is retired as stored whenever a read confirms it (`confirmedClosures`,
 `readAdded`). A hit's write carries the owner's add as the run read it
 (`reconcileFetched`), so a closed added item's retirement passes `StaleRetirement`,
-and a move whose write would be a stale retirement is dropped whole, moving nothing
-and writing nothing at its destination (`MergeRunItems`, web tier). A direct read of
+and a move whose write would be a stale retirement is dropped whole, moving nothing,
+writing nothing at its destination, and not counting as a write there, so a valid
+move out of that row still retires it (`MergeRunItems`, web tier). A direct read of
 an added item applies the same rules: a merge is closed whatever `state` says, and a
 close older than a stored reopen leaves the item as stored (`agent.readAdded`).
 Copies are

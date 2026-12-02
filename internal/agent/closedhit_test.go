@@ -397,3 +397,89 @@ func TestClosedSearchHitBeforeTheAddIsConfirmed(t *testing.T) {
 		t.Errorf("added at %v, closed by the search at %s: state=%q onRadar=%v, want kept", g.AddedAt, tieAt, g.GitHub.State, g.OnRadar())
 	}
 }
+
+// A direct read settles a close the times cannot, with one write per item that keeps
+// the owner state, and it is held to the same identity and state rules everywhere.
+func TestClosedSearchHitReadRules(t *testing.T) {
+	const key = "github:o/r#1"
+	hit := func(n int64, when string) string { return moveHit(n, "o/r", 1, "Search or issue", when) }
+	direct := func(n int64, when string, draft bool) map[string]string {
+		return map[string]string{"/repos/o/r/issues/1": hit(n, when), "/repos/o/r/pulls/1": withIssueID(tiePull(1, "Direct", tieOpened, when, draft), n+1000)}
+	}
+	merged := func(s string) string { return mergeHit(closeHit(s)) }
+	// The tie read finds another contributor's draft while the review search dropped
+	// the request: the item is retired as a draft, never left live beside it.
+	t.Run("a tie read's draft is the one write", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		b := prItem(1)
+		b.GitHub.IssueID = 101
+		b.GitHub.UpdatedAt = mustTime(tieAt)
+		b.Signals.OpenedAt = mustTime(tieOpened)
+		b.Signals.Reasons = []worklist.Reason{worklist.ReasonInvolved, worklist.ReasonReviewRequested}
+		s.Seed("owner", b)
+		runMoveRefresh(t, s, []string{closeHit(hit(101, tieAt))}, nil, nil, direct(101, tieLater, true))
+		if g := getItem(s, key); g.OnRadar() || !g.GitHub.Draft {
+			t.Errorf("onRadar=%v draft=%v reasons=%v, want retired as a draft", g.OnRadar(), g.GitHub.Draft, g.Signals.Reasons)
+		}
+	})
+	// Read open at T0, search closed at T1, added (read open by Add Work) at T2: the
+	// older open answer confirms nothing, and the add stands.
+	t.Run("an older open read does not confirm a close", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		rows, _ := worklist.AddItem(nil, prItem(1), mustTime(tieLater))
+		s.Seed("owner", rows...)
+		runMoveRefresh(t, s, []string{closeHit(hit(101, tieAt))}, nil, nil, direct(101, tieEarlier, false))
+		if g := getItem(s, key); !g.OnRadar() {
+			t.Errorf("state=%s onRadar=%v, want the added item kept", g.GitHub.State, g.OnRadar())
+		}
+	})
+	// The first conflict at a path: the read names the observed item, open at the
+	// same second as the search's close. The read settles the tie.
+	t.Run("a path read settles a same-second reopen", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		b := prItem(1)
+		b.GitHub.IssueID = 202
+		s.Seed("owner", b)
+		runMoveRefresh(t, s, []string{closeHit(hit(101, tieAt))}, nil, nil, direct(101, tieAt, false))
+		if g := getItem(s, key); g.GitHub.IssueID != 101 || !g.OnRadar() {
+			t.Errorf("id=%d state=%s onRadar=%v, want 101 open", g.GitHub.IssueID, g.GitHub.State, g.OnRadar())
+		}
+	})
+	// An archived item returns: the search shows it merged, the read is older and
+	// open. The merge stands, as without an archive.
+	t.Run("a returning item keeps the search's merge", func(t *testing.T) {
+		s, _ := returnFixture(t, false)
+		runMoveRefresh(t, s, []string{merged(hit(101, tieLater))}, nil, nil, direct(101, tieAt, false))
+		if g := getItem(s, key); g.GitHub.IssueID != 101 || !g.GitHub.Merged || g.OnRadar() {
+			t.Errorf("id=%d merged=%v onRadar=%v, want 101 retired merged", g.GitHub.IssueID, g.GitHub.Merged, g.OnRadar())
+		}
+	})
+	// An added row with no recorded identity; the review search returns 101 closed,
+	// the read names 202. That is a path conflict: 202 gets no review request.
+	t.Run("a read of another issue ID takes nothing from the hit", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		rows, _ := worklist.AddItem(nil, prItem(1), mustTime(tieLater))
+		s.Seed("owner", rows...)
+		runMoveRefresh(t, s, nil, []string{closeHit(hit(101, tieAt))}, nil, direct(202, tieLater, false))
+		if g := getItem(s, key); g.GitHub.IssueID == 202 && slices.Contains(g.Signals.Reasons, worklist.ReasonReviewRequested) {
+			t.Errorf("202 stored with %v from 101's review search", g.Signals.Reasons)
+		}
+	})
+	// An added PR stored closed ties an open hit; the read shows a merge since. The
+	// one write carries the add, so the merge is recorded retired.
+	t.Run("a tie read's merge carries the add", func(t *testing.T) {
+		s := worklist.NewMemoryStore()
+		b := addedPR(1, mustTime(tieEarlier))
+		b.GitHub.State = "closed"
+		b.GitHub.IssueID = 101
+		b.GitHub.UpdatedAt = mustTime(tieAt)
+		s.Seed("owner", b)
+		m := direct(101, tieLater, false)
+		m["/repos/o/r/issues/1"] = merged(hit(101, tieLater))
+		m["/repos/o/r/pulls/1"] = strings.Replace(closeHit(withIssueID(tiePull(1, "Direct", tieOpened, tieLater, false), 1101)), `"state":"closed"`, `"state":"closed","merged_at":"`+tieLater+`"`, 1)
+		runMoveRefresh(t, s, []string{hit(101, tieAt)}, nil, nil, m)
+		if g := getItem(s, key); g.OnRadar() || !g.GitHub.Merged || !g.IsAdded() {
+			t.Errorf("onRadar=%v merged=%v added=%v, want retired merged and still added", g.OnRadar(), g.GitHub.Merged, g.IsAdded())
+		}
+	})
+}
