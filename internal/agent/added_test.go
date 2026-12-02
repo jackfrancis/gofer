@@ -58,6 +58,10 @@ func addedPR(n int, at time.Time) worklist.WorkItem {
 	return it
 }
 
+// addedBeforeClose is an add made before the update time issueJSON reports, as Add
+// Work's must be for a close it reads to retire the item.
+var addedBeforeClose = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
 func issueJSON(n int, state, extra string) string {
 	return fmt.Sprintf(`{"number":%d,"title":"Added %d","html_url":"https://github.com/o/r/pull/%d","state":%q,"repository_url":"https://api.github.com/repos/o/r","user":{"login":"someone"},"pull_request":{"url":"x"%s},"updated_at":"2026-11-30T10:00:00Z"}`, n, n, n, state, extra)
 }
@@ -126,7 +130,9 @@ func TestRunIngestReadsAddedItems(t *testing.T) {
 func TestRunIngestPartialFetchRetiresClosedAddedItem(t *testing.T) {
 	srv := addedServer(t, true, map[int]any{21: issueJSON(21, "closed", "")}, map[int]int{})
 	defer srv.Close()
-	sink := &memSink{items: []worklist.WorkItem{prItem(7), addedPR(21, time.Now()), prItem(24)}}
+	// Added before GitHub's close (issueJSON's updated_at): a close dated before the
+	// add would contradict what Add Work read, and leave the item as stored.
+	sink := &memSink{items: []worklist.WorkItem{prItem(7), addedPR(21, addedBeforeClose), prItem(24)}}
 	if err := Run(context.Background(),
 		Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()},
 		fakeVendor{token: "tok"}, sink); err != nil {
@@ -247,9 +253,9 @@ func TestRunIngestClosureFreesSlotAcrossChunks(t *testing.T) {
 		if n != 100 {
 			issues[n] = issueJSON(n, "open", "")
 		}
-		stored = append(stored, addedPR(n, time.Now()))
+		stored = append(stored, addedPR(n, addedBeforeClose))
 	}
-	reopened := addedPR(7, time.Now())
+	reopened := addedPR(7, addedBeforeClose)
 	reopened.GitHub.State = "closed"
 	reopened.Meta.CompletedAt = time.Now()
 	stored = append(stored, reopened)

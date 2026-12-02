@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -20,27 +21,60 @@ const (
 	addedReserve = 30 * time.Second
 )
 
-// withMovedReads weighs each open read of an added item at its new path (moved,
-// readAdded) against the search hit of that item there, matched by ID and GitHub
-// item: the read is current, so it replaces the hit (with the hit's review-request
-// membership) unless the hit holds a newer state (overRead: a merge, a strictly
-// later time). A lagging closed hit then cannot retire an item GitHub just showed
-// open at its new address. A read with no hit there is not written: the stored row
-// is retired, as for any added item that answers under another repository.
-func withMovedReads(items, moved []worklist.WorkItem) []worklist.WorkItem {
+// withMovedReads weighs each read of an added item at its new path (moved,
+// readAdded) against the search's observation of that item there, matched by ID and
+// GitHub item: a hit, or another contributor's draft (drafts), which the owner's add
+// makes open work like any other. The read is current, so it replaces the
+// observation (with its review-request membership) unless that holds a newer state
+// (overRead: a merge, a strictly later time); a draft observation joins the hits
+// either way, and leaves drafts. A lagging hit then neither retires an item GitHub
+// showed open at its new address nor reopens one it showed merged. A read with no
+// observation there is not written: the stored row is retired, as for any added item
+// that answers under another repository. fromRead names the IDs whose write is now
+// the read. Neither input is changed.
+func withMovedReads(items []worklist.WorkItem, drafts map[string]worklist.WorkItem, moved []worklist.WorkItem) (_ []worklist.WorkItem, _ map[string]worklist.WorkItem, fromRead map[string]bool) {
 	if len(moved) == 0 {
-		return items
+		return items, drafts, nil
 	}
+	fromRead = map[string]bool{}
 	byID := make(map[string]worklist.WorkItem, len(moved))
 	for _, r := range moved {
 		byID[r.ID] = r
 	}
+	weigh := func(obs worklist.WorkItem) worklist.WorkItem {
+		r := byID[obs.ID]
+		if overRead(obs, r) {
+			return obs
+		}
+		fromRead[r.ID] = true
+		return withHitMembership(r, obs)
+	}
+	items = slices.Clone(items)
 	for i, hit := range items {
-		if r, ok := byID[hit.ID]; ok && sameItem(r, hit) && !overRead(hit, r) {
-			items[i] = withHitMembership(r, hit)
+		if r, ok := byID[hit.ID]; ok && sameItem(r, hit) {
+			items[i] = weigh(hit)
 		}
 	}
-	return items
+	var left map[string]worklist.WorkItem
+	for _, id := range slices.Sorted(maps.Keys(drafts)) {
+		d := drafts[id]
+		if r, ok := byID[id]; !ok || !sameItem(r, d) {
+			continue
+		}
+		if left == nil {
+			left = maps.Clone(drafts)
+		}
+		delete(left, id)
+		w := weigh(d)
+		if !slices.Contains(w.Signals.Reasons, worklist.ReasonAdded) {
+			w.Signals.Reasons = append(slices.Clone(w.Signals.Reasons), worklist.ReasonAdded)
+		}
+		items = append(items, w)
+	}
+	if left != nil {
+		drafts = left
+	}
+	return items, drafts, fromRead
 }
 
 // itemReader reads one issue or pull request directly (github.Client.Item).
@@ -59,9 +93,10 @@ type addedReads struct {
 	// unread counts the items left as stored: the read failed for another reason,
 	// or the run ran out of time.
 	unread int
-	// moved holds the open reads of items that answered under another path (a
-	// repository renamed) than the stored row, which is retired: a verified open
-	// snapshot at the new path, for ingest to weigh against a search hit there
+	// moved holds the reads of items that answered under another path (a
+	// repository renamed) than the stored row, which is retired, naming the same
+	// immutable issue ID: a verified snapshot, open or closed, at the new path, for
+	// ingest to weigh against a search hit or draft observation there
 	// (withMovedReads).
 	moved []worklist.WorkItem
 }
@@ -138,7 +173,11 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				// The item now answers under another repository (renamed, or the issue
 				// transferred): the stored row no longer names it.
 				out.retired = append(out.retired, retire(stored, now))
-				if !isClosed(got) && got.GitHub.State == "open" {
+				// What it answers is the added item at its new path only when it names the
+				// same immutable issue ID (another item may hold the path the read was
+				// redirected to); then the answer, open or closed, is a verified snapshot.
+				if got.GitHub.IssueID != 0 && got.GitHub.IssueID == stored.GitHub.IssueID &&
+					(isClosed(got) || got.GitHub.State == "open") {
 					out.moved = append(out.moved, got)
 				}
 			case !isClosed(got) && got.GitHub.State == "open":
@@ -152,6 +191,11 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 			case newerState(stored, got):
 				// The store records a newer state (a reopen GitHub updated later than
 				// this close): the answer lagged it, and the item stays as stored.
+				out.unread++
+			case !got.GitHub.Merged && !got.GitHub.UpdatedAt.IsZero() && got.GitHub.UpdatedAt.Before(addedSecond(stored)):
+				// A close from a second before the add: Add Work read the item open after
+				// it, so the answer lagged, and the item stays as stored. A merge is final,
+				// and an answer with no time proves no order.
 				out.unread++
 			default:
 				it := stored

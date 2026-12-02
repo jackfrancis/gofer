@@ -133,9 +133,16 @@ unknown identity stays and the hit is dropped. An added item stays wanted when a
 read shows another contributor's draft, in either tie direction. Every tie read ends
 in one write per item, the hit replaced by what the read showed, never a retirement
 beside a live copy, so the add and owner state ride on it. Relocation keeps a direct
-read's decision (`AtPath`): only a newer state than the read (`overRead`) supersedes
-it there. An added item read open at a renamed repository's new path replaces a
-lagging search hit there unless the hit is newer (`agent.withMovedReads`).
+read's decision: only a newer state than the read (`overRead`) supersedes it there.
+Which writes carry a read's state is tracked apart from `AtPath`
+(`agent.runIngest`'s `readState`), since `AtPath` proves which item holds a path,
+not which snapshot supplied its state. The add is compared at GitHub's precision
+(`agent.addedSecond`: `updated_at` is to the second), and an answer with no time
+proves no order; this trusts gofer's clock against GitHub's to within that second.
+An added item read at a renamed repository's new path, open or closed, settles the
+search's observation there, a hit or another contributor's draft, unless that is
+newer (`agent.withMovedReads`), and only when the read names the item's own issue
+ID.
 Whatever the reconciliation leaves closed or merged is then retired, partial fetch
 or not, keeping a retired copy's retirement time (`agent.retireClosed`); no write
 retires with a zero time (`agent.retiredSince`), and a stored close or merge never
