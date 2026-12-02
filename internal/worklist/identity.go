@@ -81,6 +81,13 @@ func ArchivedID(it WorkItem) string {
 	return it.ID + "@" + Identity(it)
 }
 
+// IsArchivedID reports whether id is an archive's (ArchivedID): a retired copy of an
+// item kept under the path another GitHub item took. Its path is not the item's
+// address, so nothing reads GitHub on its behalf (ReadItem).
+func IsArchivedID(id string) bool {
+	return strings.Contains(id, "@")
+}
+
 // ParseIdentity reads back what Identity wrote: GitHub's issue ID, or the type and
 // creation time, or the type alone. Whatever a key does not carry is zero.
 func ParseIdentity(key string) (issueID int64, typ ItemType, created time.Time) {

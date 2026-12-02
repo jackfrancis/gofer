@@ -344,3 +344,17 @@ func TestApplyReplyFollowsAMovedConversation(t *testing.T) {
 		t.Errorf("reply acknowledged, new path has %d turn(s), old path has %d", len(v.Thread), len(mustGet(t, s, a.ID).Thread))
 	}
 }
+
+// An archive keeps its turns, but its path is another item's now: no run reads it,
+// even one addressed to the archive by ID with a turn it holds (a synthesis chained
+// from a late reply, say), since the run would read that item's GitHub context.
+func TestReadItemServesNoArchive(t *testing.T) {
+	s := NewMemoryStore()
+	a := pathItem(101, "A", 1, 2)
+	a.ID = ArchivedID(a)
+	a.Thread = []Message{{ID: "q", Role: RoleUser, Content: "Open question"}}
+	s.Seed("owner", a)
+	if _, ok, err := ReadItem(context.Background(), s, "owner", a.ID, "q"); err != nil || ok {
+		t.Fatalf("read of archive %s: ok=%v err=%v; want not served", a.ID, ok, err)
+	}
+}

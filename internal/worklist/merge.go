@@ -513,7 +513,9 @@ func applyReply(ctx context.Context, store Store, ownerID, itemID, replyTo strin
 			if err != nil || !changed {
 				return nil, err
 			}
-			if chain {
+			// A reply that landed on an archive is kept, but chains no synthesis: its run
+			// would read GitHub at a path another item took (IsArchivedID).
+			if chain && !IsArchivedID(target) {
 				if key, _ := ChainSynthesis(&current[i], replyTo, at); key != "" {
 					synth = TurnRef{Item: target, Turn: key}
 				}

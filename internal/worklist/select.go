@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -231,6 +230,12 @@ const LatestUserTurn = "@latest-user"
 // (the run has nothing to answer), though a reply already computed is still routed to
 // it. Only a missing turn costs the lookup.
 func ReadItem(ctx context.Context, store Store, ownerID, id, turn string) (WorkItem, bool, error) {
+	if IsArchivedID(id) {
+		// An archive's path is another item's now: a run reading it would take that
+		// item's GitHub context as this one's. It is not served (the run finds
+		// nothing to answer); a reply already computed is still routed to it.
+		return WorkItem{}, false, nil
+	}
 	it, ok, err := store.Get(ctx, ownerID, id)
 	if err != nil {
 		return WorkItem{}, false, err
@@ -259,7 +264,7 @@ func movedTurnRow(ctx context.Context, store Store, ownerID, id, turn string) (W
 		return WorkItem{}, false, err
 	}
 	for _, cand := range movedTurnCandidates(briefs, id) {
-		if strings.Contains(cand, "@") {
+		if IsArchivedID(cand) {
 			continue
 		}
 		it, ok, err := store.Get(ctx, ownerID, cand)

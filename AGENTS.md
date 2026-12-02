@@ -324,7 +324,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   only when the addressed row lacks it), so a run queued before the move answers the
   turn where it is now, under that row's ID; only a live row counts there, never an
   archive, whose path another item took (a turn held only in an archive has no live
-  read, so the run answers nothing). A write-back that carries no model proposal or research
+  read, so the run answers nothing). No read serves an archive at all, even by its
+  own ID (`worklist.IsArchivedID`), and a reply that lands on one chains no
+  synthesis. A write-back that carries no model proposal or research
   adjustment (`Signals.Proposed` / `Signals.Research`) keeps the stored one
   (`worklist.KeepModelSignals`), and every workload pass sends only the model signal
   it derived (ingest and enrich none, rank only the proposal), never the copy it

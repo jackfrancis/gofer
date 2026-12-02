@@ -1804,3 +1804,54 @@ func TestRunIngestSecondMoveCarriesTheActiveRequest(t *testing.T) {
 		t.Fatalf("active PR %d lost the pending review request under new path; reasons=%v", got.GitHub.IssueID, got.Signals.Reasons)
 	}
 }
+
+// A panel reply that started before the path was reused may still be saved
+// on A. If that reply triggers a synthesis, B must not provide its context.
+func TestSynthesisNeverReadsAnArchivedItemsPath(t *testing.T) {
+	ctx := context.Background()
+	s, a := seedMoved(t, false, false)
+	a.Thread = []worklist.Message{
+		{ID: "first", Role: worklist.RoleUser, Kind: worklist.KindReviewRequest, Content: "Review A", At: mustTime(tieOpened)},
+		{ID: "answer-first", Role: worklist.RoleAgent, ReplyTo: "first", Model: "one", Content: "First review of A", At: mustTime(tieEarlier)},
+		{ID: "panel", Role: worklist.RoleUser, Kind: worklist.KindReviewRequest, Content: worklist.IndependentReviewPrompt, At: mustTime(tieAt)},
+	}
+	s.Seed("owner", a)
+	replacement := moveHit(202, "o/r", 1, "Current B", tieLater)
+	runMoveRefresh(t, s, []string{replacement}, nil, nil, nil)
+	if getItem(s, a.ID).GitHub.IssueID != 202 {
+		t.Fatal("fixture did not replace A with B")
+	}
+	arch := worklist.ArchivedID(a)
+	ref, err := worklist.ApplyReplyAndChain(ctx, s, "owner", a.ID, "panel", worklist.Message{ID: "answer-panel", Model: "two", Content: "Independent review of A", At: mustTime(tieLater)}, mustTime(tieLater))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !getItem(s, arch).Answered("panel") {
+		t.Fatal("the in-flight answer belongs to A")
+	}
+	if ref.Turn == "" {
+		return
+	} // not dispatching a synthesis for an archive is safe
+	const body = "This live GitHub description belongs to replacement B."
+	issue := strings.Replace(replacement, `"id":202`, `"id":202,"node_id":"PR_B","body":"`+body+`"`, 1)
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case "/repos/o/r/issues/1":
+			fmt.Fprint(w, issue)
+		case "/repos/o/r/pulls/1":
+			fmt.Fprint(w, `{"id":1202,"node_id":"PR_B","number":1,"state":"open","base":{"ref":"main","repo":{"full_name":"o/r"}},"head":{"sha":"0123456789012345678901234567890123456789"}}`)
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	defer srv.Close()
+	model := &fakeConverser{reply: "AGREEMENT\nThe two reviews agree."}
+	if err := Run(ctx, Params{JobType: JobConverse, ItemID: ref.Item, Turn: ref.Turn, GitHubBaseURL: srv.URL, Client: srv.Client(), Converser: model}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(model.gotSource, body) {
+		t.Fatalf("synthesis dispatched to %s for issue %d received the description of issue 202: %q", ref.Item, model.gotItem.GitHub.IssueID, model.gotSource)
+	}
+}
