@@ -644,8 +644,15 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 		h.batches.saveDraft(userID, draft{body: body, pins: capPins(pins), approve: approve}, h.now())
 	}
 	if view.Posted > 0 || view.Unknown > 0 {
-		// Something reached GitHub (an approval only follows a posted comment).
-		h.refreshAfterPost(ctx, userID)
+		// Something reached GitHub, on these items (an approval only follows a posted
+		// comment).
+		var ids []string
+		for _, res := range results {
+			if res.Posted || res.Unknown {
+				ids = append(ids, res.Target.ID)
+			}
+		}
+		h.refreshAfterPost(ctx, userID, ids)
 	}
 	slog.InfoContext(ctx, "bulk comment", "user", userID, "targets", len(targets), "posted", view.Posted, "unknown", view.Unknown,
 		"approve", approve, "approved", view.Approved, "approve_unknown", view.ApproveUnknown)

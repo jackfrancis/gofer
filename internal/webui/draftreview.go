@@ -826,7 +826,7 @@ func (h *Handler) SubmitDraftReview(w http.ResponseWriter, r *http.Request) {
 	res, err := rs.SubmitReview(ctx, user.ID, sub)
 	slog.InfoContext(ctx, "submit pending review", "user", user.ID, "submitted", res.Submitted, "unknown", res.Unknown, "gone", res.Gone, "approve", approve)
 	if err == nil && (res.Submitted || res.Unknown) {
-		h.refreshAfterPost(ctx, user.ID)
+		h.refreshAfterPost(ctx, user.ID, []string{it.ID})
 	}
 	mark := ""
 	switch {
@@ -971,6 +971,21 @@ func (h *Handler) threadReceipt(w http.ResponseWriter, r *http.Request, user *se
 		data.ReceiptNoteURL = draftPRURL(it.Thread[j].Draft, it)
 	}
 	return false
+}
+
+// submittedReceipt reports whether q is the thread link of a confirmation
+// (draftReceiptURL) whose receipt on it records a review gofer submitted
+// (SubmitDraftReview's landing): the refresh that submission asked for
+// (refreshAfterPost) is watched there, so the header catches up once it lands.
+func submittedReceipt(it worklist.WorkItem, q url.Values) bool {
+	at, err := strconv.ParseInt(q.Get("at"), 10, 64)
+	j, ok := it.TurnIndex(q.Get("receipt"))
+	if err != nil || q.Get("receipt") == "" || !ok {
+		return false
+	}
+	rec := it.Thread[j].DraftReceipt
+	return rec != nil && rec.At.Equal(time.Unix(0, at)) &&
+		(rec.Submitted == worklist.SubmittedApproved || rec.Submitted == worklist.SubmittedCommented)
 }
 
 // renderReceipt renders the result page for the recorded confirmation on turn j.

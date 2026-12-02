@@ -91,6 +91,7 @@ type Params struct {
 	Client        *http.Client               // shared HTTP client
 	Ranker        worklist.AxisRanker        // llm-rank ranker; nil uses the stub
 	RankLimit     int                        // max items to rank; 0 uses the default
+	RankItems     []string                   // ingest/rank: rank only these items (run parameter rank_items); nil ranks the top RankLimit
 	ItemID        string                     // target item for a per-item job (github-converse/research)
 	Turn          string                     // converse: Key of the user turn to answer; empty answers the latest unanswered one
 	Model         string                     // chat-model identifier stamped on agent replies (converse)
@@ -696,6 +697,21 @@ func carryTurnSignals(fetched *worklist.WorkItem, stored worklist.WorkItem) {
 	fetched.Signals.AwaitingOthersSince = stored.Signals.AwaitingOthersSince
 }
 
+// onlyItems keeps the items whose ID ids names, in their order.
+func onlyItems(items []worklist.WorkItem, ids []string) []worklist.WorkItem {
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	out := items[:0]
+	for _, it := range items {
+		if want[it.ID] {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 // runRank reads the user's persisted work, asks the AxisRanker to propose the
 // four axes per item (bounded concurrency), and writes back the items that
 // received a proposal. gofer blends the proposal into Rank at read time. With the
@@ -728,7 +744,13 @@ func runRank(ctx context.Context, p Params, sink Sink) error {
 	// The selection leaves out items waiting on someone else (WorkItem.Waiting) before
 	// its cutoff: they are listed apart from the ranking, so their slots go to items
 	// that are the user's turn.
-	log.Info("rank: proposing axes", "items", len(items), "stub", stub)
+	if p.RankItems != nil {
+		// A refresh owed to a change on a few items (gofer posted to them) ranks only
+		// those, among the same selection, so it spends no model call on the rest:
+		// their inputs did not change. The rest keep their stored proposals.
+		items = onlyItems(items, p.RankItems)
+	}
+	log.Info("rank: proposing axes", "items", len(items), "stub", stub, "named", p.RankItems != nil)
 
 	var (
 		mu      sync.Mutex

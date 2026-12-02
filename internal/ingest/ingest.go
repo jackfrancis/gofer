@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -256,6 +257,12 @@ func (i *Ingestor) runParams(ownerID string) map[string]string {
 	return p
 }
 
+// RankItemsParam is the run parameter of a github-ingest run that ranks only the
+// items it names (comma-separated IDs), with the chat model, instead of the top of
+// the worklist (RefreshFollowUpItems). A runtime that does not know it ranks as any
+// refresh does.
+const RankItemsParam = "rank_items"
+
 // AIAuthGateway is the value of run parameter ai_auth for a run whose chat model is
 // behind gofer's model gateway. A run without ai_auth vends the model token.
 const AIAuthGateway = "gateway"
@@ -294,26 +301,82 @@ func (i *Ingestor) Refresh(ctx context.Context, ownerID string) error {
 // full followUpGiveUp from now. The worker gives up after that, and a restart
 // forgets the debt; in both cases the item waits for the next refresh.
 func (i *Ingestor) RefreshFollowUp(ctx context.Context, ownerID string) error {
-	i.mu.Lock()
-	f := i.followUps[ownerID]
-	start := f == nil
-	if start {
-		f = &followUp{}
-		i.followUps[ownerID] = f
-	}
-	// Only a run reserved from now on reads the store after the change, and this
-	// change gets its own full retry window.
-	f.after = i.gens[ownerID]
-	f.until = time.Now().Add(i.followUpGiveUp)
-	i.mu.Unlock()
+	f, start := i.owe(ownerID, nil)
 	// Like the worker's, this attempt reserves only while the debt still stands: a
 	// run reserved after this call and accepted while it waited on a status probe
 	// has paid it.
-	_, err := i.dispatchIngestIf(ctx, ownerID, refreshGate, true, func() bool { return i.followUps[ownerID] == f })
+	_, err := i.dispatchIngestIf(ctx, ownerID, refreshGate, true, i.owedRun(ownerID, f))
 	if start {
 		go i.driveFollowUp(ownerID, f)
 	}
 	return err
+}
+
+// RefreshFollowUpItems is RefreshFollowUp for a change that touched only the items
+// ids names, such as a comment gofer posted to them: the run it owes ranks only
+// those items with the chat model (run parameter rank_items), so a post never
+// re-ranks the whole worklist. Ingest and enrich still read everything, and the
+// turn reading reads only the last words it has not read. It joins a standing debt
+// like RefreshFollowUp: the items are added to it, and a debt owed for the whole
+// worklist (an unhide) stays whole. Any accepted ingest run reserved after the call
+// still pays it, a full one included. An empty ids owes a whole refresh.
+//
+// Unlike RefreshFollowUp it never waits on the backend: the debt is recorded before
+// it returns, so the page rendered next already counts the refresh in flight
+// (LocalRefreshState), and the first try runs in the background, as later ones do.
+func (i *Ingestor) RefreshFollowUpItems(ownerID string, ids []string) {
+	keep := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" && !strings.Contains(id, ",") {
+			keep = append(keep, id)
+		}
+	}
+	if len(keep) == 0 {
+		keep = nil
+	}
+	f, start := i.owe(ownerID, keep)
+	go func() {
+		if _, err := i.dispatchIngestIf(context.Background(), ownerID, refreshGate, true, i.owedRun(ownerID, f)); err != nil && !errors.Is(err, ErrNotAccepted) {
+			i.log.Warn("follow-up refresh dispatch failed; retrying", "owner", ownerID, "err", err)
+		}
+	}()
+	if start {
+		go i.driveFollowUp(ownerID, f)
+	}
+}
+
+// owe records that ownerID is owed a run reserved from now on, for items (nil: the
+// whole worklist), joining a standing debt, and reports the debt and whether it is
+// new (its worker is the caller's to start).
+func (i *Ingestor) owe(ownerID string, items []string) (f *followUp, start bool) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	f = i.followUps[ownerID]
+	start = f == nil
+	if start {
+		f = &followUp{}
+		i.followUps[ownerID] = f
+	}
+	f.owe(items, start)
+	// Only a run reserved from now on reads the store after the change, and this
+	// change gets its own full retry window.
+	f.after = i.gens[ownerID]
+	f.until = time.Now().Add(i.followUpGiveUp)
+	return f, start
+}
+
+// owedRun is the want of a dispatch that pays f (dispatchIngestIf): it reserves
+// only while f is still ownerID's debt, and then ranks what f is owed for, read under
+// the same lock as the reservation, so a run that pays f covers every item added to
+// it before the run was reserved (one added after moves f.after past the run, which
+// then does not pay it).
+func (i *Ingestor) owedRun(ownerID string, f *followUp) func() (bool, string) {
+	return func() (bool, string) {
+		if i.followUps[ownerID] != f {
+			return false, ""
+		}
+		return true, f.rankItems()
+	}
 }
 
 // followUp is an ingest run owed to an owner (RefreshFollowUp): one whose
@@ -322,6 +385,51 @@ func (i *Ingestor) RefreshFollowUp(ctx context.Context, ownerID string) error {
 type followUp struct {
 	after uint64
 	until time.Time
+	// items names the only items the owed run must rank (RefreshFollowUpItems);
+	// whole means it ranks as any refresh does. Guarded by Ingestor.mu.
+	items map[string]bool
+	whole bool
+}
+
+// maxRankItems bounds how many items an owed run ranks by name (rank_items, a run
+// parameter): past it the run ranks as any refresh does, which costs no more than
+// defaultRankLimit model calls.
+const maxRankItems = 50
+
+// owe adds items to what f is owed for: nil owes a whole refresh, which stays whole
+// until paid. first marks a new debt. The caller holds Ingestor.mu.
+func (f *followUp) owe(items []string, first bool) {
+	if items == nil {
+		f.whole, f.items = true, nil
+		return
+	}
+	if !first && f.whole {
+		return
+	}
+	if f.items == nil {
+		f.items = map[string]bool{}
+	}
+	for _, id := range items {
+		f.items[id] = true
+	}
+	if len(f.items) > maxRankItems {
+		f.whole, f.items = true, nil
+	}
+}
+
+// rankItems is the rank_items parameter of the run that pays f: the items it is owed
+// for, sorted and comma-separated, or "" for a whole refresh. The caller holds
+// Ingestor.mu.
+func (f *followUp) rankItems() string {
+	if f.whole || len(f.items) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(f.items))
+	for id := range f.items {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return strings.Join(ids, ",")
 }
 
 // Pacing of a follow-up's worker (Ingestor.followUpPoll and friends). The give-up
@@ -351,6 +459,7 @@ func (i *Ingestor) payFollowUpLocked(key runKey, r *run) {
 func (i *Ingestor) driveFollowUp(ownerID string, f *followUp) {
 	wait := i.followUpPoll
 	stillOwed := func() bool { return i.followUps[ownerID] == f } // under i.mu
+	pays := i.owedRun(ownerID, f)
 	for {
 		t := time.NewTimer(wait)
 		<-t.C
@@ -368,7 +477,7 @@ func (i *Ingestor) driveFollowUp(ownerID string, f *followUp) {
 			i.log.Warn("follow-up refresh not run before giving up; the next refresh fills the item in", "owner", ownerID)
 			return
 		}
-		_, err := i.dispatchIngestIf(context.Background(), ownerID, refreshGate, true, stillOwed)
+		_, err := i.dispatchIngestIf(context.Background(), ownerID, refreshGate, true, pays)
 		switch {
 		case errors.Is(err, ErrNotAccepted):
 			wait = min(2*wait, i.followUpMaxWait)
@@ -397,11 +506,16 @@ func (i *Ingestor) ScheduledRefresh(ctx context.Context, ownerID string) (bool, 
 // (webui.RefreshStatus) and reloads when the version passes the one it rendered: a
 // run that ended since, even one that started and ended between two polls, or one
 // that ended while the next run was already going. err is a failed status read;
-// active is then still true until the run's deadline.
+// active is then still true until the run's deadline. A run still owed
+// (RefreshFollowUp) counts as in flight, though the backend has not accepted it: the
+// change it is owed for is not on the page until it ends, so a page (the no-script
+// radar's refresh, above all) keeps watching through the gap between the run that
+// held it up and the owed run.
 func (i *Ingestor) RefreshState(ctx context.Context, ownerID string) (done uint64, active bool, err error) {
 	active, err = i.Active(ctx, ownerID)
 	i.mu.Lock()
 	done = i.dones[ownerID]
+	active = active || i.followUps[ownerID] != nil
 	i.mu.Unlock()
 	return done, active, err
 }
@@ -409,7 +523,8 @@ func (i *Ingestor) RefreshState(ctx context.Context, ownerID string) (done uint6
 // LocalRefreshState is RefreshState from what gofer already knows, without asking the
 // backend, so rendering the worklist never waits on it. A run gofer has not seen end
 // counts as in flight (the page's first poll asks the backend), until its deadline,
-// when it counts as ended. Every run up to done ended before this returned, so items
+// when it counts as ended. A run still owed (RefreshFollowUp) counts as in flight, as
+// RefreshState counts it. Every run up to done ended before this returned, so items
 // read after it hold everything those runs wrote.
 func (i *Ingestor) LocalRefreshState(ownerID string) (done uint64, active bool) {
 	key := ingestKey(ownerID)
@@ -419,7 +534,8 @@ func (i *Ingestor) LocalRefreshState(ownerID string) (done uint64, active bool) 
 	expired := cur != nil && cur.expired(now)
 	changed := expired && i.markDoneLocked(key, cur)
 	active = cur != nil && !expired &&
-		(cur.pending || cur.uncertain || (cur.id != "" && !cur.failed && !cur.succeeded))
+		(cur.pending || cur.uncertain || (cur.id != "" && !cur.failed && !cur.succeeded)) ||
+		i.followUps[ownerID] != nil // owed, as RefreshState counts it
 	done = i.dones[ownerID]
 	i.mu.Unlock()
 	if changed {
@@ -483,10 +599,21 @@ func (i *Ingestor) dispatchIngest(ctx context.Context, ownerID string, g gate, d
 }
 
 // dispatchIngestIf is dispatchIngest that reserves only while want (when not nil),
-// called with i.mu held, still reports true (see reserve).
-func (i *Ingestor) dispatchIngestIf(ctx context.Context, ownerID string, g gate, detach bool, want func() bool) (bool, error) {
+// called with i.mu held, still reports true (see reserve). With a rank list from
+// want, the run ranks only those items (run parameter rank_items); "" ranks as any
+// refresh does.
+func (i *Ingestor) dispatchIngestIf(ctx context.Context, ownerID string, g gate, detach bool, want func() (bool, string)) (bool, error) {
 	key := ingestKey(ownerID)
-	mine, ok := i.reserve(ctx, key, g, want)
+	var rank string
+	var reserveIf func() bool
+	if want != nil {
+		reserveIf = func() bool {
+			var ok bool
+			ok, rank = want()
+			return ok
+		}
+	}
+	mine, ok := i.reserve(ctx, key, g, reserveIf)
 	if !ok {
 		return false, nil
 	}
@@ -500,9 +627,13 @@ func (i *Ingestor) dispatchIngestIf(ctx context.Context, ownerID string, g gate,
 	}
 	sctx, cancel := context.WithTimeout(parent, submitTimeout)
 	defer cancel()
+	params := i.runParams(ownerID)
+	if rank != "" {
+		params[RankItemsParam] = rank
+	}
 	id, err := i.d.Submit(sctx, RunSpec{
 		TaskRef:    taskIngest,
-		Parameters: i.runParams(ownerID),
+		Parameters: params,
 		Subject:    ownerID,
 		Scopes:     []string{"signals:read", "metadata:write"},
 		Audience:   i.audience,

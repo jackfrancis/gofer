@@ -76,16 +76,30 @@ type FollowUpRefresher interface {
 	RefreshFollowUp(ctx context.Context, ownerID string) error
 }
 
+// ItemRefresher is a Pipeline that can owe the owner a refresh for a change to a few
+// items (ingest.Ingestor.RefreshFollowUpItems): the run ranks only those items with
+// the chat model, and the call never waits on the backend, recording the debt before
+// it returns so the next page counts the refresh in flight.
+type ItemRefresher interface {
+	RefreshFollowUpItems(ownerID string, ids []string)
+}
+
 // refreshAfterPost asks for a GitHub refresh of ownerID's worklist once gofer has
-// posted to GitHub for them (a comment, an Approve PR approval, a submitted review),
-// or may have (an unknown outcome), so the radar catches up with what was posted:
-// whose turn it is, the review button. It runs in the background and never delays
-// the response. Like Unhide, it owes the owner a run (FollowUpRefresher) rather than
-// asking for one: an ingest run already in flight may have read GitHub before the
-// post, so only a run reserved after it counts. A Pipeline without it gets a plain
-// Refresh. Creating a pending review asks for none: only its author sees it, and no
-// refresh reads it.
-func (h *Handler) refreshAfterPost(ctx context.Context, ownerID string) {
+// posted to GitHub for them on the items ids names (a comment, an Approve PR
+// approval, a submitted review), or may have (an unknown outcome), so the radar and
+// the thread catch up with what was posted: whose turn it is, the review button. It
+// never delays the response. It owes the owner a run rather than asking for one
+// (ItemRefresher, else FollowUpRefresher, as Unhide does): an ingest run already in
+// flight may have read GitHub before the post, so only a run reserved after it
+// counts. The owed run ranks only ids, whose inputs the post changed, so a post
+// costs no model calls for the rest of the worklist. A Pipeline with neither gets a
+// plain Refresh. Creating a pending review asks for none: only its author sees it,
+// and no refresh reads it.
+func (h *Handler) refreshAfterPost(ctx context.Context, ownerID string, ids []string) {
+	if f, ok := h.pipeline.(ItemRefresher); ok {
+		f.RefreshFollowUpItems(ownerID, ids)
+		return
+	}
 	ctx = context.WithoutCancel(ctx)
 	h.background(func() {
 		var err error
@@ -424,10 +438,12 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			if !it.IsHidden() { // a hidden item's labels are drawn without color
 				data.LabelCSS = labelStylesheet([]worklist.WorkItem{it})
 			}
-			if watch && it.Meta.AwaitingRefresh && it.OnRadar() {
-				// Unhide asked for a refresh and came back here: reload.js reloads once a
-				// run ends, so the header gets its score without a click. Without script,
-				// the header offers a reload link instead.
+			if watch && it.OnRadar() && (it.Meta.AwaitingRefresh || submittedReceipt(it, r.URL.Query())) {
+				// Unhide asked for a refresh and came back here, or so did a review gofer
+				// just submitted (refreshAfterPost): reload.js reloads once a run ends, so
+				// the header gets its score, waiting badge and Reviewed button without a
+				// click. Without script, an item awaiting its refresh offers a reload link
+				// in the header instead.
 				data.WatchRefresh, data.RefreshDone, data.Refreshing = true, done, refreshing
 				data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
 			}
