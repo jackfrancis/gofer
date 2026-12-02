@@ -110,10 +110,14 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				// The item now answers under another repository (renamed, or the issue
 				// transferred): the stored row no longer names it.
 				out.retired = append(out.retired, retire(stored, now))
-			case got.GitHub.State == "open":
-				out.open = append(out.open, got)
-			case got.GitHub.State != "closed":
+			case !isClosed(got) && got.GitHub.State == "open":
+				out.open = append(out.open, got) // a merge is closed whatever state says
+			case !isClosed(got):
 				out.unread++ // no state GitHub would retire it for
+			case newerState(stored, got):
+				// The store records a newer state (a reopen GitHub updated later than
+				// this close): the answer lagged it, and the item stays as stored.
+				out.unread++
 			default:
 				it := stored
 				it.GitHub.State = got.GitHub.State

@@ -36,10 +36,10 @@ func closedHitServer(involves, reviews string) *httptest.Server {
 }
 
 // GitHub's index can keep matching a pull request as open for a while after it was
-// merged, while the payload it returns says closed. Such a hit is not open work: it is
-// reported as a close (Fetch.Closed), not as a hit, without the AtPath mark only a
-// direct read earns, and the fetch stays complete.
-func TestFetchWorklistReportsClosedSearchHit(t *testing.T) {
+// merged, while the payload it returns says closed. Such a hit stays a hit, as the
+// payload shows it (closed, merged), for ingest to reconcile and retire: it is not
+// reported as a direct read's close (Fetch.Closed), and the fetch stays complete.
+func TestFetchWorklistKeepsClosedSearchHitAsShown(t *testing.T) {
 	const merged = `{"number":70,"repository_url":"https://api.github.com/repos/o/r","state":"closed","updated_at":"2026-12-02T17:05:11Z","user":{"login":"me"},"pull_request":{"url":"x","merged_at":"2026-12-02T17:05:11Z"}}`
 	const open = `{"number":80,"repository_url":"https://api.github.com/repos/o/r","state":"open","updated_at":"2026-12-02T17:22:42Z","user":{"login":"me"},"pull_request":{"url":"x"}}`
 	srv := closedHitServer(merged+","+open, "")
@@ -48,52 +48,39 @@ func TestFetchWorklistReportsClosedSearchHit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(f.Items) != 1 || f.Items[0].GitHub.Number != 80 {
-		t.Fatalf("items %+v, want only the open #80", f.Items)
+	if len(f.Items) != 2 || len(f.Closed) != 0 || !f.Complete {
+		t.Fatalf("items %d, Closed %d, complete %v; want both hits, no direct-read close, complete", len(f.Items), len(f.Closed), f.Complete)
 	}
-	c, ok := f.Closed["github:o/r#70"]
-	if !ok || len(f.Closed) != 1 {
-		t.Fatalf("Closed %v, want the merged #70", f.Closed)
-	}
-	if !c.GitHub.Merged || c.GitHub.State != "closed" || c.GitHub.AtPath {
-		t.Errorf("closed #70 reported as merged=%v state=%q atPath=%v, want merged, closed, no AtPath", c.GitHub.Merged, c.GitHub.State, c.GitHub.AtPath)
-	}
-	if !f.Complete {
-		t.Error("a closed hit made the fetch incomplete")
+	for _, it := range f.Items {
+		if it.GitHub.Number == 70 && (!it.GitHub.Merged || it.GitHub.State != "closed" || it.GitHub.AtPath) {
+			t.Errorf("#70 kept as merged=%v state=%q atPath=%v, want merged, closed, no AtPath", it.GitHub.Merged, it.GitHub.State, it.GitHub.AtPath)
+		}
 	}
 }
 
-// A merged PR whose payload still says "open" (state lags merged_at) is closed too.
-func TestFetchWorklistMergedHitIsClosed(t *testing.T) {
-	const merged = `{"number":70,"repository_url":"https://api.github.com/repos/o/r","state":"open","updated_at":"2026-12-02T17:05:11Z","user":{"login":"me"},"pull_request":{"url":"x","merged_at":"2026-12-02T17:05:11Z"}}`
-	srv := closedHitServer(merged, "")
-	defer srv.Close()
-	f, err := NewClient(srv.Client(), srv.URL).FetchWorklistDetail(context.Background(), "tok")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(f.Items) != 0 || len(f.Closed) != 1 {
-		t.Fatalf("items %d, Closed %d; want the merged PR reported closed", len(f.Items), len(f.Closed))
-	}
-}
-
-// Two copies of one item at the same second, one open and one closed: the closed copy
-// wins whichever search returned it first, as a draft wins a tie with a ready copy.
-// A strictly newer open copy (reopened) wins over an older closed one.
-func TestFetchWorklistClosedCopyWinsTie(t *testing.T) {
+// Two copies of one item: a merge is final, so a merged copy wins over an unmerged
+// one whatever the times say (a later open copy is inconsistent, never a reopen).
+// Otherwise the newer copy wins, and on a same-second tie the closed copy wins
+// whichever search returned it first, as a draft wins a tie with a ready copy.
+func TestFetchWorklistReconcilesClosedCopies(t *testing.T) {
 	const (
-		open   = `{"number":7,"repository_url":"https://api.github.com/repos/o/r","state":"open","updated_at":%q,"user":{"login":"someone"},"pull_request":{"url":"x"}}`
-		closed = `{"number":7,"repository_url":"https://api.github.com/repos/o/r","state":"closed","updated_at":%q,"user":{"login":"someone"},"pull_request":{"url":"x"}}`
+		hit    = `{"number":7,"id":701,"repository_url":"https://api.github.com/repos/o/r","state":%q,"updated_at":%q,"user":{"login":"someone"},"pull_request":{"url":"x"%s}}`
 		at     = "2026-11-02T00:00:00Z"
 		later  = "2026-11-03T00:00:00Z"
+		merged = `,"merged_at":"2026-11-02T00:00:00Z"`
 	)
+	copyOf := func(state, updated, extra string) string { return fmt.Sprintf(hit, state, updated, extra) }
 	cases := []struct {
 		name, involves, reviews string
-		closed                  bool
+		state                   string
+		merged                  bool
 	}{
-		{"tie, open first", fmt.Sprintf(open, at), fmt.Sprintf(closed, at), true},
-		{"tie, closed first", fmt.Sprintf(closed, at), fmt.Sprintf(open, at), true},
-		{"reopened later", fmt.Sprintf(closed, at), fmt.Sprintf(open, later), false},
+		{"tie, open first", copyOf("open", at, ""), copyOf("closed", at, ""), "closed", false},
+		{"tie, closed first", copyOf("closed", at, ""), copyOf("open", at, ""), "closed", false},
+		{"reopened later", copyOf("closed", at, ""), copyOf("open", later, ""), "open", false},
+		{"merged over unmerged close, unmerged first", copyOf("closed", at, ""), copyOf("closed", at, merged), "closed", true},
+		{"merged over unmerged close, merged first", copyOf("closed", at, merged), copyOf("closed", at, ""), "closed", true},
+		{"merged over a later open copy", copyOf("open", later, ""), copyOf("closed", at, merged), "closed", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -103,14 +90,11 @@ func TestFetchWorklistClosedCopyWinsTie(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.closed {
-				if len(f.Items) != 0 || len(f.Closed) != 1 {
-					t.Fatalf("items %d, Closed %d; want the closed copy to win", len(f.Items), len(f.Closed))
-				}
-				return
+			if len(f.Items) != 1 {
+				t.Fatalf("items %d, want the one item", len(f.Items))
 			}
-			if len(f.Items) != 1 || len(f.Closed) != 0 {
-				t.Fatalf("items %d, Closed %d; want the newer open copy kept", len(f.Items), len(f.Closed))
+			if g := f.Items[0].GitHub; g.State != tc.state || g.Merged != tc.merged {
+				t.Errorf("kept state=%q merged=%v, want state=%q merged=%v", g.State, g.Merged, tc.state, tc.merged)
 			}
 		})
 	}

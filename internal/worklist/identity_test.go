@@ -381,3 +381,26 @@ func TestRelocateMovesTheAdd(t *testing.T) {
 		t.Errorf("former address: added %v, retired %v", old.IsAdded(), !old.Meta.CompletedAt.IsZero())
 	}
 }
+
+// A move whose write retires the added item without the add stored now is a stale
+// retirement, dropped: it moves nothing, so the row it would have emptied keeps its
+// conversation and add rather than give them to a row never written.
+func TestRelocateDroppedStaleRetirementMovesNothing(t *testing.T) {
+	s := NewMemoryStore()
+	a := pathItem(101, "A", 1, 2)
+	a.AddedAt = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	a.Thread = []Message{{ID: "q", Role: RoleUser, Content: "Open question"}}
+	SyncAddedReason(&a)
+	s.Seed("owner", a)
+	b := a
+	b.ID = "github:o/new#1"
+	b.GitHub.Repo = "o/new"
+	b.GitHub.Relocate = true
+	b.AddedAt = time.Time{}
+	b.Thread = nil
+	b.Meta.CompletedAt = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	writeRun(t, s, b)
+	if old := mustGet(t, s, a.ID); !old.IsAdded() || len(old.Thread) != 1 || !old.Meta.CompletedAt.IsZero() {
+		t.Errorf("source: added %v, thread %d, retired %v; want it as stored", old.IsAdded(), len(old.Thread), !old.Meta.CompletedAt.IsZero())
+	}
+}

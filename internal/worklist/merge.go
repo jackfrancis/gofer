@@ -142,7 +142,10 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 				src, found = r, true
 			}
 		}
-		if found {
+		// A write the move would make a stale retirement (it retires the added item
+		// without the add stored now) is dropped below, so it moves nothing: the source
+		// keeps its owner state rather than give it to a row never written.
+		if found && !StaleRetirement(it, src) {
 			moves[it.ID], movedOut[src.ID] = src, true
 		}
 	}

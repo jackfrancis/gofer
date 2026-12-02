@@ -323,6 +323,10 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// (confirmReturns).
 	maps.Copy(carried, rr.carried)
 	reviews := reviewSearch{hits: freshRequests(items, carried, searched), complete: fetch.ReviewRequestsComplete} // before retired items join the write
+	// A hit that came out of the reconciliation closed or merged (the index lagged the
+	// close, or the store's newer snapshot records a merge) is retired, partial fetch
+	// or not: the payload is positive evidence (retireClosed).
+	items = retireClosed(items, existing, now)
 	// settlePins may leave a stale hit out of the write, after the search it showed is
 	// recorded in reviews.
 	items = settlePins(items, existing, pinned)
@@ -471,6 +475,10 @@ func reconcileFetched(fetched, existing []worklist.WorkItem, reviewsComplete boo
 		fetched[i].Thread = old.Thread
 		fetched[i].ThreadReadAt = old.ThreadReadAt
 		fetched[i].ThreadReadThrough = old.ThreadReadThrough
+		// The owner's add as this run read it: the merge keeps the stored one on every
+		// write, but a write that retires an added item stands only if it carries the
+		// add stored now (worklist.StaleRetirement), so a closed hit's retirement does.
+		fetched[i].AddedAt = old.AddedAt
 		// The fresh signals are sent even for an item hidden when this run read it: the
 		// owner may unhide it before the write lands, and only the plane's merge
 		// (worklist.MergeRunItems), inside the store's atomic update, knows whether the
@@ -501,7 +509,8 @@ func reconcileFetched(fetched, existing []worklist.WorkItem, reviewsComplete boo
 		// which may be a projection: the plane's merge keeps the stored one
 		// (worklist.KeepCI) until the chained enrich reads the head commit again.
 		// CompletedAt is deliberately NOT carried over: the item was just fetched from
-		// the open set, so it is open, and a reopened item resurfaces (see Metadata).
+		// the open set, so it is open, and a reopened item resurfaces (see Metadata). A
+		// hit whose payload says closed is retired after this (retireClosed).
 		if !old.CreatedAt.IsZero() {
 			fetched[i].CreatedAt = old.CreatedAt
 		}
@@ -727,10 +736,39 @@ func settlePins(items, existing []worklist.WorkItem, pinned map[string]bool) []w
 	return kept
 }
 
-// pinChanged reports whether a pinned item's review request differs from the stored
-// item old's.
+// retireClosed retires each write the reconciliation left closed or merged and not
+// yet retired: a search hit whose payload says closed though GitHub's index matched
+// it as open, or the stored snapshot keepNewerState kept because it is newer, when
+// that records a close or merge it was never retired for. Every rule a hit goes
+// through applies first (a newer stored reopen keeps the item open, with the hit's
+// review-request membership; a contested path is settled by a direct read; a rename
+// moves the owner state), so only the state they leave decides. A copy retired
+// already keeps its retirement time. The write carries the owner's add as the run
+// read it (reconcileFetched), so an added item is retired too, unless the owner
+// added it again since (worklist.StaleRetirement).
+func retireClosed(items, existing []worklist.WorkItem, now time.Time) []worklist.WorkItem {
+	stored := make(map[string]worklist.WorkItem, len(existing))
+	for _, it := range existing {
+		stored[it.ID] = it
+	}
+	for i, it := range items {
+		if !isClosed(it) || !it.Meta.CompletedAt.IsZero() {
+			continue
+		}
+		completed := now
+		if old, ok := stored[it.ID]; ok && sameItem(old, it) && !old.Meta.CompletedAt.IsZero() {
+			completed = old.Meta.CompletedAt
+		}
+		items[i] = retire(it, completed)
+	}
+	return items
+}
+
+// pinChanged reports whether a pinned item's review request or retirement differs
+// from the stored item old's.
 func pinChanged(it, old worklist.WorkItem) bool {
-	return !sameReasons(it.Signals.Reasons, old.Signals.Reasons) ||
+	return !it.Meta.CompletedAt.Equal(old.Meta.CompletedAt) ||
+		!sameReasons(it.Signals.Reasons, old.Signals.Reasons) ||
 		it.Signals.ReviewRequestedBy != old.Signals.ReviewRequestedBy ||
 		!it.Signals.AwaitingMeSince.Equal(old.Signals.AwaitingMeSince)
 }
@@ -983,14 +1021,11 @@ func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried m
 	return items
 }
 
-// confirmedClosures is the write for each close the fetch saw (github.Fetch.Closed):
-// one a direct read confirmed at a contested path, or a search hit whose payload says
-// closed though the index matched it as open. The item is retired with the state and
-// time the fetch showed, over a stored copy of the same item unless that records a
-// newer state (newerState); a stored copy still open is retired even at an equal
-// state (an earlier refresh may have stored the closed hit as open work), and stored
-// retired when the path held no row or another item (which the merge archives), so a
-// later, older open hit cannot put it back.
+// confirmedClosures is the write for each close a direct read confirmed at a
+// contested path (github.Fetch.Closed): the item retired with the state and time the
+// read showed, over a stored copy of the same item unless that records a newer state
+// (newerState), and stored retired when the path held no row or another item (which
+// the merge archives), so a later, older open hit cannot put it back.
 func confirmedClosures(closed map[string]worklist.WorkItem, existing []worklist.WorkItem, now time.Time) []worklist.WorkItem {
 	if len(closed) == 0 {
 		return nil
@@ -1001,15 +1036,15 @@ func confirmedClosures(closed map[string]worklist.WorkItem, existing []worklist.
 	}
 	var out []worklist.WorkItem
 	for _, c := range closed {
-		// A direct read carries GitHubRef.AtPath (read at its path just now): the
-		// proof a write about an item archived from this ID needs (MergeRunItems), so
-		// a confirmed return that is closed is recorded, displacing the other item held
-		// there. A search hit carries none: about an archived item, it is dropped.
+		// Read directly at its path just now: the proof a write about an item
+		// archived from this ID needs (MergeRunItems), so a confirmed return that is
+		// closed is recorded, displacing the other item held there.
+		c.GitHub.AtPath = true
 		cur, ok := stored[c.ID]
 		switch {
 		case !ok || !sameItem(cur, c):
 			out = append(out, retire(c, now))
-		case newerState(c, cur), cur.Meta.CompletedAt.IsZero() && !newerState(cur, c):
+		case newerState(c, cur):
 			completed := now
 			if !cur.Meta.CompletedAt.IsZero() {
 				completed = cur.Meta.CompletedAt
