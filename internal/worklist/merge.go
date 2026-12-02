@@ -530,37 +530,67 @@ func applyReply(ctx context.Context, store Store, ownerID, itemID, replyTo strin
 
 // replyTarget is the ID of the row a reply to turn replyTo, addressed to itemID,
 // belongs on: itemID, unless its row does not hold that turn and the turn, named by
-// its own ID (never a legacy position key, which every thread repeats), is in the
-// thread of a row recording the GitHub issue ID that itemID's row, or an item archived
-// from it, records: the conversation moved there (MergeRunItems, Relocate) while the
-// run that answers it was in flight. One conversation is in one place, and a reply is
-// never attached to another item, whatever took the path since.
+// its own ID, is in the thread of a row movedTurnCandidates names: the conversation
+// moved there (MergeRunItems, Relocate) while the run that answers it was in flight.
+// One conversation is in one place, and a reply is never attached to another item,
+// whatever took the path since.
 func replyTarget(current []WorkItem, itemID, replyTo string) string {
-	issues := make(map[int64]bool)
 	for _, it := range current {
 		if it.ID == itemID {
 			if _, ok := it.TurnIndex(replyTo); ok {
 				return itemID
 			}
 		}
+	}
+	if !movableTurn(replyTo) {
+		return itemID
+	}
+	byID := make(map[string]WorkItem, len(current))
+	for _, it := range current {
+		byID[it.ID] = it
+	}
+	for _, id := range movedTurnCandidates(current, itemID) {
+		if holdsTurnID(byID[id], replyTo) {
+			return id
+		}
+	}
+	return itemID
+}
+
+// movableTurn reports whether turn names a turn by its own ID, so it can be looked
+// for in another row (never a legacy position key, which every thread repeats, nor
+// the LatestUserTurn placeholder).
+func movableTurn(turn string) bool {
+	return turn != "" && turn != LatestUserTurn && !strings.HasPrefix(turn, "pos:")
+}
+
+// holdsTurnID reports whether it's thread holds a turn whose own ID is turn.
+func holdsTurnID(it WorkItem, turn string) bool {
+	for _, m := range it.Thread {
+		if m.ID == turn {
+			return true
+		}
+	}
+	return false
+}
+
+// movedTurnCandidates names the rows a conversation addressed to itemID may have moved
+// to: every other row recording a GitHub issue ID that itemID's row, or an item
+// archived from it, records. rows need not carry threads.
+func movedTurnCandidates(rows []WorkItem, itemID string) []string {
+	issues := make(map[int64]bool)
+	for _, it := range rows {
 		if (it.ID == itemID || strings.HasPrefix(it.ID, itemID+"@")) && it.GitHub.IssueID != 0 {
 			issues[it.GitHub.IssueID] = true
 		}
 	}
-	if replyTo == "" || strings.HasPrefix(replyTo, "pos:") || len(issues) == 0 {
-		return itemID
-	}
-	for _, it := range current {
-		if it.ID == itemID || !issues[it.GitHub.IssueID] {
-			continue
-		}
-		for _, m := range it.Thread {
-			if m.ID == replyTo {
-				return it.ID
-			}
+	var out []string
+	for _, it := range rows {
+		if it.ID != itemID && issues[it.GitHub.IssueID] {
+			out = append(out, it.ID)
 		}
 	}
-	return itemID
+	return out
 }
 
 // carriedCIRead takes the write-only CIRead, CIReadBase and CIReadRev off a

@@ -219,12 +219,49 @@ const LatestUserTurn = "@latest-user"
 // ReadItem returns the owner's item with id and a window of its thread
 // (ThreadWindow) that keeps the turn named by turn, at most MaxItemBytes encoded. ok
 // is false if the owner has no such item: another owner's item is never found.
+//
+// A turn named by its own ID that the row at id does not hold may have moved with its
+// conversation (a rename, MergeRunItems) after the run was dispatched: the read then
+// returns the row holding it among those recording the same GitHub issue ID
+// (movedTurnCandidates, as a reply is routed, replyTarget), under that row's ID, so
+// the run answers the turn where it is now. Only a missing turn costs the lookup.
 func ReadItem(ctx context.Context, store Store, ownerID, id, turn string) (WorkItem, bool, error) {
 	it, ok, err := store.Get(ctx, ownerID, id)
-	if err != nil || !ok {
+	if err != nil {
 		return WorkItem{}, false, err
 	}
+	if movableTurn(turn) && (!ok || !holdsTurnID(it, turn)) {
+		moved, found, err := movedTurnRow(ctx, store, ownerID, id, turn)
+		if err != nil {
+			return WorkItem{}, false, err
+		}
+		if found {
+			it, ok = moved, true
+		}
+	}
+	if !ok {
+		return WorkItem{}, false, nil
+	}
 	return ThreadWindow(it, turn, MaxItemBytes), true, nil
+}
+
+// movedTurnRow finds the row holding turn among those a conversation addressed to id
+// may have moved to (movedTurnCandidates), reading rows without threads to find them.
+func movedTurnRow(ctx context.Context, store Store, ownerID, id, turn string) (WorkItem, bool, error) {
+	briefs, err := store.Briefs(ctx, ownerID, BriefQuery{})
+	if err != nil {
+		return WorkItem{}, false, err
+	}
+	for _, cand := range movedTurnCandidates(briefs, id) {
+		it, ok, err := store.Get(ctx, ownerID, cand)
+		if err != nil {
+			return WorkItem{}, false, err
+		}
+		if ok && holdsTurnID(it, turn) {
+			return it, true, nil
+		}
+	}
+	return WorkItem{}, false, nil
 }
 
 // ThreadWindow returns a copy of item, projected (Project), whose thread is cut so

@@ -902,18 +902,16 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 	if err := json.Unmarshal(body, &it); err != nil {
 		return ItemRead{}, fmt.Errorf("decode issue: %w", err)
 	}
-	if it.Number != number {
-		return ItemRead{}, fmt.Errorf("github answered with item %d for %d", it.Number, number)
-	}
 	if at := c.repoFromAPIURL(it.RepositoryURL); at != "" && !strings.EqualFold(at, repo) {
 		// The issue read was answered from another repository (the item was
-		// transferred, and getIssue confirmed that one public): the item is no longer
-		// at this path. Report where it is, so a caller sees the move and leaves it
-		// to a full refresh, never stores it under this path.
-		wi := it.workItem(reasonsFor(worklist.ReasonInvolved, it, viewer), time.Now().UTC())
-		wi.ID = "github:" + at + "#" + strconv.Itoa(number)
-		wi.GitHub.Repo = at
-		return ItemRead{Item: wi}, nil
+		// transferred, and getIssue confirmed that one public), where it may have
+		// another number: the item is no longer at this path. Report where it is, so
+		// a caller sees the move and leaves it to a full refresh, never stores it
+		// under this path.
+		return movedRead(it, at, viewer), nil
+	}
+	if it.Number != number {
+		return ItemRead{}, fmt.Errorf("github answered with item %d for %d", it.Number, number)
 	}
 	var issueNode struct {
 		NodeID string `json:"node_id"`
@@ -940,15 +938,38 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 		if pr.Number != number || pr.State == "" {
 			return ItemRead{}, fmt.Errorf("github answered with pull request %d (state %q) for %d", pr.Number, pr.State, number)
 		}
-		// The two reads are combined only when they name one pull request: a pull
-		// request's node ID is its issue's, so a path that changed hands between them
-		// shows as two node IDs, and nothing is combined (the stored item stands).
-		var pullNode struct {
+		// The two reads are combined only when both positively name one pull request:
+		// a pull request's node ID is its issue's, so a path that changed hands
+		// between them shows as two node IDs, and an answer naming none proves
+		// nothing. Either way nothing is combined (the stored item stands).
+		var pullID struct {
 			NodeID string `json:"node_id"`
+			Base   struct {
+				Repo struct {
+					FullName string `json:"full_name"`
+				} `json:"repo"`
+			} `json:"base"`
 		}
-		_ = json.Unmarshal(pbody, &pullNode)
-		if issueNode.NodeID != "" && pullNode.NodeID != "" && issueNode.NodeID != pullNode.NodeID {
+		_ = json.Unmarshal(pbody, &pullID)
+		if issueNode.NodeID == "" || pullID.NodeID != issueNode.NodeID {
 			return ItemRead{}, ErrItemChanged
+		}
+		// The same pull request, but it must still be at this path: the repository can
+		// be renamed or the pull redirected between the reads. The pull's base
+		// repository is where it lives; one the pull does not name proves nothing.
+		switch at := pullID.Base.Repo.FullName; {
+		case at == "":
+			return ItemRead{}, fmt.Errorf("github answered pull request %d without its repository", number)
+		case !strings.EqualFold(at, repo):
+			at, err := c.gate(ctx, token, at)
+			if err != nil {
+				return ItemRead{}, err
+			}
+			if !strings.EqualFold(at, repo) {
+				pr.searchItem.IssueID = it.IssueID
+				pr.searchItem.PullRequest = it.PullRequest
+				return movedRead(pr.searchItem, at, viewer), nil
+			}
 		}
 		issue := it
 		it = pr.searchItem
@@ -971,6 +992,16 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 	wi.ID = "github:" + repo + "#" + strconv.Itoa(number)
 	wi.GitHub.Repo = repo
 	return ItemRead{Item: wi, OthersDraft: it.othersDraft(viewer)}, nil
+}
+
+// movedRead is FetchItem's report of an item GitHub serves under another repository
+// now (repo, confirmed public): its ID and repository name where it is, never the path
+// that was read.
+func movedRead(it searchItem, repo, viewer string) ItemRead {
+	wi := it.workItem(reasonsFor(worklist.ReasonInvolved, it, viewer), time.Now().UTC())
+	wi.ID = "github:" + repo + "#" + strconv.Itoa(it.Number)
+	wi.GitHub.Repo = repo
+	return ItemRead{Item: wi}
 }
 
 // Login returns the authenticated user's GitHub login.

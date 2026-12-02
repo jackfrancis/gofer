@@ -133,7 +133,8 @@ marks each observation whose issue ID a stored row under another ID records
 (`worklist.MergeRunItems`) moves the item's thread, read cursor, hidden flag and
 creation time to it from the row that holds them (what a refresh carries, such as a pending review
 request after a partial review search, comes from that item's live row by issue ID,
-`agent.reconcileFetched`), chosen by issue ID inside the
+and from its active row whenever the row at its new ID is a retired copy of it, a
+rename and back, `agent.reconcileFetched`), chosen by issue ID inside the
 store's transaction (`worklist.HoldsOwnerState` on the full rows, never the run's
 threadless read; a live row before an archive, so a source archived by an earlier
 write-back chunk of the same refresh is still found; an empty archive of the item at
@@ -318,7 +319,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`worklist.replyTarget`): the addressed row, or, when its conversation moved while
   the run was in flight (a rename), the row recording the same issue ID (that row's,
   or an item archived from it) whose thread holds the turn by its own ID, never a
-  legacy position key; the chained synthesis is dispatched for that row. A write-back that carries no model proposal or research
+  legacy position key; the chained synthesis is dispatched for that row. A run's
+  first read finds the turn the same way (`worklist.ReadItem`, `movedTurnCandidates`,
+  only when the addressed row lacks it), so a run queued before the move answers the
+  turn where it is now, under that row's ID. A write-back that carries no model proposal or research
   adjustment (`Signals.Proposed` / `Signals.Research`) keeps the stored one
   (`worklist.KeepModelSignals`), and every workload pass sends only the model signal
   it derived (ingest and enrich none, rank only the proposal), never the copy it
@@ -735,9 +739,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   the public-only gate; no search), keeping the stored ID. Every field the pull and
   the issue share (state, merge, draft, title, labels, assignees, author, comments,
   update time) comes from the pull, read after the issue, but only when both name
-  one pull request (the same node ID; otherwise `github.ErrItemChanged`, and nothing
-  is written), and an issue read answered from another repository (a transfer) is
-  reported there, so nothing is written under the old path; one that changes
+  one pull request (both name a node ID, and the same one; otherwise
+  `github.ErrItemChanged`, and nothing is written) still at that path (the pull's
+  base repository; one it does not name fails the read), and an issue or pull read
+  answered from another repository (a transfer, possibly to another number, or a
+  rename between the reads) is reported there, so nothing is written under the old
+  path; one that changes
   between the reads is never recorded half from each and a lagging issue answer
   never stamps its older fields with the pull's newer time (the issue supplies only
   reactions); a review
@@ -1219,7 +1226,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   per-repository call must go through `Client.get` or call `c.gate` itself, and no
   GitHub API request uses `http.Client.Do`, which quotes a malformed redirect `Location`
   in its error: use `apiDo`/`roundTrip`. Test stubs
-  must answer that lookup: wrap the handler in `githubtest.PublicRepos`. Ingest drops
+  must answer that lookup: wrap the handler in `githubtest.PublicRepos` (which also
+  applies `githubtest.OnePull`: issue and pull fixtures naming no node ID are given
+  one, the same at one path, since `FetchItem` combines only reads naming one). Ingest drops
   hits not confirmed public, and an unknown answer makes the fetch incomplete.
 - GitHub sign-in is an OAuth app or a read-only GitHub App (`GITHUB_CLIENT_KIND`,
   ADR 0007). Every write of a stored credential — the callback's `Put`, logout, the

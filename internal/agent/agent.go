@@ -397,15 +397,32 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 func reconcileFetched(fetched, existing []worklist.WorkItem, reviewsComplete bool) (_ []worklist.WorkItem, carried map[string]bool) {
 	carried = make(map[string]bool)
 	prior := make(map[string]worklist.WorkItem, len(existing))
-	live := make(map[int64]worklist.WorkItem) // issue ID -> its newest live row
+	live := make(map[int64]worklist.WorkItem)   // issue ID -> its newest live row
+	active := make(map[int64]worklist.WorkItem) // issue ID -> its newest live row not retired
 	for _, it := range existing {
 		prior[it.ID] = it
-		if id := it.GitHub.IssueID; id != 0 && !strings.Contains(it.ID, "@") && (live[id].ID == "" || it.GitHub.UpdatedAt.After(live[id].GitHub.UpdatedAt)) {
+		id := it.GitHub.IssueID
+		if id == 0 || strings.Contains(it.ID, "@") {
+			continue
+		}
+		if live[id].ID == "" || it.GitHub.UpdatedAt.After(live[id].GitHub.UpdatedAt) {
 			live[id] = it
+		}
+		if it.Meta.CompletedAt.IsZero() && (active[id].ID == "" || it.GitHub.UpdatedAt.After(active[id].GitHub.UpdatedAt)) {
+			active[id] = it
 		}
 	}
 	for i := range fetched {
 		old, ok := prior[fetched[i].ID]
+		if ok && sameItem(old, fetched[i]) && !old.Meta.CompletedAt.IsZero() && fetched[i].GitHub.IssueID != 0 {
+			// The row at its ID is this item, retired there when it moved away (a
+			// rename and back): the item's current evidence (a pending review request,
+			// the last word) is on its active row under the other name, never the
+			// retired copy's, whose request ended with its retirement.
+			if a, has := active[fetched[i].GitHub.IssueID]; has && a.ID != fetched[i].ID {
+				old = a
+			}
+		}
 		if !ok || !sameItem(old, fetched[i]) {
 			// No row of this item at its ID: one under another (its former path, a
 			// repository renamed) is the same item, and what a refresh carries (a

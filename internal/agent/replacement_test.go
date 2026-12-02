@@ -499,7 +499,7 @@ func redirectServer(t *testing.T) *httptest.Server {
 	asNew := func(raw string) string { return strings.ReplaceAll(raw, "o/r", "o/new") }
 	oldHit := withIssueID(tieHit(1, "A", tieOpened, tieAt, false), 101)
 	newHit, newPull := asNew(oldHit), asNew(withIssueID(tiePull(1, "A", tieOpened, tieAt, false), 1101))
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(githubtest.OnePull(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("q")
 		switch {
 		case r.URL.Path == "/user":
@@ -521,7 +521,7 @@ func redirectServer(t *testing.T) *httptest.Server {
 		default:
 			fmt.Fprint(w, `[]`)
 		}
-	}))
+	})))
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -1083,7 +1083,7 @@ func runMoveRefresh(t *testing.T, s *worklist.MemoryStore, involves, reviews []s
 		served[path] = body
 	}
 	direct = served
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(githubtest.OnePull(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("q")
 		p := r.URL.Path
 		switch {
@@ -1115,7 +1115,7 @@ func runMoveRefresh(t *testing.T, s *worklist.MemoryStore, involves, reviews []s
 		default:
 			fmt.Fprint(w, `[]`)
 		}
-	}))
+	})))
 	t.Cleanup(srv.Close)
 	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
 		t.Fatal(err)
@@ -1602,5 +1602,134 @@ func TestRunIngestMovedItemKeepsItsPendingRequest(t *testing.T) {
 	got := getItem(s, "github:o/new#1")
 	if !slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested) {
 		t.Errorf("new path lost pending review request: reasons=%v requester=%q", got.Signals.Reasons, got.Signals.ReviewRequestedBy)
+	}
+}
+
+// (Reproduced in the PR #70 review.) The original dispatch named this row and turn before AEI began the workload.
+func TestConverseQueuedRunFollowsAMovedTurn(t *testing.T) {
+	s, a := seedMoved(t, false, false)
+	ask := a.TurnKey(0)
+	runMoveRefresh(t, s, []string{moveHit(101, "o/new", 1, "A", tieAt)}, nil, nil, nil)
+	if it := getItem(s, "github:o/new#1"); len(it.Thread) != 1 || it.TurnKey(0) != ask {
+		t.Fatal("turn didn't move in setup")
+	}
+	model := &fakeConverser{reply: "the answer"}
+	if err := Run(context.Background(), Params{JobType: JobConverse, ItemID: a.ID, Turn: ask, GitHubBaseURL: deadGitHub(t), Converser: model}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	if !getItem(s, "github:o/new#1").Answered(ask) {
+		t.Fatalf("queued run returned success; model invoked=%t; moved user turn is still unanswered", model.gotUser != "")
+	}
+}
+
+// A cross-repository redirect is evidence the old path is no longer occupied,
+// including when the destination repository allocated another issue number.
+func TestRunIngestTransferToAnotherNumberRetiresThePath(t *testing.T) {
+	s := worklist.NewMemoryStore()
+	old := prItem(1)
+	old.Type = worklist.TypeIssue
+	old.GitHub.IssueID = 202
+	old.GitHub.Title = "former occupant"
+	old.GitHub.UpdatedAt = mustTime(tieAt)
+	old.Signals.OpenedAt = mustTime(tieOpened)
+	s.Seed("owner", old)
+	const stale = `{"id":101,"node_id":"I_A","number":1,"state":"open","repository_url":"https://api.github.com/repos/o/r","title":"issue before transfer","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-02-01T00:00:00Z"}`
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(r.URL.Query().Get("q"), "is:issue"):
+			fmt.Fprint(w, moveSearch([]string{stale}))
+		case r.URL.Path == "/search/issues":
+			fmt.Fprint(w, moveSearch(nil))
+		case r.URL.Path == "/repos/o/r/issues/1":
+			http.Redirect(w, r, "/repos/o/other/issues/37", http.StatusMovedPermanently)
+		case r.URL.Path == "/repos/o/other/issues/37":
+			fmt.Fprint(w, strings.NewReplacer(`"number":1`, `"number":37`, `/repos/o/r`, `/repos/o/other`).Replace(stale))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	if got := getItem(s, old.ID); got.OnRadar() {
+		t.Fatalf("path redirects to o/other#37, but %q still shows issue %d on the radar", old.ID, got.GitHub.IssueID)
+	}
+}
+
+func TestRunIngestRenameBackCarriesTheActiveRequest(t *testing.T) {
+	s, a := seedMoved(t, false, false)
+	hit := moveHit(101, "o/new", 1, "A", tieAt)
+	runMoveRefresh(t, s, []string{hit}, []string{hit}, nil, nil)
+	moved := getItem(s, "github:o/new#1")
+	if !slices.Contains(moved.Signals.Reasons, worklist.ReasonReviewRequested) || !moved.OnRadar() || getItem(s, a.ID).OnRadar() {
+		t.Fatal("bad first-rename setup")
+	}
+	// The repo moved back. There is no evidence the pending review request ended.
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+			fmt.Fprint(w, `{"total_count":0,"items":[],"incomplete_results":true}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "is:pr") && strings.Contains(q, "involves:@me"):
+			fmt.Fprint(w, moveSearch([]string{moveHit(101, "o/r", 1, "A", tieAt)}))
+		case r.URL.Path == "/search/issues":
+			fmt.Fprint(w, moveSearch(nil))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	got := getItem(s, a.ID)
+	if !slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested) {
+		t.Fatalf("active PR before rename back: %v; same PR after partial review search: %v", moved.Signals.Reasons, got.Signals.Reasons)
+	}
+}
+
+// The PRs endpoint can be redirected after the issue read. Two copies of the
+// same node do not establish that it is still served at the old path.
+func TestRunIngestItemPullReadFromAMovedRepository(t *testing.T) {
+	s, a := seedMoved(t, false, false)
+	issue := strings.Replace(moveHit(101, "o/r", 1, "Old title", tieAt), `"id":101`, `"id":101,"node_id":"PR_A"`, 1)
+	pull := strings.ReplaceAll(tiePull(1, "After the rename", tieOpened, tieLater, false), "o/r", "o/other")
+	pull = strings.Replace(pull, `"number":1`, `"number":1,"id":1101,"node_id":"PR_A"`, 1)
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case "/repos/o/r/issues/1":
+			fmt.Fprint(w, issue)
+		case "/repos/o/r/pulls/1":
+			http.Redirect(w, r, "/repos/o/other/pulls/1", http.StatusMovedPermanently)
+		case "/repos/o/other/pulls/1":
+			fmt.Fprint(w, pull)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	_ = Run(context.Background(), Params{JobType: JobIngest, ItemID: a.ID, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner"))
+	got := getItem(s, a.ID)
+	if got.GitHub.Title == "After the rename" {
+		t.Fatalf("bound the new repository's pull response to %s: repo=%s url=%s", a.ID, got.GitHub.Repo, got.GitHub.URL)
+	}
+}
+
+func TestRunIngestItemPullWithoutANodeID(t *testing.T) {
+	s, a := seedMoved(t, false, false)
+	issue := strings.Replace(moveHit(101, "o/r", 1, "A is open", tieAt), `"id":101`, `"id":101,"node_id":"PR_A"`, 1)
+	// Different creation time, independently numbered pull ID, and no comparable node ID.
+	pull := strings.Replace(tiePull(1, "B merged", tieEarlier, tieLater, false), `"state":"open"`, `"id":1202,"state":"closed","merged_at":"`+tieLater+`"`, 1)
+	srv := (&itemGitHub{}).server(t, issue, pull, "[]")
+	_ = Run(context.Background(), Params{JobType: JobIngest, ItemID: a.ID, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner"))
+	if got := getItem(s, a.ID); got.GitHub.Merged {
+		t.Fatalf("merge attributed to issue %d when the second response had no node ID", got.GitHub.IssueID)
 	}
 }
