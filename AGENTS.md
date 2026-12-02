@@ -109,7 +109,14 @@ Ingest leaves out another contributor's draft pull request, whatever the user's
 relationship to it (`github.searchItem.othersDraft`); the user's own drafts stay.
 Hits are reconciled by ID first, and the copy with the newest `updated_at` decides
 the state, since the searches are walked at different moments; GitHub's timestamps
-are to the second, so on a tie the draft wins (`github.newerState`). Copies are
+are to the second, so on a tie a closed copy wins, then a draft (`github.newerState`).
+A hit whose payload says closed or merged is no hit: GitHub's index can keep
+matching an item as `is:open` for a while after it closed, while the payload is
+current (`github.searchItem.closed`). It is reported in `github.Fetch.Closed`, as a
+direct read's confirmed close is, without `AtPath`, and ingest retires the item,
+partial fetch or not, over a stored copy unless that records a newer state, and
+over a stored copy still open at an equal state, since an earlier refresh may have
+stored the closed hit as open work (`agent.confirmedClosures`). Copies are
 grouped by GitHub item (issue ID), across searches and paths, and reasons are merged
 only within one item; the review search's membership is recorded by issue ID, so it
 follows its item and never lands on another. Each item is kept under its

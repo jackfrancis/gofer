@@ -983,11 +983,14 @@ func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried m
 	return items
 }
 
-// confirmedClosures is the write for each close a direct read confirmed at a
-// contested path (github.Fetch.Closed): the item retired with the state and time the
-// read showed, over a stored copy of the same item unless that records a newer state
-// (newerState), and stored retired when the path held no row or another item (which
-// the merge archives), so a later, older open hit cannot put it back.
+// confirmedClosures is the write for each close the fetch saw (github.Fetch.Closed):
+// one a direct read confirmed at a contested path, or a search hit whose payload says
+// closed though the index matched it as open. The item is retired with the state and
+// time the fetch showed, over a stored copy of the same item unless that records a
+// newer state (newerState); a stored copy still open is retired even at an equal
+// state (an earlier refresh may have stored the closed hit as open work), and stored
+// retired when the path held no row or another item (which the merge archives), so a
+// later, older open hit cannot put it back.
 func confirmedClosures(closed map[string]worklist.WorkItem, existing []worklist.WorkItem, now time.Time) []worklist.WorkItem {
 	if len(closed) == 0 {
 		return nil
@@ -998,15 +1001,15 @@ func confirmedClosures(closed map[string]worklist.WorkItem, existing []worklist.
 	}
 	var out []worklist.WorkItem
 	for _, c := range closed {
-		// Read directly at its path just now: the proof a write about an item
-		// archived from this ID needs (MergeRunItems), so a confirmed return that is
-		// closed is recorded, displacing the other item held there.
-		c.GitHub.AtPath = true
+		// A direct read carries GitHubRef.AtPath (read at its path just now): the
+		// proof a write about an item archived from this ID needs (MergeRunItems), so
+		// a confirmed return that is closed is recorded, displacing the other item held
+		// there. A search hit carries none: about an archived item, it is dropped.
 		cur, ok := stored[c.ID]
 		switch {
 		case !ok || !sameItem(cur, c):
 			out = append(out, retire(c, now))
-		case newerState(c, cur):
+		case newerState(c, cur), cur.Meta.CompletedAt.IsZero() && !newerState(cur, c):
 			completed := now
 			if !cur.Meta.CompletedAt.IsZero() {
 				completed = cur.Meta.CompletedAt

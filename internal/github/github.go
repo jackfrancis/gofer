@@ -154,9 +154,13 @@ type Fetch struct {
 	// are kept. A stored row under the former name is that item's old address
 	// (agent.relocate).
 	Renamed map[string]string
-	// Closed maps, by item ID, the paths a direct read settled (two GitHub items
-	// claimed them) to the item there, which the read found closed, newer than the
-	// search's copy: positive evidence, recorded as such by ingest (not an absence).
+	// Closed maps, by item ID, the items the fetch saw closed: positive evidence,
+	// recorded as such by ingest (not an absence), partial fetch or not. Two sources:
+	// a direct read that settled a path two GitHub items claimed and found the item
+	// there closed, newer than the search's copy (marked GitHubRef.AtPath, since it was
+	// read at its path); and a search hit whose own payload says closed or merged,
+	// which GitHub's index can still match as open for a while after the item closed
+	// (searchItem.closed). Neither is in Items, so neither counts as open work.
 	Closed map[string]worklist.WorkItem
 	// Viewer is the signed-in user's login the fetch judged relationships against,
 	// also for reading the items the owner added by hand (Client.Item) the way a hit
@@ -327,6 +331,7 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 					// hit later cannot undo it.
 					wi := read.workItem(h.reasons, now)
 					wi.ID, wi.GitHub.Repo = path, cands[0].repo
+					wi.GitHub.AtPath = true // read directly at its path just now
 					if closed == nil {
 						closed = make(map[string]worklist.WorkItem)
 					}
@@ -349,6 +354,16 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		}
 		wi := h.item.workItem(rs, now)
 		wi.ID, wi.GitHub.Repo = path, repo
+		if h.item.closed() {
+			// Matched as open by a lagging index, but closed: not open work. Like a
+			// confirmed close, it is reported (Fetch.Closed) for ingest to retire, and
+			// it is no hit, so it proves nothing open (not read at its path: no AtPath).
+			if closed == nil {
+				closed = make(map[string]worklist.WorkItem)
+			}
+			closed[path] = wi
+			continue
+		}
 		if h.item.othersDraft(viewer) {
 			if drafts == nil {
 				drafts = make(map[string]worklist.WorkItem)
@@ -401,14 +416,24 @@ func (c *Client) issueAt(ctx context.Context, token, repo string, number int) (i
 
 // newerState reports whether search hit a, for the same item as b, is its newer
 // state. The newer updated_at wins. GitHub reports timestamps to the second, so two
-// states can share one: on such a tie a draft beats a ready copy, so the answer never
-// depends on which search returned first, and the item stays off the worklist until
-// a later read shows it ready.
+// states can share one: on such a tie a closed copy beats an open one, then a draft
+// beats a ready copy, so the answer never depends on which search returned first, and
+// the item stays off the worklist until a later read shows it open or ready.
 func newerState(a, b searchItem) bool {
 	if c := a.UpdatedAt.Compare(b.UpdatedAt); c != 0 {
 		return c > 0
 	}
+	if ac, bc := a.closed(), b.closed(); ac != bc {
+		return ac
+	}
 	return a.Draft && !b.Draft
+}
+
+// closed reports a hit whose payload says the item is closed or merged. The search
+// asks for is:open, but GitHub's index can keep matching an item as open for a while
+// after it closed, while the payload it returns is current.
+func (it searchItem) closed() bool {
+	return strings.EqualFold(it.State, "closed") || it.PullRequest != nil && it.PullRequest.MergedAt != nil
 }
 
 // appendReason adds r to rs if not already present, keeping reasons unique and in
