@@ -40,25 +40,37 @@ type addedReads struct {
 
 // readAdded reads, one request each, every open item the owner added by hand
 // (worklist.WorkItem.AddedAt) that the fetch did not return (fetched is every hit,
-// stale copies included). The searches cannot be trusted to find an added item (it
+// stale copies included). An added item the searches saw as another contributor's
+// draft (drafts, github.Fetch.OthersDrafts) needs no read: that observation passed
+// the public-only gate, and it keeps what the searches showed, a review request
+// included, which a direct read cannot tell, so it joins the hits as it is. The searches cannot be trusted to find an added item (it
 // may not involve the owner at all), so it is never retired for being absent from
 // them (retireMissing and retireDrafts skip it): only GitHub's own answer that it is
 // closed or gone retires it, whether or not the fetch was complete. A read that
 // fails otherwise leaves the item as stored until the next refresh. Hidden added
 // items are read too, so one that closes leaves the hidden section.
-func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched, existing []worklist.WorkItem, now time.Time) addedReads {
+func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched []worklist.WorkItem, drafts map[string]worklist.WorkItem, existing []worklist.WorkItem, now time.Time) addedReads {
 	seen := make(map[string]bool, len(fetched))
 	for _, it := range fetched {
 		seen[it.ID] = true
 	}
 	var todo []worklist.WorkItem
-	for _, it := range existing {
-		if it.Source == "github" && it.IsAdded() && it.Meta.CompletedAt.IsZero() && !seen[it.ID] {
-			todo = append(todo, it)
-		}
-	}
 	var out addedReads
+	for _, it := range existing {
+		if it.Source != "github" || !it.IsAdded() || !it.Meta.CompletedAt.IsZero() || seen[it.ID] {
+			continue
+		}
+		if d, ok := drafts[it.ID]; ok {
+			if !slices.Contains(d.Signals.Reasons, worklist.ReasonAdded) {
+				d.Signals.Reasons = append(slices.Clone(d.Signals.Reasons), worklist.ReasonAdded)
+			}
+			out.open = append(out.open, d)
+			continue
+		}
+		todo = append(todo, it)
+	}
 	if len(todo) == 0 {
+		slices.SortFunc(out.open, func(a, b worklist.WorkItem) int { return strings.Compare(a.ID, b.ID) })
 		return out
 	}
 	rctx, cancel := reserveContext(ctx, addedReserve)

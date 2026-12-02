@@ -50,10 +50,22 @@ import (
 // stored copy and takes everything else from the run. A new item carries no owner
 // state: a run cannot create a thread. A field the run read cut to size (Project)
 // and returned unchanged takes its stored value again.
+//
+// Whether the owner added an item (AddedAt) is theirs, and the "added" reason is
+// derived from it here, whatever the run sent (SyncAddedReason). Two rules guard it:
+// a write that would retire an added item stands only if its run read the add now
+// stored (StaleRetirement), so a refresh that read the item before the owner added
+// it cannot take it off the radar; and a retired added item that a search finds
+// open again resumes being tracked only within MaxAddedItems, otherwise it comes
+// back as an ordinary item.
 func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	stored := make(map[string]WorkItem, len(current))
+	openAdded := 0
 	for _, it := range current {
 		stored[it.ID] = it
+		if it.IsAdded() && it.Meta.CompletedAt.IsZero() {
+			openAdded++
+		}
 	}
 	out := make([]WorkItem, 0, len(incoming))
 	for _, it := range incoming {
@@ -64,6 +76,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.ThreadReadThrough = ""
 			it.Meta.HiddenAt = time.Time{}
 			it.AddedAt = time.Time{}
+			SyncAddedReason(&it)
 			it.Projected = nil
 			read, readBase, readRev := carriedCIRead(&it)
 			SettleCI(&it, WorkItem{}, read, readBase, readRev)
@@ -71,12 +84,25 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			out = append(out, it)
 			continue
 		}
+		if StaleRetirement(it, old) {
+			continue // the item stays as stored
+		}
 		restoreProjected(&it, old)
 		it.Thread = old.Thread
 		it.ThreadReadAt = old.ThreadReadAt
 		it.ThreadReadThrough = old.ThreadReadThrough
 		it.Meta.HiddenAt = old.Meta.HiddenAt
 		it.AddedAt = old.AddedAt
+		if it.IsAdded() && !old.Meta.CompletedAt.IsZero() && it.Meta.CompletedAt.IsZero() {
+			// A retired added item reopened, found by a search: it is tracked again
+			// only while the owner has room for another added item.
+			if openAdded >= MaxAddedItems {
+				it.AddedAt = time.Time{}
+			} else {
+				openAdded++
+			}
+		}
+		SyncAddedReason(&it)
 		if !old.CreatedAt.IsZero() {
 			it.CreatedAt = old.CreatedAt
 		}

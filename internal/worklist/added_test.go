@@ -118,3 +118,102 @@ func TestAddedReasonScores(t *testing.T) {
 		t.Errorf("relevance %v, %+v", got, c)
 	}
 }
+
+// A refresh that read an item before the owner added it cannot retire it: the
+// write is dropped. A run that read the add can (GitHub showed it closed).
+func TestMergeDropsStaleRetirementOfAddedItem(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	before := freshAdded(1) // what the run read: not added yet
+	current, got := AddItem([]WorkItem{before}, freshAdded(1), at)
+	if got != AddKept {
+		t.Fatalf("setup: %v", got)
+	}
+	stale := before
+	stale.Meta.CompletedAt = at.Add(time.Minute)
+	if out := MergeRunItems(current, []WorkItem{stale}); len(out) != 0 {
+		t.Errorf("a retirement made before the add was applied: %+v", out)
+	}
+	// An earlier add's AddedAt is not this add's either.
+	earlier := stale
+	earlier.AddedAt = at.Add(-time.Hour)
+	if out := MergeRunItems(current, []WorkItem{earlier}); len(out) != 0 {
+		t.Errorf("a retirement made before a re-add was applied: %+v", out)
+	}
+	current2 := current[0]
+	current2.AddedAt = at
+	informed := current2
+	informed.Meta.CompletedAt = at.Add(time.Minute)
+	if out := MergeRunItems([]WorkItem{current2}, []WorkItem{informed}); len(out) != 1 || out[0].Meta.CompletedAt.IsZero() {
+		t.Errorf("a retirement made over the add was dropped: %+v", out)
+	}
+	// Items nobody added retire as before.
+	plain := freshAdded(2)
+	gone := plain
+	gone.Meta.CompletedAt = at
+	if out := MergeRunItems([]WorkItem{plain}, []WorkItem{gone}); len(out) != 1 || out[0].Meta.CompletedAt.IsZero() {
+		t.Errorf("an ordinary retirement was dropped: %+v", out)
+	}
+}
+
+// The "added" reason follows AddedAt, whatever a run sends.
+func TestMergeDerivesAddedReason(t *testing.T) {
+	at := time.Now()
+	stored := freshAdded(1)
+	stored.AddedAt = at
+	hit := freshAdded(1) // a search hit: author only
+	if out := MergeRunItems([]WorkItem{stored}, []WorkItem{hit}); !slices.Contains(out[0].Signals.Reasons, ReasonAdded) {
+		t.Errorf("a search hit of an added item lost the reason: %v", out[0].Signals.Reasons)
+	}
+	claim := freshAdded(2)
+	claim.Signals.Reasons = []Reason{ReasonAdded}
+	if out := MergeRunItems([]WorkItem{freshAdded(2)}, []WorkItem{claim}); slices.Contains(out[0].Signals.Reasons, ReasonAdded) {
+		t.Errorf("a run claimed the reason: %v", out[0].Signals.Reasons)
+	}
+	if out := MergeRunItems(nil, []WorkItem{claim}); slices.Contains(out[0].Signals.Reasons, ReasonAdded) {
+		t.Errorf("a new item claimed the reason: %v", out[0].Signals.Reasons)
+	}
+}
+
+// A retired added item a search finds open again is tracked again only within the
+// limit; past it, it comes back as an ordinary item.
+func TestMergeReopenedAddedItemRespectsLimit(t *testing.T) {
+	at := time.Now()
+	var current []WorkItem
+	for i := range MaxAddedItems {
+		it := freshAdded(1000 + i)
+		it.AddedAt = at
+		current = append(current, it)
+	}
+	retired := freshAdded(1)
+	retired.AddedAt = at
+	retired.Meta.CompletedAt = at
+	current = append(current, retired)
+	out := MergeRunItems(current, []WorkItem{freshAdded(1)})
+	if out[0].IsAdded() || slices.Contains(out[0].Signals.Reasons, ReasonAdded) || !out[0].Meta.CompletedAt.IsZero() {
+		t.Errorf("past the limit: added %v, reasons %v", out[0].AddedAt, out[0].Signals.Reasons)
+	}
+	current[0].Meta.CompletedAt = at // room for one
+	if out := MergeRunItems(current, []WorkItem{freshAdded(1)}); !out[0].IsAdded() {
+		t.Error("within the limit, a reopened added item must be tracked again")
+	}
+}
+
+// A hidden item gofer retired, confirmed open by Add Work, goes back to the hidden
+// section (still hidden, unscored) so its Unhide is reachable.
+func TestAddItemHiddenReopened(t *testing.T) {
+	at := time.Now()
+	hidden := freshAdded(1)
+	HideItem(&hidden, at.Add(-time.Hour))
+	hidden.Meta.CompletedAt = at.Add(-time.Minute)
+	out, got := AddItem([]WorkItem{hidden}, freshAdded(1), at)
+	if got != AddHiddenReopened || len(out) != 1 {
+		t.Fatalf("%v %+v", got, out)
+	}
+	it := out[0]
+	if !it.InHiddenList() || !it.IsAdded() || !it.Meta.HiddenAt.Equal(hidden.Meta.HiddenAt) || len(it.Signals.Reasons) != 0 {
+		t.Errorf("reopened hidden item: %+v", it)
+	}
+	if out, got := AddItem(out, freshAdded(1), at); got != AddHidden || out != nil {
+		t.Errorf("in the hidden section: %v %+v", got, out)
+	}
+}

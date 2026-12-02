@@ -167,3 +167,72 @@ func TestRetireDraftsSkipsAddedItems(t *testing.T) {
 		t.Errorf("retireDrafts touched an added item: %+v", out)
 	}
 }
+
+// A refresh that read the stored items before the owner added one cannot retire
+// it for being absent from the searches: the write lands after the add and is
+// dropped, so the item stays on the radar and the next refresh reads it.
+func TestRunIngestInFlightCannotRetireNewAdd(t *testing.T) {
+	reads := map[int]int{}
+	srv := addedServer(t, false, map[int]any{20: issueJSON(20, "open", "")}, reads)
+	defer srv.Close()
+	sink := &memSink{items: []worklist.WorkItem{prItem(7), prItem(20)}}
+	sink.beforeIngest = func() {
+		out, got := worklist.AddItem(sink.items, prItem(20), time.Now().UTC())
+		if got != worklist.AddKept {
+			t.Fatalf("setup: %v", got)
+		}
+		sink.put(out)
+	}
+	params := Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()}
+	if err := Run(context.Background(), params, fakeVendor{token: "tok"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if got := itemByID(t, sink.items, "github:o/r#20"); !got.OnRadar() || !got.IsAdded() {
+		t.Fatalf("the in-flight refresh retired the new add: completed %v, added %v", got.Meta.CompletedAt, got.AddedAt)
+	}
+	if err := Run(context.Background(), params, fakeVendor{token: "tok"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if got := itemByID(t, sink.items, "github:o/r#20"); !got.OnRadar() || reads[20] != 1 {
+		t.Errorf("next refresh: on radar %v, direct reads %d", got.OnRadar(), reads[20])
+	}
+}
+
+// An added item a complete review-requested search returned as another
+// contributor's draft keeps that request: the search observation is used as the
+// hit, since a direct read cannot show a review request.
+func TestRunIngestAddedDraftKeepsReviewRequest(t *testing.T) {
+	draft := `{"number":7,"title":"D","html_url":"u","repository_url":"https://api.github.com/repos/o/r","user":{"login":"someone"},"draft":true,"state":"open","pull_request":{"url":"x"}}`
+	reads := 0
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case "/search/issues":
+			if strings.Contains(r.URL.Query().Get("q"), "review-requested:@me") {
+				fmt.Fprintf(w, `{"items":[%s],"total_count":1}`, draft)
+			} else {
+				fmt.Fprint(w, `{"items":[],"total_count":0}`)
+			}
+		case "/repos/o/r/issues/7":
+			reads++
+			fmt.Fprint(w, draft)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	}))
+	defer srv.Close()
+	item := addedPR(7, time.Now())
+	item.Signals.Reasons = append(item.Signals.Reasons, worklist.ReasonReviewRequested)
+	sink := &memSink{items: []worklist.WorkItem{item}}
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	got := itemByID(t, sink.items, item.ID)
+	if !got.OnRadar() || !got.GitHub.Draft || !slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested) || !slices.Contains(got.Signals.Reasons, worklist.ReasonAdded) {
+		t.Errorf("added draft: on radar %v, draft %v, reasons %v", got.OnRadar(), got.GitHub.Draft, got.Signals.Reasons)
+	}
+	if reads != 0 {
+		t.Errorf("an added draft the searches saw was read again directly (%d)", reads)
+	}
+}

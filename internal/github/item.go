@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/jackfrancis/gofer/internal/worklist"
@@ -22,7 +23,9 @@ var ErrItemGone = errors.New("the item is gone from GitHub, or no longer public"
 // hit would be: the relationships its payload proves to viewer, with
 // worklist.ReasonAdded beside them. Unlike a hit, another contributor's draft is
 // returned: the owner asked for it by name. The item's ID comes from the repository
-// GitHub answers with, so a renamed repository's item carries its new name.
+// GitHub answers with, so a renamed repository's item carries its new name (the
+// caller compares IDs); an answer for another number, an issue transferred to
+// another repository, is ErrItemGone.
 func (c *Client) Item(ctx context.Context, token, repo string, number int, viewer string) (worklist.WorkItem, error) {
 	if number <= 0 {
 		return worklist.WorkItem{}, ErrItemGone
@@ -54,8 +57,14 @@ func (c *Client) Item(ctx context.Context, token, repo string, number int, viewe
 	if err := json.Unmarshal(body, &it); err != nil {
 		return worklist.WorkItem{}, fmt.Errorf("read %s#%d: %w", repo, number, err)
 	}
-	if it.Number != number || it.repo() == "" {
-		return worklist.WorkItem{}, fmt.Errorf("read %s#%d: GitHub answered with another item", repo, number)
+	if it.Number <= 0 || it.repo() == "" || strings.Contains(it.repo(), "://") {
+		return worklist.WorkItem{}, fmt.Errorf("read %s#%d: unreadable answer", repo, number)
+	}
+	if it.Number != number {
+		// GitHub redirected to another number (an issue transferred to another
+		// repository; getIssue followed it only to a public one): the item asked for
+		// is no longer there.
+		return worklist.WorkItem{}, ErrItemGone
 	}
 	reasons := reasonsFor(worklist.ReasonAdded, it, viewer)
 	return it.workItem(reasons, time.Now().UTC()), nil

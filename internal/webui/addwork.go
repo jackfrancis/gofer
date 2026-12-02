@@ -190,6 +190,7 @@ var addNotices = map[string]string{
 	"kept":        "%s is already on your radar. gofer will now keep it there while it is open.",
 	"already":     "%s is already on your radar.",
 	"hidden":      "%s is in your hidden items. Unhide it there to bring it back.",
+	"reopened":    "%s is open again and back in your hidden items. Unhide it there to bring it back.",
 	"full":        "You already added " + strconv.Itoa(worklist.MaxAddedItems) + " open items, the most gofer tracks by hand. %s was not added.",
 	"invalid":     "Paste a GitHub issue or pull request link, or type owner/repo#number.",
 	"notfound":    "gofer could not find %s on a public repository. gofer works with public repositories only.",
@@ -201,7 +202,7 @@ var addNotices = map[string]string{
 }
 
 // addSucceeded names the outcomes that leave the item on the radar.
-var addSucceeded = map[string]bool{"new": true, "returned": true, "kept": true, "already": true}
+var addSucceeded = map[string]bool{"new": true, "returned": true, "kept": true, "already": true, "hidden": true, "reopened": true}
 
 // addWorkNotice returns the radar's notice for the Add Work outcome in the query,
 // whether it is a failure (the box is then refilled with the item, AddWorkRef), and
@@ -286,7 +287,8 @@ func (h *Handler) AddWork(w http.ResponseWriter, r *http.Request) {
 	}
 	code := map[worklist.AddOutcome]string{
 		worklist.AddNew: "new", worklist.AddReturned: "returned", worklist.AddKept: "kept",
-		worklist.AddAlready: "already", worklist.AddHidden: "hidden", worklist.AddFull: "full",
+		worklist.AddAlready: "already", worklist.AddHidden: "hidden", worklist.AddHiddenReopened: "reopened",
+		worklist.AddFull: "full",
 	}[outcome]
 	if outcome == worklist.AddNew || outcome == worklist.AddReturned {
 		// The item has no signals or score yet; a refresh fills it in, the next one

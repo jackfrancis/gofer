@@ -46,12 +46,18 @@ const (
 	// AddHidden changed nothing: the owner hid the item, and only Unhide brings it
 	// back.
 	AddHidden
+	// AddHiddenReopened recorded that a hidden item gofer had retired is open
+	// again, so it is back in the hidden section, still hidden, where Unhide brings
+	// it back, and tracked as added. It carries no score, as a hidden item never does.
+	AddHiddenReopened
 	// AddFull changed nothing: the owner already has MaxAddedItems open added items.
 	AddFull
 )
 
 // Changed reports whether the outcome wrote the item.
-func (o AddOutcome) Changed() bool { return o == AddNew || o == AddReturned || o == AddKept }
+func (o AddOutcome) Changed() bool {
+	return o == AddNew || o == AddReturned || o == AddKept || o == AddHiddenReopened
+}
 
 // AddItem applies the owner's Add Work to their current items, for Store.Update:
 // fresh is the item as GitHub showed it a moment ago (open, on a public repository,
@@ -64,6 +70,8 @@ func (o AddOutcome) Changed() bool { return o == AddNew || o == AddReturned || o
 // keeps its thread, read cursor and creation time; a retired one's CI summary is
 // kept marked Stale, as unhiding keeps it, and its review mark is dropped until
 // enrich reads it again. An item on the radar keeps everything but gains the mark.
+// A hidden item stays hidden: one in the hidden section is left alone, and one gofer
+// retired is put back there, open, since GitHub just showed it open.
 func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddOutcome) {
 	open := 0
 	idx := -1
@@ -78,7 +86,7 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 	if idx >= 0 {
 		it := current[idx]
 		switch {
-		case it.IsHidden():
+		case it.InHiddenList():
 			return nil, AddHidden
 		case it.OnRadar() && it.IsAdded():
 			return nil, AddAlready
@@ -87,6 +95,17 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 			return nil, AddFull
 		}
 		it.AddedAt = at
+		if it.IsHidden() {
+			// Hidden and retired, now confirmed open: back in the hidden section, so
+			// the Unhide the notice points to is there. Hiding stays the owner's.
+			it.Type = fresh.Type
+			it.GitHub = fresh.GitHub
+			it.GitHub.CI, it.GitHub.MyReview = nil, nil
+			it.Signals = Signals{Labels: slices.Clone(fresh.Signals.Labels)}
+			it.Meta = Metadata{HiddenAt: it.Meta.HiddenAt}
+			it.UpdatedAt = at
+			return []WorkItem{it}, AddHiddenReopened
+		}
 		if it.OnRadar() {
 			if !slices.Contains(it.Signals.Reasons, ReasonAdded) {
 				it.Signals.Reasons = append(slices.Clone(it.Signals.Reasons), ReasonAdded)
@@ -130,4 +149,29 @@ func addedSignals(s Signals) Signals {
 		reasons = append(reasons, ReasonAdded)
 	}
 	return Signals{Reasons: reasons, Labels: slices.Clone(s.Labels)}
+}
+
+// SyncAddedReason makes ReasonAdded match the item's AddedAt: present on an item
+// the owner added, absent otherwise. The reason follows the owner's state, never a
+// run's word, so a search hit of an added item keeps it and a run cannot claim it.
+func SyncAddedReason(w *WorkItem) {
+	has := slices.Contains(w.Signals.Reasons, ReasonAdded)
+	switch {
+	case w.IsAdded() && !has:
+		w.Signals.Reasons = append(slices.Clone(w.Signals.Reasons), ReasonAdded)
+	case !w.IsAdded() && has:
+		w.Signals.Reasons = slices.DeleteFunc(slices.Clone(w.Signals.Reasons), func(r Reason) bool { return r == ReasonAdded })
+	}
+}
+
+// StaleRetirement reports whether a run's write-back incoming would retire the
+// added item stored now, although the run did not read the add stored (its copy
+// carries the AddedAt it read: none, or an earlier add's). That run decided before
+// the owner added the item, by an absence from the searches or a draft seen there,
+// which says nothing about an item the owner asked for by name, so the write is
+// dropped and the item stays on the radar. A runtime that does not know AddedAt
+// sends none, so it can never retire an added item.
+func StaleRetirement(incoming, stored WorkItem) bool {
+	return stored.IsAdded() && stored.Meta.CompletedAt.IsZero() &&
+		!incoming.Meta.CompletedAt.IsZero() && !incoming.AddedAt.Equal(stored.AddedAt)
 }

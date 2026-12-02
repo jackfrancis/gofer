@@ -24,6 +24,10 @@ func TestItem(t *testing.T) {
 			w.WriteHeader(http.StatusGone)
 		case "/repos/o/r/issues/7":
 			w.WriteHeader(http.StatusInternalServerError)
+		case "/repos/o/r/issues/8":
+			http.Redirect(w, r, "/repos/o/moved/issues/41", http.StatusMovedPermanently)
+		case "/repos/o/moved/issues/41":
+			_, _ = w.Write([]byte(`{"number":41,"state":"open","repository_url":"https://api.github.com/repos/o/moved"}`))
 		default:
 			githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) }).ServeHTTP(w, r)
 		}

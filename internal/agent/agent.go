@@ -277,7 +277,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// directly: an open one joins the hits, and one GitHub shows closed or gone is
 	// retired, partial fetch or not (readAdded). Retirement by absence skips them.
 	now := time.Now().UTC()
-	added := readAdded(ctx, gh, holder.Token(), fetch.Viewer, fetch.Items, existing, now)
+	added := readAdded(ctx, gh, holder.Token(), fetch.Viewer, fetch.Items, fetch.OthersDrafts, existing, now)
 	if rerr := holder.Reconnect(); rerr != nil {
 		return fmt.Errorf("read added items: %w", rerr)
 	}
