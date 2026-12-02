@@ -200,21 +200,33 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	// one-item refresh): which referenced items are on the radar, and every other
 	// item's copy of what this pass reads, which it settles too (others), though
 	// only the targets' references are looked up.
-	all, allRefs := items, commentRefs
+	// If that radar cannot be read, within the time kept for writing back, the stage
+	// is left to a later pass: a result recorded on this item alone would leave every
+	// other parent's copy unsettled.
+	all, allRefs, judge := items, commentRefs, true
 	if p.ItemID != "" {
-		radar, err := readAll(ctx, p, sink, worklist.Selection{Open: true})
+		rctx, cancel := reserveContext(ctx, enrichReserve)
+		radar, err := readAll(rctx, p, sink, worklist.Selection{Open: true})
+		cancel()
 		if err != nil {
-			p.logger().Warn("enrich: could not read the radar for references; judging the item's alone", "err", err)
+			p.logger().Warn("enrich: could not read the radar for references; leaving them to a later pass", "err", err)
+			judge = false
 		}
 		all, allRefs = withRadar(items, commentRefs, radar)
 	}
-	fresh, refSkipped := readRefInfo(ctx, gh, token, all, allRefs, len(items))
+	var (
+		fresh      map[string]refRead
+		refSkipped int
+	)
 	upd := make([][]worklist.RefSummary, len(all))
-	for i := range all {
-		upd[i] = refInfoUpdate(all[i], allRefs[i], fresh)
+	if judge {
+		fresh, refSkipped = readRefInfo(ctx, gh, token, all, allRefs, len(items))
+		for i := range all {
+			upd[i] = refInfoUpdate(all[i], allRefs[i], fresh)
+		}
+		// Details another item's later check contradicts are superseded.
+		settleRefInfo(all, allRefs, upd)
 	}
-	// Details another item's later check contradicts are superseded.
-	settleRefInfo(all, allRefs, upd)
 	infoChanged := make([]bool, len(items))
 	for i := range items {
 		if len(upd[i]) > 0 {

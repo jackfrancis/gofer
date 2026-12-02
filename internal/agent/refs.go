@@ -316,13 +316,17 @@ func withRadar(items []worklist.WorkItem, commentRefs []*worklist.RefList, radar
 }
 
 // refsOnly is the write-back of an item this pass did not enrich, carrying only the
-// referenced items' details it settled (upd): nothing else it read (the signals the
-// store merges stand as read, as for any enrich write-back), and no references,
-// CI, review mark or model signal, so the merge keeps the stored ones.
+// referenced items' details it settled (upd), marked reference-only
+// (GitHubRef.RefsOnly): the merge applies that RefInfo to the item's current stored
+// row, if it is still the same GitHub item, and nothing else, so a human override, a
+// hide or unhide, or signals written since stand. The rest of the copy is the one
+// read, with no references, CI, review mark or model signal, which is what a web
+// tier from before RefsOnly merges in full.
 func refsOnly(it worklist.WorkItem, upd []worklist.RefSummary) worklist.WorkItem {
 	clearModelSignals(&it.Signals)
 	it.GitHub.BodyRefs, it.GitHub.CommentRefs, it.GitHub.RefInfo = nil, nil, upd
 	it.GitHub.CI, it.GitHub.MyReview = nil, nil
+	it.GitHub.RefsOnly = true
 	return it
 }
 

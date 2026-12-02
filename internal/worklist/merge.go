@@ -94,6 +94,19 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		}
 	}
 	incoming = lastPerID(incoming)
+	// A reference-only write (GitHubRef.RefsOnly) touches the stored row's
+	// referenced-item details alone, and only while that row is the same GitHub item;
+	// nothing else of the write counts, and it takes no part in what follows.
+	var refsOnly []WorkItem
+	incoming = slices.DeleteFunc(slices.Clone(incoming), func(it WorkItem) bool {
+		if !it.GitHub.RefsOnly {
+			return false
+		}
+		if old, ok := stored[it.ID]; ok && SameGitHubItem(old, it) {
+			refsOnly = append(refsOnly, withRefInfo(old, it.GitHub.RefInfo))
+		}
+		return true
+	})
 	// A retirement of an open added item in this write-back frees its slot before any
 	// reopening below claims one, whatever their order in the batch.
 	for _, it := range incoming {
@@ -246,7 +259,17 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		}
 		out = append(out, it)
 	}
-	return out
+	return append(out, refsOnly...)
+}
+
+// withRefInfo is stored with the referenced items' details info folded in
+// (KeepReferences), everything else as stored.
+func withRefInfo(stored WorkItem, info []RefSummary) WorkItem {
+	inc := WorkItem{GitHub: GitHubRef{RefInfo: info}}
+	KeepReferences(&inc, stored)
+	stored.GitHub.RefInfo = inc.GitHub.RefInfo
+	stored.GitHub.RefsOnly = false
+	return stored
 }
 
 // HoldsOwnerState reports whether a stored row holds a conversation or the owner's

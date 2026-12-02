@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -419,11 +420,11 @@ func TestSettleRefInfoMovedOnToRadarItem(t *testing.T) {
 	}
 }
 
-// A one-item enrich judges references owner-wide: a referenced item on the radar is
-// not looked up, and what the item's lookups find reaches every other item naming
-// the same issue, so a deletion found there leaves no other parent's cached details
-// standing. Only the item's own references are looked up.
-func TestRunEnrichOneItemSettlesOwnerWide(t *testing.T) {
+// oneItemRefs is a server answering every referenced issue 410 (recording the
+// lookups) and two items naming ext/r#9 with cached details, the second also naming
+// ext/r#10 and carrying a human override; the first names the second too.
+func oneItemRefs(t *testing.T) (*httptest.Server, *memSink, func() []string) {
+	t.Helper()
 	var (
 		mu      sync.Mutex
 		lookups []string
@@ -445,15 +446,31 @@ func TestRunEnrichOneItemSettlesOwnerWide(t *testing.T) {
 		}
 		githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`[]`)) }).ServeHTTP(w, r)
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	x, b := worklist.RefKey{Repo: "ext/r", Number: 9}, worklist.RefKey{Repo: "o/r", Number: 2}
 	cached := worklist.RefSummary{Repo: "ext/r", Number: 9, Type: worklist.TypeIssue, Title: "Deleted", State: "open", CheckedAt: time.Unix(100, 0).UTC()}
 	sink := &memSink{items: []worklist.WorkItem{
 		{ID: "github:o/r#1", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1,
 			BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{x, b}}, RefInfo: []worklist.RefSummary{cached}}},
-		{ID: "github:o/r#2", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 2, Title: "B",
-			BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{x, {Repo: "ext/r", Number: 10}}}, RefInfo: []worklist.RefSummary{cached}}},
+		{ID: "github:o/r#2", Source: "github", Meta: worklist.Metadata{Origin: worklist.OriginUser, Priority: "P0"},
+			GitHub: worklist.GitHubRef{Repo: "o/r", Number: 2, Title: "B",
+				BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{x, {Repo: "ext/r", Number: 10}}}, RefInfo: []worklist.RefSummary{cached}}},
 	}}
+	return srv, sink, func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(lookups) }
+}
+
+// A one-item enrich judges references owner-wide: a referenced item on the radar is
+// not looked up, and what the item's lookups find reaches every other item naming
+// the same issue, so a deletion found there leaves no other parent's cached details
+// standing. Only the item's own references are looked up, and another item's write
+// is reference-only: its override, and what landed on it meanwhile, stand.
+func TestRunEnrichOneItemSettlesOwnerWide(t *testing.T) {
+	srv, sink, lookups := oneItemRefs(t)
+	x := worklist.RefKey{Repo: "ext/r", Number: 9}
+	sink.beforeIngest = func() { // landed on B meanwhile: an unhide
+		sink.items[1].Meta.AwaitingRefresh = true
+		sink.items[1].Signals.Labels = []string{"fresh"}
+	}
 	if err := Run(context.Background(),
 		Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(), ItemID: "github:o/r#1"},
 		fakeVendor{token: "t"}, sink); err != nil {
@@ -464,12 +481,39 @@ func TestRunEnrichOneItemSettlesOwnerWide(t *testing.T) {
 			t.Errorf("item %d: ext/r#9 = %+v, want the deletion to have reached it", i, s)
 		}
 	}
-	if sink.items[1].GitHub.Title != "B" {
-		t.Errorf("the other item's write-back changed its GitHub fields: %+v", sink.items[1].GitHub)
+	if b := sink.items[1]; b.Meta.Origin != worklist.OriginUser || b.Meta.Priority != "P0" || !b.Meta.AwaitingRefresh ||
+		!slices.Equal(b.Signals.Labels, []string{"fresh"}) || b.GitHub.Title != "B" {
+		t.Errorf("the other item's write-back changed more than its references: %+v %+v", b.Meta, b.Signals)
 	}
-	for _, p := range lookups {
+	for _, p := range lookups() {
 		if strings.HasSuffix(p, "/issues/2") || strings.HasSuffix(p, "/issues/10") {
 			t.Errorf("looked up %s: on the radar, or not the item's own reference", p)
+		}
+	}
+}
+
+// failSelect is a sink whose selections fail: the owner-wide radar cannot be read.
+type failSelect struct{ *memSink }
+
+func (failSelect) Select(context.Context, worklist.Selection) ([]worklist.WorkItem, string, error) {
+	return nil, "", errors.New("store unavailable")
+}
+
+// When the radar cannot be read, a one-item enrich leaves references to a later
+// pass rather than record a result on its item alone.
+func TestRunEnrichOneItemDefersRefsWithoutRadar(t *testing.T) {
+	srv, sink, lookups := oneItemRefs(t)
+	if err := Run(context.Background(),
+		Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(), ItemID: "github:o/r#1"},
+		fakeVendor{token: "t"}, failSelect{sink}); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookups(); len(got) != 0 {
+		t.Errorf("looked up %v without the radar", got)
+	}
+	for i, it := range sink.items {
+		if s, _ := it.GitHub.RefSummaryFor(worklist.RefKey{Repo: "ext/r", Number: 9}); !s.Displayable() || !s.CheckedAt.Equal(time.Unix(100, 0).UTC()) {
+			t.Errorf("item %d: ext/r#9 = %+v, want it untouched", i, s)
 		}
 	}
 }

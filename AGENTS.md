@@ -958,7 +958,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   repository confirmed private, a 404 or 410); a 403, at the address asked or at a
   redirect's destination, is an attempt that read nothing (Unread). All three
   are kept like CI (`worklist.KeepReferences`): only the refresh sends `BodyRefs` (a retirement from a fresh read too,
-  `agent.retireRead`, an empty list included; one inferred from absence sends none), only
+  `agent.retireRead`, an empty list included, and an existing pull request found a
+  draft, `retireDrafts`; one inferred from absence sends none, and nothing of a
+  different GitHub issue at a reused path is copied onto the stored item), only
   enrich the other two, and `RefInfo` carries only what that enrich checked, folded into
   the stored summaries per reference by `CheckedAt` (an older check is dropped, the
   later `TriedAt` always kept) and
@@ -980,7 +982,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   move) advances it on details already superseded, their own check and attempt times
   untouched. A one-item enrich (a per-item refresh) still judges references against
   the whole radar (`withRadar`): it looks up only the item's own references, never
-  one on the radar, and settles every other item's copies (`refsOnly` write-backs).
+  one on the radar, and settles every other item's copies. Those writes are
+  reference-only (`GitHubRef.RefsOnly`, write-only): the merge applies their
+  `RefInfo` to the current stored row of the same GitHub item and nothing else, so
+  an override, a hide or unhide, or signals written since stand. If the radar cannot
+  be read (within the write-back reserve), the pass leaves references to a later one
+  rather than record a result on the item alone.
   Enrich reads no hidden or retired item, so an item
   coming back onto the radar (`UnhideItem`, a reopen in `MergeRunItems`) has its
   details superseded with no evidence (`SupersedeRefInfo`): it only asks for a new

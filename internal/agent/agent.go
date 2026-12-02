@@ -634,6 +634,11 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 			clearRefs(&it.GitHub)
 		}
 		it.GitHub.Draft = true
+		if !seen.Before(it.GitHub.UpdatedAt) {
+			// The same item's draft state, read now: its body references are the
+			// read's (an empty list included), never the stored copy's.
+			it.GitHub.BodyRefs = d.GitHub.BodyRefs
+		}
 		if seen.After(it.GitHub.UpdatedAt) {
 			it.GitHub.UpdatedAt = seen
 		}

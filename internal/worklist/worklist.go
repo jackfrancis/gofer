@@ -127,6 +127,13 @@ type GitHubRef struct {
 	CommentRefs *RefList     `json:"comment_refs,omitempty"`
 	RefInfo     []RefSummary `json:"ref_info,omitempty"`
 
+	// RefsOnly travels only in a write-back, and is never stored: the write carries
+	// nothing for the item but the referenced items' details it settled (RefInfo),
+	// for an item the run did not otherwise touch (an item a one-item enrich settled
+	// for another's lookup). The merge applies that RefInfo to the stored row of the
+	// same GitHub item and nothing else of the write (MergeRunItems).
+	RefsOnly bool `json:"refs_only,omitempty"`
+
 	// CIRead travels only in an enrich write-back that carries CI, and is never
 	// stored: the commit of the CI summary the run read ("" for none), so the merge
 	// can tell when another run stored CI for another head since (SettleCI).
