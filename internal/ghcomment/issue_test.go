@@ -33,7 +33,7 @@ func issueAPI(t *testing.T, issues map[string]string) *Client {
 
 func TestIssue(t *testing.T) {
 	c := issueAPI(t, map[string]string{
-		"/repos/O/Pub/issues/5": `{"number":5,"title":"Fix it","html_url":"https://github.com/O/Pub/pull/5","state":"open","draft":true,
+		"/repos/O/Pub/issues/5": `{"id":905,"number":5,"title":"Fix it","html_url":"https://github.com/O/Pub/pull/5","state":"open","draft":true,
 			"repository_url":"https://api.github.com/repos/O/Pub","user":{"login":"alice","avatar_url":"https://avatars.githubusercontent.com/u/9?v=4"},
 			"assignees":[{"login":"bob"}],"labels":[{"name":"bug","color":"d73a4a"}],"pull_request":{"merged_at":null}}`,
 		"/repos/O/Pub/issues/6": `{"number":7,"state":"open","repository_url":"https://api.github.com/repos/O/Pub"}`,
@@ -42,7 +42,7 @@ func TestIssue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if is.Repo != "O/Pub" || is.Number != 5 || !is.PullRequest || !is.Draft || is.Merged || is.Author != "alice" ||
+	if is.ID != 905 || is.Repo != "O/Pub" || is.Number != 5 || !is.PullRequest || !is.Draft || is.Merged || is.Author != "alice" ||
 		len(is.Assignees) != 1 || len(is.Labels) != 1 || is.URL != "https://github.com/O/Pub/pull/5" {
 		t.Errorf("issue: %+v", is)
 	}

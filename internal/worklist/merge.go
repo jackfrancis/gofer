@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -36,6 +37,10 @@ import (
 // replaced with one for another head keeps the stored one, contested (SettleCI),
 // and no badge shows beside a contested summary; only a write whose run read the
 // contest clears it.
+//
+// An item's references (GitHubRef.BodyRefs, CommentRefs, RefInfo) are kept the same
+// way (KeepReferences): only the refresh sends BodyRefs, only enrich the other two,
+// and the details enrich sends are folded into the stored ones per reference.
 //
 // The model-derived signals are the exception to "the run owns its signals": a
 // GitHub fetch cannot produce them, so a refresh sends none, and a scoring pass that
@@ -158,7 +163,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			if was && !atPath {
 				continue // about the item archived from this ID, not read at its path now
 			}
-			out = append(out, archive(old))
+			out = append(out, archiveIn(current, old))
 			ok = false
 			if was {
 				// That item, back at its path: its owner state comes home, and the
@@ -189,6 +194,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			read, readBase, readRev := carriedCIRead(&it)
 			SettleCI(&it, WorkItem{}, read, readBase, readRev)
 			KeepReviewMark(&it, WorkItem{}) // a mark made over one never stored is dropped
+			KeepReferences(&it, WorkItem{})
 			out = append(out, it)
 			continue
 		}
@@ -225,6 +231,12 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		SettleCI(&it, old, read, readBase, readRev)
 		KeepCI(&it, old)
 		KeepReviewMark(&it, old)
+		KeepReferences(&it, old)
+		if !old.Meta.CompletedAt.IsZero() && it.OnRadar() {
+			// Reopened: enrich did not settle its references' details while it was
+			// retired, so none shows until enrich checks them again.
+			SupersedeRefInfo(&it.GitHub)
+		}
 		if it.IsHidden() {
 			StripScoring(&it) // GitHub fields, the CI summary among them, stay
 		}
@@ -279,6 +291,31 @@ func archive(it WorkItem) WorkItem {
 	}
 	it.Meta.AwaitingRefresh = false
 	return it
+}
+
+// archiveIn is archive(it) under a key no other conversation holds: its usual key
+// (ArchivedID) unless a row of current there is another item, or holds a
+// conversation, then that key with the first free "~n" suffix. Rows stored before
+// identities were recorded share a type-only key, and the archive found there may
+// hold another item's conversation, which is never overwritten. The item's own
+// emptied archive (it returned to its path once) is reused.
+func archiveIn(current []WorkItem, it WorkItem) WorkItem {
+	a := archive(it)
+	rows := make(map[string]WorkItem)
+	for _, r := range current {
+		if r.ID != it.ID {
+			rows[r.ID] = r
+		}
+	}
+	taken := func(id string) bool {
+		r, ok := rows[id]
+		return ok && (!KnownSameGitHubItem(r, it) || HoldsOwnerState(r))
+	}
+	base := a.ID
+	for n := 2; taken(a.ID); n++ {
+		a.ID = base + "~" + strconv.Itoa(n)
+	}
+	return a
 }
 
 // lastPerID keeps, of several writes of one item, only the last, as the store would

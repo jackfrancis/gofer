@@ -59,6 +59,9 @@ func UnhideItem(w *WorkItem) bool {
 		c.Stale = true
 		w.GitHub.CI = c
 	}
+	// Nor did it settle the item's references' details against checks other items
+	// made meanwhile (a deletion among them): show none until enrich checks again.
+	SupersedeRefInfo(&w.GitHub)
 	return true
 }
 

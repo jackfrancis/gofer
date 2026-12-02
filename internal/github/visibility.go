@@ -76,7 +76,7 @@ func (r gateResult) errFor(asked string) error {
 	case verdictPublic:
 		return nil
 	case verdictPrivate:
-		return fmt.Errorf("%s is private: %w", asked, ErrNotPublic)
+		return &confirmedPrivateError{fmt.Errorf("%s is private: %w", asked, ErrNotPublic)}
 	case verdictInaccessible:
 		if r.invalid {
 			return fmt.Errorf("repo must be owner/name")
@@ -119,6 +119,13 @@ type confirmedHiddenError struct{ err error }
 
 func (e *confirmedHiddenError) Error() string { return e.err.Error() }
 func (e *confirmedHiddenError) Unwrap() error { return e.err }
+
+// confirmedPrivateError is a refusal of the repository the caller named that GitHub
+// itself settled: it answered "private": true.
+type confirmedPrivateError struct{ err error }
+
+func (e *confirmedPrivateError) Error() string { return e.err.Error() }
+func (e *confirmedPrivateError) Unwrap() error { return e.err }
 
 // repoGate caches definite answers for the life of the Client (one run). Unknown
 // answers are not cached, so a later call in the run asks again.
@@ -531,6 +538,7 @@ func (c *Client) getHeader(ctx context.Context, token, path string) ([]byte, htt
 	}
 	repoScoped := strings.HasPrefix(path, "/repos/")
 	u := c.baseURL + gated
+	var followed *url.URL // the last redirect followed, through the gate
 	for hop := 0; ; hop++ {
 		resp, err := c.apiDo(ctx, token, u)
 		if err != nil {
@@ -552,7 +560,7 @@ func (c *Client) getHeader(ctx context.Context, token, path string) ([]byte, htt
 			if err := c.gateLocation(ctx, token, loc, repoScoped); err != nil {
 				return nil, nil, err
 			}
-			u = loc.String()
+			u, followed = loc.String(), loc
 			continue
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
@@ -561,17 +569,51 @@ func (c *Client) getHeader(ctx context.Context, token, path string) ([]byte, htt
 			return nil, nil, err
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, nil, &StatusError{Code: resp.StatusCode}
+			return nil, nil, &StatusError{Code: resp.StatusCode, at: followed}
 		}
 		return body, resp.Header, nil
 	}
 }
 
 // StatusError is an API answer other than 200 to a GET. Its text is only the
-// status, as before it had a type.
-type StatusError struct{ Code int }
+// status, as before it had a type, never the location. at is the location it came
+// from when a redirect was followed to it (a destination that passed the gate), nil
+// when the path asked answered itself.
+type StatusError struct {
+	Code int
+	at   *url.URL
+}
 
 func (e *StatusError) Error() string { return fmt.Sprintf("status %d", e.Code) }
+
+// issueAtLocation names the issue an API-host location reads (/repos/{owner}/{name}/issues/{n}
+// or /repositories/{id}/issues/{n}, a transfer's form), by its repository's canonical
+// name, only if that repository passes the gate; ok false otherwise.
+func (c *Client) issueAtLocation(ctx context.Context, token string, loc *url.URL) (repo string, number int, ok bool) {
+	rel, on := c.apiRelPath(loc)
+	if !on {
+		return "", 0, false
+	}
+	segs := strings.Split(strings.TrimPrefix(rel, "/"), "/")
+	var r gateResult
+	switch {
+	case len(segs) == 5 && segs[0] == "repos" && segs[3] == "issues" && validRepo(segs[1]+"/"+segs[2]):
+		r = c.checkRepo(ctx, token, segs[1]+"/"+segs[2])
+	case len(segs) == 4 && segs[0] == "repositories" && segs[2] == "issues":
+		id, err := strconv.ParseInt(segs[1], 10, 64)
+		if err != nil || id <= 0 {
+			return "", 0, false
+		}
+		r = c.checkRepoID(ctx, token, id)
+	default:
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(segs[len(segs)-1])
+	if err != nil || n <= 0 || r.verdict != verdictPublic || !validRepo(r.fullName) {
+		return "", 0, false
+	}
+	return r.fullName, n, true
+}
 
 func isRedirect(status int) bool {
 	switch status {

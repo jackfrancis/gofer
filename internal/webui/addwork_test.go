@@ -195,3 +195,17 @@ func TestWorklistAddWorkForm(t *testing.T) {
 		t.Errorf("unknown outcome %q", notice)
 	}
 }
+
+// Add Work stores the item's identity from GitHub's answer (its issue ID and
+// creation time), so a later read at the same path can tell a replacement from it.
+func TestAddedItemRecordsIdentity(t *testing.T) {
+	created := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	it := addedItem(ghcomment.Issue{ID: 77, Repo: "o/r", Number: 5, State: "open", CreatedAt: created}, "me")
+	if it.GitHub.IssueID != 77 || !it.Signals.OpenedAt.Equal(created) {
+		t.Fatalf("added item identity = %d, %v; want 77, %v", it.GitHub.IssueID, it.Signals.OpenedAt, created)
+	}
+	out, _ := worklist.AddItem(nil, it, time.Now())
+	if len(out) != 1 || out[0].GitHub.IssueID != 77 || !out[0].Signals.OpenedAt.Equal(created) {
+		t.Fatalf("stored = %+v, want the identity kept", out)
+	}
+}

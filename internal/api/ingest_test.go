@@ -81,6 +81,7 @@ type planeFixture struct {
 	reply    http.Handler
 	research http.Handler
 	turn     http.Handler
+	refs     http.Handler
 	mint     func(scopes ...string) string
 }
 
@@ -104,6 +105,7 @@ func newPlane(t *testing.T) planeFixture {
 		reply:    auth.RequireScope(principal.ScopeMetadataWrite, http.HandlerFunc(h.Reply)),
 		research: auth.RequireScope(principal.ScopeMetadataWrite, http.HandlerFunc(h.Research)),
 		turn:     auth.RequireScope(principal.ScopeMetadataWrite, http.HandlerFunc(h.Turns)),
+		refs:     auth.RequireScope(principal.ScopeMetadataWrite, http.HandlerFunc(h.Refs)),
 		mint: func(scopes ...string) string {
 			tok, err := authority.Mint(identity.Claims{RunID: "run", Subject: "u1", Scopes: scopes})
 			if err != nil {
@@ -534,5 +536,36 @@ func TestAgentReadsLeaveDraftsOut(t *testing.T) {
 	}
 	if it, _, _ := store.Get(context.Background(), "u1", "a"); it.Thread[1].Draft == nil {
 		t.Error("a read changed the stored draft")
+	}
+}
+
+// POST /agent/worklist/refs writes referenced-item details alone, in one update, to
+// the stored row of the same GitHub item; it needs metadata:write.
+func TestAgentRefs(t *testing.T) {
+	f := newPlane(t)
+	x := worklist.RefKey{Repo: "ext/r", Number: 9}
+	f.store.Seed("u1", worklist.WorkItem{ID: "a", Meta: worklist.Metadata{Origin: worklist.OriginUser, Priority: "P0"},
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, IssueID: 5, Title: "Stored title", BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{x}},
+			RefInfo: []worklist.RefSummary{{Repo: "ext/r", Number: 9, Type: worklist.TypeIssue, Title: "Deleted", State: "open", CheckedAt: time.Unix(100, 0)}}}})
+	full := f.mint("signals:read", "metadata:write")
+	srv := httptest.NewServer(f.refs)
+	defer srv.Close()
+	plane := agent.NewPlaneClient(srv.URL, full, srv.Client())
+	gone := []worklist.RefSummary{{Repo: "ext/r", Number: 9, Gone: true, CheckedAt: time.Unix(200, 0)}}
+	if err := plane.Refs(context.Background(), []worklist.ItemRefInfo{{ID: "a", IssueID: 5, RefInfo: gone}, {ID: "gone", RefInfo: gone}}); err != nil {
+		t.Fatalf("Refs: %v", err)
+	}
+	got, _ := f.store.List(context.Background(), "u1")
+	if s, _ := got[0].GitHub.RefSummaryFor(x); !s.Gone || got[0].GitHub.Title != "Stored title" || got[0].Meta.Origin != worklist.OriginUser {
+		t.Fatalf("stored = %+v %+v, want only the deletion written", got[0].GitHub, got[0].Meta)
+	}
+	if code := f.post(t, f.refs, "/agent/worklist/refs", full, map[string]any{"summaries": []any{}, "items": []map[string]any{{"refs": []int{}}}}); code != http.StatusBadRequest {
+		t.Fatalf("an update naming no item: want 400, got %d", code)
+	}
+	if code := f.post(t, f.refs, "/agent/worklist/refs", full, map[string]any{"summaries": []any{}, "items": []map[string]any{{"id": "a", "refs": []int{3}}}}); code != http.StatusBadRequest {
+		t.Fatalf("an item naming a summary the write lacks: want 400, got %d", code)
+	}
+	if code := f.post(t, f.refs, "/agent/worklist/refs", f.mint("signals:read"), map[string]any{"summaries": []any{}, "items": []map[string]any{{"id": "a", "refs": []int{}}}}); code == http.StatusOK {
+		t.Fatal("a run without metadata:write wrote referenced-item details")
 	}
 }

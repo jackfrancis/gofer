@@ -114,6 +114,12 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				out.open = append(out.open, got)
 			case got.GitHub.State != "closed":
 				out.unread++ // no state GitHub would retire it for
+			case !worklist.KnownSameGitHubItem(stored, got):
+				// Another GitHub issue at the path now (a number reused), or one gofer
+				// cannot tell is the same (a row stored with no identity): nothing it
+				// says, its body references included, is copied onto the stored item,
+				// which is retired as if gone.
+				out.retired = append(out.retired, retire(stored, now))
 			default:
 				it := stored
 				it.GitHub.State = got.GitHub.State
@@ -123,7 +129,12 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				if got.GitHub.UpdatedAt.After(it.GitHub.UpdatedAt) {
 					it.GitHub.UpdatedAt = got.GitHub.UpdatedAt
 				}
-				out.retired = append(out.retired, retire(it, now))
+				if !got.GitHub.UpdatedAt.Before(stored.GitHub.UpdatedAt) {
+					it.GitHub.BodyRefs = got.GitHub.BodyRefs // the body as read now
+				} else {
+					it.GitHub.BodyRefs = nil // an older answer: the stored list stands
+				}
+				out.retired = append(out.retired, retireRead(it, now))
 			}
 		}()
 	}

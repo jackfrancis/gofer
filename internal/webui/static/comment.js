@@ -44,7 +44,17 @@
     if (!count) {
       return;
     }
-    var n = checked().length;
+    // An item can be checked on more than one copy of its row (attached to the items
+    // that reference it); gofer posts to it once, so the count is of items.
+    var ids = {};
+    var n = 0;
+    checked().forEach(function (c) {
+      var id = c.getAttribute("data-item-id") || c.value;
+      if (!ids[id]) {
+        ids[id] = true;
+        n++;
+      }
+    });
     count.textContent = n ? "(" + n + " selected)" : "(none selected)";
   }
   document.addEventListener("change", function (e) {

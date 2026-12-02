@@ -926,6 +926,127 @@ Wired on the web-tier side; they define what a runtime must respect:
   enrich's sends none, never the copy it read. `RunPolicy.Apply` keeps a mark only
   when it names two commit SHAs. Unhiding clears it until enrich reads it again.
   Display-only: nothing scores on it.
+- An item's references (`internal/worklist/references.go`): the issues and pull
+  requests it refers to, shown attached below its row (the `group` template, no gap
+  between them) on the radar and atop its thread. They are context only: the item's
+  rank and place are its own, and a reference never joins the worklist. The refresh
+  parses the search hit's body (`GitHubRef.BodyRefs`, `worklist.ParseReferences`:
+  links, `owner/name#N`, `#N`, read as Markdown by goldmark, so quotes, code, HTML and
+  images are skipped, inline HTML code elements (`<code>`, `<kbd>`, …) with their
+  contents, and a link, Markdown or `<a href>` (read by an HTML tokenizer,
+  `x/net/html`, never a pattern that a quoted attribute could fool), is read once, by
+  its destination, never its text; at
+  most `MaxRefs` distinct; the item itself left out); the body is not stored. Enrich parses the comments and review summaries of the timeline
+  it reads anyway, a bot's left out (`CommentRefs`, `github.Activity.References`; a
+  timeline cut short is `Partial`, joined with the stored list), then reads the
+  referenced items not on the radar (`github.Client.RefSummary`, public-only gate) into
+  `RefInfo`. Each lookup is stamped when it returns (`refRead.at`), never the batch's
+  time. Every attempt records `RefSummary.TriedAt`, whatever came of it; only a
+  conclusive check records `CheckedAt`: details, or `Gone` (not public, 404, or 410
+  deleted: `ErrRefGone`), which drops the details. An `Unread` attempt (a transient
+  error, or a lookup the run's deadline cut) keeps the stored details and their
+  `CheckedAt`, so a failure can never make older details outrank a later deletion. A
+  pass tries at most `maxRefLookups`, those tried longest ago first
+  (`RefSummary.LastTried`), so passes rotate through every reference, past slow ones;
+  only a lookup never started records nothing. A summary
+  of an item GitHub moved records where it answered from (`Resolved`), which is how
+  the radar finds it; an issue found gone (404 or 410) anywhere but the address asked
+  (`github.RefGoneError`: a redirect's destination through the gate, or its number in
+  the canonical repository the gate resolved a rename to) is Gone with that issue as
+  `Resolved`, so the deletion counts against the item actually gone; a failure at the
+  address asked names none. Only answers GitHub settled are Gone (`github.refErr`: a
+  repository confirmed private, a 404 or 410); a 403, at the address asked or at a
+  redirect's destination, is an attempt that read nothing (Unread). All three
+  are kept like CI (`worklist.KeepReferences`): only the refresh sends `BodyRefs` (a retirement from a fresh read too,
+  `agent.retireRead`, an empty list included, and an existing pull request found a
+  draft, `retireDrafts`; one inferred from absence sends none, and nothing of an
+  answer not positively the same GitHub issue, `KnownSameGitHubItem`, is copied
+  onto a stored added item; Add Work records the issue ID and creation time, so an
+  added row has an identity from the start, and adding at a path another GitHub
+  item's row holds archives that row with its conversation, `worklist.AddItem`, the
+  new item starting clean, or coming back from its own archive; a retired row hands
+  its conversation over only on a positive match, so one stored with no identity is
+  archived; archiving never overwrites another conversation, `worklist.archiveIn`:
+  a key held by another item, or by any conversation, gets the first free `~n`
+  suffix, since rows stored before identities were recorded share a type-only key),
+  only
+  enrich the other two, and `RefInfo` carries only what that enrich checked, folded into
+  the stored summaries per reference by `CheckedAt` (an older check is dropped, the
+  later `TriedAt` always kept) and
+  pruned to what the lists name; every other
+  pass sends none (`agent.clearRefs`). `RunPolicy.Apply` bounds them
+  (`BoundReferences`). Enrich then supersedes outdated details
+  (`agent.settleRefInfo`, `RefSummary.Supersede`): a reference's details are dropped
+  (`Superseded`) when a later check of what it names now, by any item on the radar,
+  found it gone or found other details, or the issue moved on from where its check
+  found it, even when it now has its own radar row. Never copy one item's check into
+  another: a superseded summary keeps its own redirect (`Resolved`), `CheckedAt` and
+  `TriedAt`, so redirects keep their own observation times and rotation each
+  address's own attempts, and nothing shows it until that item checks it again, so
+  removing the link that held a deletion revives nothing. It records when the
+  contradicting observation was made (`SupersededAt`): checks are ordered by
+  `ObservedAt` (the merge's `settleChecks`), so a delayed read made before that
+  evidence restores nothing, and the supersession stands as that evidence against
+  other items' older details; newer evidence (a deletion, a later supersession or
+  move) advances it on details already superseded, their own check and attempt times
+  untouched. A one-item enrich (a per-item refresh) still judges references against
+  the whole radar (`withRadar`): it looks up only the item's own references, never
+  one on the radar, and settles every other item's copies. If the radar cannot be
+  read (within the write-back reserve), the pass leaves references to a later one
+  rather than record a result on the item alone. Every enrich writes the referenced
+  items' details apart from the item write-back, after it (`Sink.Refs`,
+  `POST /agent/worklist/refs`, `worklist.ApplyRefInfo`, one store update per write):
+  each to the current stored row of the same GitHub item (`SameGitHubItem`) and
+  nothing else of it, so an override, a hide or unhide, or signals written since
+  stand. A contradiction is only ever between copies of one issue, so the unit kept
+  whole is the issue (`agent.refBatches`): every item's summaries of addresses naming
+  one final item go in one write, and a partial write can never leave one item
+  holding a result while another still shows the details it contradicts. Issues are
+  packed into writes up to `refBatchBudget`, `worklist.MaxRefInfoBatch` items and
+  `worklist.MaxRefEntries` summaries counted per item;
+  never split one issue across writes. A write sends each shared observation once
+  (`worklist.RefUpdates`), so its size grows with distinct observations, not with
+  every parent repeating them; an issue too large alone (`agent.ErrRefsTooLarge`) is
+  left to a later pass. The web tier reads it with every collection held to its bound
+  as it arrives (`worklist.DecodeRefUpdates`: summaries, items and indexes counted and
+  refused the moment one is over, each summary cut to the stored bounds as it is
+  read, unknown fields refused), never decoding the whole request first, and keeps it
+  compact (`worklist.ApplyRefUpdates`): each distinct summary an item names (no
+  other) is bounded once and shared, read-only, by every row the write
+  changes (no per-row copy), and an item's list is built only as its row changes. The
+  SQLite store's `Update` encodes each changed row as it writes it, never all first. Enrich judges the comment references a partial timeline leaves
+  exactly as the store merges them (`worklist.MergeCommentRefs`), so it never sends
+  more details than an item may hold.
+  Enrich reads no hidden or retired item, so an item
+  coming back onto the radar (`UnhideItem`, a reopen in `MergeRunItems`) has its
+  details superseded with no evidence (`SupersedeRefInfo`): it only asks for a new
+  check and counts against no other item's details (`RefSummary.Evidence`). A reference on the radar (by its key or `Resolved`) is
+  shown as its own full row (`itemRow.Attachments`), every control included; one the
+  owner hid is not shown at all; any other is shown read-only from a `Displayable`
+  summary (`refItem`, link built by `RefSummary.URL`), only under an item on the radar
+  (enrich keeps no other parent's details current), and not at all without one.
+  Attachments read the page's `refView` (`refIndex`, `threadRefs`), built from every
+  item the page read over `worklist.RefResolver` (which enrich's settling shares), so
+  one parent never contradicts another: each address is followed through the alias
+  any item's latest check of it recorded, forward in time only (from an alias seen at
+  t, only a later alias of the next address; so a repository renamed and renamed back
+  settles on the latest rename whichever address the walk began at; an alias is
+  retired once any check found GitHub answering from that address itself later), to an item on
+  the radar or hidden (stop there) or the end of the chain (`RefResolver.Final`), and
+  a read-only row shows the latest check of any address of that item by any item on
+  the radar, superseded ones only with evidence (`refView.summary`; a Gone or
+  superseded one shows nothing, and on a tie a deletion beats details, which beat a
+  supersession; a hidden or
+  retired item's redirects count, its details never), linked where it is
+  now. Addresses naming one item are
+  settled first, so their order never changes the result: it is attached once, at
+  the first of them. The same item may then be listed twice: each copy's checkbox is independent
+  (`selectionOn` names the copy, `comment.Target.Via`, display only), the same item
+  checked twice is one target (`parseSelections` keeps the first), a comment offered
+  back re-checks only the copy that was checked, and `comment.js` counts items, not
+  boxes. On the radar an attached copy gets the item's refresh button too, but never its anchor (`itemAnchor`, only on the item's own row): it has its own (`copyAnchor`), and its refresh form names the parent (`via`) so the redirect returns to that copy, which a filter may leave as the item's only row. Atop a thread the attached copies have Discuss but no checkbox, Hide or refresh button. The
+  title search matches the group by the item's own title. The runtime must ship with
+  the web tier for `CommentRefs` and `RefInfo` to appear.
 - The bulk comment (ADR 0009) is on only with `GITHUB_WRITE_CLIENT_ID`/`_SECRET`,
   which config requires to name a different OAuth app from sign-in (a classic grant
   accumulates scopes per user and app, which would put `public_repo` on the token runs

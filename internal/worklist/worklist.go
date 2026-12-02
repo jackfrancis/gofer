@@ -117,6 +117,16 @@ type GitHubRef struct {
 	// refresh keeps the stored one (KeepReviewMark).
 	MyReview *ReviewMark `json:"my_review,omitempty"`
 
+	// BodyRefs are the issues and pull requests the item's body refers to, found by
+	// the refresh from the search hit; CommentRefs those its comments and reviews
+	// refer to, found by enrich from the timeline; RefInfo what enrich last read of
+	// the referenced items, for the radar to show those that are not on it. All
+	// three are display-only and kept like CI: a write-back that carries none keeps
+	// the stored one (KeepReferences). See references.go.
+	BodyRefs    *RefList     `json:"body_refs,omitempty"`
+	CommentRefs *RefList     `json:"comment_refs,omitempty"`
+	RefInfo     []RefSummary `json:"ref_info,omitempty"`
+
 	// CIRead travels only in an enrich write-back that carries CI, and is never
 	// stored: the commit of the CI summary the run read ("" for none), so the merge
 	// can tell when another run stored CI for another head since (SettleCI).

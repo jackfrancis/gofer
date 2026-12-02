@@ -2,6 +2,7 @@ package worklist
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -9,7 +10,7 @@ import (
 func freshAdded(n int) WorkItem {
 	return WorkItem{
 		ID: GitHubItemID("o/r", n), Source: "github", Type: TypePullRequest,
-		GitHub:  GitHubRef{Repo: "o/r", Number: n, Title: "fresh", State: "open"},
+		GitHub:  GitHubRef{Repo: "o/r", Number: n, IssueID: int64(1000 + n), Title: "fresh", State: "open"},
 		Signals: Signals{Reasons: []Reason{ReasonAuthor}, Labels: []string{"bug"}},
 	}
 }
@@ -334,5 +335,91 @@ func TestMergeCountsEachItemOnce(t *testing.T) {
 	}
 	if len(out) != 3 || tracked != 1 {
 		t.Errorf("a closure reported twice: %d writes, %d reopenings tracked, want 3 and 1", len(out), tracked)
+	}
+}
+
+// Adding an item at a path a retired item of another GitHub issue holds archives
+// that item with its conversation and starts the new one clean; adding the first
+// one again brings it back from its archive, conversation and all.
+func TestAddItemAtReusedPath(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	first := freshAdded(1)
+	first.GitHub.IssueID = 101
+	retired := first
+	retired.AddedAt, retired.Meta.CompletedAt = at.Add(-48*time.Hour), at.Add(-24*time.Hour)
+	retired.Thread = []Message{{ID: "t1", Role: RoleUser, Content: "about 101"}}
+	second := freshAdded(1)
+	second.GitHub.IssueID = 202
+
+	out, got := AddItem([]WorkItem{retired}, second, at)
+	if got != AddNew || len(out) != 2 {
+		t.Fatalf("outcome %v, %d items: %+v", got, len(out), out)
+	}
+	arch, row := out[0], out[1]
+	if arch.ID != ArchivedID(retired) || len(arch.Thread) != 1 || arch.GitHub.IssueID != 101 {
+		t.Fatalf("archive = %+v, want issue 101 with its conversation under its archived ID", arch)
+	}
+	if row.ID != second.ID || row.GitHub.IssueID != 202 || len(row.Thread) != 0 {
+		t.Fatalf("new row = %+v, want issue 202 with no conversation", row)
+	}
+
+	// Issue 101 is added again, at the path 202 holds: 202 is archived, and 101
+	// comes back from its archive with its conversation, its archive left empty.
+	row.Meta.CompletedAt = at.Add(time.Hour) // 202 retired since
+	again := first
+	out, got = AddItem([]WorkItem{arch, row}, again, at.Add(2*time.Hour))
+	if got != AddReturned || len(out) != 3 {
+		t.Fatalf("outcome %v, %d items: %+v", got, len(out), out)
+	}
+	if out[0].ID != ArchivedID(row) || out[1].ID != arch.ID || len(out[1].Thread) != 0 ||
+		out[2].ID != first.ID || out[2].GitHub.IssueID != 101 || len(out[2].Thread) != 1 {
+		t.Fatalf("writes = %+v, want 202 archived, 101's archive emptied, 101 back with its conversation", out)
+	}
+}
+
+// A retired row stored before its identity was recorded hands its conversation to
+// no one: re-adding its path archives it, thread kept apart, and the added item
+// starts clean, since nothing shows it is the same issue.
+func TestAddItemLegacyRetiredRow(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	legacy := freshAdded(1)
+	legacy.GitHub.IssueID = 0
+	legacy.Meta.CompletedAt = at.Add(-time.Hour)
+	legacy.Thread = []Message{{ID: "t1", Role: RoleUser, Content: "about the old issue"}}
+	fresh := freshAdded(1)
+	fresh.GitHub.IssueID = 202
+	out, got := AddItem([]WorkItem{legacy}, fresh, at)
+	if got != AddNew || len(out) != 2 || len(out[0].Thread) != 1 || out[0].ID == fresh.ID ||
+		out[1].ID != fresh.ID || len(out[1].Thread) != 0 || out[1].GitHub.IssueID != 202 {
+		t.Fatalf("outcome %v: %+v, want the legacy row archived with its thread and 202 clean", got, out)
+	}
+}
+
+// Rows stored before identities were recorded share one archive key: archiving a
+// second legacy row at a path whose key already holds an earlier conversation takes
+// a free key, so neither conversation is overwritten.
+func TestAddItemKeepsOccupiedLegacyArchive(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	legacy := freshAdded(5)
+	legacy.GitHub.IssueID = 0
+	legacy.Meta.CompletedAt = at.Add(-time.Hour)
+	legacy.Thread = []Message{{ID: "t2", Role: RoleUser, Content: "second conversation"}}
+	earlier := legacy
+	earlier.ID = ArchivedID(legacy)
+	earlier.Thread = []Message{{ID: "t1", Role: RoleUser, Content: "first conversation"}}
+	fresh := freshAdded(5)
+	fresh.GitHub.IssueID = 303
+
+	out, got := AddItem([]WorkItem{earlier, legacy}, fresh, at)
+	if got != AddNew || len(out) != 2 {
+		t.Fatalf("outcome %v: %+v", got, out)
+	}
+	if arch := out[0]; arch.ID == earlier.ID || !strings.HasPrefix(arch.ID, earlier.ID+"~") || arch.Thread[0].Content != "second conversation" {
+		t.Fatalf("archive = %q %+v, want the second conversation under a free key", arch.ID, arch.Thread)
+	}
+	for _, w := range out {
+		if w.ID == earlier.ID {
+			t.Fatalf("the earlier archive was overwritten: %+v", w)
+		}
 	}
 }

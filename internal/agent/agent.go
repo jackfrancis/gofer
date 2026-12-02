@@ -13,6 +13,7 @@ package agent
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -84,7 +85,17 @@ type Sink interface {
 	// the item it read. A reading is dropped, without error, if its item is gone,
 	// hidden, or its last word is no longer the one the reading names.
 	Turns(ctx context.Context, turns []worklist.ItemTurn) error
+	// Refs sets items' referenced-item details and nothing else, in one write (see
+	// worklist.ApplyRefInfo), so a pass's results and the supersessions they call for
+	// land together or not at all. An update for an item that is gone, or is now
+	// another GitHub item, is dropped without error. ErrRefsTooLarge says the updates
+	// do not fit one write, and nothing was written.
+	Refs(ctx context.Context, updates []worklist.ItemRefInfo) error
 }
+
+// ErrRefsTooLarge is Sink.Refs refusing updates that do not fit one write: none was
+// written, and the next pass tries again.
+var ErrRefsTooLarge = errors.New("referenced-item details do not fit one write")
 
 // Params configures a single runtime invocation.
 type Params struct {
@@ -602,7 +613,7 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 		d := drafts[id]
 		it, ok := stored[id]
 		if !ok {
-			out = append(out, retire(d, now))
+			out = append(out, retireRead(d, now))
 			continue
 		}
 		// The owner asked for an added item by name, another contributor's draft or
@@ -614,7 +625,7 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 			// Another GitHub item at the path (a reused number), not an older copy of
 			// the stored one: it is the item there now, recorded retired (never on the
 			// radar), and the merge archives the stored item (worklist.MergeRunItems).
-			out = append(out, retire(d, now))
+			out = append(out, retireRead(d, now))
 			continue
 		}
 		if readyAfterDraft(it, d) {
@@ -631,8 +642,14 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 			clearModelSignals(&it.Signals)
 			it.GitHub.CI = nil
 			it.GitHub.MyReview = nil
+			clearRefs(&it.GitHub)
 		}
 		it.GitHub.Draft = true
+		if !seen.Before(it.GitHub.UpdatedAt) {
+			// The same item's draft state, read now: its body references are the
+			// read's (an empty list included), never the stored copy's.
+			it.GitHub.BodyRefs = d.GitHub.BodyRefs
+		}
 		if seen.After(it.GitHub.UpdatedAt) {
 			it.GitHub.UpdatedAt = seen
 		}
@@ -702,6 +719,7 @@ func withReviewMembership(old, hit worklist.WorkItem) worklist.WorkItem {
 	it.Signals.ReviewRequestedByBot = false
 	it.GitHub.CI = nil
 	it.GitHub.MyReview = nil
+	clearRefs(&it.GitHub)
 	return it
 }
 
@@ -851,13 +869,13 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 			// Still retired, the retirement time standing; recorded only if the read
 			// holds a newer state than the store.
 			if newerState(it, old) {
-				retired = append(retired, retire(it, old.Meta.CompletedAt))
+				retired = append(retired, retireRead(it, old.Meta.CompletedAt))
 			}
 			continue
 		}
 		if read.OthersDraft {
 			// Still retired, as retireDrafts keeps one: the retirement time stands.
-			retired = append(retired, retire(it, old.Meta.CompletedAt))
+			retired = append(retired, retireRead(it, old.Meta.CompletedAt))
 			continue
 		}
 		if slices.Contains(hit.Signals.Reasons, worklist.ReasonReviewRequested) {
@@ -1005,7 +1023,7 @@ func confirmedClosures(closed map[string]worklist.WorkItem, existing []worklist.
 		cur, ok := stored[c.ID]
 		switch {
 		case !ok || !sameItem(cur, c):
-			out = append(out, retire(c, now))
+			out = append(out, retireRead(c, now))
 		case newerState(c, cur):
 			completed := now
 			if !cur.Meta.CompletedAt.IsZero() {
@@ -1246,7 +1264,7 @@ func returning(it, arch, obs worklist.WorkItem, othersDraft bool, login string, 
 	it.Signals.Reasons = reasons
 	it.GitHub.AtPath = true
 	if isClosed(it) || othersDraft {
-		return retire(it, completed), why
+		return retireRead(it, completed), why
 	}
 	return it, why
 }
@@ -1321,6 +1339,19 @@ func retire(it worklist.WorkItem, now time.Time) worklist.WorkItem {
 	clearModelSignals(&it.Signals)
 	it.GitHub.CI = nil
 	it.GitHub.MyReview = nil
+	clearRefs(&it.GitHub)
+	return it
+}
+
+// retireRead is retire for an item this run read from GitHub (a closed or draft
+// hit, a direct read), whose body references were parsed from that read: they are
+// kept (an empty list included, which removes the stored ones), since the body may
+// have changed since the store's copy. A retirement inferred from absence reads no
+// body, so it uses retire, which sends none and lets the merge keep the stored list.
+func retireRead(it worklist.WorkItem, now time.Time) worklist.WorkItem {
+	body := it.GitHub.BodyRefs
+	it = retire(it, now)
+	it.GitHub.BodyRefs = body
 	return it
 }
 
@@ -1357,6 +1388,14 @@ func carryPendingRequest(fetched *worklist.Signals, stored worklist.Signals, rev
 		fetched.TeamConfirmed = stored.TeamConfirmed
 	}
 	return inferred
+}
+
+// clearRefs drops an item's references (GitHubRef.BodyRefs, CommentRefs, RefInfo)
+// from a write-back that did not derive them: one that carries none keeps the stored
+// ones (worklist.KeepReferences), so a pass never restores the copy it read. Only a
+// fresh search hit carries BodyRefs, and only enrich the other two.
+func clearRefs(g *worklist.GitHubRef) {
+	g.BodyRefs, g.CommentRefs, g.RefInfo = nil, nil, nil
 }
 
 // clearModelSignals drops the model proposal, research adjustment and turn reading
@@ -1475,6 +1514,7 @@ func runRank(ctx context.Context, p Params, sink Sink) error {
 			// stored one).
 			items[i].GitHub.CI = nil
 			items[i].GitHub.MyReview = nil
+			clearRefs(&items[i].GitHub)
 			mu.Lock()
 			changed = append(changed, items[i])
 			mu.Unlock()
