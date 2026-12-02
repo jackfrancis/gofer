@@ -744,7 +744,7 @@ const commentFlightWindow = postTimeout + recordWriteTimeout + time.Minute
 func (h *Handler) markThreadComment(ctx context.Context, userID, thread string, target comment.Target, body string, approve bool) (key string, ok bool, err error) {
 	pc := &worklist.PostedComment{Pending: true, Approve: approve}
 	if approve {
-		pc.Commit = target.Head
+		pc.Commit, pc.Base = target.Head, target.Base
 	}
 	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleComment, Content: body, Comment: pc, At: h.now().UTC()}
 	wctx, cancel := context.WithTimeout(ctx, recordWriteTimeout)
@@ -786,7 +786,7 @@ func (h *Handler) settleThreadComment(ctx context.Context, userID, thread, key s
 	if res.Approve {
 		pc.Approve, pc.Approved, pc.ApproveUnknown = true, res.Approved, res.ApproveUnknown
 		pc.ReviewURL = receiptURL(res.ReviewURL)
-		pc.Commit = target.Head
+		pc.Commit, pc.Base = target.Head, target.Base
 		if !res.Approved && !res.ApproveUnknown {
 			pc.ApproveNote = receiptText(res.ApproveError, maxReceiptText)
 		}

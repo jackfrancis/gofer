@@ -289,6 +289,11 @@ func TestPostedCommentText(t *testing.T) {
 			t.Errorf("text lacks %q: %q", want, got)
 		}
 	}
+	main := PostedCommentText(Message{Content: "x", Comment: &PostedComment{Repo: "o/r", Number: 1, Approve: true, Approved: true, Commit: "abc", Base: "main"}}, "o/r", 1)
+	release := PostedCommentText(Message{Content: "x", Comment: &PostedComment{Repo: "o/r", Number: 1, Approve: true, Approved: true, Commit: "abc", Base: "release"}}, "o/r", 1)
+	if !strings.Contains(main, "at commit abc against base branch main.") || main == release {
+		t.Errorf("approvals of one head against two bases read %q and %q", main, release)
+	}
 	m.Comment = &PostedComment{Repo: "o/r", Number: 1, Approve: true, Approved: true}
 	got = PostedCommentText(m, "new/project", 10)
 	if !strings.Contains(got, "on o/r#1, a different GitHub item from the one this conversation is now about") || !strings.Contains(got, "I then approved o/r#1.") {

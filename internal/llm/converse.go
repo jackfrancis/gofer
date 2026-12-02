@@ -92,6 +92,23 @@ func NewConverser(cfg Config) *Converser {
 	return &Converser{endpoint: cfg.Endpoint, model: cfg.Model, token: cfg.Token, client: modelClient(cfg), log: cfg.Logger}
 }
 
+// newMessageLead marks the user's new message when it is joined to an earlier user
+// turn (joinTurn), so the model answers it, not what came before it.
+const newMessageLead = "[My new message, which you are answering now:]\n\n"
+
+// joinTurn appends a conversation turn with role and content to msgs, joining it to
+// the last message when that has the same role: some endpoints refuse a conversation
+// whose user and assistant turns do not alternate (a posted comment, then a question;
+// a question whose answer was dropped, then another; a notice, then a reply). The
+// parts stay apart, each as written, between blank lines.
+func joinTurn(msgs []chatMessage, role, content string) []chatMessage {
+	if n := len(msgs); n > 0 && msgs[n-1].Role == role && role != "system" {
+		msgs[n-1].Content += "\n\n" + content
+		return msgs
+	}
+	return append(msgs, chatMessage{Role: role, Content: content})
+}
+
 // Reply produces the assistant's next turn from the item context, any freshly
 // fetched (untrusted) source context, the prior thread, and the user's new
 // message. When tools are supplied it runs a bounded tool-calling loop: each
@@ -112,15 +129,21 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 	for _, m := range history {
 		switch m.Role {
 		case worklist.RoleUser:
-			msgs = append(msgs, chatMessage{Role: "user", Content: m.Content})
+			msgs = joinTurn(msgs, "user", m.Content)
 		case worklist.RoleComment:
 			// The user's own words, posted on GitHub: theirs, never the assistant's.
-			msgs = append(msgs, chatMessage{Role: "user", Content: worklist.PostedCommentText(m, item.GitHub.Repo, item.GitHub.Number)})
+			msgs = joinTurn(msgs, "user", worklist.PostedCommentText(m, item.GitHub.Repo, item.GitHub.Number))
 		default:
-			msgs = append(msgs, chatMessage{Role: "assistant", Content: m.Content})
+			msgs = joinTurn(msgs, "assistant", m.Content)
 		}
 	}
-	msgs = append(msgs, chatMessage{Role: "user", Content: userText})
+	if last := msgs[len(msgs)-1]; last.Role == "user" {
+		// Joined to what the user said before (a comment they posted, a question left
+		// unanswered): mark which part is the message to answer now.
+		msgs = joinTurn(msgs, "user", newMessageLead+userText)
+	} else {
+		msgs = append(msgs, chatMessage{Role: "user", Content: userText})
+	}
 
 	chatTools := toolSchemas(tools)
 	if len(chatTools) > 0 {

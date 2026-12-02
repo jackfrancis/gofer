@@ -955,8 +955,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`DropPendingComment`, retried by `retryRecord`; a removal that still fails is
   reported). The outcome is recorded only while the item still names the
   repository and number (a mismatch removes the pending turn); the turn records them
-  (`PostedComment.Repo`, `Number`) and is shown and read against them
-  (`PostedCommentText` takes the item's current destination). A pending turn is
+  (`PostedComment.Repo`, `Number`, and an approval's `Commit` and `Base`) and is
+  shown and read against them (`PostedCommentText` takes the item's current
+  destination; the page says "Posted on" only for a confirmed post). Discuss joins
+  adjacent same-role turns (`llm.joinTurn`): a comment is a user turn, and some
+  endpoints refuse roles that do not alternate. A pending turn is
   withheld from every model read like a hidden one (`Message.WithheldFromModel`:
   use it, not `Hidden`, wherever a model's view of the thread is built or judged). Removal is the one single-turn removal from a thread, only
   of a turn never toggled (it would move `VisibilityRev` back), so a comment in flight

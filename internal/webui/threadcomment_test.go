@@ -185,10 +185,10 @@ func TestThreadCommentApprove(t *testing.T) {
 		t.Error("Approve PR also posted through Post")
 	}
 	th := storedThread(t, h, id)
-	if len(th) != 1 || th[0].Comment == nil || !th[0].Comment.Approve || !th[0].Comment.Approved || th[0].Comment.Commit != webHead {
+	if len(th) != 1 || th[0].Comment == nil || !th[0].Comment.Approve || !th[0].Comment.Approved || th[0].Comment.Commit != webHead || th[0].Comment.Base != "main" {
 		t.Fatalf("thread = %+v", th)
 	}
-	if !strings.Contains(page, "Approved at <code>0123456</code>") || !strings.Contains(page, "view review") {
+	if !strings.Contains(page, "Approved at <code>0123456</code> against <code>main</code>") || !strings.Contains(page, "view review") {
 		t.Errorf("thread lacks the approval:\n%s", page)
 	}
 
@@ -239,6 +239,13 @@ func TestThreadCommentUnknownRecorded(t *testing.T) {
 	}
 	if !strings.Contains(page, "it may not have posted") {
 		t.Error("the turn does not say the comment may not have posted")
+	}
+	// Once the item names another pull request, the turn says where the comment was
+	// sent, never that it was posted there.
+	moveItem(t, h, "github:a/one#1", "new/project", 10)
+	page = threadOf(t, h, threadURL("github:a/one#1"))
+	if !strings.Contains(page, "Sent to a/one #1, which is not the GitHub item") || strings.Contains(page, "Posted on a/one #1") {
+		t.Errorf("thread of a moved item:\n%s", page)
 	}
 }
 

@@ -60,8 +60,11 @@ type PostedComment struct {
 	ApproveNote    string `json:"approve_note,omitempty"`
 	// ReviewURL is the approving review, when GitHub gave a link.
 	ReviewURL string `json:"review_url,omitempty"`
-	// Commit is the head commit the approval was pinned to (the one the page showed).
+	// Commit and Base are the head commit and base branch the approval was pinned to
+	// (the revision the page showed): what was approved, even after a push or a
+	// retarget.
 	Commit string `json:"commit,omitempty"`
+	Base   string `json:"base,omitempty"`
 }
 
 // Destination is the GitHub item the comment went to, or the zero value when the
@@ -124,6 +127,9 @@ func PostedCommentText(m Message, repo string, number int) string {
 		}
 		if c.Commit != "" {
 			b.WriteString(" at commit " + c.Commit)
+		}
+		if c.Base != "" {
+			b.WriteString(" against base branch " + c.Base)
 		}
 		b.WriteString(".]")
 	}

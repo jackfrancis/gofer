@@ -41,8 +41,10 @@ GitHub, so a later question, review or draft is asked without it.
    unchanged: the comment, then an approving review pinned to that revision.
 4. **The comment is recorded in the thread** as a turn of its own role,
    `worklist.RoleComment`, carrying what became of it (`Message.Comment`: the link,
-   whether GitHub's answer was lost, the approval's outcome, and the repository and
-   number it went to). A pending turn is written BEFORE the comment goes to GitHub
+   whether GitHub's answer was lost, the approval's outcome and the head commit and
+   base branch it was pinned to, and the repository and number it went to). Where
+   the item now names another, the turn says the comment was posted there, or, when
+   GitHub's answer was lost, only that it was sent there. A pending turn is written BEFORE the comment goes to GitHub
    (`worklist.AppendComment`), only while the item is on the radar and still names
    that destination; if the write fails or the item no longer qualifies, nothing is
    posted. So a web pod that exits mid-post leaves a record that it may have posted.
@@ -72,7 +74,10 @@ GitHub, so a later question, review or draft is asked without it.
    drafts made while a comment was pending see the settled turn as a new one after
    them (`ResearchStale`, `RedraftRedundant`). Discuss, research and the review drafter read it as
    the user's words said on GitHub (`worklist.PostedCommentText`), so it counts toward
-   what the conversation agreed, and like any new visible turn it makes research stale.
+   what the conversation agreed. Discuss sends it as a user turn, joined to any user
+   turn beside it (`llm.joinTurn`, which also joins adjacent assistant turns), since
+   some endpoints refuse roles that do not alternate; the new question is then marked
+   as the message to answer, and like any new visible turn it makes research stale.
    The owner can hide it like any turn: hidden, gofer's copy is withheld from the model,
    but the comment itself stays on GitHub, and Discuss reads the item's recent GitHub
    comments as live context, so the model can still see it there. The Hide button
