@@ -75,12 +75,6 @@ func withMovedReads(items []worklist.WorkItem, drafts map[string]worklist.WorkIt
 	return items, drafts
 }
 
-// knownOther reports whether a and b record different immutable GitHub issue IDs:
-// two items, whatever path they share.
-func knownOther(a, b worklist.WorkItem) bool {
-	return a.GitHub.IssueID != 0 && b.GitHub.IssueID != 0 && a.GitHub.IssueID != b.GitHub.IssueID
-}
-
 // itemReader reads one issue or pull request directly (github.Client.Item).
 type itemReader interface {
 	Item(ctx context.Context, token, repo string, number int, viewer string) (worklist.WorkItem, error)
@@ -103,6 +97,10 @@ type addedReads struct {
 	// ingest to weigh against a search hit or draft observation there
 	// (withMovedReads).
 	moved []worklist.WorkItem
+	// seen holds the reads that named the stored item at its path but write nothing
+	// (their state is older than the store's): the evidence of which item holds the
+	// path, kept for oneWritePerItem though no state changes.
+	seen []worklist.WorkItem
 }
 
 // readAdded reads, one request each, every open item the owner added by hand
@@ -188,10 +186,11 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 					(isClosed(got) || got.GitHub.State == "open") {
 					out.moved = append(out.moved, got)
 				}
-			case knownOther(got, stored):
+			case !sameItem(got, stored):
 				// Another GitHub item answers at the path (the number was reused): the
 				// stored item is displaced, retired as stored; nothing of the other item's
-				// state or title is recorded on it.
+				// state, title or read is recorded on it. Identity is the issue ID, else
+				// the type and creation time a row stored before IDs were recorded keeps.
 				out.retired = append(out.retired, retire(stored, now))
 			case !isClosed(got) && got.GitHub.State == "open":
 				out.open = append(out.open, got) // a merge is closed whatever state says
@@ -208,7 +207,9 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				// The store records a newer state (a reopen GitHub updated later than
 				// this close, or the open version the owner saw at the add,
 				// withAddedViews): the answer lagged it, and the item stays as stored.
+				// It still saw this item at the path (seen).
 				out.unread++
+				out.seen = append(out.seen, got)
 			default:
 				it := stored
 				it.GitHub.State = got.GitHub.State
@@ -231,5 +232,6 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 	slices.SortFunc(out.open, byID)
 	slices.SortFunc(out.retired, byID)
 	slices.SortFunc(out.moved, byID)
+	slices.SortFunc(out.seen, byID)
 	return out
 }

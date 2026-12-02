@@ -379,7 +379,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// and an added item's own read, say): one winner per item by the one order,
 	// before anything else reads the batch, so write order never decides GitHub state
 	// (oneWritePerItem). The sort below only frees add slots first.
-	items = oneWritePerItem(items)
+	items = oneWritePerItem(items, added.seen)
 	// An item now kept under another path than the rows that hold it (its repository
 	// renamed) takes its owner state from whichever holds it, and never an older
 	// state; a row a rename left holding another item's former address is retired
@@ -1512,20 +1512,22 @@ func withoutKeys(m map[string]worklist.WorkItem, ids map[string]bool) map[string
 // direct read keeping a tie), and of equal states the later in the batch, as the
 // store would apply them. With no direct read at the ID, writes of different items
 // keep that batch order (the merge archives the stored one). The kept writes stay in
-// batch order.
-func oneWritePerItem(items []worklist.WorkItem) []worklist.WorkItem {
-	occupant := make(map[string]int, len(items))
-	for i, it := range items {
+// batch order. seen holds reads that named an item at its path but write nothing
+// (their state is older than the store's): they count as evidence of the occupant
+// like any write's SeenAt, so the latest read decides even when it changes no state.
+func oneWritePerItem(items, seen []worklist.WorkItem) []worklist.WorkItem {
+	occupant := make(map[string]worklist.WorkItem, len(items))
+	for _, it := range slices.Concat(items, seen) {
 		if it.GitHub.SeenAt.IsZero() {
 			continue
 		}
-		if j, ok := occupant[it.ID]; !ok || it.GitHub.SeenAt.After(items[j].GitHub.SeenAt) {
-			occupant[it.ID] = i
+		if o, ok := occupant[it.ID]; !ok || it.GitHub.SeenAt.After(o.GitHub.SeenAt) {
+			occupant[it.ID] = it
 		}
 	}
 	best := make(map[string]int, len(items))
 	for i, it := range items {
-		if o, ok := occupant[it.ID]; ok && !sameItem(it, items[o]) {
+		if o, ok := occupant[it.ID]; ok && !sameItem(it, o) {
 			continue // another item holds the path
 		}
 		if j, ok := best[it.ID]; !ok || !newerState(items[j], it) {

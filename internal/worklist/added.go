@@ -78,8 +78,8 @@ func (o AddOutcome) Changed() bool {
 // another GitHub item (SameGitHubItem: the issue ID, else type and creation time),
 // the path was reused. Nothing of fresh is written onto it: the stored item is
 // archived (archive: retired under ArchivedID, its conversation with it). Fresh is
-// stored as a new item, unless it was archived from this path itself (FindArchive:
-// a positive identity match), as MergeRunItems brings a returning item back: its
+// stored as a new item, unless it was archived from this path itself
+// (FindOwnerArchive: a positive identity match, the archive holding its owner state), as MergeRunItems brings a returning item back: its
 // owner state (thread, read cursor, hidden flag, creation time) comes home from the
 // archive, which keeps none of it, so one conversation is never in two places nor
 // lost to a later archiving; it is then added as a retired item coming back.
@@ -105,7 +105,7 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 			open-- // archived below: its add slot is free
 		}
 		displaced, have = []WorkItem{archive(stored)}, false
-		if a, ok := FindArchive(current, fresh); ok {
+		if a, ok := FindOwnerArchive(current, fresh); ok {
 			displaced = append(displaced, emptyArchive(a))
 			a.ID = fresh.ID
 			stored, have = a, true

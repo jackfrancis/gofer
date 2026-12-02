@@ -1018,3 +1018,78 @@ func TestClosedSearchHitLatestClosedReadDecidesThePath(t *testing.T) {
 		t.Errorf("both reads said closed, the later named 101: canonical ID=%d title=%q added=%v thread=%d", g.GitHub.IssueID, g.GitHub.Title, g.IsAdded(), len(g.Thread))
 	}
 }
+
+// A contested path's read, then readAdded's read of the same path: the latest read
+// says which item holds it even when its state is older than the store's (it writes
+// nothing, but still counts), and a row stored before issue IDs were recorded is
+// matched by type and creation time, so a replacement's read is never bound to it.
+func TestClosedSearchHitPathIdentityIndependentOfState(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "newer stored reopen"
+		if legacy {
+			name = "legacy predecessor is not the replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := addedPR(1, mustTime(tieEarlier))
+			a.GitHub.IssueID = 101
+			a.GitHub.UpdatedAt = mustTime(tieLater)
+			a.GitHub.Title = "A"
+			a.Signals.OpenedAt = mustTime(tieOpened)
+			a.Thread = []worklist.Message{{ID: "q", Role: worklist.RoleUser, Content: "A's original discussion"}}
+			if legacy {
+				a.GitHub.IssueID = 0
+				a.Type = worklist.TypeIssue
+			}
+			s := worklist.NewMemoryStore()
+			s.Seed("owner", a)
+			aHit := moveHit(101, "o/r", 1, "A", tieEarlier)
+			bHit := moveHit(202, "o/r", 1, "B from search", tieAt)
+			closed := func(s string) string { return strings.Replace(s, `"state":"open"`, `"state":"closed"`, 1) }
+			firstB := closed(moveHit(202, "o/r", 1, "Verified B", tieLater))
+			latest := closed(moveHit(101, "o/r", 1, "Old A close", tieEarlier))
+			if legacy {
+				aHit = strings.Replace(aHit, `,"pull_request":{"url":"x"}`, "", 1)
+				latest = firstB
+			}
+			var reads atomic.Int32
+			srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query().Get("q")
+				switch {
+				case r.URL.Path == "/user":
+					fmt.Fprint(w, `{"login":"me"}`)
+				case r.URL.Path == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+					fmt.Fprint(w, moveSearch([]string{bHit}))
+				case r.URL.Path == "/search/issues" && ((legacy && strings.Contains(q, "is:issue")) || (!legacy && strings.Contains(q, "is:pr"))):
+					fmt.Fprint(w, moveSearch([]string{aHit}))
+				case r.URL.Path == "/search/issues":
+					fmt.Fprint(w, moveSearch(nil))
+				case r.URL.Path == "/repos/o/r/issues/1":
+					if reads.Add(1) == 1 {
+						fmt.Fprint(w, firstB)
+					} else {
+						fmt.Fprint(w, latest)
+					}
+				default:
+					fmt.Fprint(w, `[]`)
+				}
+			}))
+			defer srv.Close()
+			if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+				t.Fatal(err)
+			}
+			if reads.Load() != 2 {
+				t.Fatalf("setup: expected 2 reads, got %d", reads.Load())
+			}
+			g := getItem(s, a.ID)
+			if legacy {
+				if g.GitHub.IssueID != 202 || g.Type != worklist.TypePullRequest || g.OnRadar() || len(g.Thread) != 0 {
+					t.Errorf("both reads identified PR 202; canonical row id=%d type=%s title=%q thread length=%d", g.GitHub.IssueID, g.Type, g.GitHub.Title, len(g.Thread))
+				}
+			} else {
+				if g.GitHub.IssueID != 101 || !g.OnRadar() || !g.IsAdded() || len(g.Thread) != 1 {
+					t.Errorf("latest read identified 101, with a state older than its stored reopen; canonical id=%d state=%s added=%v", g.GitHub.IssueID, g.GitHub.State, g.IsAdded())
+				}
+			}
+		})
+	}
+}

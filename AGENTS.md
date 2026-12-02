@@ -145,7 +145,9 @@ older, and relocation weighs it against the stored row. Several stages can each
 produce a write for one path; before relocation and the write-back the occupant is
 decided first, from the reads (the item the latest direct read of the path named,
 by `GitHubRef.SeenAt`, which a write keeps whichever snapshot supplies its state,
-apart from `DirectAt`, which marks a state that is a read's; writes of any other item there, a displaced item's retirement
+apart from `DirectAt`, which marks a state that is a read's; a read that writes
+nothing, its state older than the store's, still counts (`readAdded`'s `seen`); a
+read is bound to the item it names, by issue ID or else type and creation time; writes of any other item there, a displaced item's retirement
 included, are dropped), and only then one version within that item by the same
 order (`agent.oneWritePerItem`), so batch order, which only frees add slots first,
 never decides which item holds a path or its state. A write's own retirement carries the owner's add as the
@@ -241,8 +243,12 @@ item is, not which: Add Work reads the issue ID and creation time too, and when 
 row stored at the path is another GitHub item (`SameGitHubItem`), it archives that
 row with its conversation and stores the item as new, never writing one item's
 fields onto another, unless the item was itself archived from that path
-(`FindArchive`): then, as the merge brings a returning item back, its archive's
-owner state comes home and the archive keeps none of it. The add records the GitHub version it read open (`WorkItem.AddedSeen`, which ingest compares states
+(`FindOwnerArchive`): then, as the merge brings a returning item back, its archive's
+owner state comes home and the archive keeps none of it. Both restore from the
+archive that holds the owner state (`FindOwnerArchive`, preferring
+`HoldsOwnerState`, then the newest), never by snapshot alone: an item archived
+before GitHub's issue ID was recorded and again after it has two archive keys,
+often at one GitHub version, and only one holds the conversation. The add records the GitHub version it read open (`WorkItem.AddedSeen`, which ingest compares states
 with; its GitHub fields carry no update time, so the refresh always writes its own).
 `WorkItem.AddedAt` is the owner's state:
 `MergeRunItems` keeps the stored one and clears a run's claim, so no run adds or

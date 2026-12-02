@@ -120,7 +120,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			if SameGitHubItem(it, dest) && HoldsOwnerState(dest) {
 				continue // one conversation is never overwritten by another
 			}
-			if a, was := FindArchive(current, it); was && !SameGitHubItem(it, dest) && (!it.GitHub.AtPath || HoldsOwnerState(a)) {
+			if a, was := FindOwnerArchive(current, it); was && !SameGitHubItem(it, dest) && (!it.GitHub.AtPath || HoldsOwnerState(a)) {
 				// A write about the item archived from this ID: dropped unless read at
 				// its path (below), and then its archive gives the owner state back,
 				// unless the archive is empty (its state moved on): the archive
@@ -170,7 +170,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			old = emptyArchive(old) // its owner state moved to another ID in this batch
 		}
 		if ok && !SameGitHubItem(it, old) {
-			a, was := FindArchive(current, it)
+			a, was := FindOwnerArchive(current, it)
 			if was && !atPath {
 				continue // about the item archived from this ID, not read at its path now
 			}

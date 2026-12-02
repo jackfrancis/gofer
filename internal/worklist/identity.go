@@ -64,10 +64,33 @@ func KnownSameGitHubItem(a, b WorkItem) bool {
 // recorded still matches a copy that records it, and one that records no identity
 // matches nothing): the newest such, by GitHub update time.
 func FindArchive(items []WorkItem, it WorkItem) (WorkItem, bool) {
+	return findArchive(items, it, false)
+}
+
+// FindOwnerArchive returns the item archived from it's ID that is positively the
+// GitHub item it is, as FindArchive does, preferring one that holds owner state
+// (HoldsOwnerState), then the newest: the row an item returning to its path takes
+// its conversation from. One item can have archives under two keys (one made before
+// GitHub's issue ID was recorded, keyed by type and creation time, and a later one
+// by the ID) with equal update times, and only one of them holds the conversation;
+// choosing by snapshot alone could restore the empty one, and a later archiving
+// would then overwrite the only copy.
+func FindOwnerArchive(items []WorkItem, it WorkItem) (WorkItem, bool) {
+	return findArchive(items, it, true)
+}
+
+func findArchive(items []WorkItem, it WorkItem, owner bool) (WorkItem, bool) {
 	var found WorkItem
 	ok := false
 	for _, a := range items {
-		if strings.HasPrefix(a.ID, it.ID+"@") && KnownSameGitHubItem(a, it) && (!ok || a.GitHub.UpdatedAt.After(found.GitHub.UpdatedAt)) {
+		if !strings.HasPrefix(a.ID, it.ID+"@") || !KnownSameGitHubItem(a, it) {
+			continue
+		}
+		better := !ok || a.GitHub.UpdatedAt.After(found.GitHub.UpdatedAt)
+		if owner && ok && HoldsOwnerState(a) != HoldsOwnerState(found) {
+			better = HoldsOwnerState(a)
+		}
+		if better {
 			found, ok = a, true
 		}
 	}
