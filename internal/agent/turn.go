@@ -40,6 +40,12 @@ func runReadTurns(ctx context.Context, p Params, sink Sink) error {
 	if err != nil {
 		return fmt.Errorf("list worklist: %w", err)
 	}
+	if p.FocusItems != nil {
+		// A refresh owed to a post on a few items reads only their last words, before
+		// the limit, so the post that asked for the refresh is never crowded out by
+		// unread last words elsewhere (a full refresh reads those).
+		items = onlyItems(items, p.FocusItems)
+	}
 	var todo []worklist.WorkItem
 	for _, it := range items {
 		if it.OnRadar() && it.Signals.NeedsTurnReading() {

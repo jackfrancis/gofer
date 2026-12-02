@@ -447,3 +447,35 @@ func TestRunEnrichClearsWithdrawnLinkOnProjectedItem(t *testing.T) {
 		t.Fatalf("withdrawn link kept: %+v", got)
 	}
 }
+
+// A run that names the items to rank (focus_items: a refresh owed to a post on them)
+// asks the model about those alone, among the items a full pass would select; the
+// rest keep their stored proposals. Naming nothing ranks nothing.
+func TestRunRankOnlyNamedItems(t *testing.T) {
+	item := func(id string) worklist.WorkItem {
+		return worklist.WorkItem{ID: id, Source: "github", Signals: worklist.Signals{Reasons: []worklist.Reason{worklist.ReasonReviewRequested}}}
+	}
+	ranked := func(sink *memSink) []string {
+		var out []string
+		for _, it := range sink.items {
+			if it.Signals.Proposed != nil {
+				out = append(out, it.ID)
+			}
+		}
+		return out
+	}
+	sink := &memSink{items: []worklist.WorkItem{item("a"), item("b"), item("c")}}
+	if err := Run(context.Background(), Params{JobType: JobRank, FocusItems: []string{"c", "a", "gone"}}, fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if got := ranked(sink); len(got) != 2 || got[0] != "a" || got[1] != "c" {
+		t.Fatalf("ranked %v, want only the named a and c", got)
+	}
+	sink = &memSink{items: []worklist.WorkItem{item("a")}}
+	if err := Run(context.Background(), Params{JobType: JobRank, FocusItems: []string{}}, fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if got := ranked(sink); len(got) != 0 {
+		t.Fatalf("naming nothing ranked %v", got)
+	}
+}

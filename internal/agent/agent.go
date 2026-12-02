@@ -11,6 +11,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -93,6 +94,7 @@ type Params struct {
 	Client        *http.Client               // shared HTTP client
 	Ranker        worklist.AxisRanker        // llm-rank ranker; nil uses the stub
 	RankLimit     int                        // max items to rank; 0 uses the default
+	FocusItems    []string                   // ingest/rank/enrich: spend model calls (turn reading, ranking) only on these items (run parameter focus_items); nil covers the worklist
 	ItemID        string                     // target item for a per-item job (github-converse/research), or the one item a github-ingest refreshes (runIngestItem), to which its enrich, turn reading and rank are then scoped (readTargets)
 	Turn          string                     // converse: Key of the user turn to answer; empty answers the latest unanswered one
 	Model         string                     // chat-model identifier stamped on agent replies (converse)
@@ -195,6 +197,14 @@ func reserveContext(ctx context.Context, reserve time.Duration) (context.Context
 }
 
 // writeBack persists items through the sink in bounded batches (writeBackChunk).
+// retiredFirst orders a retirement (0) before every other write (1).
+func retiredFirst(it worklist.WorkItem) int {
+	if !it.Meta.CompletedAt.IsZero() {
+		return 0
+	}
+	return 1
+}
+
 func writeBack(ctx context.Context, sink Sink, items []worklist.WorkItem) error {
 	for start := 0; start < len(items); start += writeBackChunk {
 		if err := sink.Ingest(ctx, items[start:min(start+writeBackChunk, len(items))]); err != nil {
@@ -278,13 +288,24 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	if lerr != nil {
 		return fmt.Errorf("ingest: read existing items: %w", lerr)
 	}
+	// The items the owner added by hand that the searches did not return are read
+	// directly: an open one joins the hits, and one GitHub shows closed or gone is
+	// retired, partial fetch or not (readAdded). Retirement by absence skips them.
+	now := time.Now().UTC()
+	added := readAdded(ctx, gh, holder.Token(), fetch.Viewer, fetch.Items, fetch.OthersDrafts, existing, now)
+	if rerr := holder.Reconnect(); rerr != nil {
+		return fmt.Errorf("read added items: %w", rerr)
+	}
+	if n := len(added.open) + len(added.retired) + added.unread; n > 0 {
+		log.Info("ingest: read added items", "open", len(added.open), "retired", len(added.retired), "unread", added.unread)
+	}
+	items = append(slices.Clone(items), added.open...)
 	// A hit older than the stored state does not write its GitHub fields
 	// (keepNewerState), only its review-request membership, and it still proves its
 	// item open, so retirement counts every hit.
 	// A close the store recorded ties with an open hit when GitHub closed and reopened
 	// the item in one second, or when the search lags: only a direct read can tell,
 	// and what it reads is what is written (resolveTies).
-	now := time.Now().UTC()
 	// Which items the review search itself returned, read before any direct read
 	// (resolveTies, confirmReturns) or reconciliation adds a request to an item's
 	// reasons: only these are evidence of a fresh request (freshRequests).
@@ -339,6 +360,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	items = append(items, tiedRetired...)
 	items = append(items, occupantRetired...)
 	items = append(items, confirmedClosures(fetch.Closed, existing, now)...)
+	items = append(items, added.retired...)
 	// An item now kept under another path than the rows that hold it (its repository
 	// renamed) takes its owner state from whichever holds it, and never an older
 	// state; a row a rename left holding another item's former address is retired
@@ -353,6 +375,11 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 		return nil
 	}
 	if len(items) > 0 {
+		// Retirements first: one freeing an added item's slot then lands no later than
+		// a reopening claiming one, even when they fall in different chunks.
+		slices.SortStableFunc(items, func(a, b worklist.WorkItem) int {
+			return cmp.Compare(retiredFirst(a), retiredFirst(b))
+		})
 		if err := writeBack(ctx, sink, items); err != nil {
 			return fmt.Errorf("ingest: %w", err)
 		}
@@ -543,7 +570,8 @@ func retireMissing(fetched, existing []worklist.WorkItem, drafts map[string]work
 	var retired []worklist.WorkItem
 	for _, it := range existing {
 		_, draft := drafts[it.ID]
-		if it.Source != "github" || open[it.ID] || draft || !it.Meta.CompletedAt.IsZero() {
+		// An added item is never retired for being absent: readAdded reads it.
+		if it.Source != "github" || open[it.ID] || draft || it.IsAdded() || !it.Meta.CompletedAt.IsZero() {
 			continue
 		}
 		retired = append(retired, retire(it, now))
@@ -577,7 +605,9 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 			out = append(out, retire(d, now))
 			continue
 		}
-		if it.Source != "github" {
+		// The owner asked for an added item by name, another contributor's draft or
+		// not; readAdded reads it like any other added item.
+		if it.Source != "github" || it.IsAdded() {
 			continue
 		}
 		if !sameItem(it, d) {
@@ -1356,6 +1386,21 @@ func carryTurnSignals(fetched *worklist.WorkItem, stored worklist.WorkItem) {
 	fetched.Signals.AwaitingOthersSince = stored.Signals.AwaitingOthersSince
 }
 
+// onlyItems keeps the items whose ID ids names, in their order.
+func onlyItems(items []worklist.WorkItem, ids []string) []worklist.WorkItem {
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	out := items[:0]
+	for _, it := range items {
+		if want[it.ID] {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 // runRank reads the user's persisted work, asks the AxisRanker to propose the
 // four axes per item (bounded concurrency), and writes back the items that
 // received a proposal. gofer blends the proposal into Rank at read time. With the
@@ -1388,7 +1433,13 @@ func runRank(ctx context.Context, p Params, sink Sink) error {
 	// The selection leaves out items waiting on someone else (WorkItem.Waiting) before
 	// its cutoff: they are listed apart from the ranking, so their slots go to items
 	// that are the user's turn.
-	log.Info("rank: proposing axes", "items", len(items), "stub", stub)
+	if p.FocusItems != nil {
+		// A refresh owed to a change on a few items (gofer posted to them) ranks only
+		// those, among the same selection, so it spends no model call on the rest:
+		// their inputs did not change. The rest keep their stored proposals.
+		items = onlyItems(items, p.FocusItems)
+	}
+	log.Info("rank: proposing axes", "items", len(items), "stub", stub, "named", p.FocusItems != nil)
 
 	var (
 		mu      sync.Mutex

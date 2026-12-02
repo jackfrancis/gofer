@@ -1,11 +1,13 @@
 // Package ghcomment is the web tier's only GitHub client (ADR 0009, ADR 0010, ADR
-// 0012). It does exactly six things, each on a public repository only:
+// 0012, Add Work). It does exactly seven things, each on a public repository only:
 //
 //   - check a repository is public (GET /repos/{repo}), using the canonical name
 //     GitHub answers with for the call that follows;
 //   - post a comment on an issue or pull request (POST /repos/{repo}/issues/{n}/comments);
 //   - list a repository's assignable users (GET /repos/{repo}/assignees), for the
 //     bulk comment box's @-mention suggestions;
+//   - read one issue or pull request (GET /repos/{repo}/issues/{n}, issue.go), with
+//     the user's read credential, for Add Work to confirm it before storing it;
 //   - create a PENDING review on a pull request from the owner's confirmed draft
 //     (review.go): read the pull request and its reviews, then POST the review with
 //     no event, so GitHub keeps it a draft until the user submits it;

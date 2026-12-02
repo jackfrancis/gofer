@@ -62,8 +62,8 @@ internal/checkout/   unpack a repo tarball safely; search/list/read it (workload
 internal/prow/       read a Prow job's public logs/artifacts from GCS, allowlisted (workload-only)
 internal/llm/        LLM ranking / converse (workload-only)
 internal/markdown/   render + sanitize assistant Markdown
-internal/comment/    bulk comment: post the user's comment with the write grant, and approve after it (Approve PR); @ suggestions; create a pending review from a confirmed draft (web tier, ADR 0009, ADR 0010, ADR 0012)
-internal/ghcomment/  the web tier's only GitHub client: public check, post a comment, list assignees, create a pending review, approve a pull request
+internal/comment/    bulk comment (from the radar, or one item's thread): post the user's comment with the write grant, and approve after it (Approve PR); @ suggestions; create a pending review from a confirmed draft (web tier, ADR 0009, ADR 0010, ADR 0012, ADR 0013); Add Work's read of one item (Finder)
+internal/ghcomment/  the web tier's only GitHub client: public check, post a comment, list assignees, read one issue (Add Work), create a pending review, approve a pull request
 internal/metrics/    Prometheus metrics
 Dockerfile           web-tier image
 Dockerfile.runtime   agent-runtime image (AEI launches it per run)
@@ -130,7 +130,8 @@ archived item's return closed), so an older open hit later cannot undo it; unset
 neither is kept and the fetch counts as incomplete (the review search too). Ingest
 marks each observation whose issue ID a stored row under another ID records
 (`agent.relocate`, `GitHubRef.Relocate`, write-only), and the merge
-(`worklist.MergeRunItems`) moves the item's thread, read cursor, hidden flag and
+(`worklist.MergeRunItems`) moves the item's thread, read cursor, hidden flag, the
+owner's add (`AddedAt`, so an added item stays added under its new name) and
 creation time to it from the row that holds them (what a refresh carries, such as a pending review
 request after a partial review search, comes from that item's live row by issue ID,
 from its active row before any retired copy, whether the new ID holds a retired
@@ -180,6 +181,46 @@ nothing. A draft result never retires a stored ready PR GitHub updated strictly 
 (`agent.readyAfterDraft`): the search index lagged it. Draft observations pass the
 public-only gate like hits, so one from a repository not confirmed public is
 evidence of nothing.
+
+Add Work (`internal/webui/addwork.go`, `worklist/added.go`, `agent/added.go`): a box
+on the radar, between the filters and the count, takes a github.com issue or pull
+request link or `owner/repo#number` (`parseWorkRef`). The web tier reads it once with
+the user's READ credential (`comment.Finder` over `ghcomment.Client.Issue`, which
+checks the repository is public first), refuses anything closed, private or missing,
+and stores it with `worklist.AddItem` in one store update: a new item (ID from
+`worklist.GitHubItemID`, the canonical name GitHub answered with) or a retired one
+coming back is flagged `AwaitingRefresh` with no score, and a refresh is asked for as
+Unhide asks (`RefreshFollowUp`); an item already on the radar only gains the mark; a
+hidden one in the hidden section is left alone (Unhide brings it back), and a hidden
+one gofer retired is put back in the hidden section, still hidden, now that GitHub
+shows it open, with its last known CI (`AddHiddenReopened`). `WorkItem.AddedAt` is the owner's state:
+`MergeRunItems` keeps the stored one and clears a run's claim, so no run adds or
+untracks an item, and derives `ReasonAdded` from it whatever the run sent
+(`SyncAddedReason`). A write that would retire an added item is dropped unless its
+run read the AddedAt stored now (`StaleRetirement`), so a refresh that read the item
+before the add cannot take it off the radar (and a runtime that does not know
+AddedAt never retires one). An owner has at most `MaxAddedItems` open added items,
+checked on every add and when a search finds a retired added item open again (past
+the bound it comes back as an ordinary item, or, another contributor's draft, stays
+retired and added); a retirement in the same write-back frees its slot first, each
+item counts once however often a write-back names it (the last write, as the store
+applies it), and ingest writes retirements before anything else, so one in a later
+chunk still counts.
+Ingest never retires an added item by absence (`retireMissing` and `retireDrafts`
+skip it, so another contributor's draft the owner added stays): every open added item
+the searches did not return is read directly (`agent.readAdded`, `github.Client.Item`,
+through the public-only gate, `ReasonAdded` beside the relationships its payload
+proves to `Fetch.Viewer`); an open one joins the hits, one GitHub shows closed (an explicit
+`closed` state; any other is no answer) or gone (`github.ErrItemGone`: 404, 410, not
+public, or transferred to another number or to a repository GitHub says is private
+or answers 404/410 for, never a 403 or a redirect gofer refused to follow; or
+answering under another repository) is retired, partial fetch or not, and any other
+failure leaves it as stored. An added item the searches saw as another contributor's
+draft is not read: that observation joins the hits as it is, keeping a review request
+the search showed, which a direct read cannot, and reopening it if gofer retired it. A retired added item is no
+longer read; adding it again brings it back. Search hits of an added item carry
+`ReasonAdded` too. The runtime must ship with the web tier: an older runtime cannot
+retire an added item (its write-backs carry no AddedAt) and does not read them.
 
 ## Security invariants (the contract a runtime must honor)
 
@@ -696,7 +737,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   known to have ended (each accepted ingest run takes the owner's next generation).
   `signedInView` reads it BEFORE the items and from local state only
   (`Ingestor.LocalRefreshState`: no backend call, so a slow AEI never delays the
-  radar; a run gofer has not seen end counts as in flight). Since a run writes
+  radar; a run gofer has not seen end counts as in flight, and so does one still
+  owed, `RefreshFollowUp`). Since a run writes
   before it ends, the items hold everything up to that version. `static/reload.js`
   polls `GET /items/refresh-status?done=` (every 3s while a run is in flight, 30s
   otherwise), which asks AEI within 5s (`Ingestor.RefreshState`), and reloads once
@@ -1103,6 +1145,38 @@ Wired on the web-tier side; they define what a runtime must respect:
   the fallback result page alike (`submittedReceipt`), keeping the saved body
   copyable after a submission elsewhere; a lost answer records nothing, and the next
   click reads the review again.
+- Every post gofer makes to GitHub for the user starts a GitHub refresh in the
+  background (`webui.Handler.refreshAfterPost`): a comment or Approve PR batch,
+  from the radar or an item's thread (ADR 0013, both through `runBatch`), that
+  posted anything or has an unknown outcome (an approval only follows a posted
+  comment), and a receipt's Submit review that submitted or may have. It owes the
+  owner a run (`Ingestor.RefreshFollowUpItems`; Unhide's `RefreshFollowUp` owes a
+  whole one), since an ingest run already in flight may have read GitHub before the
+  post. The debt is recorded before the call returns and the first try runs in the
+  background, so the response never waits and the page rendered next counts the
+  refresh in flight. The owed run spends chat-model calls only on the items posted
+  to (run parameter `focus_items`, `ingest.FocusItemsParam`,
+  `agent.Params.FocusItems`): the turn reading filters to them BEFORE its
+  `turnReadLimit`, so other unread last words never crowd out the posted one, and
+  the ranking filters them from its usual top-N selection. Ingest and enrich, which
+  call no model, still read everything. Joined debts union their items, a whole
+  debt stays whole, more than `maxFocusItems` covers the worklist as any refresh
+  does, and any accepted run reserved after the last join (a full click or tick
+  included) pays it. A runtime without the parameter covers the worklist. A run
+  still owed counts as a refresh in flight (`RefreshState`, `LocalRefreshState`), so
+  a page keeps watching through the gap before the owed run starts (the no-script
+  radar keeps its refresh); `RefreshState` reads the current run, the debt and the
+  version under one lock AFTER its status probe, since the run it probed may have
+  ended and another started meanwhile. The thread a submitted review lands on
+  (`submittedReceipt`) watches the refresh only while one is in flight, and its
+  watcher stops on an idle answer (`data-stop-idle`, `WatchStopIdle`: the refresh
+  gave up), so a receipt left open is never reloaded by an unrelated refresh; the
+  radar and a post-unhide thread keep polling while idle. Without script it offers a
+  Reload link (`ReceiptReloadURL`) whose render asks the backend (`refresh=1`, as
+  the radar's no-script refresh does); the link names no fragment, since a link to
+  the current URL with one only scrolls. Creating a pending review
+  asks for none: only its author sees it, and no refresh reads it. A new web-tier
+  write to GitHub calls it too.
 - Approve PR (ADR 0012, `internal/comment/approve.go`, `ghcomment.Approvable`/
   `Approve`): the bulk comment box shows it beside Post while the comment asks for an
   approval (`comment.ApprovalWords`: "lgtm", "approve" or "/hold cancel" in any
@@ -1147,6 +1221,44 @@ Wired on the web-tier side; they define what a runtime must respect:
   `webui.CommentApprover` (`CanApprove`; `comment` asserts `ghcomment.Client` is an
   `Approver` at compile time). Enrich must ship with the web tier: CI stored by an
   older runtime has no base, so Approve PR refuses those rows until a refresh.
+- The thread composer's comment mode (ADR 0013, `internal/webui/threadcomment.go`): a
+  picker above the box (Review, the default, or Comment; shown only while commenting
+  is connected and the item is on the radar) makes Send post the box as the owner's
+  comment on the thread's item, and Approve PR shows beside it while the comment asks
+  for an approval, on a pull request whose revision gofer vouches for (shown beside
+  it). The server reads the mode (`ThreadPost`, form `mode=comment`), so it works
+  without script; `static/comment.js` drives both the radar's box and this one. It is
+  the bulk comment for one item (`postComment`, `runBatch` with a thread): same key,
+  same-origin and URL-encoded checks, pinned selection, and a form naming any other
+  item, or more than one, posts nothing. Its outcome shows on that thread only
+  (`commentView.Thread`), hidden item included; a comment that posted nothing comes
+  back in the composer only while the item still names its destination
+  (`pinMatches`; otherwise it is shown to copy), and nothing is kept for after
+  reconnecting. Without script a `<noscript>` block explains Comment and offers Approve
+  PR (`action=approve` always posts a comment). The comment is recorded as a
+  `worklist.RoleComment` turn BEFORE it is posted, `Pending` (`worklist.AppendComment`,
+  only while the item is on the radar and names the destination; otherwise, or if
+  the write fails, nothing is posted), then replaced by a new turn at the end with a
+  new ID (`SettleComment`) or, when GitHub certainly took nothing, removed
+  (`DropPendingComment`, retried by `retryRecord`; a removal that still fails is
+  reported). The outcome is recorded only while the item still names the
+  repository and number (a mismatch removes the pending turn); the turn records them
+  (`PostedComment.Repo`, `Number`, and an approval's `Commit` and `Base`) and is
+  shown and read against them (`PostedCommentText` takes the item's current
+  destination; the page says "Posted on" only for a confirmed post). Discuss joins
+  adjacent same-role turns (`llm.joinTurn`): a comment is a user turn, and some
+  endpoints refuse roles that do not alternate. A pending turn is
+  withheld from every model read like a hidden one (`Message.WithheldFromModel`:
+  use it, not `Hidden`, wherever a model's view of the thread is built or judged). Removal is the one single-turn removal from a thread, only
+  of a turn never toggled (it would move `VisibilityRev` back), so a comment in flight
+  cannot be hidden (`CommentInFlight`, `commentFlightWindow`); one still pending after
+  it reads as interrupted. Web tier only: `AppendReply` clears `Message.Comment` on any
+  reply. Hiding a comment turn withholds gofer's copy only: Discuss still reads the
+  item's GitHub comments as live context. That role is neither question nor answer: rules about pending,
+  stalled, retried or answered turns read only `RoleUser`/`RoleAgent`, so never treat
+  "not a user turn" as "an agent turn" (`Unpaired` skips it explicitly). Models read
+  it as the user's words said on GitHub (`worklist.PostedCommentText`, in converse,
+  research and the drafter); the runtime must ship with the web tier.
 - Commenting with a personal access token (ADR 0011, `internal/auth/token.go`) is
   opt-in (`GITHUB_WRITE_TOKENS=true`, which config refuses without the write
   client or without an https `BASE_URL`, loopback excepted; a bad value is never

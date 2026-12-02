@@ -55,6 +55,10 @@ const (
 	// possible, and enrich upgrades this to ReasonCommented once the timeline shows the
 	// user actually spoke.
 	ReasonInvolved Reason = "involved"
+	// ReasonAdded marks an item the owner added to the radar by hand (Add Work,
+	// WorkItem.AddedAt): ingest keeps it on the radar while it is open, whatever the
+	// searches return, and gives it this reason alongside any the payload proves.
+	ReasonAdded Reason = "added"
 )
 
 // Origin records who set the metadata, so human overrides outrank agent values.
@@ -388,8 +392,13 @@ type WorkItem struct {
 	// it is unread. It applies only while ThreadReadThrough is empty, and gofer no
 	// longer sets it.
 	ThreadReadAt time.Time `json:"thread_read_at,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	// AddedAt is when the owner added this item by hand (Add Work, added.go); zero
+	// for an item only the searches found. It is the owner's state, like the thread:
+	// a run never sets or clears it (MergeRunItems). While the item is open, ingest
+	// reads it directly instead of retiring it when the searches do not return it.
+	AddedAt   time.Time `json:"added_at,omitzero"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 	// Projected is set only on an item a run read cut to size (Project): it names
 	// each cut field with a fingerprint of the value the run received, so the
 	// write-back restores the stored value (MergeRunItems). It is never stored.

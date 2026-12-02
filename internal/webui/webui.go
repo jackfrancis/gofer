@@ -88,6 +88,44 @@ type ItemRefresher interface {
 	LocalItemRefresh(ownerID string) string
 }
 
+// FollowUpItemsRefresher is a Pipeline that can owe the owner a refresh for a change to a few
+// items (ingest.Ingestor.RefreshFollowUpItems): the run ranks only those items with
+// the chat model, and the call never waits on the backend, recording the debt before
+// it returns so the next page counts the refresh in flight.
+type FollowUpItemsRefresher interface {
+	RefreshFollowUpItems(ownerID string, ids []string)
+}
+
+// refreshAfterPost asks for a GitHub refresh of ownerID's worklist once gofer has
+// posted to GitHub for them on the items ids names (a comment, an Approve PR
+// approval, a submitted review), or may have (an unknown outcome), so the radar and
+// the thread catch up with what was posted: whose turn it is, the review button. It
+// never delays the response. It owes the owner a run rather than asking for one
+// (FollowUpItemsRefresher, else FollowUpRefresher, as Unhide does): an ingest run already in
+// flight may have read GitHub before the post, so only a run reserved after it
+// counts. The owed run ranks only ids, whose inputs the post changed, so a post
+// costs no model calls for the rest of the worklist. A Pipeline with neither gets a
+// plain Refresh. Creating a pending review asks for none: only its author sees it,
+// and no refresh reads it.
+func (h *Handler) refreshAfterPost(ctx context.Context, ownerID string, ids []string) {
+	if f, ok := h.pipeline.(FollowUpItemsRefresher); ok {
+		f.RefreshFollowUpItems(ownerID, ids)
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	h.background(func() {
+		var err error
+		if f, ok := h.pipeline.(FollowUpRefresher); ok {
+			err = f.RefreshFollowUp(ctx, ownerID)
+		} else {
+			err = h.pipeline.Refresh(ctx, ownerID)
+		}
+		if err != nil {
+			slog.WarnContext(ctx, "refresh after posting to GitHub not started", "user", ownerID, "err", err)
+		}
+	})
+}
+
 // Pipeline triggers a user's backfill when the worklist is empty, schedules an
 // assistant turn for the Discuss action, and launches a concurrent batch of review
 // turns for the "Review all PRs" action. It is the same Ingestor the JSON API uses.
@@ -123,10 +161,12 @@ type Handler struct {
 	options     []ModelOption // model picker options, default first (options[0]); nil when AI is disabled
 	reconnect   Reconnector   // nil: never prompt to sign in again
 	commenter   Commenter     // nil: no bulk comment (comment.go)
+	finder      WorkFinder    // nil: no Add Work (addwork.go)
 	batches     batches       // bulk comment batches, by owner and form key (comment.go)
 	epoch       [8]byte       // this process's part of every comment form key
 	keySecret   [32]byte      // binds a comment form key to its account (comment.go)
 	now         func() time.Time
+	background  func(func()) // runs work off the request (refreshAfterPost); tests run it inline
 }
 
 // New builds the UI handler. The embedded templates are parsed once; a parse
@@ -148,6 +188,7 @@ func New(sessions Sessions, store worklist.Store, pipeline Pipeline, providers P
 		epoch:       newEpoch(),
 		keySecret:   newKeySecret(),
 		now:         time.Now,
+		background:  func(f func()) { go f() },
 	}
 	if rc, ok := providers.(Reconnector); ok {
 		h.reconnect = rc
@@ -308,6 +349,7 @@ type pageData struct {
 	RefreshDone              uint64                    // worklist: the refresh version read before the items were (every run up to it had ended)
 	Refreshing               bool                      // worklist: a refresh was in flight before the items were read
 	PollSecs, IdlePollSecs   int                       // worklist: how often reload.js polls while a refresh runs, and while none does
+	WatchStopIdle            bool                      // thread, a submitted receipt: reload.js stops polling once no refresh is in flight (the one it watched gave up)
 	FallbackURL              string                    // no script: where the <noscript> refresh goes (worklist: while a refresh runs, refreshCheck; thread: the thread itself, without threadEnd, with refreshCheck while a refresh runs)
 	ItemRefresh              bool                      // each item on the radar offers its own refresh (ItemRefresher)
 	RefreshRefused           bool                      // the item refresh this page returned from was refused by the backend (refreshRefused)
@@ -363,6 +405,14 @@ type pageData struct {
 	DraftResult              *draftResult              // draft-review-result view
 	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
 	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
+	ReceiptReloadURL         string                    // thread: the no-script reload of a submitted receipt while its refresh runs (asks the backend whether it ended)
+	ThreadComment            *threadCommentData        // thread: the composer's comment mode and the last comment's outcome (threadcomment.go); nil when commenting is not configured
+	// Add Work (addwork.go): offered on the worklist when AddWorkEnabled; the notice
+	// reports the last add, and a failed one refills the box with what was asked.
+	AddWorkEnabled bool
+	AddWorkNotice  string
+	AddWorkFailed  bool
+	AddWorkRef     string
 }
 
 // Index handles GET /. It renders the sign-in view for anonymous visitors, the
@@ -410,10 +460,29 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			if !it.IsHidden() { // a hidden item's labels are drawn without color
 				data.LabelCSS = labelStylesheet([]worklist.WorkItem{it})
 			}
-			if rr.watch && it.Meta.AwaitingRefresh && it.OnRadar() {
-				// Unhide asked for a refresh and came back here: reload.js reloads once a
-				// run ends, so the header gets its score without a click. Without script,
-				// the header offers a reload link instead.
+			// A review gofer just submitted asked for a refresh (refreshAfterPost),
+			// recorded before the redirect here, so it watches while one is in flight
+			// and stops once none is: a receipt left open later is not reloaded by
+			// unrelated refreshes.
+			receiptRefresh := rr.watch && it.OnRadar() && rr.active && submittedReceipt(it, r.URL.Query())
+			if receiptRefresh {
+				// Without script, a reload link by the receipt, whose render asks the
+				// backend whether the refresh ended, so the link goes once it has. It
+				// names no fragment: once the page is at that URL (a reload while the
+				// refresh still ran), a link to it with the fragment would only scroll.
+				q := r.URL.Query()
+				q.Set(refreshCheck, "1")
+				data.ReceiptReloadURL = "/items/thread?" + q.Encode()
+				// With script, the watcher stops if that refresh gives up rather than
+				// reload on a later, unrelated one.
+				data.WatchStopIdle = !it.Meta.AwaitingRefresh
+			}
+			if rr.watch && it.OnRadar() && (it.Meta.AwaitingRefresh || receiptRefresh) {
+				// Unhide asked for a refresh and came back here, or so did a submitted
+				// review: reload.js reloads once a run ends, so the header gets its score,
+				// waiting badge and Reviewed button without a click. Without script, an
+				// item awaiting its refresh offers a reload link in the header instead,
+				// and a submitted receipt one beside it (ReceiptReloadURL).
 				data.WatchRefresh, data.RefreshDone, data.Refreshing = true, rr.done, rr.active
 				data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
 			}
@@ -492,6 +561,14 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 					// its real Origin on a browser without fetch metadata (see sameOrigin).
 					w.Header().Set("Referrer-Policy", "same-origin")
 				}
+			}
+			// The composer's comment mode (threadcomment.go), and the outcome of a comment
+			// posted from this thread.
+			data.ThreadComment = h.threadCommentView(r.Context(), r, user, it, data.ConvEnabled, now)
+			if tc := data.ThreadComment; tc != nil && tc.Offered {
+				// The comment posts same-origin only; this lets it send its real Origin on a
+				// browser without fetch metadata (see sameOrigin).
+				w.Header().Set("Referrer-Policy", "same-origin")
 			}
 			// After a confirmation, show the receipt it recorded: on this thread when the
 			// thread still offers that draft, else on the result page (an item hidden
@@ -600,8 +677,9 @@ const maxMessageBytes = 16 << 10
 var messageTooLong = fmt.Sprintf("message too long: the limit is %d KiB", maxMessageBytes>>10)
 
 // maxThreadForm bounds the whole POST /items/thread body: the message (URL-encoded,
-// so up to three bytes per byte) plus the item ID and model choice.
-const maxThreadForm = 3*maxMessageBytes + 4<<10
+// so up to three bytes per byte) plus the item ID and model choice, or, in comment
+// mode, the item's selection and the form's key.
+const maxThreadForm = 3*maxMessageBytes + maxSelectionBytes + 4<<10
 
 // parseThreadForm parses a URL-encoded or multipart (FormData) thread post, under
 // the body limit the caller set. ParseForm alone would leave a multipart body
@@ -617,9 +695,13 @@ func parseThreadForm(r *http.Request) error {
 // item's thread and schedules an assistant turn, then redirects back to the thread
 // (Post/Redirect/Get). SameSite=Lax cookies give baseline CSRF protection. A message
 // over maxMessageBytes is refused with 413 and nothing is stored.
+//
+// In comment mode (form mode=comment, the composer's mode picker), the message is
+// instead posted on GitHub as the owner's comment on the item (threadComment), and
+// no run is dispatched.
 func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 	user := h.sessions.CurrentUser(r)
-	if user == nil || !h.convEnabled {
+	if user == nil {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
@@ -631,6 +713,16 @@ func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	// Approve PR always posts a comment: without script it is offered whatever the
+	// picker says.
+	if r.PostFormValue("mode") == composeComment || r.PostFormValue("action") == "approve" {
+		h.threadComment(w, r, user)
+		return
+	}
+	if !h.convEnabled {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
 	id := r.FormValue("id")
@@ -993,7 +1085,9 @@ func (h *Handler) HideMessage(w http.ResponseWriter, r *http.Request) {
 				return nil, nil
 			}
 			j, ok := current[i].TurnIndex(key)
-			if !ok || !current[i].SetHidden(j, hidden) {
+			// A comment whose post may still be running is not hidden yet: its post
+			// removes it if GitHub took nothing, which a toggled turn forbids.
+			if !ok || current[i].CommentInFlight(j, h.now(), commentFlightWindow) || !current[i].SetHidden(j, hidden) {
 				return nil, nil
 			}
 			return current[i : i+1], nil
@@ -1497,6 +1591,9 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 			Authors: authors, AuthorsFiltered: authorSel != nil, SelectedAuthors: selectedAuthors, AuthorsOffered: offeredAuthors(authors),
 			Filtered: selected != nil || labelSel != nil || authorSel != nil,
 		}
+		if data.AddWorkEnabled = h.addWorkEnabled(user.Provider); data.AddWorkEnabled {
+			data.AddWorkNotice, data.AddWorkFailed, data.AddWorkRef = addWorkNotice(r.URL.Query())
+		}
 		// The checklist draws every label on the radar in its color, so the stylesheet
 		// covers every listed item, not only the shown ones.
 		data.LabelCSS = labelStylesheet(listedAll)
@@ -1507,7 +1604,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 				data.CommentKey = h.newCommentKey(user.ID, h.now())
 				_, data.CommentApprove = h.approver()
 			}
-			data.Comment = h.commentOutcome(r, user)
+			data.Comment = h.commentOutcome(r, user, "")
 			if data.CommentConnected && data.Comment == nil {
 				// An unsent comment kept through reconnecting comes back once, to post
 				// with an explicit Post. A page showing an outcome leaves it kept.
@@ -1661,6 +1758,9 @@ var funcs = template.FuncMap{
 	"isSecondOpinionRequest": isSecondOpinionRequest,
 	"isSynthesisRequest":     isSynthesisRequest,
 	"isDraftReviewRequest":   isDraftReviewRequest,
+	"commentPosting":         commentPosting,
+	"postedTurn":             postedTurn,
+	"commentInterrupted":     commentInterrupted,
 	"approvalCommands":       func() string { return worklist.ApprovalCommands },
 	"approvalIn":             func(body string) bool { return strings.HasSuffix(body, worklist.ApprovalCommands) },
 	"submittedView": func(submitted, link, body, prURL string) submittedView {

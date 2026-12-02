@@ -16,8 +16,9 @@
 // the load event (when the meta refresh would have), but not while the user is
 // mid-input (a form control has focus, a menu is open, or a control differs from
 // what the page rendered: unsent text, a draft review's unchecked box); it checks
-// again a poll later, as reload.js does. It stops once
-// the page starts navigating away, so it never cancels a post or a followed link.
+// again a poll later, as reload.js does. It stops once the page starts navigating
+// away, so it never cancels a post or a followed link; a submission another script
+// cancelled is not leaving.
 (function () {
   "use strict";
   var el = document.currentScript;
@@ -126,7 +127,13 @@
     }
     return false;
   }
-  document.addEventListener("submit", save);
+  // A submission another script cancelled (comment.js refusing an empty comment) does
+  // not leave the page, so it saves no offset.
+  document.addEventListener("submit", function (e) {
+    if (!e.defaultPrevented) {
+      save();
+    }
+  });
   // reload.js reloads the thread once a refresh it awaits has ended.
   document.addEventListener("gofer:reload", save);
 

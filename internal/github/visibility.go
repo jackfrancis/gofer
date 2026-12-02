@@ -99,8 +99,26 @@ func (r gateResult) hiddenErr() error {
 	case verdictUnknown:
 		return errors.New("GitHub answered with another repository, and gofer could not confirm that it is public; try again")
 	}
-	return fmt.Errorf("GitHub answered with another repository, which is not public: %w", ErrNotPublic)
+	if r.verdict == verdictInaccessible && r.status == http.StatusForbidden {
+		return fmt.Errorf("GitHub answered with another repository, and refused this token access to it (status 403): %w", ErrNotPublic)
+	}
+	err := fmt.Errorf("GitHub answered with another repository, which is not public: %w", ErrNotPublic)
+	if r.verdict == verdictPrivate || (r.verdict == verdictInaccessible && !r.invalid &&
+		(r.status == http.StatusNotFound || r.status == http.StatusGone)) {
+		return &confirmedHiddenError{err}
+	}
+	return err
 }
+
+// confirmedHiddenError is a refusal of a repository the caller did not name that
+// GitHub itself settled: it said the repository is private, or answered 404 or 410
+// for it. Every other ErrNotPublic about such a repository (a 403, a redirect gofer
+// would not follow, an unrecognised name) refuses the read without saying anything
+// about the repository.
+type confirmedHiddenError struct{ err error }
+
+func (e *confirmedHiddenError) Error() string { return e.err.Error() }
+func (e *confirmedHiddenError) Unwrap() error { return e.err }
 
 // repoGate caches definite answers for the life of the Client (one run). Unknown
 // answers are not cached, so a later call in the run asks again.
@@ -543,11 +561,17 @@ func (c *Client) getHeader(ctx context.Context, token, path string) ([]byte, htt
 			return nil, nil, err
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, nil, fmt.Errorf("status %d", resp.StatusCode)
+			return nil, nil, &StatusError{Code: resp.StatusCode}
 		}
 		return body, resp.Header, nil
 	}
 }
+
+// StatusError is an API answer other than 200 to a GET. Its text is only the
+// status, as before it had a type.
+type StatusError struct{ Code int }
+
+func (e *StatusError) Error() string { return fmt.Sprintf("status %d", e.Code) }
 
 func isRedirect(status int) bool {
 	switch status {

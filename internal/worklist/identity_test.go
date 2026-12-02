@@ -358,3 +358,26 @@ func TestReadItemServesNoArchive(t *testing.T) {
 		t.Fatalf("read of archive %s: ok=%v err=%v; want not served", a.ID, ok, err)
 	}
 }
+
+// The owner's add is owner state: an added item whose repository was renamed stays
+// added under its new name, even with no conversation, and the row it left keeps no
+// add of its own.
+func TestRelocateMovesTheAdd(t *testing.T) {
+	s := NewMemoryStore()
+	a := pathItem(101, "A", 1, 2)
+	a.AddedAt = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	SyncAddedReason(&a)
+	s.Seed("owner", a)
+	b := a
+	b.ID = "github:o/new#1"
+	b.GitHub.Repo = "o/new"
+	b.GitHub.Relocate = true
+	b.AddedAt = time.Time{}
+	writeRun(t, s, b)
+	if got := mustGet(t, s, b.ID); !got.IsAdded() {
+		t.Errorf("renamed added item: added %v, reasons %v", got.IsAdded(), got.Signals.Reasons)
+	}
+	if old := mustGet(t, s, a.ID); old.IsAdded() || old.Meta.CompletedAt.IsZero() {
+		t.Errorf("former address: added %v, retired %v", old.IsAdded(), !old.Meta.CompletedAt.IsZero())
+	}
+}

@@ -158,7 +158,9 @@ type Fetch struct {
 	// claimed them) to the item there, which the read found closed, newer than the
 	// search's copy: positive evidence, recorded as such by ingest (not an absence).
 	Closed map[string]worklist.WorkItem
-	// Viewer is the signed-in user's login the fetch judged relationships against.
+	// Viewer is the signed-in user's login the fetch judged relationships against,
+	// also for reading the items the owner added by hand (Client.Item) the way a hit
+	// is read.
 	Viewer string
 }
 

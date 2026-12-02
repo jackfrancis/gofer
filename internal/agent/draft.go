@@ -149,7 +149,7 @@ func runDraftReview(ctx context.Context, p Params, sink Sink, item worklist.Work
 func draftHistory(item worklist.WorkItem, at int) (history []worklist.Message, partial bool) {
 	unpaired := item.Unpaired(at)
 	for k := range min(at, len(item.Thread)) {
-		if !item.Thread[k].Hidden && !unpaired[k] {
+		if !item.Thread[k].WithheldFromModel() && !unpaired[k] {
 			history = append(history, item.Thread[k])
 		}
 	}
