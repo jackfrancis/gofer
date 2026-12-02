@@ -133,6 +133,7 @@
               {{if eq .State "created"}}
               {{if .Submitted}}
               {{template "submittedReceipt" (submittedView .Submitted .URL .Body $.Draft.PRURL)}}
+              {{with $.ReceiptReloadURL}}<noscript><p class="zz-meta">gofer is refreshing this pull request from GitHub. <a href="{{.}}">Reload</a> to see it.</p></noscript>{{end}}
               {{else}}
               <p role="status">Pending review created on GitHub. It is a draft only you can see until you submit it{{if $.Draft.Submit}}: submit it from here, or open it on GitHub to edit, submit or discard it{{else}}: open it on GitHub to edit, submit or discard it{{end}}. To start over, draft the comments again.</p>
               {{if $.Draft.Submit}}

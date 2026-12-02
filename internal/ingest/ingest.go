@@ -257,11 +257,11 @@ func (i *Ingestor) runParams(ownerID string) map[string]string {
 	return p
 }
 
-// RankItemsParam is the run parameter of a github-ingest run that ranks only the
-// items it names (comma-separated IDs), with the chat model, instead of the top of
-// the worklist (RefreshFollowUpItems). A runtime that does not know it ranks as any
-// refresh does.
-const RankItemsParam = "rank_items"
+// FocusItemsParam is the run parameter of a github-ingest run whose chat-model work
+// (the turn reading and the ranking) covers only the items it names (comma-separated
+// IDs), instead of the whole worklist (RefreshFollowUpItems). A runtime that does
+// not know it reads and ranks as any refresh does.
+const FocusItemsParam = "focus_items"
 
 // AIAuthGateway is the value of run parameter ai_auth for a run whose chat model is
 // behind gofer's model gateway. A run without ai_auth vends the model token.
@@ -313,10 +313,11 @@ func (i *Ingestor) RefreshFollowUp(ctx context.Context, ownerID string) error {
 }
 
 // RefreshFollowUpItems is RefreshFollowUp for a change that touched only the items
-// ids names, such as a comment gofer posted to them: the run it owes ranks only
-// those items with the chat model (run parameter rank_items), so a post never
-// re-ranks the whole worklist. Ingest and enrich still read everything, and the
-// turn reading reads only the last words it has not read. It joins a standing debt
+// ids names, such as a comment gofer posted to them: the run it owes spends chat-model
+// calls only on those items (run parameter focus_items: the turn reading and the
+// ranking), so a post never re-reads or re-ranks the whole worklist, and the posted
+// item's last word is never crowded out of the reading's limit. Ingest and enrich,
+// which call no model, still read everything. It joins a standing debt
 // like RefreshFollowUp: the items are added to it, and a debt owed for the whole
 // worklist (an unhide) stays whole. Any accepted ingest run reserved after the call
 // still pays it, a full one included. An empty ids owes a whole refresh.
@@ -343,6 +344,13 @@ func (i *Ingestor) RefreshFollowUpItems(ownerID string, ids []string) {
 	if start {
 		go i.driveFollowUp(ownerID, f)
 	}
+}
+
+// liveLocally reports whether r looks in flight from what gofer knows, without asking
+// the backend: being submitted, of unknown acceptance, or accepted and not seen to
+// end. The caller holds Ingestor.mu and has checked the deadline (expired).
+func (r *run) liveLocally() bool {
+	return r.pending || r.uncertain || (r.id != "" && !r.failed && !r.succeeded)
 }
 
 // owe records that ownerID is owed a run reserved from now on, for items (nil: the
@@ -375,7 +383,7 @@ func (i *Ingestor) owedRun(ownerID string, f *followUp) func() (bool, string) {
 		if i.followUps[ownerID] != f {
 			return false, ""
 		}
-		return true, f.rankItems()
+		return true, f.focusItems()
 	}
 }
 
@@ -385,16 +393,16 @@ func (i *Ingestor) owedRun(ownerID string, f *followUp) func() (bool, string) {
 type followUp struct {
 	after uint64
 	until time.Time
-	// items names the only items the owed run must rank (RefreshFollowUpItems);
-	// whole means it ranks as any refresh does. Guarded by Ingestor.mu.
+	// items names the only items the owed run spends chat-model calls on
+	// (RefreshFollowUpItems); whole means it reads and ranks as any refresh does. Guarded by Ingestor.mu.
 	items map[string]bool
 	whole bool
 }
 
-// maxRankItems bounds how many items an owed run ranks by name (rank_items, a run
-// parameter): past it the run ranks as any refresh does, which costs no more than
-// defaultRankLimit model calls.
-const maxRankItems = 50
+// maxFocusItems bounds how many items an owed run names (focus_items, a run
+// parameter): past it the run reads and ranks as any refresh does, whose model calls
+// are bounded too (the turn reading's and the ranking's limits).
+const maxFocusItems = 50
 
 // owe adds items to what f is owed for: nil owes a whole refresh, which stays whole
 // until paid. first marks a new debt. The caller holds Ingestor.mu.
@@ -412,15 +420,15 @@ func (f *followUp) owe(items []string, first bool) {
 	for _, id := range items {
 		f.items[id] = true
 	}
-	if len(f.items) > maxRankItems {
+	if len(f.items) > maxFocusItems {
 		f.whole, f.items = true, nil
 	}
 }
 
-// rankItems is the rank_items parameter of the run that pays f: the items it is owed
+// focusItems is the focus_items parameter of the run that pays f: the items it is owed
 // for, sorted and comma-separated, or "" for a whole refresh. The caller holds
 // Ingestor.mu.
-func (f *followUp) rankItems() string {
+func (f *followUp) focusItems() string {
 	if f.whole || len(f.items) == 0 {
 		return ""
 	}
@@ -511,11 +519,18 @@ func (i *Ingestor) ScheduledRefresh(ctx context.Context, ownerID string) (bool, 
 // change it is owed for is not on the page until it ends, so a page (the no-script
 // radar's refresh, above all) keeps watching through the gap between the run that
 // held it up and the owed run.
+//
+// The run, the debt and the version are read together, under one lock, after the
+// probe: while a status read waits on run A, A may end, the debt's worker start run B
+// and B pay the debt, and A's answer alone would say nothing is in flight.
 func (i *Ingestor) RefreshState(ctx context.Context, ownerID string) (done uint64, active bool, err error) {
 	active, err = i.Active(ctx, ownerID)
+	key := ingestKey(ownerID)
+	now := time.Now()
 	i.mu.Lock()
+	cur := i.runs[key]
 	done = i.dones[ownerID]
-	active = active || i.followUps[ownerID] != nil
+	active = active || (cur != nil && !cur.expired(now) && cur.liveLocally()) || i.followUps[ownerID] != nil
 	i.mu.Unlock()
 	return done, active, err
 }
@@ -533,8 +548,7 @@ func (i *Ingestor) LocalRefreshState(ownerID string) (done uint64, active bool) 
 	cur := i.runs[key]
 	expired := cur != nil && cur.expired(now)
 	changed := expired && i.markDoneLocked(key, cur)
-	active = cur != nil && !expired &&
-		(cur.pending || cur.uncertain || (cur.id != "" && !cur.failed && !cur.succeeded)) ||
+	active = cur != nil && !expired && cur.liveLocally() ||
 		i.followUps[ownerID] != nil // owed, as RefreshState counts it
 	done = i.dones[ownerID]
 	i.mu.Unlock()
@@ -600,8 +614,8 @@ func (i *Ingestor) dispatchIngest(ctx context.Context, ownerID string, g gate, d
 
 // dispatchIngestIf is dispatchIngest that reserves only while want (when not nil),
 // called with i.mu held, still reports true (see reserve). With a rank list from
-// want, the run ranks only those items (run parameter rank_items); "" ranks as any
-// refresh does.
+// want, the run's chat-model work covers only those items (run parameter
+// focus_items); "" covers the worklist as any refresh does.
 func (i *Ingestor) dispatchIngestIf(ctx context.Context, ownerID string, g gate, detach bool, want func() (bool, string)) (bool, error) {
 	key := ingestKey(ownerID)
 	var rank string
@@ -629,7 +643,7 @@ func (i *Ingestor) dispatchIngestIf(ctx context.Context, ownerID string, g gate,
 	defer cancel()
 	params := i.runParams(ownerID)
 	if rank != "" {
-		params[RankItemsParam] = rank
+		params[FocusItemsParam] = rank
 	}
 	id, err := i.d.Submit(sctx, RunSpec{
 		TaskRef:    taskIngest,

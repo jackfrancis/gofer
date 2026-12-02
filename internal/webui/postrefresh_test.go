@@ -123,54 +123,84 @@ func TestSubmitDraftReviewRefreshes(t *testing.T) {
 	}
 }
 
-// proberPipeline reports a fixed refresh state.
+// proberPipeline reports a fixed refresh state: local (LocalRefreshState), and from
+// the backend (RefreshState).
 type proberPipeline struct {
 	*recordPipeline
-	done   uint64
-	active bool
+	done                uint64
+	active, backendLive bool
 }
 
 func (p proberPipeline) LocalRefreshState(string) (uint64, bool) { return p.done, p.active }
 func (p proberPipeline) RefreshState(context.Context, string) (uint64, bool, error) {
-	return p.done, p.active, nil
+	return p.done, p.backendLive, nil
+}
+
+// receiptPage renders the thread at query for createdThread(at) with its receipt
+// marked submitted, over a pipeline reporting active locally and backendLive from
+// the backend.
+func receiptPage(t *testing.T, at time.Time, submitted string, query url.Values, active, backendLive bool) string {
+	t.Helper()
+	th := createdThread(at)
+	th[3].DraftReceipt.Submitted = submitted
+	h, p, _ := draftFixture(t, &fakeSubmitCommenter{fakeReviewCommenter: fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}}, th)
+	h.pipeline = proberPipeline{recordPipeline: p, done: 7, active: active, backendLive: backendLive}
+	rec := httptest.NewRecorder()
+	h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?"+query.Encode(), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("thread = %d", rec.Code)
+	}
+	return rec.Body.String()
 }
 
 // The thread a submitted review lands on (its receipt) watches the refresh the
-// submission asked for, so the header catches up without a click; the same thread
-// without that receipt, or with one not submitted by gofer, does not.
+// submission asked for while one is in flight, so the header catches up without a
+// click; the same thread without that receipt, with one not submitted by gofer, or
+// with no refresh in flight (a receipt revisited later), does not.
 func TestSubmittedReceiptWatchesTheRefresh(t *testing.T) {
 	at := time.Now().Add(-time.Hour)
-	page := func(submitted string, query url.Values) string {
-		th := createdThread(at)
-		th[3].DraftReceipt.Submitted = submitted
-		h, p, _ := draftFixture(t, &fakeSubmitCommenter{fakeReviewCommenter: fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}}, th)
-		h.pipeline = proberPipeline{recordPipeline: p, done: 7, active: true}
-		rec := httptest.NewRecorder()
-		h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?"+query.Encode(), nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("thread = %d", rec.Code)
-		}
-		return rec.Body.String()
-	}
 	receipt := url.Values{"id": {draftItemID}, "receipt": {"a"}, "at": {strconv.FormatInt(at.UnixNano(), 10)}}
 	const watcher = `src="/static/reload.js" data-done="7" data-active="1"`
 	for _, mark := range []string{worklist.SubmittedApproved, worklist.SubmittedCommented} {
-		if out := page(mark, receipt); !strings.Contains(out, watcher) {
+		if out := receiptPage(t, at, mark, receipt, true, true); !strings.Contains(out, watcher) {
 			t.Errorf("%s: the receipt does not watch the refresh:\n%s", mark, out)
 		}
 	}
 	other := url.Values{"id": {draftItemID}, "receipt": {"a"}, "at": {strconv.FormatInt(at.Add(time.Second).UnixNano(), 10)}}
 	for name, tc := range map[string]struct {
-		mark  string
-		query url.Values
+		mark   string
+		query  url.Values
+		active bool
 	}{
-		"not submitted":       {"", receipt},
-		"submitted elsewhere": {worklist.SubmittedElsewhere, receipt},
-		"no receipt link":     {worklist.SubmittedApproved, url.Values{"id": {draftItemID}}},
-		"another attempt":     {worklist.SubmittedApproved, other},
+		"not submitted":       {"", receipt, true},
+		"submitted elsewhere": {worklist.SubmittedElsewhere, receipt, true},
+		"no receipt link":     {worklist.SubmittedApproved, url.Values{"id": {draftItemID}}, true},
+		"another attempt":     {worklist.SubmittedApproved, other, true},
+		"no refresh running":  {worklist.SubmittedApproved, receipt, false},
 	} {
-		if out := page(tc.mark, tc.query); strings.Contains(out, "/static/reload.js") {
+		out := receiptPage(t, at, tc.mark, tc.query, tc.active, tc.active)
+		if strings.Contains(out, "/static/reload.js") || strings.Contains(out, "is refreshing this pull request") {
 			t.Errorf("%s: the thread watches the refresh", name)
 		}
+	}
+}
+
+// Without script, a submitted receipt offers a Reload link while its refresh runs,
+// back to the receipt, whose render asks the backend whether the refresh ended
+// (refresh=1), so the link goes once it has.
+func TestSubmittedReceiptNoScriptReload(t *testing.T) {
+	at := time.Now().Add(-time.Hour)
+	receipt := url.Values{"id": {draftItemID}, "receipt": {"a"}, "at": {strconv.FormatInt(at.UnixNano(), 10)}}
+	out := receiptPage(t, at, worklist.SubmittedApproved, receipt, true, true)
+	reload := url.Values{"id": {draftItemID}, "receipt": {"a"}, "at": {receipt.Get("at")}, refreshCheck: {"1"}}
+	link := `<a href="/items/thread?` + strings.ReplaceAll(reload.Encode(), "&", "&amp;") + `#pending-review">Reload</a>`
+	if !strings.Contains(out, "<noscript><p class=\"zz-meta\">gofer is refreshing this pull request from GitHub. "+link) {
+		t.Fatalf("no reload link %s on the receipt:\n%s", link, out)
+	}
+	// The reload asks the backend, which says the refresh ended though gofer had
+	// not seen it end: neither the link nor the watcher.
+	checked := url.Values{"id": {draftItemID}, "receipt": {"a"}, "at": {receipt.Get("at")}, refreshCheck: {"1"}}
+	if out := receiptPage(t, at, worklist.SubmittedApproved, checked, true, false); strings.Contains(out, "is refreshing this pull request") || strings.Contains(out, "/static/reload.js") {
+		t.Fatal("the no-script reload still offers a reload once the backend says the refresh ended")
 	}
 }

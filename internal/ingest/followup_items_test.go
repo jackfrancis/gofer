@@ -3,16 +3,17 @@ package ingest
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
 
-// rankParam returns the rank_items parameter of d's n-th submission (0-based) and
+// focusParam returns the focus_items parameter of d's n-th submission (0-based) and
 // whether it was set.
-func rankParam(d *gateDispatcher, n int) (string, bool) {
+func focusParam(d *gateDispatcher, n int) (string, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	v, ok := d.specs[n].Parameters[RankItemsParam]
+	v, ok := d.specs[n].Parameters[FocusItemsParam]
 	return v, ok
 }
 
@@ -28,8 +29,8 @@ func TestRefreshFollowUpItemsRanksOnlyThoseItems(t *testing.T) {
 	}
 	close(d.hold)
 	waitCount(t, d, 1)
-	if v, ok := rankParam(d, 0); !ok || v != "github:o/r#1,github:o/r#2" {
-		t.Fatalf("rank_items = %q (%v), want the two items, sorted", v, ok)
+	if v, ok := focusParam(d, 0); !ok || v != "github:o/r#1,github:o/r#2" {
+		t.Fatalf("focus_items = %q (%v), want the two items, sorted", v, ok)
 	}
 	stays(t, d, 1, "the accepted run paid the debt")
 }
@@ -56,7 +57,7 @@ func TestRefreshFollowUpItemsJoin(t *testing.T) {
 			ig.RefreshFollowUpItems("github:1", []string{"b"})
 		}, "", false},
 		"too many": {func(ig *Ingestor) {
-			ids := make([]string, maxRankItems+1)
+			ids := make([]string, maxFocusItems+1)
 			for i := range ids {
 				ids[i] = fmt.Sprintf("github:o/r#%d", i)
 			}
@@ -76,10 +77,10 @@ func TestRefreshFollowUpItemsJoin(t *testing.T) {
 			stays(t, d, 1, "nothing overlaps the run in flight")
 			d.set("Succeeded")
 			waitCount(t, d, 2)
-			if v, ok := rankParam(d, 1); ok != tc.wantSet || v != tc.wantParam {
-				t.Fatalf("rank_items = %q (set %v), want %q (set %v)", v, ok, tc.wantParam, tc.wantSet)
+			if v, ok := focusParam(d, 1); ok != tc.wantSet || v != tc.wantParam {
+				t.Fatalf("focus_items = %q (set %v), want %q (set %v)", v, ok, tc.wantParam, tc.wantSet)
 			}
-			if _, ok := rankParam(d, 0); ok {
+			if _, ok := focusParam(d, 0); ok {
 				t.Fatal("a plain Refresh ranks as any refresh does")
 			}
 			stays(t, d, 2, "one run pays the debt")
@@ -115,5 +116,64 @@ func TestOwedRunCountsAsInFlight(t *testing.T) {
 	}
 	if _, active, _ := ig.RefreshState(ctx, "github:1"); active {
 		t.Fatal("the paying run ended: nothing is in flight")
+	}
+}
+
+// probeDispatcher accepts every run with a new id and holds each status read until
+// release is closed, then answers it with phase.
+type probeDispatcher struct {
+	mu      sync.Mutex
+	n       int
+	phase   string
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func (d *probeDispatcher) Submit(context.Context, RunSpec) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.n++
+	return fmt.Sprintf("run-%d", d.n), nil
+}
+
+func (d *probeDispatcher) Status(context.Context, string) (RunStatus, error) {
+	d.arrived <- struct{}{}
+	<-d.release
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return RunStatus{Phase: d.phase}, nil
+}
+
+// A status read that waits on run A while A ends and run B starts answers that B is
+// in flight, not A's end alone: the run, the debt and the version are read after the
+// probe.
+func TestRefreshStateReadsTheCurrentRunAfterItsProbe(t *testing.T) {
+	ctx := context.Background()
+	d := &probeDispatcher{phase: "Succeeded", arrived: make(chan struct{}, 1), release: make(chan struct{})}
+	ig := New(d, "", "", nil, "", "")
+	if err := ig.Refresh(ctx, "github:1"); err != nil { // run A
+		t.Fatal(err)
+	}
+	type state struct {
+		active bool
+		err    error
+	}
+	got := make(chan state, 1)
+	go func() {
+		_, active, err := ig.RefreshState(ctx, "github:1")
+		got <- state{active, err}
+	}()
+	<-d.arrived // the read of A's status is outstanding
+	ig.mu.Lock()
+	a := ig.runs[ingestKey("github:1")]
+	a.succeeded = true // A is seen to end elsewhere (the follow-up worker's probe)
+	ig.markDoneLocked(ingestKey("github:1"), a)
+	ig.mu.Unlock()
+	if _, err := ig.dispatchIngestIf(ctx, "github:1", refreshGate, true, nil); err != nil { // run B
+		t.Fatal(err)
+	}
+	close(d.release) // A's status answers: Succeeded
+	if s := <-got; s.err != nil || !s.active {
+		t.Fatalf("RefreshState = active %v, err %v; run B is in flight", s.active, s.err)
 	}
 }

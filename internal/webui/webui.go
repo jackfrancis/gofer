@@ -387,6 +387,7 @@ type pageData struct {
 	DraftResult              *draftResult              // draft-review-result view
 	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
 	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
+	ReceiptReloadURL         string                    // thread: the no-script reload of a submitted receipt while its refresh runs (asks the backend whether it ended)
 }
 
 // Index handles GET /. It renders the sign-in view for anonymous visitors, the
@@ -415,13 +416,20 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.URL.Query().Get("id")
 	// The refresh version is read BEFORE the item, as the radar reads it
-	// (signedInView), from local state only: an item awaiting its refresh watches it.
+	// (signedInView), from local state only, or from the backend for the no-script
+	// reload (refreshCheck): an item awaiting its refresh watches it.
 	var (
 		done              uint64
 		refreshing, watch bool
 	)
 	if p, ok := h.pipeline.(RefreshProber); ok {
-		done, refreshing = p.LocalRefreshState(user.ID)
+		if r.URL.Query().Get(refreshCheck) != "" {
+			ctx, cancel := context.WithTimeout(r.Context(), statusTimeout)
+			done, refreshing, _ = p.RefreshState(ctx, user.ID)
+			cancel()
+		} else {
+			done, refreshing = p.LocalRefreshState(user.ID)
+		}
 		watch = true
 	}
 	items, err := h.store.List(r.Context(), user.ID)
@@ -438,12 +446,24 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			if !it.IsHidden() { // a hidden item's labels are drawn without color
 				data.LabelCSS = labelStylesheet([]worklist.WorkItem{it})
 			}
-			if watch && it.OnRadar() && (it.Meta.AwaitingRefresh || submittedReceipt(it, r.URL.Query())) {
-				// Unhide asked for a refresh and came back here, or so did a review gofer
-				// just submitted (refreshAfterPost): reload.js reloads once a run ends, so
-				// the header gets its score, waiting badge and Reviewed button without a
-				// click. Without script, an item awaiting its refresh offers a reload link
-				// in the header instead.
+			// A review gofer just submitted asked for a refresh (refreshAfterPost),
+			// recorded before the redirect here, so it watches while one is in flight
+			// and stops once none is: a receipt left open later is not reloaded by
+			// unrelated refreshes.
+			receiptRefresh := watch && it.OnRadar() && refreshing && submittedReceipt(it, r.URL.Query())
+			if receiptRefresh {
+				// Without script, a reload link by the receipt, whose render asks the
+				// backend whether the refresh ended, so the link goes once it has.
+				q := r.URL.Query()
+				q.Set(refreshCheck, "1")
+				data.ReceiptReloadURL = "/items/thread?" + q.Encode() + "#" + receiptAnchor
+			}
+			if watch && it.OnRadar() && (it.Meta.AwaitingRefresh || receiptRefresh) {
+				// Unhide asked for a refresh and came back here, or so did a submitted
+				// review: reload.js reloads once a run ends, so the header gets its score,
+				// waiting badge and Reviewed button without a click. Without script, an
+				// item awaiting its refresh offers a reload link in the header instead,
+				// and a submitted receipt one beside it (ReceiptReloadURL).
 				data.WatchRefresh, data.RefreshDone, data.Refreshing = true, done, refreshing
 				data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
 			}

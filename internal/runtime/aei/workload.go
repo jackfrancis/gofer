@@ -80,7 +80,7 @@ func work(ctx context.Context, rt *aeiruntime.Runtime) error {
 		Independent: strings.TrimSpace(spec.Parameters["independent"]) == "true",
 		Attempt:     strings.TrimSpace(spec.Parameters["attempt"]),
 		Bots:        splitBots(spec.Parameters["bots"]),
-		RankItems:   rankItems(spec.Parameters),
+		FocusItems:  focusItems(spec.Parameters),
 		Logger:      log,
 	}
 
@@ -110,11 +110,11 @@ func work(ctx context.Context, rt *aeiruntime.Runtime) error {
 	return agent.Run(ctx, params, plane, plane)
 }
 
-// rankItems is the run's rank_items parameter (ingest.RankItemsParam): the items an
+// focusItems is the run's focus_items parameter (ingest.FocusItemsParam): the items an
 // ingest run ranks, or nil, without the parameter, to rank the top of the worklist.
 // A parameter that names nothing ranks nothing.
-func rankItems(params map[string]string) []string {
-	v, ok := params[ingest.RankItemsParam]
+func focusItems(params map[string]string) []string {
+	v, ok := params[ingest.FocusItemsParam]
 	if !ok {
 		return nil
 	}

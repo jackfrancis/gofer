@@ -198,16 +198,16 @@ func TestWorkWithoutSinkURLFails(t *testing.T) {
 	}
 }
 
-// rank_items names the items an ingest run ranks; without it the run ranks the top
+// focus_items names the items an ingest run ranks; without it the run ranks the top
 // of the worklist, and an empty one ranks nothing.
-func TestRankItemsParam(t *testing.T) {
-	if got := rankItems(map[string]string{}); got != nil {
+func TestFocusItemsParam(t *testing.T) {
+	if got := focusItems(map[string]string{}); got != nil {
 		t.Fatalf("absent = %v, want nil", got)
 	}
-	if got := rankItems(map[string]string{ingest.RankItemsParam: ""}); got == nil || len(got) != 0 {
+	if got := focusItems(map[string]string{ingest.FocusItemsParam: ""}); got == nil || len(got) != 0 {
 		t.Fatalf("empty = %#v, want a non-nil empty list", got)
 	}
-	if got := rankItems(map[string]string{ingest.RankItemsParam: "github:o/r#1, ,github:o/r#2"}); len(got) != 2 || got[0] != "github:o/r#1" || got[1] != "github:o/r#2" {
+	if got := focusItems(map[string]string{ingest.FocusItemsParam: "github:o/r#1, ,github:o/r#2"}); len(got) != 2 || got[0] != "github:o/r#1" || got[1] != "github:o/r#2" {
 		t.Fatalf("list = %v", got)
 	}
 }

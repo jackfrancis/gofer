@@ -91,7 +91,7 @@ type Params struct {
 	Client        *http.Client               // shared HTTP client
 	Ranker        worklist.AxisRanker        // llm-rank ranker; nil uses the stub
 	RankLimit     int                        // max items to rank; 0 uses the default
-	RankItems     []string                   // ingest/rank: rank only these items (run parameter rank_items); nil ranks the top RankLimit
+	FocusItems    []string                   // ingest/rank/enrich: spend model calls (turn reading, ranking) only on these items (run parameter focus_items); nil covers the worklist
 	ItemID        string                     // target item for a per-item job (github-converse/research)
 	Turn          string                     // converse: Key of the user turn to answer; empty answers the latest unanswered one
 	Model         string                     // chat-model identifier stamped on agent replies (converse)
@@ -744,13 +744,13 @@ func runRank(ctx context.Context, p Params, sink Sink) error {
 	// The selection leaves out items waiting on someone else (WorkItem.Waiting) before
 	// its cutoff: they are listed apart from the ranking, so their slots go to items
 	// that are the user's turn.
-	if p.RankItems != nil {
+	if p.FocusItems != nil {
 		// A refresh owed to a change on a few items (gofer posted to them) ranks only
 		// those, among the same selection, so it spends no model call on the rest:
 		// their inputs did not change. The rest keep their stored proposals.
-		items = onlyItems(items, p.RankItems)
+		items = onlyItems(items, p.FocusItems)
 	}
-	log.Info("rank: proposing axes", "items", len(items), "stub", stub, "named", p.RankItems != nil)
+	log.Info("rank: proposing axes", "items", len(items), "stub", stub, "named", p.FocusItems != nil)
 
 	var (
 		mu      sync.Mutex
