@@ -3,6 +3,7 @@ package worklist
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -67,6 +68,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			openAdded++
 		}
 	}
+	incoming = lastPerID(incoming)
 	// A retirement of an open added item in this write-back frees its slot before any
 	// reopening below claims one, whatever their order in the batch.
 	for _, it := range incoming {
@@ -103,11 +105,17 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		it.AddedAt = old.AddedAt
 		if it.IsAdded() && !old.Meta.CompletedAt.IsZero() && it.Meta.CompletedAt.IsZero() {
 			// A retired added item reopened, found by a search: it is tracked again
-			// only while the owner has room for another added item.
-			if openAdded >= MaxAddedItems {
-				it.AddedAt = time.Time{}
-			} else {
+			// only while the owner has room for another added item. Past the limit it
+			// comes back as an ordinary item, unless it is another contributor's draft,
+			// which the searches keep off the radar: that one stays retired, still
+			// added, until a refresh finds room for it.
+			switch {
+			case openAdded < MaxAddedItems:
 				openAdded++
+			case it.othersDraft():
+				it.Meta.CompletedAt = old.Meta.CompletedAt
+			default:
+				it.AddedAt = time.Time{}
 			}
 		}
 		SyncAddedReason(&it)
@@ -130,6 +138,32 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		out = append(out, it)
 	}
 	return out
+}
+
+// lastPerID keeps, of several writes of one item, only the last, as the store would
+// apply them, so each item's change is judged (and counted against MaxAddedItems)
+// once. The writes kept stay in their order.
+func lastPerID(items []WorkItem) []WorkItem {
+	last := make(map[string]int, len(items))
+	for i, it := range items {
+		last[it.ID] = i
+	}
+	if len(last) == len(items) {
+		return items
+	}
+	out := make([]WorkItem, 0, len(last))
+	for i, it := range items {
+		if last[it.ID] == i {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// othersDraft reports whether the item is a draft pull request the owner did not
+// author, which the searches leave off the radar.
+func (w WorkItem) othersDraft() bool {
+	return w.Type == TypePullRequest && w.GitHub.Draft && !slices.Contains(w.Signals.Reasons, ReasonAuthor)
 }
 
 // KeepCI fills in a pull request's CI summary from the stored item when the

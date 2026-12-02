@@ -150,16 +150,19 @@ run read the AddedAt stored now (`StaleRetirement`), so a refresh that read the 
 before the add cannot take it off the radar (and a runtime that does not know
 AddedAt never retires one). An owner has at most `MaxAddedItems` open added items,
 checked on every add and when a search finds a retired added item open again (past
-the bound it comes back as an ordinary item); a retirement in the same write-back
-frees its slot first, and ingest writes retirements before anything else, so one in
-a later chunk still counts.
+the bound it comes back as an ordinary item, or, another contributor's draft, stays
+retired and added); a retirement in the same write-back frees its slot first, each
+item counts once however often a write-back names it (the last write, as the store
+applies it), and ingest writes retirements before anything else, so one in a later
+chunk still counts.
 Ingest never retires an added item by absence (`retireMissing` and `retireDrafts`
 skip it, so another contributor's draft the owner added stays): every open added item
 the searches did not return is read directly (`agent.readAdded`, `github.Client.Item`,
 through the public-only gate, `ReasonAdded` beside the relationships its payload
 proves to `Fetch.Viewer`); an open one joins the hits, one GitHub shows closed or gone
 (`github.ErrItemGone`: 404, 410, not public, or transferred to another number or to a
-repository that is not public; or answering under another repository) is retired, partial fetch or not, and any other
+repository the gate confirms is not public, a 403 there confirming nothing; or
+answering under another repository) is retired, partial fetch or not, and any other
 failure leaves it as stored. An added item the searches saw as another contributor's
 draft is not read: that observation joins the hits as it is, keeping a review request
 the search showed, which a direct read cannot, and reopening it if gofer retired it. A retired added item is no

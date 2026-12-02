@@ -34,6 +34,11 @@ func TestItem(t *testing.T) {
 			http.Redirect(w, r, "/repos/o/flaky/issues/3", http.StatusMovedPermanently)
 		case "/repos/o/flaky":
 			w.WriteHeader(http.StatusInternalServerError)
+		case "/repos/o/r/issues/11":
+			http.Redirect(w, r, "/repositories/3/issues/11", http.StatusTemporaryRedirect)
+		case "/repositories/3":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
 		case "/repos/o/moved/issues/41":
 			_, _ = w.Write([]byte(`{"number":41,"state":"open","repository_url":"https://api.github.com/repos/o/moved"}`))
 		default:
@@ -62,6 +67,7 @@ func TestItem(t *testing.T) {
 		{"o/r", 8, true},    // transferred to another number on a public repository
 		{"o/r", 9, true},    // transferred to a private repository
 		{"o/r", 10, false},  // transferred where visibility could not be confirmed
+		{"o/r", 11, false},  // transferred where the token was refused access (403)
 		{"not a repo", 1, true},
 	} {
 		_, err := c.Item(context.Background(), "tok", tc.repo, tc.n, "me")

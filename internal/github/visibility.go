@@ -99,8 +99,20 @@ func (r gateResult) hiddenErr() error {
 	case verdictUnknown:
 		return errors.New("GitHub answered with another repository, and gofer could not confirm that it is public; try again")
 	}
+	if r.verdict == verdictInaccessible && r.status == http.StatusForbidden {
+		return &accessRefusedError{fmt.Errorf("GitHub answered with another repository, and refused this token access to it (status 403): %w", ErrNotPublic)}
+	}
 	return fmt.Errorf("GitHub answered with another repository, which is not public: %w", ErrNotPublic)
 }
+
+// accessRefusedError is a refusal of a repository the caller did not name because
+// GitHub refused the token access to it (a 403 that is not a rate limit). It is
+// ErrNotPublic, so nothing is read, but it is no answer about the repository: it may
+// be public, and a later read may see it.
+type accessRefusedError struct{ err error }
+
+func (e *accessRefusedError) Error() string { return e.err.Error() }
+func (e *accessRefusedError) Unwrap() error { return e.err }
 
 // repoGate caches definite answers for the life of the Client (one run). Unknown
 // answers are not cached, so a later call in the run asks again.

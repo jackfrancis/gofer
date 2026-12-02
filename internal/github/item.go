@@ -52,11 +52,13 @@ func (c *Client) Item(ctx context.Context, token, repo string, number int, viewe
 		if errors.As(err, &se) && (se.Code == http.StatusNotFound || se.Code == http.StatusGone) {
 			return worklist.WorkItem{}, ErrItemGone
 		}
-		if errors.Is(err, ErrNotPublic) {
+		var refused *accessRefusedError
+		if errors.Is(err, ErrNotPublic) && !errors.As(err, &refused) {
 			// The repository was just confirmed public, so GitHub answered with another
 			// one (a redirect or a body naming it: the issue was transferred) that the
-			// gate refused as not public. An unconfirmed answer is not ErrNotPublic and
-			// stays retryable.
+			// gate refused as not public. An unconfirmed answer is not ErrNotPublic, and
+			// a token refused access to the other one learned nothing about it: both
+			// stay retryable.
 			return worklist.WorkItem{}, ErrItemGone
 		}
 		return worklist.WorkItem{}, err

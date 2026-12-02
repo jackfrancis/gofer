@@ -269,3 +269,70 @@ func TestAddItemHiddenReopenedKeepsCI(t *testing.T) {
 		t.Error("the CI summary must be a copy")
 	}
 }
+
+// Past the limit, a retired added pull request a search finds reopened as another
+// contributor's draft stays retired (and added), as the searches keep such a draft
+// off the radar; one the owner authored comes back as an ordinary item.
+func TestMergeReopenedOthersDraftPastLimitStaysRetired(t *testing.T) {
+	at := time.Now()
+	var current []WorkItem
+	for i := range MaxAddedItems {
+		it := freshAdded(1000 + i)
+		it.AddedAt = at
+		current = append(current, it)
+	}
+	retired := freshAdded(1)
+	retired.AddedAt = at
+	retired.Meta.CompletedAt = at
+	current = append(current, retired)
+	draft := freshAdded(1)
+	draft.GitHub.Draft = true
+	draft.Signals.Reasons = []Reason{ReasonReviewRequested}
+	out := MergeRunItems(current, []WorkItem{draft})
+	if out[0].OnRadar() || !out[0].IsAdded() || !out[0].Meta.CompletedAt.Equal(at) || !out[0].GitHub.Draft {
+		t.Errorf("another contributor's draft past the limit: on radar %v, added %v, completed %v", out[0].OnRadar(), out[0].IsAdded(), out[0].Meta.CompletedAt)
+	}
+	own := freshAdded(1) // ReasonAuthor
+	own.GitHub.Draft = true
+	if out := MergeRunItems(current, []WorkItem{own}); !out[0].OnRadar() || out[0].IsAdded() {
+		t.Errorf("the owner's draft past the limit: on radar %v, added %v", out[0].OnRadar(), out[0].IsAdded())
+	}
+}
+
+// Several writes of one item in a write-back count once against the limit: only the
+// last, as the store applies them.
+func TestMergeCountsEachItemOnce(t *testing.T) {
+	at := time.Now()
+	var current []WorkItem
+	for i := range MaxAddedItems - 1 {
+		it := freshAdded(1000 + i)
+		it.AddedAt = at
+		current = append(current, it)
+	}
+	retired := freshAdded(1)
+	retired.AddedAt = at
+	retired.Meta.CompletedAt = at
+	current = append(current, retired)
+	out := MergeRunItems(current, []WorkItem{freshAdded(1), freshAdded(1)})
+	if len(out) != 1 || !out[0].IsAdded() {
+		t.Errorf("a repeated reopening within the limit: %d writes, added %v", len(out), len(out) == 1 && out[0].IsAdded())
+	}
+	// A closure reported twice frees one slot, not two.
+	full := append(slices.Clone(current[:len(current)-1]), func() WorkItem { it := freshAdded(999); it.AddedAt = at; return it }(), retired)
+	other := freshAdded(2)
+	other.AddedAt = at
+	other.Meta.CompletedAt = at
+	full = append(full, other)
+	closure := full[0]
+	closure.Meta.CompletedAt = at.Add(time.Minute)
+	out = MergeRunItems(full, []WorkItem{closure, closure, freshAdded(1), freshAdded(2)})
+	tracked := 0
+	for _, it := range out {
+		if it.ID != closure.ID && it.IsAdded() {
+			tracked++
+		}
+	}
+	if len(out) != 3 || tracked != 1 {
+		t.Errorf("a closure reported twice: %d writes, %d reopenings tracked, want 3 and 1", len(out), tracked)
+	}
+}
