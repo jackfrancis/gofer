@@ -326,7 +326,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   archive, whose path another item took (a turn held only in an archive has no live
   read, so the run answers nothing). No read serves an archive at all, even by its
   own ID (`worklist.IsArchivedID`), and a reply that lands on one chains no
-  synthesis. A write-back that carries no model proposal or research
+  synthesis. Its thread page is read-only, as a hidden item's is
+  (`webui.threadReadOnly`: no composer, retry, turn hiding or draft controls, and
+  their handlers refuse it), with a note that another item replaced it. A write-back that carries no model proposal or research
   adjustment (`Signals.Proposed` / `Signals.Research`) keeps the stored one
   (`worklist.KeepModelSignals`), and every workload pass sends only the model signal
   it derived (ingest and enrich none, rank only the proposal), never the copy it

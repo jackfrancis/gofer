@@ -288,7 +288,8 @@ type pageData struct {
 	Items                    []worklist.WorkItem
 	Waiting                  []worklist.WorkItem       // worklist: items waiting on someone else, after Items (same filter)
 	HiddenItems              []worklist.WorkItem       // worklist: the hidden section, most recently hidden first, unscored
-	ItemHidden               bool                      // thread: the item is hidden, so its thread is read-only until it is unhidden
+	ReadOnly                 bool                      // thread: no new turn, retry or turn hiding: the item is hidden (until it is unhidden) or an archive (threadReadOnly)
+	ItemArchived             bool                      // thread: the item is an archive (worklist.IsArchivedID), kept to read
 	Assistant                bool                      // thread: the assistant is configured (ConvEnabled is off on a hidden item's page)
 	LabelCSS                 string                    // the stylesheet coloring the shown items' GitHub labels, if any
 	Item                     worklist.WorkItem         // the single item, for the thread view
@@ -420,12 +421,13 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			data.SecondOpinionEnabled = h.secondOpinionEnabled() && len(data.SecondOpinionOptions) > 0
 			data.SignInRequired = h.signInRequired(r, user)
 			now := h.now().UTC()
-			if it.IsHidden() {
-				// A hidden item is read-only: no new turn, retry, review panel or turn
-				// hiding until the owner unhides it (appendTurn, ThreadRetry and
-				// HideMessage refuse them too).
+			if threadReadOnly(it) {
+				// A hidden item is read-only until the owner unhides it, and an archive
+				// always: no new turn, retry, review panel or turn hiding (appendTurn,
+				// ThreadRetry and HideMessage refuse them too).
 				data.ConvEnabled, data.SecondOpinionEnabled = false, false
-				data.ItemHidden = true
+				data.ReadOnly = true
+				data.ItemArchived = worklist.IsArchivedID(it.ID)
 			} else if it.ReplyPending(now, reviewStaleAfter) {
 				data.RefreshSecs = 3 // a reply is plausibly in flight — poll for it
 				// The <noscript> refresh names this page without the redirect's
@@ -449,7 +451,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 					data.StalledHidden = true
 				}
 			}
-			if !data.ItemHidden && !data.ReplyPending && data.StalledTurn == "" {
+			if !data.ReadOnly && !data.ReplyPending && data.StalledTurn == "" {
 				// A consensus synthesis that failed (or declined for a missing review)
 				// stays retryable even after the owner has written since: it is not
 				// necessarily the last turn (RetryableSynthesis).
@@ -466,7 +468,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			if i, ok := it.TurnIndex(data.StalledTurn); ok && data.StalledTurn != "" && isSynthesisRequest(it.Thread[i]) {
 				data.StalledSynthesis = true
 			}
-			if !data.ItemHidden && !data.ReplyPending && data.StalledTurn == "" {
+			if !data.ReadOnly && !data.ReplyPending && data.StalledTurn == "" {
 				// A stalled synthesis no retry can answer: its reviews are all there but
 				// too large to read together. Say so, rather than offer a Retry that would
 				// only decline again.
@@ -478,7 +480,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			// After the reply poll's fallback is set: while a refresh runs, the
 			// no-script refresh also asks the backend whether it ended (refreshCheck).
 			threadRefreshState(r, rr, &data)
-			if !it.IsHidden() {
+			if !threadReadOnly(it) {
 				data.Draft = h.draftThreadView(r.Context(), user, it, now)
 				if data.Draft != nil {
 					// The flag describes the attempt the redirect came from: once a later one
@@ -701,7 +703,7 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 				// followed (RetryableSynthesis).
 				i, ok = it.RetryableSynthesis(at, reviewStaleAfter)
 			}
-			if !ok || it.TurnKey(i) != want || it.IsHidden() {
+			if !ok || it.TurnKey(i) != want || threadReadOnly(it) {
 				// Answered, still plausibly in flight, hidden by the user (the turn, or
 				// the whole item), or the page is out of date: that is not a turn
 				// awaiting a retry.
@@ -987,7 +989,7 @@ func (h *Handler) HideMessage(w http.ResponseWriter, r *http.Request) {
 			if current[i].ID != id {
 				continue
 			}
-			if current[i].IsHidden() {
+			if threadReadOnly(current[i]) {
 				return nil, nil
 			}
 			j, ok := current[i].TurnIndex(key)
@@ -1352,6 +1354,14 @@ func (h *Handler) appendTurn(ctx context.Context, ownerID, id string, msg workli
 	return h.appendTurnIf(ctx, ownerID, id, msg, nil)
 }
 
+// threadReadOnly reports whether it's thread takes no new turn, retry or turn hiding:
+// a hidden item's, until the owner unhides it, and an archive's
+// (worklist.IsArchivedID), always: an archive's path is another item's now, so no
+// run reads it (worklist.ReadItem) and nothing sent there could be answered.
+func threadReadOnly(it worklist.WorkItem) bool {
+	return it.IsHidden() || worklist.IsArchivedID(it.ID)
+}
+
 // appendTurnIf is appendTurn, appending only if ok (when set) accepts the item as
 // stored, inside the same update.
 func (h *Handler) appendTurnIf(ctx context.Context, ownerID, id string, msg worklist.Message, ok func(worklist.WorkItem) bool) bool {
@@ -1360,7 +1370,7 @@ func (h *Handler) appendTurnIf(ctx context.Context, ownerID, id string, msg work
 		found = false
 		for i := range current {
 			if current[i].ID == id {
-				if current[i].IsHidden() || (ok != nil && !ok(current[i])) {
+				if threadReadOnly(current[i]) || (ok != nil && !ok(current[i])) {
 					return nil, nil
 				}
 				current[i].Thread = append(current[i].Thread, msg)
