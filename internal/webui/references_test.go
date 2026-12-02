@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackfrancis/gofer/internal/comment"
 	"github.com/jackfrancis/gofer/internal/session"
@@ -109,5 +110,48 @@ func TestThreadAttachesReferences(t *testing.T) {
 	attached := refs[:strings.Index(refs, "zz-item--context")]
 	if strings.Contains(attached, "data-comment-item") || strings.Contains(attached, "/items/hide") {
 		t.Error("an attached copy atop a thread has a checkbox or Hide")
+	}
+}
+
+// A referenced item the owner hid is not attached at all, even when the parent holds
+// details of it: it stays in the hidden section, never shown again without Hide.
+func TestAttachmentsLeaveOutHiddenTargets(t *testing.T) {
+	a, b := refFixture()
+	b.Meta.HiddenAt = time.Unix(1, 0)
+	a.GitHub.RefInfo = append(a.GitHub.RefInfo, worklist.RefSummary{Repo: "o/r", Number: 2, Type: worklist.TypePullRequest, Title: "Referenced PR", State: "open"})
+	rows := newItemRow(a, true, true, nil, refIndex([]worklist.WorkItem{a, b})).Attachments()
+	for _, r := range rows {
+		if r.Item.GitHub.Number == 2 {
+			t.Fatalf("a hidden item is attached: %+v", r)
+		}
+	}
+	if len(rows) != 1 || rows[0].Item.GitHub.Number != 9 {
+		t.Fatalf("attachments = %+v, want only o/r#9", rows)
+	}
+}
+
+// A parent no longer on the radar is not enriched, so its details of other items go
+// stale: its thread attaches only items on the radar, none from details.
+func TestAttachmentsOfRetiredParentShowNoDetails(t *testing.T) {
+	a, b := refFixture()
+	a.Meta.CompletedAt = time.Unix(1, 0)
+	rows := threadRow(a, refIndex([]worklist.WorkItem{b}), true).Attachments()
+	if len(rows) != 1 || rows[0].ReadOnly || rows[0].Item.ID != b.ID {
+		t.Fatalf("attachments = %+v, want only the item on the radar", rows)
+	}
+}
+
+// An item GitHub moved is found on the radar where it answered from, and attached as
+// that item's own row, once.
+func TestAttachmentsFindMovedItems(t *testing.T) {
+	moved := worklist.WorkItem{ID: "github:new/r#37", Source: "github", Type: worklist.TypeIssue,
+		GitHub: worklist.GitHubRef{Repo: "new/r", Number: 37, Title: "Moved"}}
+	a := worklist.WorkItem{ID: "github:o/r#1", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1,
+		BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{{Repo: "old/r", Number: 12}, {Repo: "new/r", Number: 37}}},
+		RefInfo: []worklist.RefSummary{{Repo: "old/r", Number: 12, Type: worklist.TypeIssue, Title: "Moved", State: "open",
+			Resolved: &worklist.RefKey{Repo: "new/r", Number: 37}}}}}
+	rows := newItemRow(a, true, true, nil, refIndex([]worklist.WorkItem{a, moved})).Attachments()
+	if len(rows) != 1 || rows[0].ReadOnly || rows[0].Item.ID != moved.ID {
+		t.Fatalf("attachments = %+v, want the moved item's own row once", rows)
 	}
 }

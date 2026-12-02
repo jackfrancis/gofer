@@ -718,21 +718,29 @@ Wired on the web-tier side; they define what a runtime must respect:
   between them) on the radar and atop its thread. They are context only: the item's
   rank and place are its own, and a reference never joins the worklist. The refresh
   parses the search hit's body (`GitHubRef.BodyRefs`, `worklist.ParseReferences`:
-  links, `owner/name#N`, `#N`, outside quotes and code, the item itself left out); the
-  body is not stored. Enrich parses the comments and review summaries of the timeline
+  links, `owner/name#N`, `#N`, read as Markdown by goldmark, so quotes, code, HTML and
+  images are skipped and a link is read once, by its destination, never its text; at
+  most `MaxRefs` distinct; the item itself left out); the body is not stored. Enrich parses the comments and review summaries of the timeline
   it reads anyway, a bot's left out (`CommentRefs`, `github.Activity.References`; a
   timeline cut short is `Partial`, joined with the stored list), then reads the
-  referenced items not on the radar (`github.Client.RefSummary`, public-only gate, at
-  most `maxRefLookups` a pass, those with no stored details first) into `RefInfo`;
-  one not public or not found is `Gone` (`ErrRefGone`) and its details go. All three
+  referenced items not on the radar (`github.Client.RefSummary`, public-only gate) into
+  `RefInfo`. Every check is recorded with its time (`RefSummary.CheckedAt`), whatever
+  it found: details; `Gone` (not public, 404, or 410 deleted: `ErrRefGone`), which
+  drops the details; or `Unread` (a transient error), which keeps them. A pass checks
+  at most `maxRefLookups`, those checked longest ago first, so passes rotate through
+  every reference; a lookup cut by the run's own deadline records nothing. A summary
+  of an item GitHub moved records where it answered from (`Resolved`), which is how
+  the radar finds it. All three
   are kept like CI (`worklist.KeepReferences`): only the refresh sends `BodyRefs`, only
-  enrich the other two, and `RefInfo` carries only what that enrich read, folded into
-  the stored details per reference and pruned to what the lists name; every other
+  enrich the other two, and `RefInfo` carries only what that enrich checked, folded into
+  the stored summaries per reference by check time (an older check is dropped) and
+  pruned to what the lists name; every other
   pass sends none (`agent.clearRefs`). `RunPolicy.Apply` bounds them
-  (`BoundReferences`). A reference on the radar is shown as its own full row
-  (`itemRow.Attachments`), every control included; one that is not is shown read-only
-  from `RefInfo` (`refItem`, link built by `RefSummary.URL`), and not at all without
-  it. The same item may then be listed twice: each copy's checkbox is independent
+  (`BoundReferences`). A reference on the radar (by its key or `Resolved`) is
+  shown as its own full row (`itemRow.Attachments`), every control included; one the
+  owner hid is not shown at all; any other is shown read-only from a `Displayable`
+  summary (`refItem`, link built by `RefSummary.URL`), only under an item on the radar
+  (enrich keeps no other parent's details current), and not at all without one. The same item may then be listed twice: each copy's checkbox is independent
   (`selectionOn` names the copy, `comment.Target.Via`, display only), the same item
   checked twice is one target (`parseSelections` keeps the first), a comment offered
   back re-checks only the copy that was checked, and `comment.js` counts items, not

@@ -198,8 +198,9 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	// whatever time the passes above left.
 	fresh, refSkipped := readRefInfo(ctx, gh, token, items, commentRefs)
 	infoChanged := make([]bool, len(items))
+	checkedAt := time.Now().UTC()
 	for i := range items {
-		if upd := refInfoUpdate(items[i], commentRefs[i], fresh); len(upd) > 0 {
+		if upd := refInfoUpdate(items[i], commentRefs[i], fresh, checkedAt); len(upd) > 0 {
 			items[i].GitHub.RefInfo = upd
 			changed[i], infoChanged[i] = true, true
 		}

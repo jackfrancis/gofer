@@ -65,6 +65,13 @@ func TestRefSummary(t *testing.T) {
 		case "/repos/o/r/issues/9":
 			http.Error(w, "boom", http.StatusBadGateway)
 			return
+		case "/repos/o/r/issues/11":
+			http.Error(w, "deleted", http.StatusGone)
+			return
+		case "/repos/old/r/issues/12":
+			// Transferred: GitHub answers for the issue where it now lives.
+			_, _ = w.Write([]byte(`{"repository_url":"http://` + r.Host + `/repos/new/r","number":37,"title":"Moved","state":"open"}`))
+			return
 		}
 		githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }).ServeHTTP(w, r)
 	}))
@@ -81,12 +88,17 @@ func TestRefSummary(t *testing.T) {
 	if !reflect.DeepEqual(s, want) {
 		t.Fatalf("RefSummary = %+v, want %+v", s, want)
 	}
-	for _, ref := range []worklist.RefKey{{Repo: "secret/repo", Number: 1}, {Repo: "o/r", Number: 8}} {
+	for _, ref := range []worklist.RefKey{{Repo: "secret/repo", Number: 1}, {Repo: "o/r", Number: 8}, {Repo: "o/r", Number: 11}} {
 		if _, err := c.RefSummary(ctx, "tok", ref); !errors.Is(err, ErrRefGone) {
 			t.Errorf("RefSummary(%v) err = %v, want ErrRefGone", ref, err)
 		}
 	}
 	if _, err := c.RefSummary(ctx, "tok", worklist.RefKey{Repo: "o/r", Number: 9}); err == nil || errors.Is(err, ErrRefGone) {
 		t.Errorf("a 502 = %v, want a transient error", err)
+	}
+	moved, err := c.RefSummary(ctx, "tok", worklist.RefKey{Repo: "old/r", Number: 12})
+	if err != nil || moved.Ref() != (worklist.RefKey{Repo: "old/r", Number: 12}) || moved.Resolved == nil ||
+		*moved.Resolved != (worklist.RefKey{Repo: "new/r", Number: 37}) {
+		t.Errorf("a transferred issue = %+v, %v; want it keyed as asked, resolved to new/r#37", moved, err)
 	}
 }

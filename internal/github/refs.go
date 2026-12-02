@@ -10,15 +10,18 @@ import (
 )
 
 // ErrRefGone is returned by RefSummary for a reference that cannot be shown: its
-// repository is not public, or the issue is not found. A stored summary of it should
-// go. Any other error is transient, and a stored summary stands.
+// repository is not public, or the issue is not found (404) or was deleted (410). A
+// stored summary of it should go. Any other error is transient, and a stored summary
+// stands.
 var ErrRefGone = errors.New("referenced item is not public or not found")
 
 // RefSummary reads what the radar shows of a referenced issue or pull request
 // (worklist.RefSummary), through the public-only gate like every per-repository
 // call. The summary keeps the repository and number it was asked for, which is how
-// the item names the reference; GitHub redirects a renamed or transferred one, and
-// the gate follows only to a public repository.
+// the item names the reference. GitHub redirects a renamed or transferred one, which
+// the gate follows only to a public repository; the summary then also records the
+// repository and number GitHub answered for (Resolved), which is how the radar finds
+// the item if it is on it.
 func (c *Client) RefSummary(ctx context.Context, token string, ref worklist.RefKey) (worklist.RefSummary, error) {
 	repo, err := c.gate(ctx, token, ref.Repo)
 	if err != nil {
@@ -29,11 +32,13 @@ func (c *Client) RefSummary(ctx context.Context, token string, ref worklist.RefK
 		return worklist.RefSummary{}, refErr(err)
 	}
 	var is struct {
-		Title       string `json:"title"`
-		State       string `json:"state"`
-		StateReason string `json:"state_reason"`
-		Draft       bool   `json:"draft"`
-		User        *struct {
+		RepositoryURL string `json:"repository_url"`
+		Number        int    `json:"number"`
+		Title         string `json:"title"`
+		State         string `json:"state"`
+		StateReason   string `json:"state_reason"`
+		Draft         bool   `json:"draft"`
+		User          *struct {
 			Login     string `json:"login"`
 			AvatarURL string `json:"avatar_url"`
 		} `json:"user"`
@@ -50,6 +55,10 @@ func (c *Client) RefSummary(ctx context.Context, token string, ref worklist.RefK
 	}
 	s := worklist.RefSummary{Repo: ref.Repo, Number: ref.Number, Type: worklist.TypeIssue,
 		Title: is.Title, State: is.State, StateReason: is.StateReason}
+	if res := (worklist.RefKey{Repo: c.repoFromAPIURL(is.RepositoryURL), Number: is.Number}); res.Repo != "" && res.Number > 0 &&
+		(!strings.EqualFold(res.Repo, ref.Repo) || res.Number != ref.Number) {
+		s.Resolved = &res
+	}
 	if is.PullRequest != nil {
 		s.Type = worklist.TypePullRequest
 		s.Draft = is.Draft
@@ -71,11 +80,13 @@ func (c *Client) RefSummary(ctx context.Context, token string, ref worklist.RefK
 }
 
 // refErr reports a refusal that means the reference cannot be shown as ErrRefGone:
-// a repository that is not public, or an issue or repository not found (404). The
-// gate and get word a 404 with its status; anything else (a 403, a timeout, an answer
-// gofer could not judge) may pass, so it is returned as it is.
+// a repository that is not public, an issue or repository not found (404), or an
+// issue deleted (410, GitHub's answer for an issue deleted from a repository the
+// caller can read). The gate and get word both with their status; anything else (a
+// 403, a timeout, an answer gofer could not judge) may pass, so it is returned as it
+// is.
 func refErr(err error) error {
-	if errors.Is(err, ErrNotPublic) || strings.Contains(err.Error(), "status 404") {
+	if msg := err.Error(); errors.Is(err, ErrNotPublic) || strings.Contains(msg, "status 404") || strings.Contains(msg, "status 410") {
 		return ErrRefGone
 	}
 	return err

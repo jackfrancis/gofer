@@ -1398,7 +1398,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		}
 		// The checklist draws every label on the radar in its color, so the stylesheet
 		// covers every listed item, not only the shown ones.
-		data.RefIndex = refIndex(res.Items, res.Waiting)
+		data.RefIndex = refIndex(res.Items, res.Waiting, res.Hidden, res.OffRadar)
 		data.LabelCSS = labelStylesheet(slices.Concat(listedAll, refContext(data.RefIndex, slices.Concat(shown, shownWaiting))))
 		data.CommentEnabled, data.CommentConnected = h.commentState(r.Context(), user)
 		if data.CommentEnabled {
@@ -1749,44 +1749,62 @@ type itemRow struct {
 }
 
 // Attachments are the rows shown attached to the item's own row: each item it
-// references (worklist.GitHubRef.References), as its own radar row when it is on the
-// radar (every control included, its checkbox independent of the item's own row), or
-// else read-only from the details enrich read, and not at all without them. An
-// attached row has no attachments of its own. They never change the item's place.
+// references (worklist.GitHubRef.References), found by the reference or, for an item
+// GitHub moved, by where it answered from (worklist.RefSummary.Resolved):
+//
+//   - on the radar: its own radar row, every control included, its checkbox
+//     independent of the item's own row;
+//   - hidden by the owner: not shown, since the owner set it aside (it stays in the
+//     hidden section);
+//   - otherwise: read-only from the details enrich read, and only while the item is
+//     itself on the radar, since enrich keeps only those current (a retired item's
+//     thread would show a reference long since deleted or made private); not at all
+//     without details.
+//
+// Each item is attached once. An attached row has no attachments of its own. They
+// never change the item's place.
 func (r itemRow) Attachments() []itemRow {
 	if r.Attached != "" || r.ReadOnly {
 		return nil
 	}
-	self := worklist.RefIndexKey(r.Item.ID)
+	shown := map[string]bool{worklist.RefIndexKey(r.Item.ID): true}
 	var out []itemRow
 	for _, ref := range r.Item.GitHub.References() {
+		s, hasSum := r.Item.GitHub.RefSummaryFor(ref)
 		k := worklist.RefIndexKey(ref.ID())
-		if k == self {
+		it, ok := r.refs[k]
+		if !ok && hasSum && s.Displayable() {
+			k = worklist.RefIndexKey(s.Shown().ID())
+			it, ok = r.refs[k]
+		}
+		if shown[k] {
 			continue
 		}
-		if it, ok := r.refs[k]; ok {
+		shown[k] = true
+		switch {
+		case ok && it.IsHidden():
+		case ok && it.OnRadar():
 			row := itemRow{Item: it, ConvEnabled: r.ConvEnabled || r.refConv, CommentConnected: r.CommentConnected,
 				Attached: r.Item.ID, NoHide: r.Thread}
 			if pin, ok := r.checked[it.ID]; ok && pin.Via == r.Item.ID && pinMatches(pin, it) {
 				row.Checked = true
 			}
 			out = append(out, row)
-			continue
-		}
-		if s, ok := r.Item.GitHub.RefSummaryFor(ref); ok && s.URL() != "" {
+		case hasSum && s.Displayable() && s.URL() != "" && r.Item.OnRadar():
 			out = append(out, itemRow{Item: s.Item(), Attached: r.Item.ID, ReadOnly: true})
 		}
 	}
 	return out
 }
 
-// refIndex maps each item on the radar to itself by reference key, for the rows its
-// references attach (itemRow.Attachments).
+// refIndex maps each item on the radar, and each the owner hid, to itself by
+// reference key, for the rows its references attach (itemRow.Attachments): a hidden
+// one is known, so it is left out rather than shown from its details.
 func refIndex(lists ...[]worklist.WorkItem) map[string]worklist.WorkItem {
 	idx := map[string]worklist.WorkItem{}
 	for _, items := range lists {
 		for _, it := range items {
-			if it.OnRadar() {
+			if it.OnRadar() || it.IsHidden() {
 				idx[worklist.RefIndexKey(it.ID)] = it
 			}
 		}
@@ -1794,20 +1812,27 @@ func refIndex(lists ...[]worklist.WorkItem) map[string]worklist.WorkItem {
 	return idx
 }
 
-// threadRefs is the radar's items that it references, by reference key, each scored
-// as the radar scores it (worklist.Rescore), for the rows attached to a thread's
-// header.
+// threadRefs is the items it references that are on the radar, or hidden by the
+// owner, by reference key (as refIndex), each on the radar scored as the radar scores
+// it (worklist.Rescore), for the rows attached to a thread's header.
 func threadRefs(it worklist.WorkItem, items []worklist.WorkItem, now time.Time) map[string]worklist.WorkItem {
 	want := map[string]bool{}
 	for _, r := range it.GitHub.References() {
 		want[worklist.RefIndexKey(r.ID())] = true
+		if s, ok := it.GitHub.RefSummaryFor(r); ok && s.Displayable() {
+			want[worklist.RefIndexKey(s.Shown().ID())] = true
+		}
 	}
 	idx := map[string]worklist.WorkItem{}
 	for _, o := range items {
-		if k := worklist.RefIndexKey(o.ID); want[k] && o.OnRadar() {
-			o.Meta = worklist.Rescore(o, now)
-			idx[k] = o
+		k := worklist.RefIndexKey(o.ID)
+		if !want[k] || !(o.OnRadar() || o.IsHidden()) {
+			continue
 		}
+		if o.OnRadar() {
+			o.Meta = worklist.Rescore(o, now)
+		}
+		idx[k] = o
 	}
 	return idx
 }

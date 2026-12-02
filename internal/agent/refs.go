@@ -3,10 +3,10 @@ package agent
 import (
 	"context"
 	"errors"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackfrancis/gofer/internal/github"
 	"github.com/jackfrancis/gofer/internal/worklist"
@@ -14,15 +14,17 @@ import (
 
 // maxRefLookups bounds the referenced items one enrich pass reads. References are
 // display-only context, so they get a fixed share of the run rather than a cost that
-// grows with every link in every body; those with no stored details go first, so a
-// reference waits at most a few refreshes to be shown.
+// grows with every link in every body. Every check is recorded with its time
+// (worklist.RefSummary.CheckedAt), whatever it found, and the references checked
+// longest ago (never, first) go first, so successive passes rotate through them all.
 const maxRefLookups = 60
 
-// refRead is what one lookup of a referenced item found: its details, or that it
-// cannot be shown (gone).
+// refRead is what one lookup of a referenced item found: its details, that it cannot
+// be shown (gone), or nothing (unread: a transient error).
 type refRead struct {
-	sum  worklist.RefSummary
-	gone bool
+	sum    worklist.RefSummary
+	gone   bool
+	unread bool
 }
 
 // effectiveRefs is the item's references as this pass knows them: the body's as
@@ -43,10 +45,10 @@ func effectiveRefs(it worklist.WorkItem, cl *worklist.RefList) []worklist.RefKey
 
 // readRefInfo reads the details of the items' references that are not themselves on
 // the radar (those are shown as their own rows), each once, at most maxRefLookups,
-// with whatever time the run has left before its reserve. It returns what it read
-// by reference key (worklist.RefIndexKey of its ID) and how many references it did
-// not read. A lookup that fails for any reason but ErrRefGone reads nothing, so the
-// stored details stand.
+// those checked longest ago first, with whatever time the run has left before its
+// reserve. It returns what each check found by reference key (worklist.RefIndexKey of
+// its ID) and how many references it did not check. A lookup cut short by the run's
+// own deadline records nothing, since nothing was checked.
 func readRefInfo(ctx context.Context, gh *github.Client, token string, items []worklist.WorkItem, commentRefs []*worklist.RefList) (map[string]refRead, int) {
 	onRadar := make(map[string]bool, len(items))
 	for _, it := range items {
@@ -54,34 +56,36 @@ func readRefInfo(ctx context.Context, gh *github.Client, token string, items []w
 			onRadar[worklist.RefIndexKey(it.ID)] = true
 		}
 	}
-	var unknown, known []worklist.RefKey
-	seen := map[string]bool{}
-	hasInfo := map[string]bool{}
+	type candidate struct {
+		ref     worklist.RefKey
+		checked time.Time // the oldest check any item records; zero for never
+	}
+	var want []candidate
+	at := map[string]int{}
 	for i, it := range items {
 		if it.Source != "github" || !it.OnRadar() {
 			continue
 		}
 		for _, r := range effectiveRefs(it, commentRefs[i]) {
 			k := worklist.RefIndexKey(r.ID())
-			if _, ok := it.GitHub.RefSummaryFor(r); ok {
-				hasInfo[k] = true
-			}
-			if onRadar[k] || seen[k] {
+			if onRadar[k] {
 				continue
 			}
-			seen[k] = true
-			unknown = append(unknown, r)
+			var checked time.Time
+			if s, ok := it.GitHub.RefSummaryFor(r); ok {
+				checked = s.CheckedAt
+			}
+			if j, ok := at[k]; ok {
+				if checked.Before(want[j].checked) {
+					want[j].checked = checked
+				}
+				continue
+			}
+			at[k] = len(want)
+			want = append(want, candidate{r, checked})
 		}
 	}
-	// Details already stored (by any item) can wait for a later pass; new ones first.
-	unknown = slices.DeleteFunc(unknown, func(r worklist.RefKey) bool {
-		if hasInfo[worklist.RefIndexKey(r.ID())] {
-			known = append(known, r)
-			return true
-		}
-		return false
-	})
-	want := slices.Concat(unknown, known)
+	slices.SortStableFunc(want, func(a, b candidate) int { return a.checked.Compare(b.checked) })
 	skipped := 0
 	if len(want) > maxRefLookups {
 		skipped = len(want) - maxRefLookups
@@ -93,7 +97,7 @@ func readRefInfo(ctx context.Context, gh *github.Client, token string, items []w
 		wg  sync.WaitGroup
 		sem = make(chan struct{}, enrichConcurrency)
 	)
-	for i, r := range want {
+	for i, c := range want {
 		if !hasBudget(ctx, enrichReserve) {
 			skipped += len(want) - i
 			break
@@ -105,27 +109,30 @@ func readRefInfo(ctx context.Context, gh *github.Client, token string, items []w
 			defer func() { <-sem }()
 			rctx, cancel := reserveContext(ctx, enrichReserve)
 			sum, err := gh.RefSummary(rctx, token, r)
+			cut := rctx.Err() != nil
 			cancel()
 			var res refRead
 			switch {
 			case errors.Is(err, github.ErrRefGone):
-				res = refRead{sum: worklist.RefSummary{Repo: r.Repo, Number: r.Number}, gone: true}
+				res = refRead{gone: true}
+			case err != nil && cut:
+				return // the run's own deadline: nothing was checked
 			case err != nil:
-				return // best-effort: the stored details stand
+				res = refRead{unread: true} // best-effort: the stored details stand
 			default:
 				res = refRead{sum: boundSummary(sum)}
 			}
 			mu.Lock()
 			out[worklist.RefIndexKey(r.ID())] = res
 			mu.Unlock()
-		}(r)
+		}(c.ref)
 	}
 	wg.Wait()
 	return out, skipped
 }
 
-// boundSummary is s as the store would keep it (worklist.BoundReferences), so a
-// fresh read compares equal to the stored copy of the same details.
+// boundSummary is s as the store would keep it (worklist.BoundReferences), so what a
+// page shows is what was read.
 func boundSummary(s worklist.RefSummary) worklist.RefSummary {
 	g := worklist.GitHubRef{RefInfo: []worklist.RefSummary{s}}
 	worklist.BoundReferences(&g)
@@ -135,11 +142,12 @@ func boundSummary(s worklist.RefSummary) worklist.RefSummary {
 	return g.RefInfo[0]
 }
 
-// refInfoUpdate is the details to write back for an item: for each of its references
-// this pass read, the fresh details where they differ from the stored ones, or a Gone
-// entry where stored details must go. Nothing else is sent, so the merge keeps the
-// rest as stored (worklist.KeepReferences).
-func refInfoUpdate(it worklist.WorkItem, cl *worklist.RefList, fresh map[string]refRead) []worklist.RefSummary {
+// refInfoUpdate is the summaries to write back for an item: one for each of its
+// references this pass checked, stamped with the check's time (now): the details
+// read, Gone, or Unread (the merge then keeps the stored details and records only
+// the check). Nothing else is sent, so the merge keeps the rest as stored
+// (worklist.KeepReferences).
+func refInfoUpdate(it worklist.WorkItem, cl *worklist.RefList, fresh map[string]refRead, now time.Time) []worklist.RefSummary {
 	if len(fresh) == 0 || it.Source != "github" || !it.OnRadar() {
 		return nil
 	}
@@ -149,17 +157,13 @@ func refInfoUpdate(it worklist.WorkItem, cl *worklist.RefList, fresh map[string]
 		if !ok {
 			continue
 		}
-		stored, has := it.GitHub.RefSummaryFor(r)
-		sum := res.sum
-		sum.Repo, sum.Number = r.Repo, r.Number // as this item names it
-		switch {
-		case res.gone || sum.Gone:
-			if has {
-				upd = append(upd, worklist.RefSummary{Repo: r.Repo, Number: r.Number, Gone: true})
-			}
-		case !has || !reflect.DeepEqual(stored, sum):
-			upd = append(upd, sum)
+		sum := worklist.RefSummary{Repo: r.Repo, Number: r.Number, Gone: res.gone || res.sum.Gone, Unread: res.unread}
+		if sum.Displayable() {
+			sum = res.sum
+			sum.Repo, sum.Number = r.Repo, r.Number // as this item names it
 		}
+		sum.CheckedAt = now
+		upd = append(upd, sum)
 	}
 	return upd
 }

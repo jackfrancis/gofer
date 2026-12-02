@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseReferences(t *testing.T) {
@@ -18,10 +19,16 @@ func TestParseReferences(t *testing.T) {
 		"#23 in code",
 		"```",
 		"Self: #5 and o/r#5 are this item; O/R#12 repeats #12.",
+		"",
+		"A link is read by its destination: [#42](https://github.com/upstream/lib/pull/42), [see](https://example.com/#43).",
+		"",
+		"<!-- template: #50 -->",
+		"",
+		"Inline <!-- #51 --> and `` #52 `` and ![#53](https://github.com/o/r/issues/54) are not refs.",
 	}, "\n")
 	got := ParseReferences(text, "o/r", 5)
 	want := []RefKey{
-		{"o/r", 12}, {"kubernetes/kubernetes", 99}, {"other/repo", 7}, {"o/r", 13}, {"o/r", 14},
+		{"o/r", 12}, {"kubernetes/kubernetes", 99}, {"other/repo", 7}, {"o/r", 13}, {"o/r", 14}, {"upstream/lib", 42},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ParseReferences = %v, want %v", got, want)
@@ -35,6 +42,14 @@ func TestParseReferencesBounded(t *testing.T) {
 	}
 	if got := ParseReferences(b.String(), "o/r", 0); len(got) != MaxRefs || got[0].Number != 1 {
 		t.Fatalf("got %d refs starting %v, want the first %d", len(got), got[:1], MaxRefs)
+	}
+}
+
+// The bound counts distinct references: repeats of one never crowd out the next.
+func TestParseReferencesDistinctLimit(t *testing.T) {
+	text := strings.Repeat("#42 ", 80) + "\n\n#43"
+	if got := ParseReferences(text, "o/r", 1); !reflect.DeepEqual(got, []RefKey{{"o/r", 42}, {"o/r", 43}}) {
+		t.Fatalf("got %v", got)
 	}
 }
 
@@ -74,7 +89,7 @@ func TestKeepReferencesReplacesAndPrunes(t *testing.T) {
 }
 
 // A partial comment read adds to the stored list; details are folded in per
-// reference, a Gone entry removes them.
+// reference, a Gone entry replaces them with a record of the check.
 func TestKeepReferencesPartialAndDetails(t *testing.T) {
 	stored := WorkItem{GitHub: GitHubRef{
 		CommentRefs: refList(RefKey{"o/r", 2}, RefKey{"o/r", 4}),
@@ -88,7 +103,7 @@ func TestKeepReferencesPartialAndDetails(t *testing.T) {
 	if got := in.GitHub.CommentRefs; got.Partial || !reflect.DeepEqual(got.Refs, []RefKey{{"o/r", 9}, {"O/R", 2}, {"o/r", 4}}) {
 		t.Fatalf("comment refs = %+v", got)
 	}
-	want := []RefSummary{{Repo: "o/r", Number: 9, Title: "nine"}, {Repo: "o/r", Number: 2, Title: "new"}}
+	want := []RefSummary{{Repo: "o/r", Number: 9, Title: "nine"}, {Repo: "o/r", Number: 2, Title: "new"}, {Repo: "o/r", Number: 4, Gone: true}}
 	if !reflect.DeepEqual(in.GitHub.RefInfo, want) {
 		t.Fatalf("details = %+v, want %+v", in.GitHub.RefInfo, want)
 	}
@@ -152,5 +167,39 @@ func TestRefSummaryURLAndItem(t *testing.T) {
 	}
 	if (RefSummary{Repo: "o/r/../x", Number: 1}).URL() != "" {
 		t.Fatal("URL built from an invalid repository")
+	}
+}
+
+// Each summary a write-back carries is a check at its time: an older check than the
+// stored one is dropped, and one that read nothing only records the check, keeping
+// the stored details.
+func TestKeepReferencesOrdersChecks(t *testing.T) {
+	t1, t2, t3 := time.Unix(100, 0), time.Unix(200, 0), time.Unix(300, 0)
+	stored := WorkItem{GitHub: GitHubRef{
+		BodyRefs: refList(RefKey{"o/r", 1}, RefKey{"o/r", 2}),
+		RefInfo:  []RefSummary{{Repo: "o/r", Number: 1, Title: "one", CheckedAt: t2}, {Repo: "o/r", Number: 2, Title: "two", CheckedAt: t1}},
+	}}
+	in := WorkItem{GitHub: GitHubRef{RefInfo: []RefSummary{
+		{Repo: "o/r", Number: 1, Gone: true, CheckedAt: t1}, // older than the stored check
+		{Repo: "o/r", Number: 2, Unread: true, CheckedAt: t3},
+	}}}
+	KeepReferences(&in, stored)
+	got := in.GitHub.RefInfo
+	if got[0].Title != "one" || got[0].Gone || got[0].CheckedAt != t2 {
+		t.Errorf("an older check replaced the stored one: %+v", got[0])
+	}
+	if got[1].Title != "two" || got[1].Unread || got[1].CheckedAt != t3 {
+		t.Errorf("an unread check = %+v, want the details kept, checked at t3", got[1])
+	}
+}
+
+// A summary of an item GitHub moved shows, and links, where it answered from.
+func TestRefSummaryResolved(t *testing.T) {
+	s := RefSummary{Repo: "old/r", Number: 12, Type: TypeIssue, Resolved: &RefKey{"new/r", 37}}
+	if s.URL() != "https://github.com/new/r/issues/37" || s.Item().ID != "github:new/r#37" || s.Ref() != (RefKey{"old/r", 12}) {
+		t.Fatalf("URL %q, item %q, ref %v", s.URL(), s.Item().ID, s.Ref())
+	}
+	if (RefSummary{Gone: true}).Displayable() || (RefSummary{Unread: true}).Displayable() || !s.Displayable() {
+		t.Fatal("Displayable")
 	}
 }

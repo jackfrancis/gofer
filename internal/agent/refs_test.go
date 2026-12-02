@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackfrancis/gofer/internal/github/githubtest"
 	"github.com/jackfrancis/gofer/internal/worklist"
@@ -42,6 +44,10 @@ func TestRunEnrichReadsReferences(t *testing.T) {
 			mu.Lock()
 			lookups = append(lookups, r.URL.Path)
 			mu.Unlock()
+			if strings.HasSuffix(r.URL.Path, "/issues/8") {
+				http.Error(w, "refused", http.StatusForbidden) // a transient failure (a 5xx is retried, slowly)
+				return
+			}
 			repo := strings.TrimPrefix(r.URL.Path[:strings.Index(r.URL.Path, "/issues/")], "/repos/")
 			body := `{"repository_url":"http://` + r.Host + `/repos/` + repo + `","title":"T ` + r.URL.Path + `","state":"open"`
 			if repo == "other/x" {
@@ -54,12 +60,12 @@ func TestRunEnrichReadsReferences(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	body := &worklist.RefList{Refs: []worklist.RefKey{{Repo: "o/r", Number: 2}, {Repo: "o/r", Number: 3}}}
+	body := &worklist.RefList{Refs: []worklist.RefKey{{Repo: "o/r", Number: 2}, {Repo: "o/r", Number: 3}, {Repo: "o/r", Number: 8}}}
 	sink := &memSink{items: []worklist.WorkItem{
 		{ID: "github:o/r#1", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, BodyRefs: body}},
 		{ID: "github:o/r#2", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 2}},
 	}}
-	newer := &worklist.RefList{Refs: []worklist.RefKey{{Repo: "o/r", Number: 2}, {Repo: "o/r", Number: 3}, {Repo: "o/r", Number: 7}}}
+	newer := &worklist.RefList{Refs: []worklist.RefKey{{Repo: "o/r", Number: 2}, {Repo: "o/r", Number: 3}, {Repo: "o/r", Number: 8}, {Repo: "o/r", Number: 7}}}
 	sink.beforeIngest = func() { sink.items[0].GitHub.BodyRefs = newer } // a refresh lands meanwhile
 	if err := Run(context.Background(),
 		Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()},
@@ -73,11 +79,24 @@ func TestRunEnrichReadsReferences(t *testing.T) {
 	if want := []worklist.RefKey{{Repo: "other/x", Number: 5}, {Repo: "secret/repo", Number: 6}}; g.CommentRefs == nil || !reflect.DeepEqual(g.CommentRefs.Refs, want) {
 		t.Fatalf("CommentRefs = %+v, want %v", g.CommentRefs, want)
 	}
+	// Every check is recorded with its time, whatever it found: the private
+	// reference as Gone, the one that failed as Unread, so neither is checked first
+	// again on every pass.
 	var got []string
 	for _, s := range g.RefInfo {
-		got = append(got, s.Ref().ID()+" "+string(s.Type))
+		v := s.Ref().ID() + " " + string(s.Type)
+		if s.Gone {
+			v += "gone"
+		}
+		if s.Unread {
+			v += "unread"
+		}
+		if s.CheckedAt.IsZero() {
+			v += " unchecked"
+		}
+		got = append(got, v)
 	}
-	if want := []string{"github:o/r#3 issue", "github:other/x#5 pull_request"}; !reflect.DeepEqual(got, want) {
+	if want := []string{"github:o/r#3 issue", "github:o/r#8 unread", "github:other/x#5 pull_request", "github:secret/repo#6 gone"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("RefInfo = %v, want %v", got, want)
 	}
 	for _, p := range lookups {
@@ -98,5 +117,65 @@ func TestClearRefsOnRetire(t *testing.T) {
 	r := retire(it, it.CreatedAt)
 	if r.GitHub.BodyRefs != nil || r.GitHub.CommentRefs != nil || r.GitHub.RefInfo != nil {
 		t.Fatalf("retire sends references: %+v", r.GitHub)
+	}
+}
+
+// A pass checks at most maxRefLookups references, those checked longest ago first,
+// so successive passes rotate through more references than one pass reaches.
+func TestRunEnrichRotatesReferenceChecks(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		looked map[string]bool
+	)
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case strings.Contains(r.URL.Path, "/timeline"):
+			_, _ = w.Write([]byte(`[]`))
+		case strings.HasPrefix(r.URL.Path, "/repos/ext/r/issues/"):
+			mu.Lock()
+			looked[strings.TrimPrefix(r.URL.Path, "/repos/ext/r/issues/")] = true
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"repository_url":"http://` + r.Host + `/repos/ext/r","title":"t","state":"open"}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	// 4 items x 16 references: 64, all checked before, oldest first by number.
+	base := time.Now().Add(-time.Hour)
+	var items []worklist.WorkItem
+	for i := 0; i < 4; i++ {
+		it := worklist.WorkItem{ID: "github:o/r#" + strconv.Itoa(100+i), Source: "github",
+			GitHub: worklist.GitHubRef{Repo: "o/r", Number: 100 + i, BodyRefs: &worklist.RefList{}}}
+		for j := 0; j < 16; j++ {
+			n := 1 + i*16 + j
+			it.GitHub.BodyRefs.Refs = append(it.GitHub.BodyRefs.Refs, worklist.RefKey{Repo: "ext/r", Number: n})
+			it.GitHub.RefInfo = append(it.GitHub.RefInfo, worklist.RefSummary{Repo: "ext/r", Number: n, Type: worklist.TypeIssue,
+				Title: "t", State: "open", CheckedAt: base.Add(time.Duration(n) * time.Second)})
+		}
+		items = append(items, it)
+	}
+	sink := &memSink{items: items}
+	run := func() map[string]bool {
+		looked = map[string]bool{}
+		if err := Run(context.Background(),
+			Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()},
+			fakeVendor{token: "t"}, sink); err != nil {
+			t.Fatal(err)
+		}
+		return looked
+	}
+	first := run()
+	if len(first) != maxRefLookups || first["61"] || !first["1"] {
+		t.Fatalf("first pass checked %d (61: %v, 1: %v), want the %d checked longest ago", len(first), first["61"], first["1"], maxRefLookups)
+	}
+	second := run()
+	for _, n := range []string{"61", "62", "63", "64"} {
+		if !second[n] {
+			t.Errorf("second pass did not check #%s, which the first pass left", n)
+		}
 	}
 }

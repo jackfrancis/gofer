@@ -6,6 +6,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
 )
 
 // An item's REFERENCES are the other issues and pull requests it refers to: in its
@@ -14,9 +19,16 @@ import (
 // reads anyway). The radar shows them attached to the item, as context: they never
 // change its rank, and a reference does not join the worklist by being referenced.
 //
-// A referenced item that is on the radar is shown as its own row. One that is not is
-// shown from the details enrich last read of it (GitHubRef.RefInfo), read-only. A
-// reference enrich could not confirm public has no details and is not shown.
+// A referenced item that is on the radar is shown as its own row; one the owner hid
+// is not shown at all. One that is not on the radar is shown from the details enrich
+// last read of it (GitHubRef.RefInfo), read-only, and only under an item on the
+// radar, which enrich keeps current. A reference enrich could not confirm public, or
+// found deleted, has no details (Gone) and is not shown.
+//
+// Every check enrich makes of a reference is recorded with its time
+// (RefSummary.CheckedAt), whatever it found, and enrich checks the references
+// checked longest ago first, so a bounded pass still reaches every reference in
+// turn.
 //
 // Each of the three fields is kept like the CI summary (KeepReferences): a
 // write-back that carries none keeps the stored one, so a pass that did not derive
@@ -67,7 +79,7 @@ type RefList struct {
 }
 
 // RefSummary is what enrich last read of a referenced issue or pull request, for a
-// row that shows it read-only.
+// row that shows it read-only. Only a summary with details (Displayable) is shown.
 type RefSummary struct {
 	Repo         string            `json:"repo"`
 	Number       int               `json:"number"`
@@ -81,37 +93,60 @@ type RefSummary struct {
 	AuthorAvatar string            `json:"author_avatar,omitempty"`
 	Labels       []string          `json:"labels,omitempty"`
 	LabelColors  map[string]string `json:"label_colors,omitempty"`
-	// Gone travels only in a write-back, never stored: enrich found the reference
-	// cannot be shown (missing, or not confirmed public), so its stored details go.
+	// Resolved is the item GitHub answered for when it is not the one asked for (an
+	// issue transferred, a repository renamed): how the radar finds it on the radar.
+	Resolved *RefKey `json:"resolved,omitempty"`
+	// CheckedAt is when enrich last checked the reference, whatever it found.
+	CheckedAt time.Time `json:"checked_at,omitempty"`
+	// Gone records that the last check found the reference cannot be shown (not
+	// public, not found, or deleted): it carries no details.
 	Gone bool `json:"gone,omitempty"`
+	// Unread records a check that could not read the reference (a transient error)
+	// with no details stored: it carries none. A write-back's Unread entry keeps the
+	// stored details and only records the check (KeepReferences).
+	Unread bool `json:"unread,omitempty"`
 }
+
+// Displayable reports whether the summary holds details to show.
+func (s RefSummary) Displayable() bool { return !s.Gone && !s.Unread }
 
 // Ref is the reference the summary describes.
 func (s RefSummary) Ref() RefKey { return RefKey{Repo: s.Repo, Number: s.Number} }
 
+// Shown is the item the summary shows: the one GitHub answered for (Resolved) if it
+// is not the one asked for, else the reference itself.
+func (s RefSummary) Shown() RefKey {
+	if r := s.Resolved; r != nil && validRefKey(*r) {
+		return *r
+	}
+	return s.Ref()
+}
+
 // URL is the referenced item's page on GitHub, built from its repository and number
 // (never a stored URL), or "" when the repository is not a valid name.
 func (s RefSummary) URL() string {
-	if !validRepoName(s.Repo) || s.Number <= 0 {
+	k := s.Shown()
+	if !validRepoName(k.Repo) || k.Number <= 0 {
 		return ""
 	}
 	kind := "issues"
 	if s.Type == TypePullRequest {
 		kind = "pull"
 	}
-	return "https://github.com/" + s.Repo + "/" + kind + "/" + strconv.Itoa(s.Number)
+	return "https://github.com/" + k.Repo + "/" + kind + "/" + strconv.Itoa(k.Number)
 }
 
 // Item is the summary as a work item, for the templates that render one (state icon,
 // author, labels). It is never stored, has no gofer metadata, and is not on the
 // worklist.
 func (s RefSummary) Item() WorkItem {
+	k := s.Shown()
 	return WorkItem{
-		ID:     s.Ref().ID(),
+		ID:     k.ID(),
 		Source: "github",
 		Type:   s.Type,
 		GitHub: GitHubRef{
-			Number: s.Number, Repo: s.Repo, Title: s.Title, URL: s.URL(), State: s.State,
+			Number: k.Number, Repo: k.Repo, Title: s.Title, URL: s.URL(), State: s.State,
 			StateReason: s.StateReason, Draft: s.Draft, Merged: s.Merged,
 			Author: s.Author, AuthorAvatar: s.AuthorAvatar, LabelColors: s.LabelColors,
 		},
@@ -138,7 +173,8 @@ func (g GitHubRef) References() []RefKey {
 	return out
 }
 
-// RefSummaryFor returns the stored details of reference r, if any.
+// RefSummaryFor returns the stored summary of reference r, if any (with or without
+// details: see Displayable).
 func (g GitHubRef) RefSummaryFor(r RefKey) (RefSummary, bool) {
 	k := r.key()
 	for _, s := range g.RefInfo {
@@ -152,9 +188,12 @@ func (g GitHubRef) RefSummaryFor(r RefKey) (RefSummary, bool) {
 // KeepReferences settles an item's references in a write-back's merge (stored is the
 // zero item for a new one). A list the write-back does not carry is kept from the
 // store; a partial CommentRefs (Partial) is joined with the stored one, the found
-// references first. The details the write-back carries replace the stored details
-// of the same references, and a Gone entry removes them; then only details of a
-// reference either list still names are kept, in the lists' order.
+// references first. Each summary the write-back carries is a check of its reference
+// at its CheckedAt: one older than the stored summary's check is dropped (arrival
+// order is not observation order); an Unread one only records the check over the
+// stored details; any other replaces them (a Gone one removes the details). Then
+// only summaries of a reference either list still names are kept, in the lists'
+// order.
 func KeepReferences(incoming *WorkItem, stored WorkItem) {
 	g, s := &incoming.GitHub, stored.GitHub
 	if g.BodyRefs == nil {
@@ -182,16 +221,21 @@ func KeepReferences(incoming *WorkItem, stored WorkItem) {
 		info[r.Ref().key()] = r
 	}
 	for _, r := range g.RefInfo {
-		if r.Gone {
-			delete(info, r.Ref().key())
-			continue
+		k := r.Ref().key()
+		old, has := info[k]
+		switch {
+		case has && r.CheckedAt.Before(old.CheckedAt):
+			// an older check than the one stored
+		case r.Unread && has:
+			old.CheckedAt = r.CheckedAt
+			info[k] = old
+		default:
+			info[k] = r
 		}
-		info[r.Ref().key()] = r
 	}
 	var kept []RefSummary
 	for _, r := range g.References() {
 		if v, ok := info[r.key()]; ok && len(kept) < MaxRefInfo {
-			v.Gone = false
 			kept = append(kept, cloneRefSummary(v))
 		}
 	}
@@ -230,11 +274,11 @@ func BoundReferences(g *GitHubRef) {
 			continue
 		}
 		seen[k] = true
-		if r.Gone {
-			out = append(out, RefSummary{Repo: r.Repo, Number: r.Number, Gone: true})
+		if r.Gone || r.Unread {
+			out = append(out, RefSummary{Repo: r.Repo, Number: r.Number, Gone: r.Gone, Unread: r.Unread && !r.Gone, CheckedAt: r.CheckedAt})
 			continue
 		}
-		b := RefSummary{Repo: r.Repo, Number: r.Number, Type: TypeIssue,
+		b := RefSummary{Repo: r.Repo, Number: r.Number, Type: TypeIssue, CheckedAt: r.CheckedAt,
 			Title: truncateUTF8(r.Title, MaxRefTitleBytes), Draft: r.Draft, Merged: r.Merged,
 			Author: truncateUTF8(r.Author, 64), AuthorAvatar: NormalizeAvatarPath(r.AuthorAvatar)}
 		if r.Type == TypePullRequest {
@@ -249,6 +293,10 @@ func BoundReferences(g *GitHubRef) {
 			b.State = "open"
 		}
 		b.StateReason = truncateUTF8(r.StateReason, 32)
+		if res := r.Resolved; res != nil && validRefKey(*res) {
+			v := *res
+			b.Resolved = &v
+		}
 		for _, l := range r.Labels {
 			if len(b.Labels) >= MaxRefLabels {
 				break
@@ -313,6 +361,10 @@ func cloneRefList(l *RefList) *RefList {
 }
 
 func cloneRefSummary(s RefSummary) RefSummary {
+	if s.Resolved != nil {
+		v := *s.Resolved
+		s.Resolved = &v
+	}
 	s.Labels = slices.Clone(s.Labels)
 	s.LabelColors = maps.Clone(s.LabelColors)
 	return s
@@ -322,77 +374,139 @@ func cloneRefSummary(s RefSummary) RefSummary {
 // before a short reference is matched (and kept out of the reference).
 var (
 	refURLRE   = regexp.MustCompile(`https?://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/(?:issues|pull)/([0-9]{1,10})`)
+	refDestRE  = regexp.MustCompile(`^` + refURLRE.String() + `(?:[/?#].*)?$`)
 	refCrossRE = regexp.MustCompile(`(?:^|[^\w/.#&-])([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})#([0-9]{1,10})\b`)
 	refLocalRE = regexp.MustCompile(`(?:^|[^\w/.#&-])#([0-9]{1,10})\b`)
 )
 
 // ParseReferences returns the issues and pull requests text refers to, in the order
-// it first names them, each once and at most MaxRefs: GitHub links to an issue or
-// pull request, "owner/name#N", and "#N" (an item of repo). Quoted lines, fenced
-// code and code spans are skipped, as Mentions skips them: a quote is someone else's
-// words, and code is not a reference. The item itself (repo#number) is left out.
-func ParseReferences(text, repo string, number int) []RefKey {
+// it first names them, each once and at most MaxRefs distinct ones: GitHub links to
+// an issue or pull request, "owner/name#N", and "#N" (an item of repo). The text is
+// read as Markdown (goldmark), so what is not the author's own prose is skipped:
+// quotes (someone else's words), code blocks and code spans, HTML (a template's
+// comments among it) and images. A link is read once, by its destination: its text
+// ("[#42](…upstream/lib/pull/42)") names nothing else. The item itself
+// (repo#number) is left out.
+func ParseReferences(src, repo string, number int) []RefKey {
 	var found []RefKey
+	seen := map[string]bool{}
+	full := func() bool { return len(found) >= MaxRefs }
 	add := func(owner, name, n string) {
 		v, err := strconv.Atoi(n)
-		if err != nil || v <= 0 || v >= maxRefNumber {
+		if full() || err != nil || v <= 0 || v >= maxRefNumber {
 			return
 		}
 		r := RefKey{Repo: owner + "/" + name, Number: v}
 		if owner == "" {
 			r.Repo = repo
 		}
-		if !validRefKey(r) || (strings.EqualFold(r.Repo, repo) && r.Number == number) {
+		if !validRefKey(r) || (strings.EqualFold(r.Repo, repo) && r.Number == number) || seen[r.key()] {
 			return
 		}
+		seen[r.key()] = true
 		found = append(found, r)
+	}
+	b := []byte(src)
+	doc := goldmark.New().Parser().Parse(text.NewReader(b))
+	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		if full() {
+			return ast.WalkStop, nil
+		}
+		switch n.Kind() {
+		case ast.KindBlockquote, ast.KindCodeBlock, ast.KindFencedCodeBlock, ast.KindHTMLBlock:
+			return ast.WalkSkipChildren, nil
+		}
+		if n.Type() != ast.TypeBlock || !n.HasChildren() || n.FirstChild().Type() != ast.TypeInline {
+			return ast.WalkContinue, nil
+		}
+		scanInlines(n, b, add)
+		return ast.WalkSkipChildren, nil
+	})
+	return found
+}
+
+// prose is a block's inline text with what is not prose blanked, and the links it
+// holds, by the offset where each stands, so references come out in reading order.
+type prose struct {
+	text  strings.Builder
+	links []proseLink
+}
+
+type proseLink struct {
+	at  int
+	url string
+}
+
+// scanInlines reads the inline content of block (a paragraph, a heading) and reports
+// every reference in it, in order, through add.
+func scanInlines(block ast.Node, src []byte, add func(owner, name, n string)) {
+	var p prose
+	for c := block.FirstChild(); c != nil; c = c.NextSibling() {
+		p.inline(c, src)
 	}
 	type match struct {
 		at               int
 		owner, name, num string
 	}
-	for _, line := range proseLines(text) {
-		var ms []match
-		sub := func(m []int, i int) string { return line[m[2*i]:m[2*i+1]] }
-		for _, m := range refURLRE.FindAllStringSubmatchIndex(line, -1) {
-			ms = append(ms, match{m[0], sub(m, 1), sub(m, 2), sub(m, 3)})
-		}
-		// A link is read once: blank it before looking for the short forms, which a
-		// link's own text (a fragment, a path) could otherwise match. Blanking keeps
-		// every offset.
-		line = refURLRE.ReplaceAllStringFunc(line, func(s string) string { return strings.Repeat(" ", len(s)) })
-		for _, m := range refCrossRE.FindAllStringSubmatchIndex(line, -1) {
-			ms = append(ms, match{m[2], sub(m, 1), sub(m, 2), sub(m, 3)})
-		}
-		for _, m := range refLocalRE.FindAllStringSubmatchIndex(line, -1) {
-			ms = append(ms, match{m[2], "", "", sub(m, 1)})
-		}
-		slices.SortStableFunc(ms, func(a, b match) int { return a.at - b.at })
-		for _, m := range ms {
-			add(m.owner, m.name, m.num)
-		}
-		if len(found) >= 4*MaxRefs {
-			break // enough to fill the bound after duplicates go
+	line := p.text.String()
+	var ms []match
+	for _, l := range p.links {
+		if m := refDestRE.FindStringSubmatch(l.url); m != nil {
+			ms = append(ms, match{l.at, m[1], m[2], m[3]})
 		}
 	}
-	return dedupeRefs(found, MaxRefs)
+	sub := func(m []int, i int) string { return line[m[2*i]:m[2*i+1]] }
+	for _, m := range refURLRE.FindAllStringSubmatchIndex(line, -1) {
+		ms = append(ms, match{m[0], sub(m, 1), sub(m, 2), sub(m, 3)})
+	}
+	// A bare link is read once: blank it before looking for the short forms, which
+	// its own text (a fragment, a path) could otherwise match. Blanking keeps every
+	// offset.
+	line = refURLRE.ReplaceAllStringFunc(line, func(s string) string { return strings.Repeat(" ", len(s)) })
+	for _, m := range refCrossRE.FindAllStringSubmatchIndex(line, -1) {
+		ms = append(ms, match{m[2], sub(m, 1), sub(m, 2), sub(m, 3)})
+	}
+	for _, m := range refLocalRE.FindAllStringSubmatchIndex(line, -1) {
+		ms = append(ms, match{m[2], "", "", sub(m, 1)})
+	}
+	slices.SortStableFunc(ms, func(a, b match) int { return a.at - b.at })
+	for _, m := range ms {
+		add(m.owner, m.name, m.num)
+	}
 }
 
-// proseLines returns text's lines outside fenced code and quotes, with code spans
-// blanked: the words written there, not quoted or shown as code.
-func proseLines(text string) []string {
-	var out []string
-	fenced := false
-	for _, line := range strings.Split(text, "\n") {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-			fenced = !fenced
-			continue
+// inline appends n's prose to p: text as written, a link as its destination (its
+// text is not read), and code spans, raw HTML and images as a space, so text on
+// either side never joins into a reference.
+func (p *prose) inline(n ast.Node, src []byte) {
+	switch v := n.(type) {
+	case *ast.Text:
+		p.text.Write(v.Segment.Value(src))
+		if v.SoftLineBreak() || v.HardLineBreak() {
+			p.text.WriteByte('\n')
 		}
-		if fenced || strings.HasPrefix(t, ">") {
-			continue
+		return
+	case *ast.String:
+		p.text.Write(v.Value)
+		return
+	case *ast.Link:
+		p.links = append(p.links, proseLink{p.text.Len(), string(v.Destination)})
+		p.text.WriteByte(' ')
+		return
+	case *ast.AutoLink:
+		if v.AutoLinkType == ast.AutoLinkURL {
+			p.links = append(p.links, proseLink{p.text.Len(), string(v.URL(src))})
 		}
-		out = append(out, stripCodeSpans(line))
+		p.text.WriteByte(' ')
+		return
+	case *ast.CodeSpan, *ast.RawHTML, *ast.Image:
+		p.text.WriteByte(' ')
+		return
 	}
-	return out
+	for c := n.FirstChild(); c != nil; c = c.NextSibling() {
+		p.inline(c, src)
+	}
 }
