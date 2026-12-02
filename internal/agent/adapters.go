@@ -161,10 +161,14 @@ func (s *StoreSink) Turns(ctx context.Context, turns []worklist.ItemTurn) error 
 
 // Refs writes items' referenced-item details alone, in one store update.
 func (s *StoreSink) Refs(ctx context.Context, updates []worklist.ItemRefInfo) error {
-	if len(updates) > worklist.MaxRefInfoBatch {
+	if len(updates) == 0 {
+		return nil
+	}
+	w := worklist.PackRefUpdates(updates)
+	if w.Validate() != nil {
 		return ErrRefsTooLarge
 	}
-	return worklist.ApplyRefInfo(ctx, s.store, s.ownerID, updates)
+	return worklist.ApplyRefUpdates(ctx, s.store, s.ownerID, w)
 }
 
 // PlaneClient is the out-of-process Vendor and Sink: it reaches gofer's agent plane
@@ -359,6 +363,9 @@ func (c *PlaneClient) Refs(ctx context.Context, updates []worklist.ItemRefInfo) 
 		return ErrRefsTooLarge
 	}
 	body := worklist.PackRefUpdates(updates) // each shared observation once
+	if body.Validate() != nil {
+		return ErrRefsTooLarge // beyond the plane's bounds: never sent
+	}
 	if b, err := json.Marshal(body); err != nil {
 		return err
 	} else if len(b) > MaxRefsBody {

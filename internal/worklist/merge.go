@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -162,7 +163,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			if was && !atPath {
 				continue // about the item archived from this ID, not read at its path now
 			}
-			out = append(out, archive(old))
+			out = append(out, archiveIn(current, old))
 			ok = false
 			if was {
 				// That item, back at its path: its owner state comes home, and the
@@ -290,6 +291,31 @@ func archive(it WorkItem) WorkItem {
 	}
 	it.Meta.AwaitingRefresh = false
 	return it
+}
+
+// archiveIn is archive(it) under a key no other conversation holds: its usual key
+// (ArchivedID) unless a row of current there is another item, or holds a
+// conversation, then that key with the first free "~n" suffix. Rows stored before
+// identities were recorded share a type-only key, and the archive found there may
+// hold another item's conversation, which is never overwritten. The item's own
+// emptied archive (it returned to its path once) is reused.
+func archiveIn(current []WorkItem, it WorkItem) WorkItem {
+	a := archive(it)
+	rows := make(map[string]WorkItem)
+	for _, r := range current {
+		if r.ID != it.ID {
+			rows[r.ID] = r
+		}
+	}
+	taken := func(id string) bool {
+		r, ok := rows[id]
+		return ok && (!KnownSameGitHubItem(r, it) || HoldsOwnerState(r))
+	}
+	base := a.ID
+	for n := 2; taken(a.ID); n++ {
+		a.ID = base + "~" + strconv.Itoa(n)
+	}
+	return a
 }
 
 // lastPerID keeps, of several writes of one item, only the last, as the store would

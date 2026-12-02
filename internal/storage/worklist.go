@@ -225,11 +225,10 @@ func (s *WorklistStore) Update(ctx context.Context, ownerID string, fn func([]wo
 	if len(items) == 0 {
 		return nil
 	}
-	docs, err := encodeItems(ownerID, items)
-	if err != nil {
-		return err
-	}
-	if err := writeItems(ctx, tx, ownerID, items, docs); err != nil {
+	// Each row is encoded as it is written (docs nil), inside the transaction: a
+	// write that changes many rows never holds every encoded document at once on top
+	// of the rows it read.
+	if err := writeItems(ctx, tx, ownerID, items, nil); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -253,7 +252,8 @@ func encodeItems(ownerID string, items []worklist.WorkItem) ([][]byte, error) {
 }
 
 // writeItems adds or replaces items by (owner, id) inside tx. A replaced item keeps
-// its first-insertion position.
+// its first-insertion position. docs holds the items encoded (encodeItems), or is
+// nil to encode each item just before its row is written.
 func writeItems(ctx context.Context, tx *sql.Tx, ownerID string, items []worklist.WorkItem, docs [][]byte) error {
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO work_items (owner_id, id, doc, updated_at) VALUES (?, ?, ?, ?)
@@ -264,9 +264,19 @@ func writeItems(ctx context.Context, tx *sql.Tx, ownerID string, items []worklis
 	defer stmt.Close()
 	now := time.Now().Unix()
 	for i, it := range items {
+		var doc []byte
+		if docs != nil {
+			doc = docs[i]
+		} else {
+			it.OwnerID = ownerID
+			var err error
+			if doc, err = json.Marshal(it); err != nil {
+				return fmt.Errorf("storage: encode work item %q: %w", it.ID, err)
+			}
+		}
 		// string(doc) so the column holds TEXT (readable with the sqlite3 CLI and
 		// usable with SQLite's JSON functions), not a BLOB.
-		if _, err := stmt.ExecContext(ctx, ownerID, it.ID, string(docs[i]), now); err != nil {
+		if _, err := stmt.ExecContext(ctx, ownerID, it.ID, string(doc), now); err != nil {
 			return fmt.Errorf("storage: write work item %q: %w", it.ID, err)
 		}
 	}

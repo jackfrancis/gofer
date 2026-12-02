@@ -323,6 +323,13 @@ func MergeCommentRefs(incoming, stored *RefList) *RefList {
 // superseded them (settleChecks), so only details read after it undo one. Then only summaries of a reference either list
 // still names are kept, in the lists' order.
 func KeepReferences(incoming *WorkItem, stored WorkItem) {
+	keepReferences(incoming, stored, cloneRefSummary)
+}
+
+// keepReferences is KeepReferences, each summary kept passed through keep: a deep
+// copy (cloneRefSummary), or, for summaries already bounded and shared read-only
+// across the rows of one store write (ApplyRefUpdates), the summary itself.
+func keepReferences(incoming *WorkItem, stored WorkItem, keep func(RefSummary) RefSummary) {
 	g, s := &incoming.GitHub, stored.GitHub
 	if g.BodyRefs == nil {
 		g.BodyRefs = cloneRefList(s.BodyRefs)
@@ -367,7 +374,7 @@ func KeepReferences(incoming *WorkItem, stored WorkItem) {
 	var kept []RefSummary
 	for _, r := range g.References() {
 		if v, ok := info[r.key()]; ok && len(kept) < MaxRefInfo {
-			kept = append(kept, cloneRefSummary(v))
+			kept = append(kept, keep(v))
 		}
 	}
 	g.RefInfo = kept

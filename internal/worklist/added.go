@@ -97,7 +97,7 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 		if old.IsAdded() && old.Meta.CompletedAt.IsZero() {
 			open-- // the archive is retired: its slot is free
 		}
-		pre = append(pre, archive(old))
+		pre = append(pre, archiveIn(current, old))
 		idx = -1
 		if a, was := FindArchive(current, fresh); was {
 			pre = append(pre, emptyArchive(a))

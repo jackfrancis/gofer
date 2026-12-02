@@ -2,6 +2,7 @@ package worklist
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -391,5 +392,34 @@ func TestAddItemLegacyRetiredRow(t *testing.T) {
 	if got != AddNew || len(out) != 2 || len(out[0].Thread) != 1 || out[0].ID == fresh.ID ||
 		out[1].ID != fresh.ID || len(out[1].Thread) != 0 || out[1].GitHub.IssueID != 202 {
 		t.Fatalf("outcome %v: %+v, want the legacy row archived with its thread and 202 clean", got, out)
+	}
+}
+
+// Rows stored before identities were recorded share one archive key: archiving a
+// second legacy row at a path whose key already holds an earlier conversation takes
+// a free key, so neither conversation is overwritten.
+func TestAddItemKeepsOccupiedLegacyArchive(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	legacy := freshAdded(5)
+	legacy.GitHub.IssueID = 0
+	legacy.Meta.CompletedAt = at.Add(-time.Hour)
+	legacy.Thread = []Message{{ID: "t2", Role: RoleUser, Content: "second conversation"}}
+	earlier := legacy
+	earlier.ID = ArchivedID(legacy)
+	earlier.Thread = []Message{{ID: "t1", Role: RoleUser, Content: "first conversation"}}
+	fresh := freshAdded(5)
+	fresh.GitHub.IssueID = 303
+
+	out, got := AddItem([]WorkItem{earlier, legacy}, fresh, at)
+	if got != AddNew || len(out) != 2 {
+		t.Fatalf("outcome %v: %+v", got, out)
+	}
+	if arch := out[0]; arch.ID == earlier.ID || !strings.HasPrefix(arch.ID, earlier.ID+"~") || arch.Thread[0].Content != "second conversation" {
+		t.Fatalf("archive = %q %+v, want the second conversation under a free key", arch.ID, arch.Thread)
+	}
+	for _, w := range out {
+		if w.ID == earlier.ID {
+			t.Fatalf("the earlier archive was overwritten: %+v", w)
+		}
 	}
 }

@@ -470,3 +470,54 @@ func TestApplyRefUpdatesBoundsSharedSummaries(t *testing.T) {
 		}
 	}
 }
+
+// captureStore records the rows each Update writes, before the store copies them.
+type captureStore struct {
+	*MemoryStore
+	written []WorkItem
+}
+
+func (c *captureStore) Update(ctx context.Context, ownerID string, fn func([]WorkItem) ([]WorkItem, error)) error {
+	return c.MemoryStore.Update(ctx, ownerID, func(current []WorkItem) ([]WorkItem, error) {
+		out, err := fn(current)
+		c.written = out
+		return out, err
+	})
+}
+
+// The rows one reference write changes share each bounded summary rather than
+// holding a copy per row, and a write counting more summaries per item than
+// MaxRefEntries is refused.
+func TestApplyRefUpdatesSharesSummaries(t *testing.T) {
+	ctx := context.Background()
+	x := RefKey{Repo: "ext/r", Number: 9}
+	store := &captureStore{MemoryStore: NewMemoryStore()}
+	w := RefUpdates{Summaries: []RefSummary{{Repo: "ext/r", Number: 9, Type: TypeIssue, Title: "t", State: "open",
+		Labels: []string{"a", "b"}, LabelColors: map[string]string{"a": "d73a4a"}, CheckedAt: time.Unix(100, 0)}}}
+	for n := 1; n <= 3; n++ {
+		it := WorkItem{ID: fmt.Sprintf("github:o/r#%d", n), Source: "github", GitHub: GitHubRef{Repo: "o/r", Number: n, BodyRefs: &RefList{Refs: []RefKey{x}}}}
+		_ = store.MemoryStore.Upsert(ctx, "o", it)
+		w.Items = append(w.Items, ItemRefRefs{ID: it.ID, Refs: []int{0}})
+	}
+	if err := ApplyRefUpdates(ctx, store, "o", w); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.written) != 3 {
+		t.Fatalf("wrote %d rows, want 3", len(store.written))
+	}
+	first := &store.written[0].GitHub.RefInfo[0].Labels[0]
+	for _, r := range store.written[1:] {
+		if &r.GitHub.RefInfo[0].Labels[0] != first {
+			t.Fatal("a row holds its own copy of a shared summary")
+		}
+	}
+
+	var many RefUpdates
+	many.Summaries = w.Summaries
+	for n := 0; n <= MaxRefEntries/MaxRefInfo; n++ {
+		many.Items = append(many.Items, ItemRefRefs{ID: fmt.Sprintf("github:o/r#%d", n), Refs: make([]int, MaxRefInfo)})
+	}
+	if many.Validate() == nil {
+		t.Fatal("a write over MaxRefEntries was accepted")
+	}
+}

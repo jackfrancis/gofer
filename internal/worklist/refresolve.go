@@ -180,6 +180,11 @@ func RefInfoFor(it WorkItem, info []RefSummary) ItemRefInfo {
 // carries.
 const MaxRefInfoBatch = 5000
 
+// MaxRefEntries bounds the summaries one write carries counted per item (every
+// item's list, shared summaries counted each time): what the store builds for the
+// rows it changes, beside the compact encoding the request limit bounds.
+const MaxRefEntries = 20000
+
 // RefUpdates is ItemRefInfo updates as one write sends them: each distinct summary
 // once (Summaries), and per item the indexes of its summaries there. Many items
 // naming one issue share its lookup's result, so the size of a write grows with the
@@ -240,14 +245,18 @@ func (w RefUpdates) bounded() ([]*RefSummary, error) {
 
 // Validate reports whether w is a write ApplyRefUpdates accepts: every item has an ID
 // and at most MaxRefInfo summaries, each held by w, and w carries at most
-// MaxRefInfoBatch items.
+// MaxRefInfoBatch items and MaxRefEntries summaries counted per item.
 func (w RefUpdates) Validate() error {
 	if len(w.Items) > MaxRefInfoBatch {
 		return errors.New("too many items in one write")
 	}
+	entries := 0
 	for _, it := range w.Items {
 		if it.ID == "" || len(it.Refs) > MaxRefInfo {
 			return errors.New("every item needs an id and at most MaxRefInfo summaries")
+		}
+		if entries += len(it.Refs); entries > MaxRefEntries {
+			return errors.New("too many summaries in one write")
 		}
 		for _, i := range it.Refs {
 			if i < 0 || i >= len(w.Summaries) {
@@ -307,8 +316,10 @@ func ApplyRefUpdates(ctx context.Context, store Store, ownerID string, w RefUpda
 					info = append(info, *s)
 				}
 			}
+			// The bounded summaries are shared, read-only, by every row this write
+			// changes: no per-row copy, so memory grows with distinct summaries.
 			inc := WorkItem{GitHub: GitHubRef{RefInfo: info}}
-			KeepReferences(&inc, it) // copies what it keeps
+			keepReferences(&inc, it, func(s RefSummary) RefSummary { return s })
 			it.GitHub.RefInfo = inc.GitHub.RefInfo
 			changed = append(changed, it)
 		}

@@ -966,7 +966,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   item's row holds archives that row with its conversation, `worklist.AddItem`, the
   new item starting clean, or coming back from its own archive; a retired row hands
   its conversation over only on a positive match, so one stored with no identity is
-  archived), only
+  archived; archiving never overwrites another conversation, `worklist.archiveIn`:
+  a key held by another item, or by any conversation, gets the first free `~n`
+  suffix, since rows stored before identities were recorded share a type-only key),
+  only
   enrich the other two, and `RefInfo` carries only what that enrich checked, folded into
   the stored summaries per reference by `CheckedAt` (an older check is dropped, the
   later `TriedAt` always kept) and
@@ -999,13 +1002,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   whole is the issue (`agent.refBatches`): every item's summaries of addresses naming
   one final item go in one write, and a partial write can never leave one item
   holding a result while another still shows the details it contradicts. Issues are
-  packed into writes up to `refBatchBudget` and `worklist.MaxRefInfoBatch` items;
+  packed into writes up to `refBatchBudget`, `worklist.MaxRefInfoBatch` items and
+  `worklist.MaxRefEntries` summaries counted per item;
   never split one issue across writes. A write sends each shared observation once
   (`worklist.RefUpdates`), so its size grows with distinct observations, not with
   every parent repeating them; an issue too large alone (`agent.ErrRefsTooLarge`) is
   left to a later pass. The web tier keeps it compact (`worklist.ApplyRefUpdates`):
-  each distinct summary is bounded once and shared, and an item's list is built only
-  as its row changes. Enrich judges the comment references a partial timeline leaves
+  each distinct summary is bounded once and shared, read-only, by every row the write
+  changes (no per-row copy), and an item's list is built only as its row changes. The
+  SQLite store's `Update` encodes each changed row as it writes it, never all first. Enrich judges the comment references a partial timeline leaves
   exactly as the store merges them (`worklist.MergeCommentRefs`), so it never sends
   more details than an item may hold.
   Enrich reads no hidden or retired item, so an item
