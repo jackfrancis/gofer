@@ -87,9 +87,12 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 	// path reused) is archived with its conversation (archive), never handed to the
 	// item added now; and if that item has its own archive at this path, it comes back
 	// from it, its conversation with it, as a write-back read at its path brings it
-	// (MergeRunItems).
+	// (MergeRunItems). A retired row hands its conversation over only on positive
+	// evidence that it is the same item (KnownSameGitHubItem): one stored before its
+	// identity was recorded is archived too, its thread kept apart. A live row, which
+	// refreshes keep reading at its path, is the item unless shown otherwise.
 	var pre []WorkItem
-	if idx >= 0 && !SameGitHubItem(current[idx], fresh) {
+	if idx >= 0 && otherItem(current[idx], fresh) {
 		old := current[idx]
 		if old.IsAdded() && old.Meta.CompletedAt.IsZero() {
 			open-- // the archive is retired: its slot is free
@@ -125,6 +128,15 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 	it.AddedAt = at
 	it.CreatedAt, it.UpdatedAt = at, at
 	return append(pre, it), AddNew
+}
+
+// otherItem reports whether the stored row old at fresh's path must not be taken for
+// it: shown to be another GitHub item, or retired with no positive match.
+func otherItem(old, fresh WorkItem) bool {
+	if !SameGitHubItem(old, fresh) {
+		return true
+	}
+	return !old.Meta.CompletedAt.IsZero() && !KnownSameGitHubItem(old, fresh)
 }
 
 // addExisting is AddItem for it, the stored row of the item added (the same GitHub

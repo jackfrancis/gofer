@@ -280,12 +280,11 @@ func (h *IngestHandler) Refs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	updates, err := body.Unpack()
-	if err != nil {
+	if err := body.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := worklist.ApplyRefInfo(r.Context(), h.store, p.ActingUserID, updates); err != nil {
+	if err := worklist.ApplyRefUpdates(r.Context(), h.store, p.ActingUserID, body); err != nil {
 		writeError(w, http.StatusBadGateway, "could not persist referenced-item details")
 		return
 	}

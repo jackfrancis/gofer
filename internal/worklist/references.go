@@ -289,6 +289,27 @@ func settleChecks(stored, incoming RefSummary) RefSummary {
 	return win
 }
 
+// MergeCommentRefs is the comments' references a write-back's list (incoming) leaves
+// stored over the stored one: the stored list when the write-back carries none; for a
+// partial one (Partial: a timeline read in part), the found references joined with
+// the stored ones, found first, each once, at most MaxRefs; otherwise the incoming
+// list. Whoever needs the list a write will leave (enrich, before it looks anything
+// up) uses this, so it never counts a reference the store would drop.
+func MergeCommentRefs(incoming, stored *RefList) *RefList {
+	switch {
+	case incoming == nil:
+		return cloneRefList(stored)
+	case incoming.Partial:
+		joined := &RefList{Refs: slices.Clone(incoming.Refs)}
+		if stored != nil {
+			joined.Refs = append(joined.Refs, stored.Refs...)
+		}
+		joined.Refs = dedupeRefs(joined.Refs, MaxRefs)
+		return joined
+	}
+	return incoming
+}
+
 // KeepReferences settles an item's references in a write-back's merge (stored is the
 // zero item for a new one). A list the write-back does not carry is kept from the
 // store; a partial CommentRefs (Partial) is joined with the stored one, the found
@@ -306,17 +327,7 @@ func KeepReferences(incoming *WorkItem, stored WorkItem) {
 	if g.BodyRefs == nil {
 		g.BodyRefs = cloneRefList(s.BodyRefs)
 	}
-	switch {
-	case g.CommentRefs == nil:
-		g.CommentRefs = cloneRefList(s.CommentRefs)
-	case g.CommentRefs.Partial:
-		joined := &RefList{Refs: slices.Clone(g.CommentRefs.Refs)}
-		if s.CommentRefs != nil {
-			joined.Refs = append(joined.Refs, s.CommentRefs.Refs...)
-		}
-		joined.Refs = dedupeRefs(joined.Refs, MaxRefs)
-		g.CommentRefs = joined
-	}
+	g.CommentRefs = MergeCommentRefs(g.CommentRefs, s.CommentRefs)
 	if g.BodyRefs != nil {
 		g.BodyRefs.Partial = false
 	}

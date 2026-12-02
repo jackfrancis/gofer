@@ -428,3 +428,45 @@ func TestApplyRefInfo(t *testing.T) {
 		t.Fatalf("another item's update was applied: %+v", s)
 	}
 }
+
+// A compact write is held to the stored bounds once per distinct summary, before any
+// item gets a copy: an oversized summary shared by many items reaches each bounded,
+// and a write naming a summary it does not hold, or too many per item, is refused
+// whole.
+func TestApplyRefUpdatesBoundsSharedSummaries(t *testing.T) {
+	ctx := context.Background()
+	x := RefKey{Repo: "ext/r", Number: 9}
+	var labels []string
+	for i := 0; i < 10000; i++ {
+		labels = append(labels, fmt.Sprintf("label-%d", i))
+	}
+	big := RefSummary{Repo: "ext/r", Number: 9, Type: TypeIssue, Title: strings.Repeat("t", 100000), State: "open", Labels: labels, CheckedAt: time.Unix(100, 0)}
+	store := NewMemoryStore()
+	w := RefUpdates{Summaries: []RefSummary{big}}
+	for n := 1; n <= 50; n++ {
+		it := WorkItem{ID: fmt.Sprintf("github:o/r#%d", n), Source: "github", GitHub: GitHubRef{Repo: "o/r", Number: n, BodyRefs: &RefList{Refs: []RefKey{x}}}}
+		if err := store.Upsert(ctx, "o", it); err != nil {
+			t.Fatal(err)
+		}
+		w.Items = append(w.Items, ItemRefRefs{ID: it.ID, Refs: []int{0}})
+	}
+	if err := ApplyRefUpdates(ctx, store, "o", w); err != nil {
+		t.Fatal(err)
+	}
+	all, _ := store.List(ctx, "o")
+	for _, it := range all {
+		s, ok := it.GitHub.RefSummaryFor(x)
+		if !ok || len(s.Labels) > MaxRefLabels || len(s.Title) > MaxRefTitleBytes {
+			t.Fatalf("%s: %d labels, %d-byte title; want them bounded", it.ID, len(s.Labels), len(s.Title))
+		}
+	}
+	for _, bad := range []RefUpdates{
+		{Summaries: []RefSummary{big}, Items: []ItemRefRefs{{ID: "github:o/r#1", Refs: []int{1}}}},
+		{Summaries: []RefSummary{big}, Items: []ItemRefRefs{{ID: "github:o/r#1", Refs: make([]int, MaxRefInfo+1)}}},
+		{Summaries: []RefSummary{big}, Items: []ItemRefRefs{{Refs: []int{0}}}},
+	} {
+		if bad.Validate() == nil || ApplyRefUpdates(ctx, store, "o", bad) == nil {
+			t.Errorf("a malformed write was accepted: %+v", bad.Items)
+		}
+	}
+}

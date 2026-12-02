@@ -41,16 +41,13 @@ type refRead struct {
 
 // effectiveRefs is the item's references as this pass knows them: the body's as
 // stored, and the comments' as the timeline read found them (cl, nil when not read),
-// joined with the stored ones when the read was partial, as the merge will join them.
+// merged with the stored ones exactly as the store will merge them
+// (worklist.MergeCommentRefs: joined, each once, capped, after a partial read), so no
+// reference is looked up, or its details sent, that the store would drop.
 func effectiveRefs(it worklist.WorkItem, cl *worklist.RefList) []worklist.RefKey {
 	g := it.GitHub
 	if cl != nil {
-		if cl.Partial && g.CommentRefs != nil {
-			joined := slices.Concat(cl.Refs, g.CommentRefs.Refs)
-			g.CommentRefs = &worklist.RefList{Refs: joined}
-		} else {
-			g.CommentRefs = cl
-		}
+		g.CommentRefs = worklist.MergeCommentRefs(cl, g.CommentRefs)
 	}
 	return g.References()
 }
@@ -298,8 +295,9 @@ var refBatchBudget = MaxRefsBody * 3 / 4
 // one issue, so the unit kept whole is the issue: every item's summaries of
 // addresses that name one final item (v, the resolver settleRefInfo judged by) go in
 // one write. Issues are packed into writes up to refBatchBudget (as
-// worklist.PackRefUpdates encodes them, each shared observation once), in a stable
-// order; an issue too large alone is still its own write, which the sink may refuse.
+// worklist.PackRefUpdates encodes them, each shared observation once) and
+// worklist.MaxRefInfoBatch distinct items, in a stable order; an issue too large
+// alone is still its own write, which the sink may refuse.
 func refBatches(items []worklist.WorkItem, upd [][]worklist.RefSummary, v *worklist.RefResolver) [][]worklist.ItemRefInfo {
 	type entry struct {
 		item int
@@ -334,9 +332,16 @@ func refBatches(items []worklist.WorkItem, upd [][]worklist.RefSummary, v *workl
 		batches [][]worklist.ItemRefInfo
 		cur     []entry
 	)
+	parents := func(es []entry) int {
+		seen := map[int]bool{}
+		for _, e := range es {
+			seen[e.item] = true
+		}
+		return len(seen)
+	}
 	for _, k := range slices.Sorted(maps.Keys(byIssue)) {
 		next := append(slices.Clone(cur), byIssue[k]...)
-		if len(cur) > 0 && size(next) > refBatchBudget {
+		if len(cur) > 0 && (parents(next) > worklist.MaxRefInfoBatch || size(next) > refBatchBudget) {
 			batches = append(batches, collect(cur))
 			next = slices.Clone(byIssue[k])
 		}

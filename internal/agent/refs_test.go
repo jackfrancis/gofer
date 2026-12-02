@@ -626,9 +626,13 @@ func TestRefWritesShareObservations(t *testing.T) {
 	if len(w.Summaries) != 20 || len(b) > MaxRefsBody/4 {
 		t.Fatalf("%d summaries, %d bytes; want 20, well under %d", len(w.Summaries), len(b), MaxRefsBody)
 	}
-	back, err := w.Unpack()
-	if err != nil || !reflect.DeepEqual(back, updates) {
-		t.Fatalf("Unpack = %v; want the updates back", err)
+	if err := w.Validate(); err != nil {
+		t.Fatalf("Validate = %v", err)
+	}
+	for _, it := range w.Items {
+		if len(it.Refs) != 20 {
+			t.Fatalf("%s names %d summaries, want 20", it.ID, len(it.Refs))
+		}
 	}
 }
 
@@ -673,5 +677,49 @@ func TestRefBatchesKeepIssuesWhole(t *testing.T) {
 	refBatchBudget = MaxRefsBody
 	if batches := refBatches(items, upd, v); len(batches) != 1 {
 		t.Errorf("%d writes under a roomy budget, want one", len(batches))
+	}
+}
+
+// After a partial timeline read, the references a pass judges are the ones the
+// store will keep: the found comment references joined with the stored ones, each
+// once, capped as KeepReferences caps them, so no write carries more details than
+// an item may hold.
+func TestEffectiveRefsMatchTheStore(t *testing.T) {
+	var body, comments []worklist.RefKey
+	for n := 1; n <= worklist.MaxRefs; n++ {
+		body = append(body, worklist.RefKey{Repo: "b/r", Number: n})
+		comments = append(comments, worklist.RefKey{Repo: "c/r", Number: n})
+	}
+	it := worklist.WorkItem{ID: "github:o/r#1", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1,
+		BodyRefs: &worklist.RefList{Refs: body}, CommentRefs: &worklist.RefList{Refs: comments}}}
+	found := &worklist.RefList{Refs: []worklist.RefKey{{Repo: "new/r", Number: 1}, comments[0]}, Partial: true}
+	got := effectiveRefs(it, found)
+	inc := worklist.WorkItem{GitHub: worklist.GitHubRef{CommentRefs: &worklist.RefList{Refs: found.Refs, Partial: true}}}
+	worklist.KeepReferences(&inc, it)
+	if want := inc.GitHub.References(); len(got) > worklist.MaxRefInfo || !slices.Equal(got, want) {
+		t.Fatalf("effective refs = %d %v, want the store's %d %v", len(got), got, len(want), want)
+	}
+}
+
+// Writes are bounded by the items they touch as well as by bytes: two issues whose
+// parents together exceed worklist.MaxRefInfoBatch go in two writes, each of which
+// the plane accepts.
+func TestRefBatchesBoundParents(t *testing.T) {
+	n := worklist.MaxRefInfoBatch/2 + 1
+	var items []worklist.WorkItem
+	var upd [][]worklist.RefSummary
+	for p := 0; p < 2*n; p++ {
+		ref := worklist.RefKey{Repo: "ext/r", Number: 1 + p%2}
+		items = append(items, worklist.WorkItem{ID: fmt.Sprintf("github:o/r#%d", p+1)})
+		upd = append(upd, []worklist.RefSummary{{Repo: ref.Repo, Number: ref.Number, Gone: true, CheckedAt: time.Unix(100, 0)}})
+	}
+	batches := refBatches(items, upd, worklist.ResolveRefs(nil, nil))
+	if len(batches) != 2 {
+		t.Fatalf("%d writes, want two", len(batches))
+	}
+	for i, b := range batches {
+		if len(b) != n || len(b) > worklist.MaxRefInfoBatch {
+			t.Errorf("write %d touches %d items, want %d", i, len(b), n)
+		}
 	}
 }

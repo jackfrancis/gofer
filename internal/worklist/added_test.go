@@ -9,7 +9,7 @@ import (
 func freshAdded(n int) WorkItem {
 	return WorkItem{
 		ID: GitHubItemID("o/r", n), Source: "github", Type: TypePullRequest,
-		GitHub:  GitHubRef{Repo: "o/r", Number: n, Title: "fresh", State: "open"},
+		GitHub:  GitHubRef{Repo: "o/r", Number: n, IssueID: int64(1000 + n), Title: "fresh", State: "open"},
 		Signals: Signals{Reasons: []Reason{ReasonAuthor}, Labels: []string{"bug"}},
 	}
 }
@@ -373,5 +373,23 @@ func TestAddItemAtReusedPath(t *testing.T) {
 	if out[0].ID != ArchivedID(row) || out[1].ID != arch.ID || len(out[1].Thread) != 0 ||
 		out[2].ID != first.ID || out[2].GitHub.IssueID != 101 || len(out[2].Thread) != 1 {
 		t.Fatalf("writes = %+v, want 202 archived, 101's archive emptied, 101 back with its conversation", out)
+	}
+}
+
+// A retired row stored before its identity was recorded hands its conversation to
+// no one: re-adding its path archives it, thread kept apart, and the added item
+// starts clean, since nothing shows it is the same issue.
+func TestAddItemLegacyRetiredRow(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	legacy := freshAdded(1)
+	legacy.GitHub.IssueID = 0
+	legacy.Meta.CompletedAt = at.Add(-time.Hour)
+	legacy.Thread = []Message{{ID: "t1", Role: RoleUser, Content: "about the old issue"}}
+	fresh := freshAdded(1)
+	fresh.GitHub.IssueID = 202
+	out, got := AddItem([]WorkItem{legacy}, fresh, at)
+	if got != AddNew || len(out) != 2 || len(out[0].Thread) != 1 || out[0].ID == fresh.ID ||
+		out[1].ID != fresh.ID || len(out[1].Thread) != 0 || out[1].GitHub.IssueID != 202 {
+		t.Fatalf("outcome %v: %+v, want the legacy row archived with its thread and 202 clean", got, out)
 	}
 }

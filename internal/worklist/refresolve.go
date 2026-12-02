@@ -220,42 +220,74 @@ func PackRefUpdates(updates []ItemRefInfo) RefUpdates {
 	return w
 }
 
-// Unpack is the updates w carries, or an error if an item names a summary w does not
-// hold or more items than MaxRefInfoBatch.
-func (w RefUpdates) Unpack() ([]ItemRefInfo, error) {
-	if len(w.Items) > MaxRefInfoBatch {
-		return nil, errors.New("too many items in one write")
+// bounded validates w (Validate) and returns its summaries each held to the stored
+// bounds once (BoundReferences; nil for one that names no valid reference). Items
+// share the bounded summaries: none is copied per item here.
+func (w RefUpdates) bounded() ([]*RefSummary, error) {
+	if err := w.Validate(); err != nil {
+		return nil, err
 	}
-	out := make([]ItemRefInfo, 0, len(w.Items))
-	for _, it := range w.Items {
-		if it.ID == "" || len(it.Refs) > MaxRefInfo {
-			return nil, errors.New("every item needs an id and at most MaxRefInfo summaries")
+	out := make([]*RefSummary, len(w.Summaries))
+	for i, s := range w.Summaries {
+		g := GitHubRef{RefInfo: []RefSummary{s}}
+		BoundReferences(&g)
+		if len(g.RefInfo) == 1 {
+			out[i] = &g.RefInfo[0]
 		}
-		u := ItemRefInfo{ID: it.ID, IssueID: it.IssueID, Type: it.Type, OpenedAt: it.OpenedAt}
-		for _, i := range it.Refs {
-			if i < 0 || i >= len(w.Summaries) {
-				return nil, errors.New("an item names a summary the write does not hold")
-			}
-			u.RefInfo = append(u.RefInfo, cloneRefSummary(w.Summaries[i]))
-		}
-		out = append(out, u)
 	}
 	return out, nil
 }
 
-// ApplyRefInfo folds each update's details into the stored row of ownerID's item
-// with its ID (KeepReferences, after BoundReferences), and changes nothing else, all
-// in one Store.Update: a pass's results and the supersessions they call for, across
-// every item naming the issue, land together or not at all, so no partial write can
-// leave one item holding a deletion while another still shows older details. An
-// update for an item that is gone, or whose row is now another GitHub item (a path
-// reused), is dropped without error.
+// Validate reports whether w is a write ApplyRefUpdates accepts: every item has an ID
+// and at most MaxRefInfo summaries, each held by w, and w carries at most
+// MaxRefInfoBatch items.
+func (w RefUpdates) Validate() error {
+	if len(w.Items) > MaxRefInfoBatch {
+		return errors.New("too many items in one write")
+	}
+	for _, it := range w.Items {
+		if it.ID == "" || len(it.Refs) > MaxRefInfo {
+			return errors.New("every item needs an id and at most MaxRefInfo summaries")
+		}
+		for _, i := range it.Refs {
+			if i < 0 || i >= len(w.Summaries) {
+				return errors.New("an item names a summary the write does not hold")
+			}
+		}
+	}
+	return nil
+}
+
+// ApplyRefInfo is ApplyRefUpdates for updates as a pass holds them.
 func ApplyRefInfo(ctx context.Context, store Store, ownerID string, updates []ItemRefInfo) error {
 	if len(updates) == 0 {
 		return nil
 	}
-	byID := make(map[string]ItemRefInfo, len(updates))
-	for _, u := range updates {
+	return ApplyRefUpdates(ctx, store, ownerID, PackRefUpdates(updates))
+}
+
+// ApplyRefUpdates folds each item's details into the stored row of ownerID's item
+// with its ID (KeepReferences), and changes nothing else, all in one Store.Update: a
+// pass's results and the supersessions they call for, across every item naming the
+// issue, land together or not at all, so no partial write can leave one item holding
+// a deletion while another still shows older details. An update for an item that is
+// gone, or whose row is now another GitHub item (a path reused), is dropped without
+// error.
+//
+// Each distinct summary is held to the stored bounds once and shared; an item's own
+// list is built only as its row is changed, so the memory a write takes grows with
+// its distinct summaries and the rows it changes, never with every item repeating
+// them.
+func ApplyRefUpdates(ctx context.Context, store Store, ownerID string, w RefUpdates) error {
+	sums, err := w.bounded()
+	if err != nil {
+		return err
+	}
+	if len(w.Items) == 0 {
+		return nil
+	}
+	byID := make(map[string]ItemRefRefs, len(w.Items))
+	for _, u := range w.Items {
 		byID[u.ID] = u
 	}
 	return store.Update(ctx, ownerID, func(current []WorkItem) ([]WorkItem, error) {
@@ -269,10 +301,14 @@ func ApplyRefInfo(ctx context.Context, store Store, ownerID string, updates []It
 			if !SameGitHubItem(it, who) {
 				continue
 			}
-			g := GitHubRef{RefInfo: u.RefInfo}
-			BoundReferences(&g)
-			inc := WorkItem{GitHub: GitHubRef{RefInfo: g.RefInfo}}
-			KeepReferences(&inc, it)
+			info := make([]RefSummary, 0, len(u.Refs))
+			for _, i := range u.Refs {
+				if s := sums[i]; s != nil {
+					info = append(info, *s)
+				}
+			}
+			inc := WorkItem{GitHub: GitHubRef{RefInfo: info}}
+			KeepReferences(&inc, it) // copies what it keeps
 			it.GitHub.RefInfo = inc.GitHub.RefInfo
 			changed = append(changed, it)
 		}
