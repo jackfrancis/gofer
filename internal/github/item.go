@@ -13,8 +13,9 @@ import (
 )
 
 // ErrItemGone reports that GitHub definitely will not show an item the owner added
-// by hand: its repository is private or not visible, or the item itself answers 404
-// or 410 (deleted, or moved to another repository). Ingest retires the item; any
+// by hand: its repository is private or not visible, the item itself answers 404
+// or 410 (deleted, or moved to another repository), or it was transferred to another
+// number or to a repository that is not public. Ingest retires the item; any
 // other error says nothing about it.
 var ErrItemGone = errors.New("the item is gone from GitHub, or no longer public")
 
@@ -49,6 +50,13 @@ func (c *Client) Item(ctx context.Context, token, repo string, number int, viewe
 	if err != nil {
 		var se *StatusError
 		if errors.As(err, &se) && (se.Code == http.StatusNotFound || se.Code == http.StatusGone) {
+			return worklist.WorkItem{}, ErrItemGone
+		}
+		if errors.Is(err, ErrNotPublic) {
+			// The repository was just confirmed public, so GitHub answered with another
+			// one (a redirect or a body naming it: the issue was transferred) that the
+			// gate refused as not public. An unconfirmed answer is not ErrNotPublic and
+			// stays retryable.
 			return worklist.WorkItem{}, ErrItemGone
 		}
 		return worklist.WorkItem{}, err

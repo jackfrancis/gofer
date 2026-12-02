@@ -26,6 +26,14 @@ func TestItem(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 		case "/repos/o/r/issues/8":
 			http.Redirect(w, r, "/repos/o/moved/issues/41", http.StatusMovedPermanently)
+		case "/repos/o/r/issues/9":
+			http.Redirect(w, r, "/repositories/2/issues/41", http.StatusMovedPermanently)
+		case "/repositories/2":
+			_, _ = w.Write([]byte(`{"id":2,"full_name":"o/priv","private":true}`))
+		case "/repos/o/r/issues/10":
+			http.Redirect(w, r, "/repos/o/flaky/issues/3", http.StatusMovedPermanently)
+		case "/repos/o/flaky":
+			w.WriteHeader(http.StatusInternalServerError)
 		case "/repos/o/moved/issues/41":
 			_, _ = w.Write([]byte(`{"number":41,"state":"open","repository_url":"https://api.github.com/repos/o/moved"}`))
 		default:
@@ -51,6 +59,9 @@ func TestItem(t *testing.T) {
 		{"o/r", 6, true},    // 410
 		{"o/priv", 1, true}, // private
 		{"o/r", 7, false},   // a server error says nothing
+		{"o/r", 8, true},    // transferred to another number on a public repository
+		{"o/r", 9, true},    // transferred to a private repository
+		{"o/r", 10, false},  // transferred where visibility could not be confirmed
 		{"not a repo", 1, true},
 	} {
 		_, err := c.Item(context.Background(), "tok", tc.repo, tc.n, "me")

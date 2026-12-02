@@ -142,7 +142,7 @@ coming back is flagged `AwaitingRefresh` with no score, and a refresh is asked f
 Unhide asks (`RefreshFollowUp`); an item already on the radar only gains the mark; a
 hidden one in the hidden section is left alone (Unhide brings it back), and a hidden
 one gofer retired is put back in the hidden section, still hidden, now that GitHub
-shows it open (`AddHiddenReopened`). `WorkItem.AddedAt` is the owner's state:
+shows it open, with its last known CI (`AddHiddenReopened`). `WorkItem.AddedAt` is the owner's state:
 `MergeRunItems` keeps the stored one and clears a run's claim, so no run adds or
 untracks an item, and derives `ReasonAdded` from it whatever the run sent
 (`SyncAddedReason`). A write that would retire an added item is dropped unless its
@@ -150,17 +150,19 @@ run read the AddedAt stored now (`StaleRetirement`), so a refresh that read the 
 before the add cannot take it off the radar (and a runtime that does not know
 AddedAt never retires one). An owner has at most `MaxAddedItems` open added items,
 checked on every add and when a search finds a retired added item open again (past
-the bound it comes back as an ordinary item).
+the bound it comes back as an ordinary item); a retirement in the same write-back
+frees its slot first, and ingest writes retirements before anything else, so one in
+a later chunk still counts.
 Ingest never retires an added item by absence (`retireMissing` and `retireDrafts`
 skip it, so another contributor's draft the owner added stays): every open added item
 the searches did not return is read directly (`agent.readAdded`, `github.Client.Item`,
 through the public-only gate, `ReasonAdded` beside the relationships its payload
 proves to `Fetch.Viewer`); an open one joins the hits, one GitHub shows closed or gone
-(`github.ErrItemGone`: 404, 410, not public, or transferred to another number; or
-answering under another repository) is retired, partial fetch or not, and any other
+(`github.ErrItemGone`: 404, 410, not public, or transferred to another number or to a
+repository that is not public; or answering under another repository) is retired, partial fetch or not, and any other
 failure leaves it as stored. An added item the searches saw as another contributor's
 draft is not read: that observation joins the hits as it is, keeping a review request
-the search showed, which a direct read cannot. A retired added item is no
+the search showed, which a direct read cannot, and reopening it if gofer retired it. A retired added item is no
 longer read; adding it again brings it back. Search hits of an added item carry
 `ReasonAdded` too. The runtime must ship with the web tier: an older runtime cannot
 retire an added item (its write-backs carry no AddedAt) and does not read them.

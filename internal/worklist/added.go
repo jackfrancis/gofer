@@ -99,8 +99,14 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 			// Hidden and retired, now confirmed open: back in the hidden section, so
 			// the Unhide the notice points to is there. Hiding stays the owner's.
 			it.Type = fresh.Type
+			ci := it.GitHub.CI
 			it.GitHub = fresh.GitHub
-			it.GitHub.CI, it.GitHub.MyReview = nil, nil
+			if it.Type == TypePullRequest {
+				// The hidden row shows the last known result, and enrich reads no hidden
+				// item; Unhide marks it Stale. The review mark may name an old head.
+				it.GitHub.CI = cloneCI(ci)
+			}
+			it.GitHub.MyReview = nil
 			it.Signals = Signals{Labels: slices.Clone(fresh.Signals.Labels)}
 			it.Meta = Metadata{HiddenAt: it.Meta.HiddenAt}
 			it.UpdatedAt = at

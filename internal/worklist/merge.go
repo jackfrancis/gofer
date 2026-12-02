@@ -67,6 +67,14 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			openAdded++
 		}
 	}
+	// A retirement of an open added item in this write-back frees its slot before any
+	// reopening below claims one, whatever their order in the batch.
+	for _, it := range incoming {
+		if old, ok := stored[it.ID]; ok && old.IsAdded() && old.Meta.CompletedAt.IsZero() &&
+			!it.Meta.CompletedAt.IsZero() && !StaleRetirement(it, old) {
+			openAdded--
+		}
+	}
 	out := make([]WorkItem, 0, len(incoming))
 	for _, it := range incoming {
 		old, ok := stored[it.ID]

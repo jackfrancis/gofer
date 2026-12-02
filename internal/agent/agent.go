@@ -11,6 +11,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -193,6 +194,14 @@ func reserveContext(ctx context.Context, reserve time.Duration) (context.Context
 }
 
 // writeBack persists items through the sink in bounded batches (writeBackChunk).
+// retiredFirst orders a retirement (0) before every other write (1).
+func retiredFirst(it worklist.WorkItem) int {
+	if !it.Meta.CompletedAt.IsZero() {
+		return 0
+	}
+	return 1
+}
+
 func writeBack(ctx context.Context, sink Sink, items []worklist.WorkItem) error {
 	for start := 0; start < len(items); start += writeBackChunk {
 		if err := sink.Ingest(ctx, items[start:min(start+writeBackChunk, len(items))]); err != nil {
@@ -323,6 +332,11 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 		return nil
 	}
 	if len(items) > 0 {
+		// Retirements first: one freeing an added item's slot then lands no later than
+		// a reopening claiming one, even when they fall in different chunks.
+		slices.SortStableFunc(items, func(a, b worklist.WorkItem) int {
+			return cmp.Compare(retiredFirst(a), retiredFirst(b))
+		})
 		if err := writeBack(ctx, sink, items); err != nil {
 			return fmt.Errorf("ingest: %w", err)
 		}

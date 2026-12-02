@@ -43,7 +43,9 @@ type addedReads struct {
 // stale copies included). An added item the searches saw as another contributor's
 // draft (drafts, github.Fetch.OthersDrafts) needs no read: that observation passed
 // the public-only gate, and it keeps what the searches showed, a review request
-// included, which a direct read cannot tell, so it joins the hits as it is. The searches cannot be trusted to find an added item (it
+// included, which a direct read cannot tell, so it joins the hits as it is, even for
+// an added item gofer retired (it reopened, as any hit of it shows). The searches
+// cannot be trusted to find an added item (it
 // may not involve the owner at all), so it is never retired for being absent from
 // them (retireMissing and retireDrafts skip it): only GitHub's own answer that it is
 // closed or gone retires it, whether or not the fetch was complete. A read that
@@ -57,15 +59,19 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 	var todo []worklist.WorkItem
 	var out addedReads
 	for _, it := range existing {
-		if it.Source != "github" || !it.IsAdded() || !it.Meta.CompletedAt.IsZero() || seen[it.ID] {
+		if it.Source != "github" || !it.IsAdded() || seen[it.ID] {
 			continue
 		}
 		if d, ok := drafts[it.ID]; ok {
+			// Retired or not: the search saw it open, as any hit reopens an added item.
 			if !slices.Contains(d.Signals.Reasons, worklist.ReasonAdded) {
 				d.Signals.Reasons = append(slices.Clone(d.Signals.Reasons), worklist.ReasonAdded)
 			}
 			out.open = append(out.open, d)
 			continue
+		}
+		if !it.Meta.CompletedAt.IsZero() {
+			continue // a retired added item is no longer read
 		}
 		todo = append(todo, it)
 	}

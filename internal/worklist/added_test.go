@@ -217,3 +217,55 @@ func TestAddItemHiddenReopened(t *testing.T) {
 		t.Errorf("in the hidden section: %v %+v", got, out)
 	}
 }
+
+// A closure and a reopening in one write-back, at the limit: the closure frees its
+// slot first, whatever their order, so the reopened item stays tracked.
+func TestMergeClosureFreesSlotForReopening(t *testing.T) {
+	at := time.Now()
+	var current []WorkItem
+	for i := range MaxAddedItems {
+		it := freshAdded(1000 + i)
+		it.AddedAt = at
+		current = append(current, it)
+	}
+	retired := freshAdded(1)
+	retired.AddedAt = at
+	retired.Meta.CompletedAt = at
+	current = append(current, retired)
+	closure := current[0]
+	closure.GitHub.State = "closed"
+	closure.Meta.CompletedAt = at.Add(time.Minute)
+	out := MergeRunItems(current, []WorkItem{freshAdded(1), closure})
+	if !out[0].IsAdded() {
+		t.Error("a reopening must take the slot a closure in the same write freed")
+	}
+	// A stale retirement frees nothing: it is dropped.
+	stale := closure
+	stale.AddedAt = time.Time{}
+	out = MergeRunItems(current, []WorkItem{freshAdded(1), stale})
+	if len(out) != 1 || out[0].IsAdded() {
+		t.Errorf("a dropped retirement freed a slot: %+v", out)
+	}
+}
+
+// A hidden retired pull request confirmed open keeps its last known CI (the hidden
+// row shows it, and enrich reads no hidden item), but not its review mark.
+func TestAddItemHiddenReopenedKeepsCI(t *testing.T) {
+	at := time.Now()
+	hidden := freshAdded(1)
+	hidden.GitHub.CI = &CISummary{SHA: "abc", Failed: []string{"lint"}}
+	hidden.GitHub.MyReview = &ReviewMark{Commit: "abc", Head: "abc"}
+	HideItem(&hidden, at.Add(-time.Hour))
+	hidden.Meta.CompletedAt = at.Add(-time.Minute)
+	out, got := AddItem([]WorkItem{hidden}, freshAdded(1), at)
+	if got != AddHiddenReopened {
+		t.Fatalf("%v", got)
+	}
+	c := out[0].GitHub.CI
+	if c == nil || c.SHA != "abc" || !slices.Equal(c.Failed, []string{"lint"}) || out[0].GitHub.MyReview != nil {
+		t.Errorf("CI %+v, review %+v", c, out[0].GitHub.MyReview)
+	}
+	if c == hidden.GitHub.CI {
+		t.Error("the CI summary must be a copy")
+	}
+}
