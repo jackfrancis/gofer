@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -195,18 +196,18 @@ func refInfoUpdate(it worklist.WorkItem, cl *worklist.RefList, fresh map[string]
 	return upd
 }
 
-// settleRefInfo adds to each item's write-back (upd, as refInfoUpdate made it) the
-// latest conclusive check any item holds of what each of its references names now
-// (worklist.RefResolver over every item as its write-back will leave it), wherever
-// the item's own copy is older or missing. Copies of one issue under different
-// addresses, or held by different parents, so converge on its latest result: a
-// deletion one parent saw is recorded by every parent naming the issue, and removing
-// that parent's link later cannot bring back an older copy's details. A copy keeps
-// this item's address and the alias the view already has for it (RefResolver.Next),
-// never the whole chain, so the aliases every page follows are unchanged; resolution
-// stops at an item on the radar, which is shown as its own row and needs no copy.
-// The copy is not an attempt by this item, so it carries only the time of this
-// pass's own attempt, if it made one (the merge keeps the stored attempt time too).
+// settleRefInfo adds to each item's write-back (upd, as refInfoUpdate made it) a
+// Superseded summary (worklist.RefSummary.Supersede) for each of its references
+// whose details no longer stand against every check the items hold
+// (worklist.RefResolver, over every item as its write-back will leave it): another
+// check of the issue it names now, made later, found it gone or found other details,
+// or the issue has moved on from where this check found it. The item's own check is
+// never replaced by another's: only its details are dropped, keeping where and when
+// it observed GitHub answering, so every redirect keeps its own observation time and
+// rotation its own attempts. Nothing shows the reference under that item until it
+// checks it again, so removing the link that holds a deletion later cannot bring the
+// deleted details back. A reference that names an item on the radar is shown as that
+// item's row, so it is left as it is.
 func settleRefInfo(items []worklist.WorkItem, commentRefs []*worklist.RefList, upd [][]worklist.RefSummary) {
 	onRadar := map[string]bool{}
 	for _, it := range items {
@@ -226,37 +227,37 @@ func settleRefInfo(items []worklist.WorkItem, commentRefs []*worklist.RefList, u
 			inc.GitHub.BodyRefs, inc.GitHub.CommentRefs, inc.GitHub.RefInfo
 	}
 	stop := func(k string) bool { return onRadar[k] }
-	v := worklist.ResolveRefs(stop, after)
+	v := worklist.ResolveRefs(stop, worklist.WorkItem.OnRadar, after)
 	for i, it := range after {
 		if it.Source != "github" || !it.OnRadar() {
 			continue
 		}
 		for _, r := range it.GitHub.References() {
+			own, ok := it.GitHub.RefSummaryFor(r)
+			if !ok || !own.Displayable() {
+				continue
+			}
 			f := v.Final(r)
 			if stop(worklist.RefIndexKey(f.ID())) {
 				continue
 			}
 			l, ok := v.Latest(f)
-			if !ok {
+			moved := !sameRef(own.Shown(), f)
+			if !moved && (!ok || !l.CheckedAt.After(own.CheckedAt) || sameDetails(l, own)) {
 				continue
 			}
-			if own, has := it.GitHub.RefSummaryFor(r); has && (own.Displayable() || own.Gone) && !l.CheckedAt.After(own.CheckedAt) {
-				continue
-			}
-			l.Repo, l.Number, l.Resolved, l.TriedAt = r.Repo, r.Number, nil, time.Time{}
-			if next, ok := v.Next(r); ok {
-				l.Resolved = &next
-			}
-			upd[i] = slices.DeleteFunc(upd[i], func(s worklist.RefSummary) bool {
-				if sameRef(s.Ref(), r) {
-					l.TriedAt = s.TriedAt // this pass's own attempt, kept for rotation
-					return true
-				}
-				return false
-			})
-			upd[i] = append(upd[i], l)
+			upd[i] = slices.DeleteFunc(upd[i], func(s worklist.RefSummary) bool { return sameRef(s.Ref(), r) })
+			upd[i] = append(upd[i], own.Supersede())
 		}
 	}
+}
+
+// sameDetails reports whether a and b show the same thing: both details, alike in
+// everything a read-only row draws.
+func sameDetails(a, b worklist.RefSummary) bool {
+	return a.Displayable() && b.Displayable() && a.Type == b.Type && a.Title == b.Title && a.State == b.State &&
+		a.StateReason == b.StateReason && a.Draft == b.Draft && a.Merged == b.Merged && a.Author == b.Author &&
+		a.AuthorAvatar == b.AuthorAvatar && slices.Equal(a.Labels, b.Labels) && maps.Equal(a.LabelColors, b.LabelColors)
 }
 
 // sameRefs reports whether writing the comments' references l over the stored list

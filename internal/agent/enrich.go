@@ -201,7 +201,7 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	for i := range items {
 		upd[i] = refInfoUpdate(items[i], commentRefs[i], fresh)
 	}
-	// Every parent's copy of an issue converges on the latest check any holds.
+	// Details another item's later check contradicts are superseded.
 	settleRefInfo(items, commentRefs, upd)
 	infoChanged := make([]bool, len(items))
 	for i := range items {

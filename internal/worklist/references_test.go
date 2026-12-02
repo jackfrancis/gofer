@@ -233,15 +233,16 @@ func TestKeepReferencesAttemptsNeverMaskChecks(t *testing.T) {
 	}
 }
 
-// A repository renamed and renamed back leaves a cycle of aliases: every address in
-// it names the destination of the rename observed last, whichever the walk began at.
+// A repository renamed and renamed back leaves a cycle of aliases: followed forward
+// in time, every address in it names the destination of the rename observed last,
+// whichever the walk began at.
 func TestRefResolverSettlesCycles(t *testing.T) {
 	a, b := RefKey{Repo: "a/r", Number: 5}, RefKey{Repo: "b/r", Number: 5}
 	items := []WorkItem{{GitHub: GitHubRef{RefInfo: []RefSummary{
 		{Repo: "a/r", Number: 5, Title: "old", State: "open", Resolved: &b, CheckedAt: time.Unix(100, 0)},
 		{Repo: "b/r", Number: 5, Title: "new", State: "open", Resolved: &a, CheckedAt: time.Unix(200, 0)},
 	}}}}
-	v := ResolveRefs(nil, items)
+	v := ResolveRefs(nil, nil, items)
 	if fa, fb := v.Final(a), v.Final(b); fa != a || fb != a {
 		t.Fatalf("Final(a) = %v, Final(b) = %v; want both a/r#5", fa, fb)
 	}
@@ -249,8 +250,76 @@ func TestRefResolverSettlesCycles(t *testing.T) {
 		t.Fatalf("Latest = %+v, %v; want the later check", s, ok)
 	}
 	// A stop on the cycle still wins.
-	v = ResolveRefs(func(k string) bool { return k == b.key() }, items)
+	v = ResolveRefs(func(k string) bool { return k == b.key() }, nil, items)
 	if f := v.Final(a); f != b {
 		t.Fatalf("Final(a) with b held = %v, want b/r#5", f)
+	}
+}
+
+// Superseding drops a check's details but keeps what it observed of GitHub (where it
+// answered from, when) and its attempt time; the same check's details never undo it,
+// and an item coming back onto the radar (unhidden, reopened) has its details
+// superseded, since enrich never settled them while it was away.
+func TestSupersededReferences(t *testing.T) {
+	dest := RefKey{Repo: "new/r", Number: 3}
+	t1, t2 := time.Unix(100, 0).UTC(), time.Unix(150, 0).UTC()
+	det := RefSummary{Repo: "old/r", Number: 3, Type: TypeIssue, Title: "x", State: "open", Resolved: &dest, CheckedAt: t1, TriedAt: t2}
+	sup := det.Supersede()
+	if sup.Displayable() || !sup.Superseded || sup.Title != "" || sup.Shown() != dest || !sup.CheckedAt.Equal(t1) || !sup.LastTried().Equal(t2) {
+		t.Fatalf("Supersede = %+v", sup)
+	}
+	g := GitHubRef{RefInfo: []RefSummary{sup}}
+	BoundReferences(&g)
+	if got := g.RefInfo[0]; !got.Superseded || got.Shown() != dest || !got.CheckedAt.Equal(t1) {
+		t.Fatalf("bounded = %+v, want it kept superseded with its redirect", got)
+	}
+
+	refs := &RefList{Refs: []RefKey{{Repo: "old/r", Number: 3}}}
+	stored := WorkItem{GitHub: GitHubRef{BodyRefs: refs, RefInfo: []RefSummary{sup}}}
+	in := WorkItem{GitHub: GitHubRef{RefInfo: []RefSummary{det}}}
+	KeepReferences(&in, stored)
+	if got := in.GitHub.RefInfo[0]; !got.Superseded {
+		t.Fatalf("the same check's details undid the supersession: %+v", got)
+	}
+	later := det
+	later.CheckedAt, later.TriedAt = t2, t2
+	in = WorkItem{GitHub: GitHubRef{RefInfo: []RefSummary{later}}}
+	KeepReferences(&in, stored)
+	if got := in.GitHub.RefInfo[0]; !got.Displayable() || !got.CheckedAt.Equal(t2) {
+		t.Fatalf("a later check of its own = %+v, want its details", got)
+	}
+
+	hidden := WorkItem{ID: "github:o/r#1", Meta: Metadata{HiddenAt: t1}, GitHub: GitHubRef{BodyRefs: refs, RefInfo: []RefSummary{det}}}
+	UnhideItem(&hidden)
+	if got := hidden.GitHub.RefInfo[0]; !got.Superseded {
+		t.Fatalf("unhidden: %+v, want superseded", got)
+	}
+	retired := WorkItem{ID: "github:o/r#1", Source: "github", Meta: Metadata{CompletedAt: t1}, GitHub: GitHubRef{BodyRefs: refs, RefInfo: []RefSummary{det}}}
+	reopened := WorkItem{ID: "github:o/r#1", Source: "github"}
+	if got := MergeRunItems([]WorkItem{retired}, []WorkItem{reopened})[0].GitHub.RefInfo; len(got) != 1 || !got[0].Superseded {
+		t.Fatalf("reopened: %+v, want superseded", got)
+	}
+	still := retired
+	if got := MergeRunItems([]WorkItem{retired}, []WorkItem{still})[0].GitHub.RefInfo; len(got) != 1 || !got[0].Displayable() {
+		t.Fatalf("still retired: %+v, want its details kept", got)
+	}
+}
+
+// Only items kept current decide what a reference shows; every item's redirects
+// count.
+func TestRefResolverContentFromCurrentItems(t *testing.T) {
+	x, y := RefKey{Repo: "o/x", Number: 1}, RefKey{Repo: "o/y", Number: 1}
+	sup := RefSummary{Repo: "o/x", Number: 1, Superseded: true, CheckedAt: time.Unix(100, 0)}
+	old := RefSummary{Repo: "o/x", Number: 1, Type: TypeIssue, Title: "deleted", State: "open", Resolved: &y, CheckedAt: time.Unix(150, 0)}
+	items := []WorkItem{
+		{ID: "github:o/r#1", GitHub: GitHubRef{RefInfo: []RefSummary{sup}}},
+		{ID: "github:o/r#2", Meta: Metadata{CompletedAt: time.Unix(1, 0)}, GitHub: GitHubRef{RefInfo: []RefSummary{old}}},
+	}
+	v := ResolveRefs(nil, WorkItem.OnRadar, items)
+	if f := v.Final(x); f != y {
+		t.Fatalf("Final = %v, want the retired item's redirect followed to o/y#1", f)
+	}
+	if s, ok := v.Latest(y); !ok || s.Displayable() {
+		t.Fatalf("Latest = %+v, %v; want the current item's superseded check, not the retired item's later details", s, ok)
 	}
 }

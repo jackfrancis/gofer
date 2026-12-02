@@ -246,3 +246,28 @@ func TestAttachmentsSettleRenameCycle(t *testing.T) {
 		t.Fatalf("attachments = %+v, want one row: a/r#5, titled new", rows)
 	}
 }
+
+// A parent hidden while another confirmed the issue gone keeps its old details (enrich
+// does not read hidden items), but they decide nothing while it is hidden, and
+// unhiding supersedes them: once the other parent drops its link, the deleted title
+// does not come back before a new check. A retired parent's details never decide
+// what another parent shows.
+func TestAttachmentsIgnoreUnsettledParents(t *testing.T) {
+	x := worklist.RefKey{Repo: "ext/r", Number: 9}
+	det := worklist.RefSummary{Repo: "ext/r", Number: 9, Type: worklist.TypeIssue, Title: "Deleted", State: "open", CheckedAt: time.Unix(100, 0)}
+	hidden := refParent("github:o/r#1", 1, []worklist.RefKey{x}, det)
+	hidden.Meta.HiddenAt = time.Unix(50, 0)
+	gone := refParent("github:o/r#2", 2, []worklist.RefKey{x}, worklist.RefSummary{Repo: "ext/r", Number: 9, Gone: true, CheckedAt: time.Unix(200, 0)})
+	gone.GitHub.BodyRefs, gone.GitHub.RefInfo = &worklist.RefList{}, nil // its link removed
+	worklist.UnhideItem(&hidden)
+	if rows := newItemRow(hidden, true, true, nil, refIndex([]worklist.WorkItem{hidden, gone})).Attachments(); len(rows) != 0 {
+		t.Fatalf("unhidden parent: attachments = %+v, want none before a new check", rows)
+	}
+
+	sup := refParent("github:o/r#3", 3, []worklist.RefKey{x}, det.Supersede())
+	retired := refParent("github:o/r#4", 4, []worklist.RefKey{x}, worklist.RefSummary{Repo: "ext/r", Number: 9, Type: worklist.TypeIssue, Title: "Deleted", State: "open", CheckedAt: time.Unix(150, 0)})
+	retired.Meta.CompletedAt = time.Unix(160, 0)
+	if rows := newItemRow(sup, true, true, nil, refIndex([]worklist.WorkItem{sup, retired})).Attachments(); len(rows) != 0 {
+		t.Fatalf("a retired parent's details: attachments = %+v, want none", rows)
+	}
+}

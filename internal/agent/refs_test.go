@@ -303,43 +303,99 @@ func TestReadRefInfoRecordsGoneDestination(t *testing.T) {
 	}
 }
 
-// A deletion one parent saw is copied onto every other parent's older copy of the
-// issue, under that parent's own address and alias, so removing the first parent's
-// link cannot bring the older details back. Settled copies are written once.
-func TestSettleRefInfoCopiesLatestCheck(t *testing.T) {
+// settled is items after settleRefInfo's write-backs are merged.
+func settled(t *testing.T, items ...worklist.WorkItem) ([]worklist.WorkItem, [][]worklist.RefSummary) {
+	t.Helper()
+	upd := make([][]worklist.RefSummary, len(items))
+	settleRefInfo(items, make([]*worklist.RefList, len(items)), upd)
+	out := slices.Clone(items)
+	for i := range out {
+		inc := worklist.WorkItem{GitHub: worklist.GitHubRef{RefInfo: upd[i]}}
+		worklist.KeepReferences(&inc, out[i])
+		out[i].GitHub.RefInfo = inc.GitHub.RefInfo
+	}
+	return out, upd
+}
+
+// dropLinks is it after a refresh found its body names no reference.
+func dropLinks(it worklist.WorkItem) worklist.WorkItem {
+	inc := worklist.WorkItem{GitHub: worklist.GitHubRef{BodyRefs: &worklist.RefList{}}}
+	worklist.KeepReferences(&inc, it)
+	it.GitHub.BodyRefs, it.GitHub.RefInfo = inc.GitHub.BodyRefs, inc.GitHub.RefInfo
+	return it
+}
+
+func parent(n int, ref worklist.RefKey, info worklist.RefSummary) worklist.WorkItem {
+	return worklist.WorkItem{ID: "github:o/r#" + strconv.Itoa(n), Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: n,
+		BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{ref}}, RefInfo: []worklist.RefSummary{info}}}
+}
+
+// Details a later check by another parent contradicts are superseded, never
+// replaced by that check: the parent keeps its own observation of where GitHub
+// answered from and when, and its own attempt time, so removing the other parent's
+// link later brings nothing back, redirects keep their own times, and rotation still
+// follows the address's own lookups. Settled items are written once.
+func TestSettleRefInfoSupersedesOutdatedDetails(t *testing.T) {
 	old, dest := worklist.RefKey{Repo: "old/r", Number: 12}, worklist.RefKey{Repo: "new/r", Number: 12}
-	t1, t2 := time.Unix(100, 0).UTC(), time.Unix(200, 0).UTC()
-	p1 := worklist.WorkItem{ID: "github:o/r#1", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1,
-		BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{old}},
-		RefInfo:  []worklist.RefSummary{{Repo: "old/r", Number: 12, Type: worklist.TypeIssue, Title: "Deleted", State: "open", Resolved: &dest, CheckedAt: t1}}}}
-	p2 := worklist.WorkItem{ID: "github:o/r#2", Source: "github", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 2,
-		BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{dest}},
-		RefInfo:  []worklist.RefSummary{{Repo: "new/r", Number: 12, Gone: true, CheckedAt: t2}}}}
-	items := []worklist.WorkItem{p1, p2}
-	upd := make([][]worklist.RefSummary, 2)
-	settleRefInfo(items, make([]*worklist.RefList, 2), upd)
+	t1, tried, t2 := time.Unix(100, 0).UTC(), time.Unix(120, 0).UTC(), time.Unix(200, 0).UTC()
+	p1 := parent(1, old, worklist.RefSummary{Repo: "old/r", Number: 12, Type: worklist.TypeIssue, Title: "Deleted", State: "open", Resolved: &dest, CheckedAt: t1, TriedAt: tried})
+	p2 := parent(2, dest, worklist.RefSummary{Repo: "new/r", Number: 12, Gone: true, CheckedAt: t2})
+	after, upd := settled(t, p1, p2)
 	if len(upd[1]) != 0 || len(upd[0]) != 1 {
 		t.Fatalf("updates = %+v, want one, for the first parent", upd)
 	}
 	got := upd[0][0]
-	if got.Ref() != old || !got.Gone || got.Resolved == nil || *got.Resolved != dest || !got.CheckedAt.Equal(t2) {
-		t.Fatalf("copy = %+v, want Gone under old/r#12, resolved to new/r#12, checked at t2", got)
+	if got.Ref() != old || !got.Superseded || got.Displayable() || got.Shown() != dest || !got.CheckedAt.Equal(t1) || !got.LastTried().Equal(tried) {
+		t.Fatalf("update = %+v, want old/r#12 superseded, its redirect, check and attempt times its own", got)
+	}
+	if _, upd := settled(t, after...); len(upd[0])+len(upd[1]) != 0 {
+		t.Fatalf("settled items written again: %+v", upd)
+	}
+	v := worklist.ResolveRefs(nil, worklist.WorkItem.OnRadar, []worklist.WorkItem{after[0], dropLinks(after[1])})
+	if s, ok := v.Latest(v.Final(old)); !ok || s.Displayable() {
+		t.Fatalf("after the deletion's link was removed: latest = %+v, %v; want nothing to show", s, ok)
 	}
 
-	// Apply it, then the second parent drops its link (its copy is pruned).
-	inc := worklist.WorkItem{GitHub: worklist.GitHubRef{RefInfo: upd[0]}}
-	worklist.KeepReferences(&inc, p1)
-	p1.GitHub.RefInfo = inc.GitHub.RefInfo
-	inc = worklist.WorkItem{GitHub: worklist.GitHubRef{BodyRefs: &worklist.RefList{}}}
-	worklist.KeepReferences(&inc, p2)
-	p2.GitHub.BodyRefs, p2.GitHub.RefInfo = inc.GitHub.BodyRefs, inc.GitHub.RefInfo
-	v := worklist.ResolveRefs(nil, []worklist.WorkItem{p1, p2})
-	if s, ok := v.Latest(v.Final(old)); !ok || !s.Gone {
-		t.Fatalf("after the link was removed: latest = %+v, %v; want the deletion", s, ok)
+	// The same details checked later elsewhere change nothing.
+	same := p1.GitHub.RefInfo[0]
+	same.Repo, same.Resolved, same.CheckedAt = "new/r", nil, t2
+	if _, upd := settled(t, p1, parent(2, dest, same)); len(upd[0])+len(upd[1]) != 0 {
+		t.Fatalf("matching details superseded: %+v", upd)
 	}
-	upd = make([][]worklist.RefSummary, 2)
-	settleRefInfo([]worklist.WorkItem{p1, p2}, make([]*worklist.RefList, 2), upd)
-	if len(upd[0])+len(upd[1]) != 0 {
-		t.Fatalf("settled copies written again: %+v", upd)
+}
+
+// Renamed A→B and back: the parent whose check found it at B is superseded, and the
+// redirect it recorded keeps its own time, so both names still settle on A.
+func TestSettleRefInfoRenameBack(t *testing.T) {
+	a, b := worklist.RefKey{Repo: "a/r", Number: 5}, worklist.RefKey{Repo: "b/r", Number: 5}
+	p1 := parent(1, a, worklist.RefSummary{Repo: "a/r", Number: 5, Type: worklist.TypeIssue, Title: "old", State: "open", Resolved: &b, CheckedAt: time.Unix(100, 0).UTC()})
+	p2 := parent(2, b, worklist.RefSummary{Repo: "b/r", Number: 5, Type: worklist.TypeIssue, Title: "new", State: "open", Resolved: &a, CheckedAt: time.Unix(200, 0).UTC()})
+	after, upd := settled(t, p1, p2)
+	if len(upd[0]) != 1 || !upd[0][0].Superseded || len(upd[1]) != 0 {
+		t.Fatalf("updates = %+v, want the first parent's check superseded", upd)
+	}
+	v := worklist.ResolveRefs(nil, worklist.WorkItem.OnRadar, after)
+	if fa, fb := v.Final(a), v.Final(b); fa != a || fb != a {
+		t.Fatalf("after settling: Final(a) = %v, Final(b) = %v; want both a/r#5", fa, fb)
+	}
+}
+
+// A→B→C: the parent whose check found the issue at B is superseded once another
+// shows it moved on to C, so removing that parent's link later shows nothing at B
+// (C may be an item the owner hid, which enrich does not read).
+func TestSettleRefInfoMovedOn(t *testing.T) {
+	a, b, c := worklist.RefKey{Repo: "a/r", Number: 5}, worklist.RefKey{Repo: "b/r", Number: 5}, worklist.RefKey{Repo: "c/r", Number: 5}
+	p1 := parent(1, a, worklist.RefSummary{Repo: "a/r", Number: 5, Type: worklist.TypeIssue, Title: "t", State: "open", Resolved: &b, CheckedAt: time.Unix(100, 0).UTC()})
+	p2 := parent(2, b, worklist.RefSummary{Repo: "b/r", Number: 5, Type: worklist.TypeIssue, Title: "t", State: "open", Resolved: &c, CheckedAt: time.Unix(200, 0).UTC()})
+	after, upd := settled(t, p1, p2)
+	if len(upd[0]) != 1 || !upd[0][0].Superseded || len(upd[1]) != 0 {
+		t.Fatalf("updates = %+v, want the first parent's check superseded", upd)
+	}
+	v := worklist.ResolveRefs(nil, worklist.WorkItem.OnRadar, []worklist.WorkItem{after[0], dropLinks(after[1])})
+	if f := v.Final(a); f != b {
+		t.Fatalf("Final(a) = %v, want b/r#5 (the move to C is forgotten)", f)
+	}
+	if s, ok := v.Latest(b); ok && s.Displayable() {
+		t.Fatalf("Latest(b) = %+v, want nothing to show", s)
 	}
 }

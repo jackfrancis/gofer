@@ -116,13 +116,55 @@ type RefSummary struct {
 	// with no details stored: it carries none. A write-back's Unread entry keeps the
 	// stored details and only records the check (KeepReferences).
 	Unread bool `json:"unread,omitempty"`
+	// Superseded records that the details this item's check read no longer stand: a
+	// later check of the same issue, by any item, disagrees with them or found it
+	// somewhere else (enrich's settling), or the item comes back onto the radar
+	// (unhidden, reopened) after checks it never saw (SupersedeRefInfo). It carries no
+	// details, only what the check observed of where GitHub answered from (Resolved)
+	// and when (CheckedAt, TriedAt), so the redirect still counts and rotation still
+	// orders it by its own attempts. Nothing shows it until this item checks it again.
+	Superseded bool `json:"superseded,omitempty"`
 }
 
 // Displayable reports whether the summary holds details to show.
-func (s RefSummary) Displayable() bool { return !s.Gone && !s.Unread }
+func (s RefSummary) Displayable() bool { return !s.Gone && !s.Unread && !s.Superseded }
 
-// LastTried is when enrich last tried to check the reference: TriedAt, or
-// CheckedAt if later (a summary written before TriedAt was recorded).
+// Conclusive reports whether the summary records a check that read the reference:
+// details, Gone, or details since superseded (whose redirect still stands).
+func (s RefSummary) Conclusive() bool { return !s.Unread }
+
+// Supersede is s with its details dropped (Superseded), keeping where and when its
+// check observed GitHub answering. Only details are superseded: any other summary is
+// returned as it is.
+func (s RefSummary) Supersede() RefSummary {
+	if !s.Displayable() {
+		return s
+	}
+	t := RefSummary{Repo: s.Repo, Number: s.Number, CheckedAt: s.CheckedAt, TriedAt: s.TriedAt, Superseded: true}
+	if r := s.Resolved; r != nil {
+		v := *r
+		t.Resolved = &v
+	}
+	return t
+}
+
+// SupersedeRefInfo supersedes every reference's details g holds: for an item coming
+// back onto the radar, whose stored details enrich never settled against checks
+// made while it was away.
+func SupersedeRefInfo(g *GitHubRef) {
+	if len(g.RefInfo) == 0 {
+		return
+	}
+	out := make([]RefSummary, len(g.RefInfo))
+	for i, s := range g.RefInfo {
+		out[i] = cloneRefSummary(s).Supersede()
+	}
+	g.RefInfo = out
+}
+
+// LastTried is when enrich last tried to check the reference itself: TriedAt, or
+// CheckedAt if later (a summary written before TriedAt was recorded). Only this
+// item's own lookups set either, so rotation follows each address's real attempts.
 func (s RefSummary) LastTried() time.Time {
 	if s.CheckedAt.After(s.TriedAt) {
 		return s.CheckedAt
@@ -214,7 +256,8 @@ func (g GitHubRef) RefSummaryFor(r RefKey) (RefSummary, bool) {
 // details unless the stored check is later (arrival order is not observation
 // order), and a Gone one removes them. An Unread one (a failure or timeout) never
 // touches the stored details or their CheckedAt, so it cannot make an older
-// result outrank a later deletion. Then only summaries of a reference either list
+// result outrank a later deletion. A Superseded one replaces the same check's
+// details, and the same check's details never undo it. Then only summaries of a reference either list
 // still names are kept, in the lists' order.
 func KeepReferences(incoming *WorkItem, stored WorkItem) {
 	g, s := &incoming.GitHub, stored.GitHub
@@ -255,8 +298,10 @@ func KeepReferences(incoming *WorkItem, stored WorkItem) {
 				r.CheckedAt = time.Time{}
 			}
 			info[k] = r
-		case r.Unread, !old.Unread && r.CheckedAt.Before(old.CheckedAt):
-			// only an attempt: the stored details (or their absence) stand
+		case r.Unread, !old.Unread && r.CheckedAt.Before(old.CheckedAt),
+			old.Superseded && r.Displayable() && r.CheckedAt.Equal(old.CheckedAt):
+			// Only an attempt, an older check, or the same check superseded since the
+			// write-back's run read it: the stored summary stands.
 			old.TriedAt = tried
 			info[k] = old
 		default:
@@ -305,13 +350,14 @@ func BoundReferences(g *GitHubRef) {
 			continue
 		}
 		seen[k] = true
-		if r.Gone || r.Unread {
-			t := RefSummary{Repo: r.Repo, Number: r.Number, Gone: r.Gone, Unread: r.Unread && !r.Gone, CheckedAt: r.CheckedAt, TriedAt: r.TriedAt}
+		if r.Gone || r.Unread || r.Superseded {
+			t := RefSummary{Repo: r.Repo, Number: r.Number, Gone: r.Gone, Unread: r.Unread && !r.Gone,
+				Superseded: r.Superseded && !r.Gone && !r.Unread, CheckedAt: r.CheckedAt, TriedAt: r.TriedAt}
 			if t.Unread {
 				t.CheckedAt = time.Time{}
 			}
-			if res := r.Resolved; t.Gone && res != nil && validRefKey(*res) {
-				v := *res // where GitHub found it gone, after a redirect
+			if res := r.Resolved; (t.Gone || t.Superseded) && res != nil && validRefKey(*res) {
+				v := *res // where GitHub answered from (found it gone), after a redirect
 				t.Resolved = &v
 			}
 			out = append(out, t)

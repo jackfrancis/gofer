@@ -88,6 +88,11 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		KeepCI(&it, old)
 		KeepReviewMark(&it, old)
 		KeepReferences(&it, old)
+		if !old.Meta.CompletedAt.IsZero() && it.OnRadar() {
+			// Reopened: enrich did not settle its references' details while it was
+			// retired, so none shows until enrich checks them again.
+			SupersedeRefInfo(&it.GitHub)
+		}
 		if it.IsHidden() {
 			StripScoring(&it) // GitHub fields, the CI summary among them, stay
 		}

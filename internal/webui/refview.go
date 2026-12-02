@@ -9,9 +9,10 @@ import (
 // refView is what a page knows of the owner's references, gathered from every item
 // it read, so one item's attachments never contradict another's: items, each item on
 // the radar and each the owner hid, by reference key (worklist.RefIndexKey of its
-// ID), scored as the radar shows it; and the resolver (worklist.RefResolver) of
-// every conclusive check any item recorded, which follows an address through its
-// aliases to the item it names now, stopping at an item in items.
+// ID), scored as the radar shows it; and the resolver (worklist.RefResolver) of the
+// checks the items recorded, which follows an address through its aliases to the
+// item it names now, stopping at an item in items, and knows the latest check of it
+// by an item on the radar.
 //
 // A nil view knows nothing.
 type refView struct {
@@ -30,7 +31,9 @@ func refIndex(lists ...[]worklist.WorkItem) *refView {
 			}
 		}
 	}
-	v.res = worklist.ResolveRefs(v.holds, lists...)
+	// Every item's redirects count, but only items on the radar are kept current by
+	// enrich, so only their checks decide what a reference shows.
+	v.res = worklist.ResolveRefs(v.holds, worklist.WorkItem.OnRadar, lists...)
 	return v
 }
 
