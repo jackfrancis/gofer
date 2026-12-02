@@ -39,6 +39,14 @@ func TestItem(t *testing.T) {
 		case "/repositories/3":
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
+		case "/repos/o/r/issues/12":
+			http.Redirect(w, r, "/user", http.StatusFound)
+		case "/repos/o/r/issues/13":
+			_, _ = w.Write([]byte(`{"number":13,"repository_url":"https://api.github.com/repos/o/r"}`))
+		case "/repos/o/r/issues/14":
+			http.Redirect(w, r, "/repositories/4/issues/14", http.StatusMovedPermanently)
+		case "/repositories/4":
+			w.WriteHeader(http.StatusNotFound)
 		case "/repos/o/moved/issues/41":
 			_, _ = w.Write([]byte(`{"number":41,"state":"open","repository_url":"https://api.github.com/repos/o/moved"}`))
 		default:
@@ -68,6 +76,9 @@ func TestItem(t *testing.T) {
 		{"o/r", 9, true},    // transferred to a private repository
 		{"o/r", 10, false},  // transferred where visibility could not be confirmed
 		{"o/r", 11, false},  // transferred where the token was refused access (403)
+		{"o/r", 12, false},  // a redirect naming no repository is refused, not proof
+		{"o/r", 13, false},  // an answer with no state
+		{"o/r", 14, true},   // transferred to a repository GitHub answers 404 for
 		{"not a repo", 1, true},
 	} {
 		_, err := c.Item(context.Background(), "tok", tc.repo, tc.n, "me")

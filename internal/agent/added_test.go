@@ -304,3 +304,24 @@ func TestRunIngestSearchReopensRetiredAddedDraft(t *testing.T) {
 		t.Errorf("reopened added draft: on radar %v, added %v, state %q, reasons %v", got.OnRadar(), got.IsAdded(), got.GitHub.State, got.Signals.Reasons)
 	}
 }
+
+// stateReader answers every direct read with an open-looking item in the given state.
+type stateReader string
+
+func (s stateReader) Item(_ context.Context, _, repo string, number int, _ string) (worklist.WorkItem, error) {
+	it := prItem(number)
+	it.GitHub.State = string(s)
+	return it, nil
+}
+
+// A direct read retires an added item only on an explicit "closed": any other state
+// leaves it as stored.
+func TestReadAddedNeedsExplicitState(t *testing.T) {
+	now := time.Now()
+	for state, want := range map[string][3]int{"open": {1, 0, 0}, "closed": {0, 1, 0}, "": {0, 0, 1}, "locked": {0, 0, 1}} {
+		got := readAdded(context.Background(), stateReader(state), "tok", "me", nil, nil, []worklist.WorkItem{addedPR(21, now)}, now)
+		if have := [3]int{len(got.open), len(got.retired), got.unread}; have != want {
+			t.Errorf("state %q: open/retired/unread %v, want %v", state, have, want)
+		}
+	}
+}

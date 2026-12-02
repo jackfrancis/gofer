@@ -159,9 +159,10 @@ Ingest never retires an added item by absence (`retireMissing` and `retireDrafts
 skip it, so another contributor's draft the owner added stays): every open added item
 the searches did not return is read directly (`agent.readAdded`, `github.Client.Item`,
 through the public-only gate, `ReasonAdded` beside the relationships its payload
-proves to `Fetch.Viewer`); an open one joins the hits, one GitHub shows closed or gone
-(`github.ErrItemGone`: 404, 410, not public, or transferred to another number or to a
-repository the gate confirms is not public, a 403 there confirming nothing; or
+proves to `Fetch.Viewer`); an open one joins the hits, one GitHub shows closed (an explicit
+`closed` state; any other is no answer) or gone (`github.ErrItemGone`: 404, 410, not
+public, or transferred to another number or to a repository GitHub says is private
+or answers 404/410 for, never a 403 or a redirect gofer refused to follow; or
 answering under another repository) is retired, partial fetch or not, and any other
 failure leaves it as stored. An added item the searches saw as another contributor's
 draft is not read: that observation joins the hits as it is, keeping a review request

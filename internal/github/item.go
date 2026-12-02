@@ -15,7 +15,7 @@ import (
 // ErrItemGone reports that GitHub definitely will not show an item the owner added
 // by hand: its repository is private or not visible, the item itself answers 404
 // or 410 (deleted, or moved to another repository), or it was transferred to another
-// number or to a repository that is not public. Ingest retires the item; any
+// number or to a repository GitHub says is private or missing. Ingest retires the item; any
 // other error says nothing about it.
 var ErrItemGone = errors.New("the item is gone from GitHub, or no longer public")
 
@@ -52,13 +52,13 @@ func (c *Client) Item(ctx context.Context, token, repo string, number int, viewe
 		if errors.As(err, &se) && (se.Code == http.StatusNotFound || se.Code == http.StatusGone) {
 			return worklist.WorkItem{}, ErrItemGone
 		}
-		var refused *accessRefusedError
-		if errors.Is(err, ErrNotPublic) && !errors.As(err, &refused) {
+		var confirmed *confirmedHiddenError
+		if errors.As(err, &confirmed) {
 			// The repository was just confirmed public, so GitHub answered with another
-			// one (a redirect or a body naming it: the issue was transferred) that the
-			// gate refused as not public. An unconfirmed answer is not ErrNotPublic, and
-			// a token refused access to the other one learned nothing about it: both
-			// stay retryable.
+			// one (a redirect or a body naming it: the issue was transferred) and said
+			// that one is private or missing. Any other refusal (a 403, a redirect
+			// naming no repository, an unconfirmed answer) learned nothing about the
+			// item and stays retryable.
 			return worklist.WorkItem{}, ErrItemGone
 		}
 		return worklist.WorkItem{}, err
@@ -67,7 +67,7 @@ func (c *Client) Item(ctx context.Context, token, repo string, number int, viewe
 	if err := json.Unmarshal(body, &it); err != nil {
 		return worklist.WorkItem{}, fmt.Errorf("read %s#%d: %w", repo, number, err)
 	}
-	if it.Number <= 0 || it.repo() == "" || strings.Contains(it.repo(), "://") {
+	if it.Number <= 0 || it.repo() == "" || strings.Contains(it.repo(), "://") || (it.State != "open" && it.State != "closed") {
 		return worklist.WorkItem{}, fmt.Errorf("read %s#%d: unreadable answer", repo, number)
 	}
 	if it.Number != number {

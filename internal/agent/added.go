@@ -110,7 +110,11 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				// The item now answers under another repository (renamed, or the issue
 				// transferred): the stored row no longer names it.
 				out.retired = append(out.retired, retire(stored, now))
-			case got.GitHub.State != "open":
+			case got.GitHub.State == "open":
+				out.open = append(out.open, got)
+			case got.GitHub.State != "closed":
+				out.unread++ // no state GitHub would retire it for
+			default:
 				it := stored
 				it.GitHub.State = got.GitHub.State
 				it.GitHub.StateReason = got.GitHub.StateReason
@@ -120,8 +124,6 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 					it.GitHub.UpdatedAt = got.GitHub.UpdatedAt
 				}
 				out.retired = append(out.retired, retire(it, now))
-			default:
-				out.open = append(out.open, got)
 			}
 		}()
 	}
