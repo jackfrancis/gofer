@@ -15,6 +15,10 @@
 // submit a script cancelled) it stops, so it never cancels that navigation; a page
 // restored from the back-forward cache polls afresh. A failed poll keeps polling.
 // Without script, a <noscript> meta refresh reloads during a refresh shown at render.
+// With data-stop-idle (a submitted review's receipt, which watches only the refresh
+// that submission asked for), it stops polling once the server says no refresh is in
+// flight and none ended since: that refresh gave up, and a later, unrelated one must
+// not reload the receipt.
 (function () {
   "use strict";
   var el = document.currentScript;
@@ -25,6 +29,7 @@
   var active = el.getAttribute("data-active") === "1";
   var poll = parseInt(el.getAttribute("data-poll-secs"), 10) || 3;
   var idle = parseInt(el.getAttribute("data-idle-poll-secs"), 10) || 30;
+  var stopIdle = el.getAttribute("data-stop-idle") === "1";
 
   var url = "/items/refresh-status?done=" + encodeURIComponent(done);
 
@@ -136,6 +141,9 @@
         }
         active = !!s.active;
         showActive();
+        if (!active && stopIdle) {
+          return; // the refresh this page watched for gave up: stop
+        }
         schedule();
       })
       .catch(schedule);

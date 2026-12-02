@@ -10,7 +10,7 @@
   {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script><script src="/static/search.js" defer></script>{{end}}
   {{if and (eq .View "worklist") .CommentConnected}}<script src="/static/comment.js" defer></script>{{end}}
   {{if and (eq .View "thread") .ThreadComment}}{{if .ThreadComment.Offered}}<script src="/static/comment.js" defer></script>{{end}}{{end}}
-  {{if .WatchRefresh}}{{if and .Refreshing (eq .View "worklist")}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}" defer></script>{{end}}
+  {{if .WatchRefresh}}{{if and .Refreshing (eq .View "worklist")}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}"{{if .WatchStopIdle}} data-stop-idle="1"{{end}} defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
@@ -135,6 +135,7 @@
               {{if eq .State "created"}}
               {{if .Submitted}}
               {{template "submittedReceipt" (submittedView .Submitted .URL .Body $.Draft.PRURL)}}
+              {{with $.ReceiptReloadURL}}<noscript><p class="zz-meta">gofer is refreshing this pull request from GitHub. <a href="{{.}}">Reload</a> to see it.</p></noscript>{{end}}
               {{else}}
               <p role="status">Pending review created on GitHub. It is a draft only you can see until you submit it{{if $.Draft.Submit}}: submit it from here, or open it on GitHub to edit, submit or discard it{{else}}: open it on GitHub to edit, submit or discard it{{end}}. To start over, draft the comments again.</p>
               {{if $.Draft.Submit}}

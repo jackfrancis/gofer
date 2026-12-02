@@ -76,6 +76,44 @@ type FollowUpRefresher interface {
 	RefreshFollowUp(ctx context.Context, ownerID string) error
 }
 
+// ItemRefresher is a Pipeline that can owe the owner a refresh for a change to a few
+// items (ingest.Ingestor.RefreshFollowUpItems): the run ranks only those items with
+// the chat model, and the call never waits on the backend, recording the debt before
+// it returns so the next page counts the refresh in flight.
+type ItemRefresher interface {
+	RefreshFollowUpItems(ownerID string, ids []string)
+}
+
+// refreshAfterPost asks for a GitHub refresh of ownerID's worklist once gofer has
+// posted to GitHub for them on the items ids names (a comment, an Approve PR
+// approval, a submitted review), or may have (an unknown outcome), so the radar and
+// the thread catch up with what was posted: whose turn it is, the review button. It
+// never delays the response. It owes the owner a run rather than asking for one
+// (ItemRefresher, else FollowUpRefresher, as Unhide does): an ingest run already in
+// flight may have read GitHub before the post, so only a run reserved after it
+// counts. The owed run ranks only ids, whose inputs the post changed, so a post
+// costs no model calls for the rest of the worklist. A Pipeline with neither gets a
+// plain Refresh. Creating a pending review asks for none: only its author sees it,
+// and no refresh reads it.
+func (h *Handler) refreshAfterPost(ctx context.Context, ownerID string, ids []string) {
+	if f, ok := h.pipeline.(ItemRefresher); ok {
+		f.RefreshFollowUpItems(ownerID, ids)
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	h.background(func() {
+		var err error
+		if f, ok := h.pipeline.(FollowUpRefresher); ok {
+			err = f.RefreshFollowUp(ctx, ownerID)
+		} else {
+			err = h.pipeline.Refresh(ctx, ownerID)
+		}
+		if err != nil {
+			slog.WarnContext(ctx, "refresh after posting to GitHub not started", "user", ownerID, "err", err)
+		}
+	})
+}
+
 // Pipeline triggers a user's backfill when the worklist is empty, schedules an
 // assistant turn for the Discuss action, and launches a concurrent batch of review
 // turns for the "Review all PRs" action. It is the same Ingestor the JSON API uses.
@@ -115,6 +153,7 @@ type Handler struct {
 	epoch       [8]byte       // this process's part of every comment form key
 	keySecret   [32]byte      // binds a comment form key to its account (comment.go)
 	now         func() time.Time
+	background  func(func()) // runs work off the request (refreshAfterPost); tests run it inline
 }
 
 // New builds the UI handler. The embedded templates are parsed once; a parse
@@ -136,6 +175,7 @@ func New(sessions Sessions, store worklist.Store, pipeline Pipeline, providers P
 		epoch:       newEpoch(),
 		keySecret:   newKeySecret(),
 		now:         time.Now,
+		background:  func(f func()) { go f() },
 	}
 	if rc, ok := providers.(Reconnector); ok {
 		h.reconnect = rc
@@ -295,6 +335,7 @@ type pageData struct {
 	RefreshDone              uint64                    // worklist: the refresh version read before the items were (every run up to it had ended)
 	Refreshing               bool                      // worklist: a refresh was in flight before the items were read
 	PollSecs, IdlePollSecs   int                       // worklist: how often reload.js polls while a refresh runs, and while none does
+	WatchStopIdle            bool                      // thread, a submitted receipt: reload.js stops polling once no refresh is in flight (the one it watched gave up)
 	FallbackURL              string                    // no script: where the <noscript> refresh goes (worklist: while a refresh runs, refreshCheck; thread: the thread itself, without threadEnd)
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
 	ReplyStalled             bool                      // a pending reply has not arrived within reviewStaleAfter (thread view)
@@ -347,6 +388,7 @@ type pageData struct {
 	DraftResult              *draftResult              // draft-review-result view
 	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
 	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
+	ReceiptReloadURL         string                    // thread: the no-script reload of a submitted receipt while its refresh runs (asks the backend whether it ended)
 	ThreadComment            *threadCommentData        // thread: the composer's comment mode and the last comment's outcome (threadcomment.go); nil when commenting is not configured
 }
 
@@ -376,13 +418,20 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.URL.Query().Get("id")
 	// The refresh version is read BEFORE the item, as the radar reads it
-	// (signedInView), from local state only: an item awaiting its refresh watches it.
+	// (signedInView), from local state only, or from the backend for the no-script
+	// reload (refreshCheck): an item awaiting its refresh watches it.
 	var (
 		done              uint64
 		refreshing, watch bool
 	)
 	if p, ok := h.pipeline.(RefreshProber); ok {
-		done, refreshing = p.LocalRefreshState(user.ID)
+		if r.URL.Query().Get(refreshCheck) != "" {
+			ctx, cancel := context.WithTimeout(r.Context(), statusTimeout)
+			done, refreshing, _ = p.RefreshState(ctx, user.ID)
+			cancel()
+		} else {
+			done, refreshing = p.LocalRefreshState(user.ID)
+		}
 		watch = true
 	}
 	items, err := h.store.List(r.Context(), user.ID)
@@ -399,10 +448,29 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			if !it.IsHidden() { // a hidden item's labels are drawn without color
 				data.LabelCSS = labelStylesheet([]worklist.WorkItem{it})
 			}
-			if watch && it.Meta.AwaitingRefresh && it.OnRadar() {
-				// Unhide asked for a refresh and came back here: reload.js reloads once a
-				// run ends, so the header gets its score without a click. Without script,
-				// the header offers a reload link instead.
+			// A review gofer just submitted asked for a refresh (refreshAfterPost),
+			// recorded before the redirect here, so it watches while one is in flight
+			// and stops once none is: a receipt left open later is not reloaded by
+			// unrelated refreshes.
+			receiptRefresh := watch && it.OnRadar() && refreshing && submittedReceipt(it, r.URL.Query())
+			if receiptRefresh {
+				// Without script, a reload link by the receipt, whose render asks the
+				// backend whether the refresh ended, so the link goes once it has. It
+				// names no fragment: once the page is at that URL (a reload while the
+				// refresh still ran), a link to it with the fragment would only scroll.
+				q := r.URL.Query()
+				q.Set(refreshCheck, "1")
+				data.ReceiptReloadURL = "/items/thread?" + q.Encode()
+				// With script, the watcher stops if that refresh gives up rather than
+				// reload on a later, unrelated one.
+				data.WatchStopIdle = !it.Meta.AwaitingRefresh
+			}
+			if watch && it.OnRadar() && (it.Meta.AwaitingRefresh || receiptRefresh) {
+				// Unhide asked for a refresh and came back here, or so did a submitted
+				// review: reload.js reloads once a run ends, so the header gets its score,
+				// waiting badge and Reviewed button without a click. Without script, an
+				// item awaiting its refresh offers a reload link in the header instead,
+				// and a submitted receipt one beside it (ReceiptReloadURL).
 				data.WatchRefresh, data.RefreshDone, data.Refreshing = true, done, refreshing
 				data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
 			}

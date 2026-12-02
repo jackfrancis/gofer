@@ -576,7 +576,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   known to have ended (each accepted ingest run takes the owner's next generation).
   `signedInView` reads it BEFORE the items and from local state only
   (`Ingestor.LocalRefreshState`: no backend call, so a slow AEI never delays the
-  radar; a run gofer has not seen end counts as in flight). Since a run writes
+  radar; a run gofer has not seen end counts as in flight, and so does one still
+  owed, `RefreshFollowUp`). Since a run writes
   before it ends, the items hold everything up to that version. `static/reload.js`
   polls `GET /items/refresh-status?done=` (every 3s while a run is in flight, 30s
   otherwise), which asks AEI within 5s (`Ingestor.RefreshState`), and reloads once
@@ -912,6 +913,38 @@ Wired on the web-tier side; they define what a runtime must respect:
   the fallback result page alike (`submittedReceipt`), keeping the saved body
   copyable after a submission elsewhere; a lost answer records nothing, and the next
   click reads the review again.
+- Every post gofer makes to GitHub for the user starts a GitHub refresh in the
+  background (`webui.Handler.refreshAfterPost`): a comment or Approve PR batch,
+  from the radar or an item's thread (ADR 0013, both through `runBatch`), that
+  posted anything or has an unknown outcome (an approval only follows a posted
+  comment), and a receipt's Submit review that submitted or may have. It owes the
+  owner a run (`Ingestor.RefreshFollowUpItems`; Unhide's `RefreshFollowUp` owes a
+  whole one), since an ingest run already in flight may have read GitHub before the
+  post. The debt is recorded before the call returns and the first try runs in the
+  background, so the response never waits and the page rendered next counts the
+  refresh in flight. The owed run spends chat-model calls only on the items posted
+  to (run parameter `focus_items`, `ingest.FocusItemsParam`,
+  `agent.Params.FocusItems`): the turn reading filters to them BEFORE its
+  `turnReadLimit`, so other unread last words never crowd out the posted one, and
+  the ranking filters them from its usual top-N selection. Ingest and enrich, which
+  call no model, still read everything. Joined debts union their items, a whole
+  debt stays whole, more than `maxFocusItems` covers the worklist as any refresh
+  does, and any accepted run reserved after the last join (a full click or tick
+  included) pays it. A runtime without the parameter covers the worklist. A run
+  still owed counts as a refresh in flight (`RefreshState`, `LocalRefreshState`), so
+  a page keeps watching through the gap before the owed run starts (the no-script
+  radar keeps its refresh); `RefreshState` reads the current run, the debt and the
+  version under one lock AFTER its status probe, since the run it probed may have
+  ended and another started meanwhile. The thread a submitted review lands on
+  (`submittedReceipt`) watches the refresh only while one is in flight, and its
+  watcher stops on an idle answer (`data-stop-idle`, `WatchStopIdle`: the refresh
+  gave up), so a receipt left open is never reloaded by an unrelated refresh; the
+  radar and a post-unhide thread keep polling while idle. Without script it offers a
+  Reload link (`ReceiptReloadURL`) whose render asks the backend (`refresh=1`, as
+  the radar's no-script refresh does); the link names no fragment, since a link to
+  the current URL with one only scrolls. Creating a pending review
+  asks for none: only its author sees it, and no refresh reads it. A new web-tier
+  write to GitHub calls it too.
 - Approve PR (ADR 0012, `internal/comment/approve.go`, `ghcomment.Approvable`/
   `Approve`): the bulk comment box shows it beside Post while the comment asks for an
   approval (`comment.ApprovalWords`: "lgtm", "approve" or "/hold cancel" in any

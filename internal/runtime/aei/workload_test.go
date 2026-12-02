@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackfrancis/agent-execution-interface/aeiruntime"
 
+	"github.com/jackfrancis/gofer/internal/ingest"
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
@@ -194,5 +195,19 @@ func TestWorkWithoutSinkURLFails(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "gofer_url") {
 		t.Errorf("error = %v, want it to name the missing gofer_url", err)
+	}
+}
+
+// focus_items names the items an ingest run ranks; without it the run ranks the top
+// of the worklist, and an empty one ranks nothing.
+func TestFocusItemsParam(t *testing.T) {
+	if got := focusItems(map[string]string{}); got != nil {
+		t.Fatalf("absent = %v, want nil", got)
+	}
+	if got := focusItems(map[string]string{ingest.FocusItemsParam: ""}); got == nil || len(got) != 0 {
+		t.Fatalf("empty = %#v, want a non-nil empty list", got)
+	}
+	if got := focusItems(map[string]string{ingest.FocusItemsParam: "github:o/r#1, ,github:o/r#2"}); len(got) != 2 || got[0] != "github:o/r#1" || got[1] != "github:o/r#2" {
+		t.Fatalf("list = %v", got)
 	}
 }
