@@ -312,6 +312,17 @@ body {
 .zz-linkbtn:hover { color: var(--accent); }
 .zz-msg--user .zz-linkbtn { color: rgba(255, 255, 255, 0.85); }
 .zz-msg--user .zz-linkbtn:hover { color: #fff; }
+/* A comment the owner posted on GitHub from the thread (RoleComment): theirs, so on
+   their side, but outlined rather than filled, since it was said on GitHub, not asked. */
+.zz-msg--comment { align-self: flex-end; background: #fff; border: 1px solid var(--accent); }
+.zz-msg--comment a { color: var(--accent); }
+.zz-posted-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.zz-posted { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
+.zz-posted-ok { color: var(--success); }
+.zz-posted-fail { color: var(--danger); }
+.zz-posted-unknown { color: var(--attention); }
+.zz-compose-mode { align-self: flex-start; }
+[data-review-only][hidden] { display: none; }
 .zz-hidden { align-self: center; display: flex; gap: 8px; align-items: center; font-size: 12px; font-style: italic; color: var(--muted); }
 .zz-hidden form { margin: 0; }
 /* A reply in flight: the thread page polls until it lands (RefreshSecs), so say so. */

@@ -62,7 +62,7 @@ internal/checkout/   unpack a repo tarball safely; search/list/read it (workload
 internal/prow/       read a Prow job's public logs/artifacts from GCS, allowlisted (workload-only)
 internal/llm/        LLM ranking / converse (workload-only)
 internal/markdown/   render + sanitize assistant Markdown
-internal/comment/    bulk comment: post the user's comment with the write grant, and approve after it (Approve PR); @ suggestions; create a pending review from a confirmed draft (web tier, ADR 0009, ADR 0010, ADR 0012)
+internal/comment/    bulk comment (from the radar, or one item's thread): post the user's comment with the write grant, and approve after it (Approve PR); @ suggestions; create a pending review from a confirmed draft (web tier, ADR 0009, ADR 0010, ADR 0012, ADR 0013)
 internal/ghcomment/  the web tier's only GitHub client: public check, post a comment, list assignees, create a pending review, approve a pull request
 internal/metrics/    Prometheus metrics
 Dockerfile           web-tier image
@@ -914,8 +914,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   copyable after a submission elsewhere; a lost answer records nothing, and the next
   click reads the review again.
 - Every post gofer makes to GitHub for the user starts a GitHub refresh in the
-  background (`webui.Handler.refreshAfterPost`): a bulk comment or Approve PR batch
-  that posted anything or has an unknown outcome (an approval only follows a posted
+  background (`webui.Handler.refreshAfterPost`): a comment or Approve PR batch,
+  from the radar or an item's thread (ADR 0013, both through `runBatch`), that
+  posted anything or has an unknown outcome (an approval only follows a posted
   comment), and a receipt's Submit review that submitted or may have. It owes the
   owner a run (`Ingestor.RefreshFollowUpItems`; Unhide's `RefreshFollowUp` owes a
   whole one), since an ingest run already in flight may have read GitHub before the
@@ -978,6 +979,44 @@ Wired on the web-tier side; they define what a runtime must respect:
   `webui.CommentApprover` (`CanApprove`; `comment` asserts `ghcomment.Client` is an
   `Approver` at compile time). Enrich must ship with the web tier: CI stored by an
   older runtime has no base, so Approve PR refuses those rows until a refresh.
+- The thread composer's comment mode (ADR 0013, `internal/webui/threadcomment.go`): a
+  picker above the box (Review, the default, or Comment; shown only while commenting
+  is connected and the item is on the radar) makes Send post the box as the owner's
+  comment on the thread's item, and Approve PR shows beside it while the comment asks
+  for an approval, on a pull request whose revision gofer vouches for (shown beside
+  it). The server reads the mode (`ThreadPost`, form `mode=comment`), so it works
+  without script; `static/comment.js` drives both the radar's box and this one. It is
+  the bulk comment for one item (`postComment`, `runBatch` with a thread): same key,
+  same-origin and URL-encoded checks, pinned selection, and a form naming any other
+  item, or more than one, posts nothing. Its outcome shows on that thread only
+  (`commentView.Thread`), hidden item included; a comment that posted nothing comes
+  back in the composer only while the item still names its destination
+  (`pinMatches`; otherwise it is shown to copy), and nothing is kept for after
+  reconnecting. Without script a `<noscript>` block explains Comment and offers Approve
+  PR (`action=approve` always posts a comment). The comment is recorded as a
+  `worklist.RoleComment` turn BEFORE it is posted, `Pending` (`worklist.AppendComment`,
+  only while the item is on the radar and names the destination; otherwise, or if
+  the write fails, nothing is posted), then replaced by a new turn at the end with a
+  new ID (`SettleComment`) or, when GitHub certainly took nothing, removed
+  (`DropPendingComment`, retried by `retryRecord`; a removal that still fails is
+  reported). The outcome is recorded only while the item still names the
+  repository and number (a mismatch removes the pending turn); the turn records them
+  (`PostedComment.Repo`, `Number`, and an approval's `Commit` and `Base`) and is
+  shown and read against them (`PostedCommentText` takes the item's current
+  destination; the page says "Posted on" only for a confirmed post). Discuss joins
+  adjacent same-role turns (`llm.joinTurn`): a comment is a user turn, and some
+  endpoints refuse roles that do not alternate. A pending turn is
+  withheld from every model read like a hidden one (`Message.WithheldFromModel`:
+  use it, not `Hidden`, wherever a model's view of the thread is built or judged). Removal is the one single-turn removal from a thread, only
+  of a turn never toggled (it would move `VisibilityRev` back), so a comment in flight
+  cannot be hidden (`CommentInFlight`, `commentFlightWindow`); one still pending after
+  it reads as interrupted. Web tier only: `AppendReply` clears `Message.Comment` on any
+  reply. Hiding a comment turn withholds gofer's copy only: Discuss still reads the
+  item's GitHub comments as live context. That role is neither question nor answer: rules about pending,
+  stalled, retried or answered turns read only `RoleUser`/`RoleAgent`, so never treat
+  "not a user turn" as "an agent turn" (`Unpaired` skips it explicitly). Models read
+  it as the user's words said on GitHub (`worklist.PostedCommentText`, in converse,
+  research and the drafter); the runtime must ship with the web tier.
 - Commenting with a personal access token (ADR 0011, `internal/auth/token.go`) is
   opt-in (`GITHUB_WRITE_TOKENS=true`, which config refuses without the write
   client or without an https `BASE_URL`, loopback excepted; a bad value is never

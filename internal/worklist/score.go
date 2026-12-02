@@ -135,7 +135,7 @@ func ResearchReflectsVisibleThread(item WorkItem) bool {
 	}
 	visible := make(map[string]bool, len(item.Thread)) // one pass, not TurnIndex per key
 	for i, m := range item.Thread {
-		if !m.Hidden {
+		if !m.WithheldFromModel() {
 			visible[item.TurnKey(i)] = true
 		}
 	}

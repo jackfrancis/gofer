@@ -338,7 +338,7 @@ func turnToAnswer(item worklist.WorkItem, key string) (worklist.Message, string,
 	}
 	var history []worklist.Message
 	for _, m := range item.Thread[:idx] {
-		if !m.Hidden {
+		if !m.WithheldFromModel() {
 			history = append(history, m)
 		}
 	}

@@ -12,10 +12,14 @@ import (
 	"time"
 )
 
-// Conversation roles. A thread alternates user and agent turns.
+// Conversation roles. A thread alternates user and agent turns; a comment turn
+// (RoleComment, comment.go) records a comment the owner posted on GitHub from the
+// thread, and is neither a question nor an answer: no run answers it, and every rule
+// about pending, stalled or answered turns leaves it out.
 const (
-	RoleUser  = "user"
-	RoleAgent = "agent"
+	RoleUser    = "user"
+	RoleAgent   = "agent"
+	RoleComment = "comment"
 )
 
 // Message.Kind marks a request turn's purpose so gofer can reason about an item's
@@ -64,7 +68,7 @@ const (
 )
 
 // Message is one turn in an item's assistive conversation thread, retained on
-// the WorkItem. Role is RoleUser or RoleAgent.
+// the WorkItem. Role is RoleUser, RoleAgent or RoleComment.
 //
 // Replies can land out of order: the owner may post a follow-up while a run is
 // still answering the previous turn, and every reply is appended at the end. So
@@ -158,6 +162,9 @@ type Message struct {
 	// DraftReceipt records the owner's confirmation of Draft (draft.go): written by
 	// the web tier only (ClaimDraft, SettleDraft), never by a run.
 	DraftReceipt *DraftReceipt `json:"draft_receipt,omitempty"`
+	// Comment records, on a RoleComment turn, what became of the comment on GitHub
+	// (comment.go): written by the web tier only (AppendComment), never by a run.
+	Comment *PostedComment `json:"comment,omitempty"`
 	// Head and Base are the pull request's revision a converse run read before it
 	// wrote this agent turn: its head commit (a full commit id) and its base branch.
 	// AppendReply keeps them only as a valid pair. An approving draft stands only on
@@ -582,7 +589,8 @@ func (w WorkItem) Unpaired(anchor int) map[int]bool {
 		switch {
 		case m.Role == RoleUser:
 			held[w.TurnKey(j)] = true
-		case m.Notice != "" || !omitted:
+		case m.Role != RoleAgent, m.Notice != "" || !omitted:
+			// A posted comment (RoleComment) answers nothing, so it is never unpaired.
 		case m.ReplyTo != "" && !held[m.ReplyTo],
 			m.ReplyTo == "" && (j == 0 || w.Thread[j-1].Role != RoleUser):
 			out[j] = true

@@ -229,3 +229,27 @@ func TestReloadStopsIdleOnlyWhenTold(t *testing.T) {
 		t.Error("the radar's watcher must keep polling when idle")
 	}
 }
+
+// A comment or Approve PR posted from an item's thread (ADR 0013) owes a refresh of
+// that item, as the radar's bulk comment does; a refused one asks none.
+func TestThreadCommentRefreshesAfterPosting(t *testing.T) {
+	c := &approvingCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	h, p := threadCommentFixture(t, c)
+	id := "github:a/one#1"
+	threadPosted(t, h, threadCommentForm(t, h, id, "Thanks, this reads well."))
+	if len(p.itemRefreshes) != 1 || !slices.Equal(p.itemRefreshes[0], []string{id}) {
+		t.Fatalf("a thread comment asked for %v, want one refresh of %s", p.itemRefreshes, id)
+	}
+	form := threadCommentForm(t, h, id, "lgtm")
+	form.Set("action", "approve")
+	threadPosted(t, h, form)
+	if len(p.itemRefreshes) != 2 || !slices.Equal(p.itemRefreshes[1], []string{id}) {
+		t.Fatalf("a thread Approve PR asked for %v, want a second refresh of %s", p.itemRefreshes, id)
+	}
+	form = threadCommentForm(t, h, id, "nice work") // no approval words: refused
+	form.Set("action", "approve")
+	threadPosted(t, h, form)
+	if len(p.itemRefreshes) != 2 {
+		t.Fatalf("a refused thread Approve PR asked for a refresh: %v", p.itemRefreshes)
+	}
+}
