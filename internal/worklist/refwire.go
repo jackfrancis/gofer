@@ -24,13 +24,15 @@ var errRefWire = errors.New("reference write")
 // from r, holding every collection to its bound as it is read, so the memory the read
 // takes is bounded by those limits, never by what the request carries: at most
 // MaxRefEntries summaries and MaxRefInfoBatch items, refused the moment one more
-// arrives; at most MaxRefInfo indexes per item; each summary cut to the stored
+// arrives; at most MaxRefInfo indexes per item and MaxRefEntries across items,
+// counted as read; each summary cut to the stored
 // bounds as it is read (at most MaxRefLabels labels and colors, its title and labels
 // truncated, other strings bounded), so no decoded summary is larger than what is
 // kept. Unknown fields are refused. The result still needs Validate.
 func DecodeRefUpdates(r io.Reader) (RefUpdates, error) {
 	dec := json.NewDecoder(r)
 	var w RefUpdates
+	entries := 0 // indexes across every item so far, held to MaxRefEntries
 	if _, err := openDelim(dec, '{'); err != nil {
 		return w, err
 	}
@@ -57,10 +59,11 @@ func DecodeRefUpdates(r io.Reader) (RefUpdates, error) {
 				if len(w.Items) >= MaxRefInfoBatch {
 					return fmt.Errorf("%w: more than %d items", errRefWire, MaxRefInfoBatch)
 				}
-				it, err := decodeWireItem(dec)
+				it, err := decodeWireItem(dec, MaxRefEntries-entries)
 				if err != nil {
 					return err
 				}
+				entries += len(it.Refs)
 				w.Items = append(w.Items, it)
 				return nil
 			})
@@ -150,8 +153,7 @@ func decodeWireSummary(dec *json.Decoder) (RefSummary, error) {
 			})
 		case "resolved":
 			var r *RefKey
-			if err = dec.Decode(&r); err == nil && r != nil {
-				r.Repo = cut(r.Repo, maxRefWireString)
+			if r, err = decodeWireRefKey(dec); err == nil {
 				s.Resolved = r
 			}
 		case "checked_at":
@@ -176,8 +178,10 @@ func decodeWireSummary(dec *json.Decoder) (RefSummary, error) {
 	return s, closeDelim(dec, '}')
 }
 
-// decodeWireItem reads one item of a reference write, its indexes capped.
-func decodeWireItem(dec *json.Decoder) (ItemRefRefs, error) {
+// decodeWireItem reads one item of a reference write, its indexes capped at
+// MaxRefInfo and at room, what the write's MaxRefEntries leaves after the items
+// before it.
+func decodeWireItem(dec *json.Decoder, room int) (ItemRefRefs, error) {
 	var it ItemRefRefs
 	null, err := openDelim(dec, '{')
 	if err != nil || null {
@@ -208,6 +212,9 @@ func decodeWireItem(dec *json.Decoder) (ItemRefRefs, error) {
 				if len(it.Refs) >= MaxRefInfo {
 					return fmt.Errorf("%w: more than %d summaries for one item", errRefWire, MaxRefInfo)
 				}
+				if len(it.Refs) >= room {
+					return fmt.Errorf("%w: more than %d summaries counted per item", errRefWire, MaxRefEntries)
+				}
 				var i int
 				if err := dec.Decode(&i); err != nil {
 					return err
@@ -223,6 +230,37 @@ func decodeWireItem(dec *json.Decoder) (ItemRefRefs, error) {
 		}
 	}
 	return it, closeDelim(dec, '}')
+}
+
+// decodeWireRefKey reads a reference key ({"repo","number"}) or null, refusing an
+// unknown field as the rest of the write does, so a misspelled field fails loudly
+// rather than dropping the redirect.
+func decodeWireRefKey(dec *json.Decoder) (*RefKey, error) {
+	null, err := openDelim(dec, '{')
+	if err != nil || null {
+		return nil, err
+	}
+	var k RefKey
+	for dec.More() {
+		key, err := objectKey(dec)
+		if err != nil {
+			return nil, err
+		}
+		switch key {
+		case "repo":
+			var v string
+			err = dec.Decode(&v)
+			k.Repo = cut(v, maxRefWireString)
+		case "number":
+			err = dec.Decode(&k.Number)
+		default:
+			err = fmt.Errorf("%w: unknown reference field %q", errRefWire, cut(key, 64))
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &k, closeDelim(dec, '}')
 }
 
 // decodeTime reads a time (RFC 3339, as time.Time encodes it) or null.

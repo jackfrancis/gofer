@@ -63,7 +63,18 @@ func TestDecodeRefUpdatesBounds(t *testing.T) {
 	refuse("too many summaries", `{"summaries":[`+strings.TrimSuffix(strings.Repeat("{},", MaxRefEntries+1), ",")+`]}`)
 	refuse("too many items", `{"items":[`+strings.TrimSuffix(strings.Repeat(`{"id":"a"},`, MaxRefInfoBatch+1), ",")+`]}`)
 	refuse("too many indexes", `{"items":[{"id":"a","refs":[`+strings.TrimSuffix(strings.Repeat("0,", MaxRefInfo+1), ",")+`]}]}`)
+	var over strings.Builder
+	over.WriteString(`{"items":[`)
+	for n := 0; n <= MaxRefEntries/MaxRefInfo; n++ {
+		if n > 0 {
+			over.WriteString(",")
+		}
+		over.WriteString(`{"id":"a","refs":[` + strings.TrimSuffix(strings.Repeat("0,", MaxRefInfo), ",") + `]}`)
+	}
+	over.WriteString(`]}`)
+	refuse("too many indexes across items", over.String())
 	refuse("unknown field", `{"summaries":[],"items":[],"extra":1}`)
+	refuse("unknown resolved field", `{"summaries":[{"repo":"o/r","number":1,"resolved":{"repo":"n/r","nubmer":2}}]}`)
 	refuse("unknown summary field", `{"summaries":[{"blob":[1,2,3]}]}`)
 	refuse("an overlong ID", `{"items":[{"id":"`+strings.Repeat("x", maxRefWireID+1)+`"}]}`)
 	refuse("data after the write", `{"summaries":[]} {}`)
