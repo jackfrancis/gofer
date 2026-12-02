@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -1056,6 +1057,32 @@ func moveSearch(hits []string) string {
 // to its canonical address; an empty canonical address means GitHub returns 404.
 func runMoveRefresh(t *testing.T, s *worklist.MemoryStore, involves, reviews []string, aliases map[string]string, direct map[string]string) {
 	t.Helper()
+	// Unless direct says otherwise, a read of a path answers what the searches showed
+	// there (the issue, and the pull for a pull request): GitHub serves the item a
+	// search found at its path.
+	served := map[string]string{}
+	for _, raw := range append(slices.Clone(involves), reviews...) {
+		var hit map[string]any
+		if json.Unmarshal([]byte(raw), &hit) != nil {
+			continue
+		}
+		repo := strings.TrimPrefix(fmt.Sprint(hit["repository_url"]), "https://api.github.com/repos/")
+		n := int(hit["number"].(float64))
+		issue := fmt.Sprintf("/repos/%s/issues/%d", repo, n)
+		served[issue] = raw
+		if _, pr := hit["pull_request"]; pr {
+			hit["id"] = hit["id"].(float64) + 1000 // a pull's own id is another number
+			delete(hit, "pull_request")
+			hit["head"] = map[string]any{"sha": "sha1"}
+			hit["base"] = map[string]any{"repo": map[string]any{"full_name": repo}}
+			pull, _ := json.Marshal(hit)
+			served[fmt.Sprintf("/repos/%s/pulls/%d", repo, n)] = string(pull)
+		}
+	}
+	for path, body := range direct {
+		served[path] = body
+	}
+	direct = served
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("q")
 		p := r.URL.Path
@@ -1475,5 +1502,105 @@ func TestRunIngestContestedPathReadDecidesAssignment(t *testing.T) {
 				t.Fatalf("newer direct issue assigned=%v; scored reasons=%v despite persisting direct title and timestamp", nowAssigned, got.Signals.Reasons)
 			}
 		})
+	}
+}
+
+// A first conflict at a path (no archive yet) is settled by a read of the path: a
+// lagging hit for an item no longer there never displaces the one GitHub serves.
+// (Reproduced in the PR #70 review.)
+func TestRunIngestFirstConflictIsSettledByARead(t *testing.T) {
+	s := worklist.NewMemoryStore()
+	b := prItem(1, worklist.Message{ID: "qb", Role: worklist.RoleUser, Content: "B discussion"})
+	b.GitHub.IssueID = 202
+	b.GitHub.Title = "B currently at the path"
+	b.GitHub.UpdatedAt = mustTime(tieAt)
+	b.Signals.OpenedAt = mustTime(tieOpened)
+	s.Seed("owner", b)
+	stale := moveHit(101, "o/r", 1, "A no longer at this path", tieEarlier)
+	runMoveRefresh(t, s, []string{stale}, nil, nil, map[string]string{
+		"/repos/o/r/issues/1": moveHit(202, "o/r", 1, "B currently at the path", tieAt),
+		"/repos/o/r/pulls/1":  withIssueID(tiePull(1, "B currently at the path", tieOpened, tieAt, false), 1202),
+	})
+	got := getItem(s, b.ID)
+	if got.GitHub.IssueID != 202 || len(got.Thread) != 1 {
+		t.Errorf("direct occupant=202, stored=%d (%s), conversation length=%d", got.GitHub.IssueID, got.GitHub.Title, len(got.Thread))
+	}
+}
+
+// The issue and pull reads are combined only when they name one pull request (one
+// node ID); otherwise nothing is written. (Reproduced in the PR #70 review.)
+func TestRefreshItemIssueAndPullMustNameOneItem(t *testing.T) {
+	s, a := seedMoved(t, false, false)
+	issue := strings.Replace(moveHit(101, "o/r", 1, "A is open", tieAt), `"id":101`, `"id":101,"node_id":"PR_A"`, 1)
+	pull := strings.Replace(tiePull(1, "B was merged", tieOpened, tieLater, false), `"state":"open"`, `"id":1202,"node_id":"PR_B","state":"closed","merged_at":"`+tieLater+`"`, 1)
+	srv := (&itemGitHub{}).server(t, issue, pull, "[]")
+	_ = Run(context.Background(), Params{JobType: JobIngest, ItemID: a.ID, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner"))
+	got := getItem(s, a.ID)
+	if got.GitHub.Merged || !got.OnRadar() {
+		t.Errorf("issue 101: title=%q merged=%t onRadar=%t", got.GitHub.Title, got.GitHub.Merged, got.OnRadar())
+	}
+}
+
+// An issue read answered from another repository (a transfer) is the item elsewhere:
+// a one-item refresh writes nothing under the old path. (Reproduced in the PR #70
+// review.)
+func TestRefreshItemTransferredIssueWritesNothing(t *testing.T) {
+	s := worklist.NewMemoryStore()
+	a := prItem(1)
+	a.Type = worklist.TypeIssue
+	a.GitHub.IssueID = 101
+	a.GitHub.Title = "old title"
+	a.GitHub.UpdatedAt = mustTime(tieAt)
+	a.Signals.OpenedAt = mustTime(tieOpened)
+	s.Seed("owner", a)
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case "/repos/o/r/issues/1":
+			http.Redirect(w, r, "/repos/o/other/issues/1", http.StatusMovedPermanently)
+		case "/repos/o/other/issues/1":
+			fmt.Fprintf(w, `{"id":101,"number":1,"node_id":"I_A","repository_url":"https://api.github.com/repos/o/other","html_url":"https://github.com/o/other/issues/1","title":"after transfer","state":"open","created_at":%q,"updated_at":%q}`, tieOpened, tieLater)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	_ = Run(context.Background(), Params{JobType: JobIngest, ItemID: a.ID, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner"))
+	got := getItem(s, a.ID)
+	if got.GitHub.Title == "after transfer" {
+		t.Errorf("old item written with repo=%s url=%s after outside-repo redirect", got.GitHub.Repo, got.GitHub.URL)
+	}
+}
+
+// A pending review request is carried by issue ID across a rename after a partial
+// review search. (Reproduced in the PR #70 review.)
+func TestRunIngestMovedItemKeepsItsPendingRequest(t *testing.T) {
+	s, a := seedMoved(t, false, false)
+	a.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested}
+	a.Signals.ReviewRequestedBy = "bob"
+	s.Seed("owner", a)
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "review-requested:@me"):
+			fmt.Fprint(w, `{"total_count":0,"items":[],"incomplete_results":true}`)
+		case r.URL.Path == "/search/issues" && strings.Contains(q, "is:pr") && strings.Contains(q, "involves:@me"):
+			fmt.Fprint(w, moveSearch([]string{moveHit(101, "o/new", 1, "renamed copy", tieAt)}))
+		case r.URL.Path == "/search/issues":
+			fmt.Fprint(w, moveSearch(nil))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	if err := Run(context.Background(), Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(s, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	got := getItem(s, "github:o/new#1")
+	if !slices.Contains(got.Signals.Reasons, worklist.ReasonReviewRequested) {
+		t.Errorf("new path lost pending review request: reasons=%v requester=%q", got.Signals.Reasons, got.Signals.ReviewRequestedBy)
 	}
 }

@@ -113,8 +113,9 @@ func (w WorkItem) synthesized() map[string]bool {
 
 // ApplyReplyAndChain is ApplyReply for the agent plane: in the same Store.Update that
 // stores the answer, it chains the review panel's consensus synthesis
-// (ChainSynthesis), and returns the synthesis turn's key ("" when none was chained),
-// which the caller dispatches to the default model. at stamps that turn.
-func ApplyReplyAndChain(ctx context.Context, store Store, ownerID, itemID, replyTo string, reply Message, at time.Time) (string, error) {
+// (ChainSynthesis), and returns the synthesis turn (zero when none was chained): its
+// key and the row it is on, which is where the reply landed (replyTarget), for the
+// caller to dispatch to the default model. at stamps that turn.
+func ApplyReplyAndChain(ctx context.Context, store Store, ownerID, itemID, replyTo string, reply Message, at time.Time) (TurnRef, error) {
 	return applyReply(ctx, store, ownerID, itemID, replyTo, reply, true, at)
 }

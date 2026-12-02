@@ -10,6 +10,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -368,6 +369,10 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 	})
 	return Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts, Renamed: renamed, Closed: closed, Viewer: viewer}, nil
 }
+
+// ErrItemChanged reports that the issue and pull request reads of one path named two
+// different items (the path changed hands between them): nothing was combined.
+var ErrItemChanged = errors.New("github served different items at one path between two reads")
 
 // maxPathReads caps the direct reads one fetch makes to settle a path two GitHub
 // items claim (FetchWorklistDetail).
@@ -900,6 +905,20 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 	if it.Number != number {
 		return ItemRead{}, fmt.Errorf("github answered with item %d for %d", it.Number, number)
 	}
+	if at := c.repoFromAPIURL(it.RepositoryURL); at != "" && !strings.EqualFold(at, repo) {
+		// The issue read was answered from another repository (the item was
+		// transferred, and getIssue confirmed that one public): the item is no longer
+		// at this path. Report where it is, so a caller sees the move and leaves it
+		// to a full refresh, never stores it under this path.
+		wi := it.workItem(reasonsFor(worklist.ReasonInvolved, it, viewer), time.Now().UTC())
+		wi.ID = "github:" + at + "#" + strconv.Itoa(number)
+		wi.GitHub.Repo = at
+		return ItemRead{Item: wi}, nil
+	}
+	var issueNode struct {
+		NodeID string `json:"node_id"`
+	}
+	_ = json.Unmarshal(body, &issueNode)
 	from := worklist.ReasonInvolved
 	if it.PullRequest != nil {
 		pbody, err := c.getPull(ctx, token, repo, number)
@@ -920,6 +939,16 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 		}
 		if pr.Number != number || pr.State == "" {
 			return ItemRead{}, fmt.Errorf("github answered with pull request %d (state %q) for %d", pr.Number, pr.State, number)
+		}
+		// The two reads are combined only when they name one pull request: a pull
+		// request's node ID is its issue's, so a path that changed hands between them
+		// shows as two node IDs, and nothing is combined (the stored item stands).
+		var pullNode struct {
+			NodeID string `json:"node_id"`
+		}
+		_ = json.Unmarshal(pbody, &pullNode)
+		if issueNode.NodeID != "" && pullNode.NodeID != "" && issueNode.NodeID != pullNode.NodeID {
+			return ItemRead{}, ErrItemChanged
 		}
 		issue := it
 		it = pr.searchItem

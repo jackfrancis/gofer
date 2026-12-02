@@ -322,3 +322,25 @@ func TestMergeRunItemsRelocateAtomic(t *testing.T) {
 		t.Fatalf("a held conversation was overwritten: %+v", out)
 	}
 }
+
+// A reply addressed to the row its conversation left (moved by a rename while the run
+// was in flight) lands in the moved thread. (Reproduced in the PR #70 review.)
+func TestApplyReplyFollowsAMovedConversation(t *testing.T) {
+	s := NewMemoryStore()
+	a := pathItem(101, "A", 1, 2)
+	a.Thread = []Message{{ID: "q", Role: RoleUser, Content: "Open question"}}
+	s.Seed("owner", a)
+	b := a
+	b.ID = "github:o/new#1"
+	b.GitHub.Repo = "o/new"
+	b.GitHub.Relocate = true
+	b.Thread = nil
+	writeRun(t, s, b)
+	if err := ApplyReply(context.Background(), s, "owner", a.ID, "q", Message{ID: "r", Role: RoleAgent, Content: "Answer"}); err != nil {
+		t.Fatal(err)
+	}
+	v := mustGet(t, s, b.ID)
+	if len(v.Thread) != 2 {
+		t.Errorf("reply acknowledged, new path has %d turn(s), old path has %d", len(v.Thread), len(mustGet(t, s, a.ID).Thread))
+	}
+}

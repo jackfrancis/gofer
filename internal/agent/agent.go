@@ -397,15 +397,26 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 func reconcileFetched(fetched, existing []worklist.WorkItem, reviewsComplete bool) (_ []worklist.WorkItem, carried map[string]bool) {
 	carried = make(map[string]bool)
 	prior := make(map[string]worklist.WorkItem, len(existing))
+	live := make(map[int64]worklist.WorkItem) // issue ID -> its newest live row
 	for _, it := range existing {
 		prior[it.ID] = it
+		if id := it.GitHub.IssueID; id != 0 && !strings.Contains(it.ID, "@") && (live[id].ID == "" || it.GitHub.UpdatedAt.After(live[id].GitHub.UpdatedAt)) {
+			live[id] = it
+		}
 	}
 	for i := range fetched {
 		old, ok := prior[fetched[i].ID]
 		if !ok || !sameItem(old, fetched[i]) {
-			// New work, or a different GitHub item at a reused ID: nothing of the
-			// stored item's carries over (the merge archives it, worklist.Replaces).
-			continue
+			// No row of this item at its ID: one under another (its former path, a
+			// repository renamed) is the same item, and what a refresh carries (a
+			// pending review request, the last word) is carried from it, by issue ID,
+			// whichever snapshot supplies the title and state. Otherwise new work, or
+			// a different GitHub item at a reused ID: nothing of the stored item's
+			// carries over (the merge archives it).
+			old, ok = live[fetched[i].GitHub.IssueID]
+			if !ok || fetched[i].GitHub.IssueID == 0 || old.ID == fetched[i].ID {
+				continue
+			}
 		}
 		fetched[i].Thread = old.Thread
 		fetched[i].ThreadReadAt = old.ThreadReadAt
@@ -998,13 +1009,18 @@ func confirmReturns(ctx context.Context, gh *github.Client, token string, fetche
 	for _, it := range existing {
 		stored[it.ID] = it
 	}
+	// Every observation of another GitHub item than the one stored at its path is
+	// settled by a read of the path, the first conflict there included, not only an
+	// item archived from it: a lagging search names an item no longer there. An
+	// observation recording no issue ID (from before GitHub's ID was read) cannot be
+	// matched by a read, so only an archived one is contested (and dropped).
 	contested := func(obs worklist.WorkItem) bool {
 		cur, ok := stored[obs.ID]
 		if !ok || sameItem(cur, obs) {
 			return false
 		}
 		_, archived := worklist.FindArchive(existing, obs)
-		return archived
+		return archived || obs.GitHub.IssueID != 0
 	}
 	type candidate struct {
 		obs   worklist.WorkItem
@@ -1073,6 +1089,12 @@ func confirmReturns(ctx context.Context, gh *github.Client, token string, fetche
 					if r, rok := occupantState(it, cur, read.OthersDraft, now); rok {
 						res.retired = append(res.retired, r)
 					}
+				case it.GitHub.IssueID != 0 && it.GitHub.IssueID == c.obs.GitHub.IssueID:
+					// The observed item is at the path now, displacing the stored one
+					// (archived by the merge): written as the read shows it, with the
+					// search's membership kept apart (returning, with no archive).
+					replaced, _ = returning(it, worklist.WorkItem{}, c.obs, read.OthersDraft, login, reviewsComplete, now)
+					ok = true
 				}
 			}
 		}

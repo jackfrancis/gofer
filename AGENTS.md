@@ -131,7 +131,9 @@ neither is kept and the fetch counts as incomplete (the review search too). Inge
 marks each observation whose issue ID a stored row under another ID records
 (`agent.relocate`, `GitHubRef.Relocate`, write-only), and the merge
 (`worklist.MergeRunItems`) moves the item's thread, read cursor, hidden flag and
-creation time to it from the row that holds them, chosen by issue ID inside the
+creation time to it from the row that holds them (what a refresh carries, such as a pending review
+request after a partial review search, comes from that item's live row by issue ID,
+`agent.reconcileFetched`), chosen by issue ID inside the
 store's transaction (`worklist.HoldsOwnerState` on the full rows, never the run's
 threadless read; a live row before an archive, so a source archived by an earlier
 write-back chunk of the same refresh is still found; an empty archive of the item at
@@ -272,7 +274,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   (a later one proves activity, not the path; a repository moved back onto a path
   updates none of its items). A full refresh settles every such observation, search
   hit or draft, by a direct read (`agent.confirmReturns`, within the tie reads'
-  reserve), matched by issue ID to the history of the item it names, with the usual
+  reserve), and so every observation recording an issue ID of another item than the
+  one stored at its path, the first conflict there included (no archive yet): a
+  lagging hit never displaces the item GitHub serves, and a failed or unreached read
+  keeps the stored item. A read naming the observed item displaces the stored one,
+  written as the read shows it (`agent.returning` with no archive). Each read is
+  matched by issue ID to the history of the item it names, with the usual
   state rules (`newerState`: a merge is final, an older answer never rolls a
   recorded state back): naming the archived item, it is written back with AtPath in
   the newer of the read's and the archive's states (`agent.returning`), the
@@ -307,7 +314,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`WorkItem.OnRadar`), and no bulk action (Review all, the second-opinion batch)
   draws from them. A
   run adds a thread turn only through `POST /agent/worklist/reply`
-  (`worklist.AppendReply`). A write-back that carries no model proposal or research
+  (`worklist.AppendReply`). A reply lands on the row holding its turn
+  (`worklist.replyTarget`): the addressed row, or, when its conversation moved while
+  the run was in flight (a rename), the row recording the same issue ID (that row's,
+  or an item archived from it) whose thread holds the turn by its own ID, never a
+  legacy position key; the chained synthesis is dispatched for that row. A write-back that carries no model proposal or research
   adjustment (`Signals.Proposed` / `Signals.Research`) keeps the stored one
   (`worklist.KeepModelSignals`), and every workload pass sends only the model signal
   it derived (ingest and enrich none, rank only the proposal), never the copy it
@@ -723,7 +734,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   issue and, for a pull request, the pull directly (`github.Client.FetchItem`, behind
   the public-only gate; no search), keeping the stored ID. Every field the pull and
   the issue share (state, merge, draft, title, labels, assignees, author, comments,
-  update time) comes from the pull, read after the issue, so one that changes
+  update time) comes from the pull, read after the issue, but only when both name
+  one pull request (the same node ID; otherwise `github.ErrItemChanged`, and nothing
+  is written), and an issue read answered from another repository (a transfer) is
+  reported there, so nothing is written under the old path; one that changes
   between the reads is never recorded half from each and a lagging issue answer
   never stamps its older fields with the pull's newer time (the issue supplies only
   reactions); a review
@@ -742,7 +756,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`Ingestor.LocalItemRefresh`, in memory, so a run restored after a restart counts
   as a whole refresh); `reload.js` makes every poll decide them: disabled while a run
   is in flight, all back to idle once none is (a pending run that was refused ends
-  nothing, so nothing reloads). The radar's redirect names the clicked row (`#item-<hex id>`,
+  nothing, so nothing reloads). A refresh the backend certainly refused
+  (`ingest.ErrNotAccepted`) returns to the page with `refresh_refused`, which says
+  nothing started and to try again (`pageData.RefreshRefused`); another refresh
+  already running, or an unknown acceptance, has nothing of its own to report. The radar's redirect names the clicked row (`#item-<hex id>`,
   `webui.itemAnchor`); the thread's ends in `threadEnd`, like every redirect back to
   a thread. On the thread the button sits in the item's row atop the page
   (`webui.threadRow`, `pageData.ThreadRefresh`), with a note while a refresh runs.

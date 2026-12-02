@@ -500,12 +500,13 @@ func ApplyReply(ctx context.Context, store Store, ownerID, itemID, replyTo strin
 
 // applyReply is ApplyReply, chaining the review panel's synthesis when chain is set
 // (ApplyReplyAndChain).
-func applyReply(ctx context.Context, store Store, ownerID, itemID, replyTo string, reply Message, chain bool, at time.Time) (string, error) {
-	var synth string
+func applyReply(ctx context.Context, store Store, ownerID, itemID, replyTo string, reply Message, chain bool, at time.Time) (TurnRef, error) {
+	var synth TurnRef
 	err := store.Update(ctx, ownerID, func(current []WorkItem) ([]WorkItem, error) {
-		synth = ""
+		synth = TurnRef{}
+		target := replyTarget(current, itemID, replyTo)
 		for i := range current {
-			if current[i].ID != itemID {
+			if current[i].ID != target {
 				continue
 			}
 			changed, err := AppendReply(&current[i], replyTo, reply)
@@ -513,16 +514,53 @@ func applyReply(ctx context.Context, store Store, ownerID, itemID, replyTo strin
 				return nil, err
 			}
 			if chain {
-				synth, _ = ChainSynthesis(&current[i], replyTo, at)
+				if key, _ := ChainSynthesis(&current[i], replyTo, at); key != "" {
+					synth = TurnRef{Item: target, Turn: key}
+				}
 			}
 			return current[i : i+1], nil
 		}
 		return nil, nil // item gone
 	})
 	if err != nil {
-		return "", err
+		return TurnRef{}, err
 	}
 	return synth, nil
+}
+
+// replyTarget is the ID of the row a reply to turn replyTo, addressed to itemID,
+// belongs on: itemID, unless its row does not hold that turn and the turn, named by
+// its own ID (never a legacy position key, which every thread repeats), is in the
+// thread of a row recording the GitHub issue ID that itemID's row, or an item archived
+// from it, records: the conversation moved there (MergeRunItems, Relocate) while the
+// run that answers it was in flight. One conversation is in one place, and a reply is
+// never attached to another item, whatever took the path since.
+func replyTarget(current []WorkItem, itemID, replyTo string) string {
+	issues := make(map[int64]bool)
+	for _, it := range current {
+		if it.ID == itemID {
+			if _, ok := it.TurnIndex(replyTo); ok {
+				return itemID
+			}
+		}
+		if (it.ID == itemID || strings.HasPrefix(it.ID, itemID+"@")) && it.GitHub.IssueID != 0 {
+			issues[it.GitHub.IssueID] = true
+		}
+	}
+	if replyTo == "" || strings.HasPrefix(replyTo, "pos:") || len(issues) == 0 {
+		return itemID
+	}
+	for _, it := range current {
+		if it.ID == itemID || !issues[it.GitHub.IssueID] {
+			continue
+		}
+		for _, m := range it.Thread {
+			if m.ID == replyTo {
+				return it.ID
+			}
+		}
+	}
+	return itemID
 }
 
 // carriedCIRead takes the write-only CIRead, CIReadBase and CIReadRev off a

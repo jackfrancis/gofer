@@ -319,3 +319,36 @@ func TestThreadReadsRefreshStateBeforeTheItem(t *testing.T) {
 		t.Fatalf("the old item renders without a watch, so it never reloads:\n%s", out)
 	}
 }
+
+// A refresh the backend certainly refused says so on the page it returns to, apart
+// from the no-op while another refresh runs. (Reproduced in the PR #70 review.)
+type refusingItemDispatcher struct{ specDispatcher }
+
+func (*refusingItemDispatcher) Submit(context.Context, ingest.RunSpec) (string, error) {
+	return "", ingest.ErrNotAccepted
+}
+func TestRefreshItemRefusedIsShown(t *testing.T) {
+	one := ghItem(1, "One")
+	st := worklist.NewMemoryStore()
+	st.Seed(owner, one)
+	ig := ingest.New(&refusingItemDispatcher{}, "", "", nil, "", "")
+	h := New(fakeSessions{&session.User{ID: owner}}, st, ig, nil, true, nil)
+	req := httptest.NewRequest(http.MethodPost, "/items/refresh-item", strings.NewReader(url.Values{"id": {one.ID}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.RefreshItem(rec, req)
+	done, active := ig.LocalRefreshState(owner)
+	if rec.Code == 303 && rec.Header().Get("Location") == "/#"+itemAnchor(one.ID) && !active && done == 0 {
+		t.Errorf("definite refusal: got ordinary redirect %s, no active run, version %d", rec.Header().Get("Location"), done)
+	}
+	page := httptest.NewRecorder()
+	h.Index(page, httptest.NewRequest(http.MethodGet, rec.Header().Get("Location"), nil))
+	if !strings.Contains(page.Body.String(), "gofer could not start that refresh") {
+		t.Fatal("the radar does not say the refresh was refused")
+	}
+	plain := httptest.NewRecorder()
+	h.Index(plain, httptest.NewRequest(http.MethodGet, "/", nil))
+	if strings.Contains(plain.Body.String(), "gofer could not start that refresh") {
+		t.Fatal("the refusal shows on a plain radar")
+	}
+}

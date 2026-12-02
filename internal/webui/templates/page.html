@@ -94,6 +94,7 @@
       <p><a href="/">&larr; Back to radar</a></p>
       {{/* The item as its radar row shows it (hidden or not), without the radar's own controls. */}}
       <div class="zz-thread-head">{{if .Item.Meta.HiddenAt.IsZero}}{{template "item" (threadRow .)}}{{else}}{{template "hiddenItem" (threadRow .)}}{{end}}</div>
+      {{if .RefreshRefused}}<p class="zz-stalled" role="alert">gofer could not start that refresh: the agent runtime refused it, so nothing is refreshing. Try again. <a href="/items/thread?id={{.Item.ID | urlquery}}">Dismiss</a></p>{{end}}
       {{/* What became of the confirmation this page was reached from. It holds the redirect's anchor then, so the browser lands here, not on whatever receipt the thread shows now. */}}
       {{with .ReceiptNote}}<div class="zz-stalled" id="pending-review" role="alert">
         <p>{{.}}</p>
@@ -382,6 +383,7 @@
           </form>
           {{end}}
           <p class="zz-count"><span data-search-total>{{if .Filtered}}{{len .Items}} of {{.TotalItems}} items{{else}}{{len .Items}} item{{if ne (len .Items) 1}}s{{end}}{{end}} on your radar</span><span data-search-count hidden></span>{{if .WatchRefresh}}<span data-refreshing role="status"{{if not .Refreshing}} hidden{{end}}> · refreshing from GitHub…</span>{{end}}</p>
+          {{if .RefreshRefused}}<p class="zz-stalled" role="alert">gofer could not start that refresh: the agent runtime refused it, so nothing is refreshing. Try again. <a href="/">Dismiss</a></p>{{end}}
         </div>
         <div class="zz-toolbar-actions">
           <form method="post" action="/items/refresh">

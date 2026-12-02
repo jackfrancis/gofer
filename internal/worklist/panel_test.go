@@ -109,7 +109,8 @@ func TestApplyReplyAndChainOnce(t *testing.T) {
 	s := NewMemoryStore()
 	th := panelThread()[:3]
 	s.Seed("u1", WorkItem{ID: "a", Type: TypePullRequest, Thread: th})
-	key, err := ApplyReplyAndChain(ctx, s, "u1", "a", "p1", Message{ID: "r2", Content: "blind review", At: t2}, t2)
+	ref, err := ApplyReplyAndChain(ctx, s, "u1", "a", "p1", Message{ID: "r2", Content: "blind review", At: t2}, t2)
+	key := ref.Turn
 	if err != nil || key == "" {
 		t.Fatalf("want a synthesis turn, got %q, %v", key, err)
 	}
@@ -117,7 +118,7 @@ func TestApplyReplyAndChainOnce(t *testing.T) {
 		{ID: "r2", Content: "blind review", At: t2},          // a resend
 		{ID: "r3", Content: "a late retry's answer", At: t2}, // a second answer
 	} {
-		if k, err := ApplyReplyAndChain(ctx, s, "u1", "a", "p1", again, t2); err != nil || k != "" {
+		if k, err := ApplyReplyAndChain(ctx, s, "u1", "a", "p1", again, t2); err != nil || k.Turn != "" {
 			t.Fatalf("a second delivery must chain nothing, got %q, %v", k, err)
 		}
 	}

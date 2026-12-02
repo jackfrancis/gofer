@@ -309,6 +309,7 @@ type pageData struct {
 	PollSecs, IdlePollSecs   int                       // worklist: how often reload.js polls while a refresh runs, and while none does
 	FallbackURL              string                    // no script: where the <noscript> refresh goes (worklist: while a refresh runs, refreshCheck; thread: the thread itself, without threadEnd, with refreshCheck while a refresh runs)
 	ItemRefresh              bool                      // each item on the radar offers its own refresh (ItemRefresher)
+	RefreshRefused           bool                      // the item refresh this page returned from was refused by the backend (refreshRefused)
 	RefreshingItem           string                    // the item an in-flight one-item refresh covers, if any (ItemRefresher.LocalItemRefresh)
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
 	ReplyStalled             bool                      // a pending reply has not arrived within reviewStaleAfter (thread view)
@@ -368,6 +369,7 @@ type pageData struct {
 // ranked worklist.
 func (h *Handler) Index(w http.ResponseWriter, r *http.Request) {
 	data, status := h.view(r)
+	data.RefreshRefused = data.View == "worklist" && r.URL.Query().Get(refreshRefused) != ""
 	if data.CommentConnected || data.CommentTokensAllowed {
 		// The comment and token forms post same-origin only; this lets them send their
 		// real Origin on a browser without fetch metadata (see sameOrigin).
@@ -414,6 +416,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 				data.WatchRefresh, data.RefreshDone, data.Refreshing = true, rr.done, rr.active
 				data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
 			}
+			data.RefreshRefused = r.URL.Query().Get(refreshRefused) != ""
 			data.SecondOpinionEnabled = h.secondOpinionEnabled() && len(data.SecondOpinionOptions) > 0
 			data.SignInRequired = h.signInRequired(r, user)
 			now := h.now().UTC()
@@ -879,7 +882,16 @@ func (h *Handler) RefreshItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if ir, ok := h.pipeline.(ItemRefresher); ok && id != "" {
 		if it, found, err := h.store.Get(r.Context(), user.ID, id); err == nil && found && refreshable(it) {
-			_ = ir.RefreshItem(r.Context(), user.ID, id)
+			if err := ir.RefreshItem(r.Context(), user.ID, id); errors.Is(err, ingest.ErrNotAccepted) {
+				// The backend certainly refused it: nothing runs and no version will
+				// move, so the page says so and offers the button again. Another
+				// refresh already running, or an unknown acceptance, starts nothing to
+				// report: the page's own refresh state shows those.
+				back = "/?" + refreshRefused + "=1#" + itemAnchor(id)
+				if r.FormValue("back") == "thread" {
+					back = "/items/thread?id=" + url.QueryEscape(id) + "&" + refreshRefused + "=1" + threadEnd
+				}
+			}
 		}
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
@@ -1564,6 +1576,10 @@ var commentNotices = map[string]string{
 // asks the backend whether the refresh ended (within statusTimeout) instead of using
 // only local state, so the fallback stops once the run has ended.
 const refreshCheck = "refresh"
+
+// refreshRefused is the query parameter of the page an item refresh returns to when
+// the backend refused it (ingest.ErrNotAccepted): the page says nothing started.
+const refreshRefused = "refresh_refused"
 
 // statusTimeout bounds RefreshStatus's read of the run's status from the backend. A
 // read that does not finish in time counts as still in flight, so the page polls
