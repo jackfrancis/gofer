@@ -76,6 +76,30 @@ type FollowUpRefresher interface {
 	RefreshFollowUp(ctx context.Context, ownerID string) error
 }
 
+// refreshAfterPost asks for a GitHub refresh of ownerID's worklist once gofer has
+// posted to GitHub for them (a comment, an Approve PR approval, a submitted review),
+// or may have (an unknown outcome), so the radar catches up with what was posted:
+// whose turn it is, the review button. It runs in the background and never delays
+// the response. Like Unhide, it owes the owner a run (FollowUpRefresher) rather than
+// asking for one: an ingest run already in flight may have read GitHub before the
+// post, so only a run reserved after it counts. A Pipeline without it gets a plain
+// Refresh. Creating a pending review asks for none: only its author sees it, and no
+// refresh reads it.
+func (h *Handler) refreshAfterPost(ctx context.Context, ownerID string) {
+	ctx = context.WithoutCancel(ctx)
+	h.background(func() {
+		var err error
+		if f, ok := h.pipeline.(FollowUpRefresher); ok {
+			err = f.RefreshFollowUp(ctx, ownerID)
+		} else {
+			err = h.pipeline.Refresh(ctx, ownerID)
+		}
+		if err != nil {
+			slog.WarnContext(ctx, "refresh after posting to GitHub not started", "user", ownerID, "err", err)
+		}
+	})
+}
+
 // Pipeline triggers a user's backfill when the worklist is empty, schedules an
 // assistant turn for the Discuss action, and launches a concurrent batch of review
 // turns for the "Review all PRs" action. It is the same Ingestor the JSON API uses.
@@ -115,6 +139,7 @@ type Handler struct {
 	epoch       [8]byte       // this process's part of every comment form key
 	keySecret   [32]byte      // binds a comment form key to its account (comment.go)
 	now         func() time.Time
+	background  func(func()) // runs work off the request (refreshAfterPost); tests run it inline
 }
 
 // New builds the UI handler. The embedded templates are parsed once; a parse
@@ -136,6 +161,7 @@ func New(sessions Sessions, store worklist.Store, pipeline Pipeline, providers P
 		epoch:       newEpoch(),
 		keySecret:   newKeySecret(),
 		now:         time.Now,
+		background:  func(f func()) { go f() },
 	}
 	if rc, ok := providers.(Reconnector); ok {
 		h.reconnect = rc

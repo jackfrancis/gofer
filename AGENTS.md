@@ -912,6 +912,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   the fallback result page alike (`submittedReceipt`), keeping the saved body
   copyable after a submission elsewhere; a lost answer records nothing, and the next
   click reads the review again.
+- Every post gofer makes to GitHub for the user starts a GitHub refresh in the
+  background (`webui.Handler.refreshAfterPost`): a bulk comment or Approve PR batch
+  that posted anything or has an unknown outcome (an approval only follows a posted
+  comment), and a receipt's Submit review that submitted or may have. It owes the
+  owner a run (`Ingestor.RefreshFollowUp`, as Unhide does), since an ingest run
+  already in flight may have read GitHub before the post, and never delays the
+  response. Creating a pending review asks for none: only its author sees it, and no
+  refresh reads it. A new web-tier write to GitHub calls it too.
 - Approve PR (ADR 0012, `internal/comment/approve.go`, `ghcomment.Approvable`/
   `Approve`): the bulk comment box shows it beside Post while the comment asks for an
   approval (`comment.ApprovalWords`: "lgtm", "approve" or "/hold cancel" in any

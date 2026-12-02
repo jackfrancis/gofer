@@ -825,6 +825,9 @@ func (h *Handler) SubmitDraftReview(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	res, err := rs.SubmitReview(ctx, user.ID, sub)
 	slog.InfoContext(ctx, "submit pending review", "user", user.ID, "submitted", res.Submitted, "unknown", res.Unknown, "gone", res.Gone, "approve", approve)
+	if err == nil && (res.Submitted || res.Unknown) {
+		h.refreshAfterPost(ctx, user.ID)
+	}
 	mark := ""
 	switch {
 	case errors.Is(err, comment.ErrNotConnected):
