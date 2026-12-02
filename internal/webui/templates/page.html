@@ -412,6 +412,13 @@
             <input class="zz-search-input" type="search" placeholder="Search titles" aria-label="Search item titles" autocomplete="off" spellcheck="false" data-search-input title="Show only items whose title contains this text (press / to jump here). Bulk actions still cover every item the project, label and author filters select.">
           </form>
           {{end}}
+          {{if .AddWorkEnabled}}
+          {{/* Add Work (addwork.go): any open issue or pull request on a public repository joins the radar and stays while it is open. Not data-reload-free: unsent text holds off a reload. */}}<form class="zz-addwork" method="post" action="/items/add">
+            <input class="zz-addwork-input" type="text" name="ref" value="{{.AddWorkRef}}" placeholder="GitHub issue or pull request link, or owner/repo#123" aria-label="GitHub issue or pull request to add" autocomplete="off" spellcheck="false" required maxlength="512">
+            <button class="btn btn-sm" type="submit" title="Add this open issue or pull request to your radar; gofer keeps it there while it is open">Add Work</button>
+          </form>
+          {{with .AddWorkNotice}}<p class="zz-addwork-note{{if $.AddWorkFailed}} zz-addwork-note--failed{{end}}" role="{{if $.AddWorkFailed}}alert{{else}}status{{end}}">{{.}}</p>{{end}}
+          {{end}}
           <p class="zz-count"><span data-search-total>{{if .Filtered}}{{len .Items}} of {{.TotalItems}} items{{else}}{{len .Items}} item{{if ne (len .Items) 1}}s{{end}}{{end}} on your radar</span><span data-search-count hidden></span>{{if .WatchRefresh}}<span data-refreshing role="status"{{if not .Refreshing}} hidden{{end}}> · refreshing from GitHub…</span>{{end}}</p>
         </div>
         <div class="zz-toolbar-actions">

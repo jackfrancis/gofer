@@ -1,0 +1,116 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackfrancis/gofer/internal/github"
+	"github.com/jackfrancis/gofer/internal/worklist"
+)
+
+const (
+	// addedConcurrency bounds the added items read at once.
+	addedConcurrency = 8
+	// addedReserve is the slice of the run's remaining time the reads of added items
+	// leave for writing the fetch back, as the visibility checks do.
+	addedReserve = 30 * time.Second
+)
+
+// itemReader reads one issue or pull request directly (github.Client.Item).
+type itemReader interface {
+	Item(ctx context.Context, token, repo string, number int, viewer string) (worklist.WorkItem, error)
+}
+
+// addedReads is what reading the owner's added items found.
+type addedReads struct {
+	// open holds the items GitHub showed open, mapped as search hits, for ingest to
+	// reconcile with the rest of the fetch.
+	open []worklist.WorkItem
+	// retired holds the write-backs retiring the items GitHub showed closed (with
+	// the state it showed) or definitely gone (github.ErrItemGone).
+	retired []worklist.WorkItem
+	// unread counts the items left as stored: the read failed for another reason,
+	// or the run ran out of time.
+	unread int
+}
+
+// readAdded reads, one request each, every open item the owner added by hand
+// (worklist.WorkItem.AddedAt) that the fetch did not return (fetched is every hit,
+// stale copies included). The searches cannot be trusted to find an added item (it
+// may not involve the owner at all), so it is never retired for being absent from
+// them (retireMissing and retireDrafts skip it): only GitHub's own answer that it is
+// closed or gone retires it, whether or not the fetch was complete. A read that
+// fails otherwise leaves the item as stored until the next refresh. Hidden added
+// items are read too, so one that closes leaves the hidden section.
+func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched, existing []worklist.WorkItem, now time.Time) addedReads {
+	seen := make(map[string]bool, len(fetched))
+	for _, it := range fetched {
+		seen[it.ID] = true
+	}
+	var todo []worklist.WorkItem
+	for _, it := range existing {
+		if it.Source == "github" && it.IsAdded() && it.Meta.CompletedAt.IsZero() && !seen[it.ID] {
+			todo = append(todo, it)
+		}
+	}
+	var out addedReads
+	if len(todo) == 0 {
+		return out
+	}
+	rctx, cancel := reserveContext(ctx, addedReserve)
+	defer cancel()
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, addedConcurrency)
+	)
+	for _, stored := range todo {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			var (
+				got worklist.WorkItem
+				err = rctx.Err()
+			)
+			if err == nil {
+				got, err = gh.Item(rctx, token, stored.GitHub.Repo, stored.GitHub.Number, viewer)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case errors.Is(err, github.ErrItemGone):
+				out.retired = append(out.retired, retire(stored, now))
+			case err != nil:
+				out.unread++
+			case got.ID != stored.ID:
+				// The item now answers under another repository (renamed, or the issue
+				// transferred): the stored row no longer names it.
+				out.retired = append(out.retired, retire(stored, now))
+			case got.GitHub.State != "open":
+				it := stored
+				it.GitHub.State = got.GitHub.State
+				it.GitHub.StateReason = got.GitHub.StateReason
+				it.GitHub.Merged = got.GitHub.Merged
+				it.GitHub.Title = got.GitHub.Title
+				if got.GitHub.UpdatedAt.After(it.GitHub.UpdatedAt) {
+					it.GitHub.UpdatedAt = got.GitHub.UpdatedAt
+				}
+				out.retired = append(out.retired, retire(it, now))
+			default:
+				out.open = append(out.open, got)
+			}
+		}()
+	}
+	wg.Wait()
+	// The reads finish in any order; keep the write-back's order stable.
+	byID := func(a, b worklist.WorkItem) int { return strings.Compare(a.ID, b.ID) }
+	slices.SortFunc(out.open, byID)
+	slices.SortFunc(out.retired, byID)
+	return out
+}

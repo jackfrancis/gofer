@@ -543,11 +543,17 @@ func (c *Client) getHeader(ctx context.Context, token, path string) ([]byte, htt
 			return nil, nil, err
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, nil, fmt.Errorf("status %d", resp.StatusCode)
+			return nil, nil, &StatusError{Code: resp.StatusCode}
 		}
 		return body, resp.Header, nil
 	}
 }
+
+// StatusError is an API answer other than 200 to a GET. Its text is only the
+// status, as before it had a type.
+type StatusError struct{ Code int }
+
+func (e *StatusError) Error() string { return fmt.Sprintf("status %d", e.Code) }
 
 func isRedirect(status int) bool {
 	switch status {

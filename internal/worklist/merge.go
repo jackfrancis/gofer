@@ -17,7 +17,8 @@ import (
 // A run OWNS what it derives from the source: the GitHub reference, type, signals,
 // the scoring metadata, and whether the item is completed. The OWNER's state always
 // comes from the stored item: the conversation thread (its messages and their hidden
-// flags), the read cursor, the hidden-item flag, and when gofer first saw the item.
+// flags), the read cursor, the hidden-item flag, whether the owner added the item
+// by hand (AddedAt), and when gofer first saw the item.
 // A run adds to the thread only through AppendReply, and never changes the
 // hidden-item flag. While an item is hidden, a write-back keeps only the run's
 // GitHub fields, completion and labels: its signals and scoring are stripped
@@ -62,6 +63,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.ThreadReadAt = time.Time{}
 			it.ThreadReadThrough = ""
 			it.Meta.HiddenAt = time.Time{}
+			it.AddedAt = time.Time{}
 			it.Projected = nil
 			read, readBase, readRev := carriedCIRead(&it)
 			SettleCI(&it, WorkItem{}, read, readBase, readRev)
@@ -74,6 +76,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		it.ThreadReadAt = old.ThreadReadAt
 		it.ThreadReadThrough = old.ThreadReadThrough
 		it.Meta.HiddenAt = old.Meta.HiddenAt
+		it.AddedAt = old.AddedAt
 		if !old.CreatedAt.IsZero() {
 			it.CreatedAt = old.CreatedAt
 		}

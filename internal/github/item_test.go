@@ -1,0 +1,57 @@
+package github
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"testing"
+
+	"github.com/jackfrancis/gofer/internal/github/githubtest"
+	"github.com/jackfrancis/gofer/internal/worklist"
+)
+
+func TestItem(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/priv":
+			_, _ = w.Write([]byte(`{"id":2,"full_name":"o/priv","private":true}`))
+		case "/repos/o/r/issues/5":
+			_, _ = w.Write([]byte(`{"number":5,"title":"T","html_url":"https://github.com/o/r/pull/5","state":"open","draft":true,
+				"repository_url":"https://api.github.com/repos/o/r","user":{"login":"other"},"assignees":[{"login":"Me"}],"pull_request":{"url":"x"}}`))
+		case "/repos/o/r/issues/6":
+			w.WriteHeader(http.StatusGone)
+		case "/repos/o/r/issues/7":
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) }).ServeHTTP(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := NewClient(srv.Client(), srv.URL)
+	it, err := c.Item(context.Background(), "tok", "o/r", 5, "me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it.ID != "github:o/r#5" || !it.GitHub.Draft || it.Type != worklist.TypePullRequest ||
+		!slices.Equal(it.Signals.Reasons, []worklist.Reason{worklist.ReasonAdded, worklist.ReasonAssignee}) {
+		t.Errorf("item: %+v", it)
+	}
+	for _, tc := range []struct {
+		repo string
+		n    int
+		gone bool
+	}{
+		{"o/r", 4, true},    // 404
+		{"o/r", 6, true},    // 410
+		{"o/priv", 1, true}, // private
+		{"o/r", 7, false},   // a server error says nothing
+		{"not a repo", 1, true},
+	} {
+		_, err := c.Item(context.Background(), "tok", tc.repo, tc.n, "me")
+		if err == nil || errors.Is(err, ErrItemGone) != tc.gone {
+			t.Errorf("%s#%d: %v, gone want %v", tc.repo, tc.n, err, tc.gone)
+		}
+	}
+}

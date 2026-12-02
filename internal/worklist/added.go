@@ -1,0 +1,133 @@
+package worklist
+
+import (
+	"slices"
+	"strconv"
+	"time"
+)
+
+// Add Work: the owner names any open issue or pull request on a public repository,
+// and gofer keeps it on the radar while it stays open, whether or not the searches
+// that fill the radar return it. The web tier confirms the item on GitHub, then
+// stores it with AddItem, flagged AwaitingRefresh like an unhidden item, and asks
+// for a refresh, which fills in its signals and score. From then on ingest reads
+// every open added item the searches did not return directly, by repository and
+// number, and retires it only once GitHub says it is closed or gone, never for
+// being absent from a search. AddedAt is the owner's state (MergeRunItems keeps the
+// stored one), so no run can add an item or stop tracking one.
+
+// MaxAddedItems bounds the open items an owner may have added: ingest reads each
+// one the searches did not return with a request of its own on every refresh.
+const MaxAddedItems = 100
+
+// IsAdded reports whether the owner added the item by hand (AddedAt).
+func (w WorkItem) IsAdded() bool { return !w.AddedAt.IsZero() }
+
+// GitHubItemID is the work item ID of issue or pull request number in repo
+// ("owner/name", as GitHub spells it), the form ingest gives every search hit.
+func GitHubItemID(repo string, number int) string {
+	return "github:" + repo + "#" + strconv.Itoa(number)
+}
+
+// AddOutcome says what AddItem did.
+type AddOutcome int
+
+const (
+	// AddNew stored the item as new, awaiting its first refresh.
+	AddNew AddOutcome = iota
+	// AddReturned brought back an item gofer had retired (it left the searches, or
+	// closed and has since reopened), awaiting a refresh.
+	AddReturned
+	// AddKept marked an item already on the radar as added, so it stays there while
+	// open whatever the searches return. Its signals and score are untouched.
+	AddKept
+	// AddAlready changed nothing: the item is already added and on the radar.
+	AddAlready
+	// AddHidden changed nothing: the owner hid the item, and only Unhide brings it
+	// back.
+	AddHidden
+	// AddFull changed nothing: the owner already has MaxAddedItems open added items.
+	AddFull
+)
+
+// Changed reports whether the outcome wrote the item.
+func (o AddOutcome) Changed() bool { return o == AddNew || o == AddReturned || o == AddKept }
+
+// AddItem applies the owner's Add Work to their current items, for Store.Update:
+// fresh is the item as GitHub showed it a moment ago (open, on a public repository,
+// with its ID from GitHubItemID), carrying its GitHub fields and the reasons and
+// labels its payload proves. It returns the items to write (none when nothing
+// changed) and what it did.
+//
+// A new item, or a retired one coming back, is stored with no score, flagged
+// AwaitingRefresh until the refresh the caller asks for writes it back. A stored item
+// keeps its thread, read cursor and creation time; a retired one's CI summary is
+// kept marked Stale, as unhiding keeps it, and its review mark is dropped until
+// enrich reads it again. An item on the radar keeps everything but gains the mark.
+func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddOutcome) {
+	open := 0
+	idx := -1
+	for i, it := range current {
+		if it.ID == fresh.ID {
+			idx = i
+		}
+		if it.IsAdded() && it.Meta.CompletedAt.IsZero() {
+			open++
+		}
+	}
+	if idx >= 0 {
+		it := current[idx]
+		switch {
+		case it.IsHidden():
+			return nil, AddHidden
+		case it.OnRadar() && it.IsAdded():
+			return nil, AddAlready
+		}
+		if !(it.IsAdded() && it.Meta.CompletedAt.IsZero()) && open >= MaxAddedItems {
+			return nil, AddFull
+		}
+		it.AddedAt = at
+		if it.OnRadar() {
+			if !slices.Contains(it.Signals.Reasons, ReasonAdded) {
+				it.Signals.Reasons = append(slices.Clone(it.Signals.Reasons), ReasonAdded)
+			}
+			return []WorkItem{it}, AddKept
+		}
+		// Retired: back on the radar with GitHub's current fields and no judgment
+		// until the refresh writes it back.
+		ci := it.GitHub.CI
+		it.Type = fresh.Type
+		it.GitHub = fresh.GitHub
+		if ci != nil && it.Type == TypePullRequest {
+			c := cloneCI(ci)
+			c.Stale = true
+			it.GitHub.CI = c
+		}
+		it.GitHub.MyReview = nil // enrich reads it again; the old one may name an old head
+		it.Signals = addedSignals(fresh.Signals)
+		it.Meta = Metadata{AwaitingRefresh: true}
+		it.UpdatedAt = at
+		return []WorkItem{it}, AddReturned
+	}
+	if open >= MaxAddedItems {
+		return nil, AddFull
+	}
+	it := fresh
+	it.Thread, it.ThreadReadAt, it.ThreadReadThrough, it.Projected = nil, time.Time{}, "", nil
+	it.GitHub.CI, it.GitHub.MyReview = nil, nil
+	it.Signals = addedSignals(fresh.Signals)
+	it.Meta = Metadata{AwaitingRefresh: true}
+	it.AddedAt = at
+	it.CreatedAt, it.UpdatedAt = at, at
+	return []WorkItem{it}, AddNew
+}
+
+// addedSignals keeps of s what an item awaiting its refresh carries: the reasons,
+// with ReasonAdded among them, and the labels (display data).
+func addedSignals(s Signals) Signals {
+	reasons := slices.Clone(s.Reasons)
+	if !slices.Contains(reasons, ReasonAdded) {
+		reasons = append(reasons, ReasonAdded)
+	}
+	return Signals{Reasons: reasons, Labels: slices.Clone(s.Labels)}
+}

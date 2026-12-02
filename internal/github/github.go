@@ -148,6 +148,9 @@ type Fetch struct {
 	// repository that is private, gone or unanswered is evidence of nothing, and an
 	// unanswered check also makes the fetch incomplete, as for a hit.
 	OthersDrafts map[string]worklist.WorkItem
+	// Viewer is the login the searches ran as, for reading the items the owner added
+	// by hand (Client.Item) the way a hit is read.
+	Viewer string
 }
 
 // FetchWorklistDetail is FetchWorklist, also reporting whether the review-request
@@ -233,7 +236,7 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
-	return Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts}, nil
+	return Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts, Viewer: viewer}, nil
 }
 
 // newerState reports whether search hit a, for the same item as b, is its newer
