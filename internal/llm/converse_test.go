@@ -399,3 +399,77 @@ func TestConverserReplyNoBudgetNoteWithoutTools(t *testing.T) {
 		t.Errorf("tool-less system prompt mentions a tool budget: %q", system)
 	}
 }
+
+// A comment the user posted on GitHub from the thread reaches the model as the
+// user's own words, framed as a comment that asks nothing, never as the assistant's.
+func TestConverserReplyPostedComment(t *testing.T) {
+	type msg struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+	var got []msg
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []msg `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		got = req.Messages
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+
+	c := NewConverser(Config{Endpoint: srv.URL, Token: "t", Client: srv.Client()})
+	history := []worklist.Message{{Role: worklist.RoleComment, Content: "/lgtm", Comment: &worklist.PostedComment{Approve: true, Approved: true, Commit: "abc"}}}
+	if _, err := c.Reply(context.Background(), worklist.WorkItem{}, "", "", history, "anything left?", nil); err != nil {
+		t.Fatal(err)
+	}
+	// One user message (roles alternate), the comment first and the question marked
+	// as the message to answer.
+	if len(got) != 2 || got[1].Role != "user" || !strings.Contains(got[1].Content, "I posted this comment") ||
+		!strings.Contains(got[1].Content, "/lgtm") || !strings.Contains(got[1].Content, "approved the pull request at commit abc") ||
+		!strings.HasSuffix(got[1].Content, "\n\n"+newMessageLead+"anything left?") {
+		t.Fatalf("messages = %+v", got)
+	}
+}
+
+// A Discuss turn after a posted comment, or after any run of same-role turns, passes
+// an endpoint that requires alternating roles (openAIResponsesStub refuses two user
+// turns in a row), and keeps each part as written.
+func TestConverserAlternatesRolesOverResponses(t *testing.T) {
+	comment := worklist.Message{Role: worklist.RoleComment, Content: "/lgtm", Comment: &worklist.PostedComment{Repo: "o/r", Number: 1}}
+	for name, history := range map[string][]worklist.Message{
+		"a comment, then the question": {comment},
+		"a review, a comment, then the question": {
+			{Role: worklist.RoleUser, Content: "review this"}, {Role: worklist.RoleAgent, Content: "looks fine"}, comment,
+		},
+		"an unanswered question, a notice and a reply": {
+			{Role: worklist.RoleUser, Content: "q1"}, {Role: worklist.RoleUser, Content: "q2"},
+			{Role: worklist.RoleAgent, Notice: worklist.NoticeReconnect, Content: worklist.ReconnectNotice}, {Role: worklist.RoleAgent, Content: "a2"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := make(chan responsesRequest, 1)
+			srv := openAIResponsesStub(t, "ok", got)
+			c := NewConverser(Config{Endpoint: srv.URL + "/v1/responses", Model: "m", Token: "t", Client: srv.Client()})
+			item := worklist.WorkItem{GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1}}
+			if _, err := c.Reply(context.Background(), item, "", "", history, "anything left?", nil); err != nil {
+				t.Fatal(err)
+			}
+			req := captured(t, got)
+			for i := 1; i < len(req.Input); i++ {
+				if req.Input[i].Role != "" && req.Input[i].Role == req.Input[i-1].Role {
+					t.Fatalf("roles do not alternate: %+v", req.Input)
+				}
+			}
+			last := req.Input[len(req.Input)-1]
+			if !strings.HasSuffix(last.Content, "anything left?") {
+				t.Errorf("last input = %+v", last)
+			}
+			for _, m := range history {
+				if !strings.Contains(fmt.Sprint(req.Input), m.Content) {
+					t.Errorf("%q was lost", m.Content)
+				}
+			}
+		})
+	}
+}

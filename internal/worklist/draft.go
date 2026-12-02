@@ -526,7 +526,7 @@ func (w WorkItem) RedraftRedundant() bool {
 		return false
 	}
 	for j := req + 1; j < len(w.Thread); j++ {
-		if j != i && !w.Thread[j].Hidden {
+		if j != i && !w.Thread[j].WithheldFromModel() { // a pending comment: a draft would read nothing new
 			return false
 		}
 	}

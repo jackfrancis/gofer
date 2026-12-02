@@ -277,6 +277,7 @@ func AppendReply(item *WorkItem, replyTo string, reply Message) (bool, error) {
 	reply.HiddenRev, reply.ReadRev, reply.ReadRevKnown = 0, 0, false // the web tier's revisions, never a run's
 	reply.Omitted, reply.BasisNamed = false, false                   // a read's marks, never stored
 	reply.Refused, reply.RefusedAttempt = false, ""                  // the web tier's record of a refusal, never a run's
+	reply.Comment = nil                                              // the web tier's record of a posted comment, never a run's
 	if !knownNotice(reply.Notice) {
 		reply.Notice = "" // only notices gofer knows
 	}

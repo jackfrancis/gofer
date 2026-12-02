@@ -120,6 +120,14 @@ type commentView struct {
 	Approve        bool
 	Approved       int
 	ApproveUnknown int
+	// Thread is the item a thread page's comment went to ("" for the radar's): its
+	// outcome shows on that thread only. Unrecorded marks a thread's comment that
+	// reached GitHub (or may have) but could not be recorded in the conversation.
+	// MarkerStuck marks a thread's comment that posted nothing whose pending turn
+	// could not be removed: the thread still shows it as being posted.
+	Thread      string
+	Unrecorded  bool
+	MarkerStuck bool
 }
 
 // Retry reports whether the batch is done and certainly put nothing on GitHub, with
@@ -408,14 +416,29 @@ const badSelection = "Nothing was posted: gofer could not read the selected item
 // now names another is skipped.
 func (h *Handler) Comment(w http.ResponseWriter, r *http.Request) {
 	user := h.sessions.CurrentUser(r)
-	enabled, connected := h.commentState(r.Context(), user)
-	if !enabled {
+	if enabled, _ := h.commentState(r.Context(), user); !enabled {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxCommentForm)
 	if !parseURLEncoded(r) {
 		h.commentFailure(w, user, http.StatusBadRequest, "gofer could not read that form. Go back and try again.")
+		return
+	}
+	h.postComment(w, r, user, "")
+}
+
+// postComment is the bulk comment's post, from the radar (thread "") or from one
+// item's thread page (thread names the item: threadComment), with r's URL-encoded
+// form already parsed. A thread's comment goes to that item alone, and its outcome
+// shows on the thread, which records a comment that reached GitHub as a turn
+// (runBatch). Nothing is kept for after reconnecting from a thread: the thread
+// offers comment mode only while commenting is connected, so it says why nothing
+// was posted and gives the comment back in its composer.
+func (h *Handler) postComment(w http.ResponseWriter, r *http.Request, user *session.User, thread string) {
+	enabled, connected := h.commentState(r.Context(), user)
+	if !enabled {
+		http.Redirect(w, r, commentHome(thread), http.StatusSeeOther)
 		return
 	}
 	if !sameOrigin(r) {
@@ -431,7 +454,7 @@ func (h *Handler) Comment(w http.ResponseWriter, r *http.Request) {
 		// only starting a batch needs one. Results outlive the key's expiry, so an
 		// expired key looks for them before it is refused.
 		if bt := h.batches.lookup(user.ID, key, now); bt != nil {
-			h.awaitBatch(w, r, bt, key, true)
+			h.awaitBatch(w, r, bt, key, true, thread)
 			return
 		}
 	}
@@ -439,12 +462,16 @@ func (h *Handler) Comment(w http.ResponseWriter, r *http.Request) {
 	// kept receipt or draft would otherwise hold alive.
 	body := strings.Clone(strings.ReplaceAll(r.PostForm.Get("content"), "\r\n", "\n"))
 	pins, readable := parseSelections(r.PostForm["item"])
+	if thread != "" && (len(pins) != 1 || pins[0].ID != thread) {
+		// A thread's comment goes to its own item, and to nothing else.
+		readable = false
+	}
 	tooLong := len(body) > maxMessageBytes
 	// The action the form was submitted with goes with every copy of its selection
 	// kept to offer again (a draft, a refusal), so an Approve PR's refill holds its
 	// rows to their revision (refillRows) whichever way it came back.
 	approve := r.PostForm.Get("action") == "approve"
-	if valid && !connected && !tooLong {
+	if valid && !connected && !tooLong && thread == "" {
 		// Keep the comment and selection through the connect flow, with the form's
 		// key: the radar offers them again once commenting is connected, under that
 		// same key, so this form and the restored one post at most once between them.
@@ -471,9 +498,14 @@ func (h *Handler) Comment(w http.ResponseWriter, r *http.Request) {
 		refusal = &commentView{Error: messageTooLong}
 	case !readable:
 		refusal = &commentView{Body: body, Selected: capPins(pins), Error: badSelection, Approve: approve}
+	case !connected && thread != "":
+		refusal = &commentView{Body: body, Selected: capPins(pins), Error: threadNotConnected, Approve: approve}
 	case !connected:
 		http.Redirect(w, r, "/?commenting=connect", http.StatusSeeOther)
 		return
+	}
+	if refusal != nil {
+		refusal.Thread = thread
 	}
 	until := issued.Add(commentKeyTTL)
 	if !valid {
@@ -494,33 +526,56 @@ func (h *Handler) Comment(w http.ResponseWriter, r *http.Request) {
 		if refusal != nil {
 			bt.finish(*refusal)
 		} else {
-			// A comment being posted supersedes any kept for after reconnecting.
-			h.batches.dropDraft(user.ID)
-			go h.runBatch(context.WithoutCancel(r.Context()), bt, user, body, pins, approve)
+			// A comment being posted from the radar supersedes any kept for after
+			// reconnecting; one posted from a thread is about another matter.
+			if thread == "" {
+				h.batches.dropDraft(user.ID)
+			}
+			go h.runBatch(context.WithoutCancel(r.Context()), bt, user, body, pins, approve, thread)
 		}
 	}
-	h.awaitBatch(w, r, bt, key, !mine)
+	h.awaitBatch(w, r, bt, key, !mine, thread)
 }
 
-// awaitBatch waits for bt, then sends the browser to the radar to see its results.
-// A browser that gives up first leaves the batch running; its results show when the
-// radar is next reached under the same key.
-func (h *Handler) awaitBatch(w http.ResponseWriter, r *http.Request, bt *batch, key string, repeat bool) {
+// threadNotConnected answers a thread's comment posted while commenting is not
+// connected (the thread offers comment mode only while it is).
+const threadNotConnected = "Commenting is not connected, so nothing was posted. Connect commenting on the radar, then post again."
+
+// commentHome is where a comment form goes back to: the radar, or the thread it was
+// posted from.
+func commentHome(thread string) string {
+	if thread == "" {
+		return "/"
+	}
+	return "/items/thread?id=" + url.QueryEscape(thread) + threadEnd
+}
+
+// awaitBatch waits for bt, then sends the browser to see its results: on the radar,
+// or on the thread the comment was posted from. A browser that gives up first leaves
+// the batch running; its results show when the page is next reached under the same
+// key.
+func (h *Handler) awaitBatch(w http.ResponseWriter, r *http.Request, bt *batch, key string, repeat bool, thread string) {
 	select {
 	case <-bt.done:
 	case <-r.Context().Done():
 		return
 	}
-	loc := "/?comment=" + key
+	q := "comment=" + url.QueryEscape(key)
 	if repeat {
-		loc += "&again=1"
+		q += "&again=1"
+	}
+	loc := "/?" + q
+	if thread != "" {
+		loc = "/items/thread?id=" + url.QueryEscape(thread) + "&" + q + threadEnd
 	}
 	http.Redirect(w, r, loc, http.StatusSeeOther)
 }
 
-// commentOutcome is the radar's view of the owner's batch under the comment query
-// parameter, or nil.
-func (h *Handler) commentOutcome(r *http.Request, user *session.User) *commentView {
+// commentOutcome is the view of the owner's batch under the comment query parameter,
+// or nil: on the radar (thread "") a batch posted from the radar, on a thread a
+// batch posted from that thread. A batch still running is shown wherever it is
+// asked for: what it was posted from is known only once it is done.
+func (h *Handler) commentOutcome(r *http.Request, user *session.User, thread string) *commentView {
 	q := r.URL.Query()
 	key := q.Get("comment")
 	if key == "" || user == nil {
@@ -536,6 +591,9 @@ func (h *Handler) commentOutcome(r *http.Request, user *session.User) *commentVi
 		return &commentView{Running: true}
 	}
 	view := bt.view
+	if view.Thread != thread {
+		return nil
+	}
 	view.Repeat = q.Get("again") == "1"
 	return &view
 }
@@ -558,11 +616,11 @@ func commentReturnURL(r *http.Request) string {
 // runBatch checks the form, resolves its items against the owner's radar now, posts
 // (and, for Approve PR, approves: approveRefusal, then comment.PostAndApprove), and
 // records the outcome on bt.
-func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, body string, pins []comment.Target, approve bool) {
+func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, body string, pins []comment.Target, approve bool, thread string) {
 	ctx, cancel := context.WithTimeout(ctx, postTimeout)
 	defer cancel()
 	userID := user.ID
-	view := commentView{Body: body, Selected: capPins(pins), Approve: approve}
+	view := commentView{Body: body, Selected: capPins(pins), Approve: approve, Thread: thread}
 	ap, canApprove := h.approver()
 	account, accountOK := githubAccount(user)
 	defer func() { bt.finish(view) }()
@@ -607,6 +665,23 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 			view.Error = "Approve PR needs every checked item to be a pull request whose latest commit gofer has read; nothing was posted."
 			return
 		}
+	}
+	// A thread's comment is recorded before it goes to GitHub (markThreadComment), so
+	// a pod that exits mid-post leaves a record that it may have posted. If that write
+	// fails, nothing is posted.
+	var marker string
+	if thread != "" {
+		var ok bool
+		var err error
+		if marker, ok, err = h.markThreadComment(ctx, userID, thread, targets[0], body, approve); !ok {
+			view.Error = "gofer could not note this comment in the conversation before posting it, so nothing was posted. Try again in a moment."
+			if err == nil {
+				view.Error = "This item is no longer on your radar, or now points at another GitHub item, so nothing was posted."
+			}
+			return
+		}
+	}
+	if approve {
 		results, err = ap.PostAndApprove(ctx, userID, account, targets, body)
 	} else {
 		results, err = h.commenter.Post(ctx, userID, targets, body)
@@ -635,7 +710,11 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 			view.ApproveUnknown++
 		}
 	}
-	if view.Posted == 0 && view.Unknown == 0 && (errors.Is(err, comment.ErrNotConnected) || !h.connectedNow(ctx, userID)) {
+	if thread != "" {
+		// A thread's comment is its item's alone (postComment): one that reached
+		// GitHub, or may have, is recorded in the conversation.
+		view.Unrecorded, view.MarkerStuck = h.settleThreadComment(ctx, userID, thread, marker, targets[0], results)
+	} else if view.Posted == 0 && view.Unknown == 0 && (errors.Is(err, comment.ErrNotConnected) || !h.connectedNow(ctx, userID)) {
 		// Nothing reached GitHub and the grant is gone (missing, or a 401 GitHub
 		// confirmed, which deletes it): the radar shows the connect prompt, not the
 		// comment box, so keep the comment for after reconnecting. Its form's key is
@@ -644,7 +723,105 @@ func (h *Handler) runBatch(ctx context.Context, bt *batch, user *session.User, b
 		h.batches.saveDraft(userID, draft{body: body, pins: capPins(pins), approve: approve}, h.now())
 	}
 	slog.InfoContext(ctx, "bulk comment", "user", userID, "targets", len(targets), "posted", view.Posted, "unknown", view.Unknown,
-		"approve", approve, "approved", view.Approved, "approve_unknown", view.ApproveUnknown)
+		"approve", approve, "approved", view.Approved, "approve_unknown", view.ApproveUnknown, "thread", thread != "")
+}
+
+// recordWriteTimeout bounds each write of a thread's comment record, which may run
+// after the batch's own deadline has passed.
+const recordWriteTimeout = 10 * time.Second
+
+// commentFlightWindow is how long a thread's comment may stay pending while its post
+// still runs (the batch's deadline, then its settling write, and a margin): until
+// then the owner cannot hide the turn, and after it a turn still pending was
+// interrupted, which the thread says.
+const commentFlightWindow = postTimeout + recordWriteTimeout + time.Minute
+
+// markThreadComment records a thread's comment, about to go to target, as a pending
+// RoleComment turn (worklist.AppendComment, which checks the item still names
+// target and that it is on the radar), and returns the turn's key, or ok=false when
+// it was not recorded: err says the store failed, nil that the item is gone, off
+// the radar, or names another item now.
+func (h *Handler) markThreadComment(ctx context.Context, userID, thread string, target comment.Target, body string, approve bool) (key string, ok bool, err error) {
+	pc := &worklist.PostedComment{Pending: true, Approve: approve}
+	if approve {
+		pc.Commit, pc.Base = target.Head, target.Base
+	}
+	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleComment, Content: body, Comment: pc, At: h.now().UTC()}
+	wctx, cancel := context.WithTimeout(ctx, recordWriteTimeout)
+	defer cancel()
+	stored, err := worklist.AppendComment(wctx, h.store, userID, thread, commentDestination(target), msg)
+	if !stored {
+		slog.WarnContext(ctx, "thread comment: could not record it before posting; not posted", "user", userID, "err", err)
+	}
+	return msg.ID, stored, err
+}
+
+// commentDestination is the GitHub item target names.
+func commentDestination(t comment.Target) worklist.CommentDestination {
+	return worklist.CommentDestination{Repo: t.Repo, Number: t.Number}
+}
+
+// settleThreadComment settles the pending turn key once the post returned. A comment
+// that reached GitHub, or may have (Posted or Unknown), is recorded with what became
+// of its approval, each display field bounded as a receipt's is, but only while the
+// item still names the pull request it went to (worklist.SettleComment):
+// unrecorded reports one that is not. One GitHub certainly did not take is removed
+// (worklist.DropPendingComment): stuck reports a removal that could not be written,
+// so the page can say the pending turn it still shows posted nothing. A failed write
+// is retried (retryRecord); a turn left pending says, once its post's window has
+// passed, that it was interrupted.
+func (h *Handler) settleThreadComment(ctx context.Context, userID, thread, key string, target comment.Target, results []comment.Result) (unrecorded, stuck bool) {
+	ctx = context.WithoutCancel(ctx)
+	if len(results) != 1 || !(results[0].Posted || results[0].Unknown) {
+		gone, err := retryRecord(ctx, func(wctx context.Context) (bool, error) {
+			return worklist.DropPendingComment(wctx, h.store, userID, thread, key)
+		})
+		if !gone {
+			slog.WarnContext(ctx, "thread comment: not posted, but its pending record stays", "user", userID, "err", err)
+		}
+		return false, !gone
+	}
+	res := results[0]
+	pc := worklist.PostedComment{URL: receiptURL(res.CommentURL), Unknown: !res.Posted}
+	if res.Approve {
+		pc.Approve, pc.Approved, pc.ApproveUnknown = true, res.Approved, res.ApproveUnknown
+		pc.ReviewURL = receiptURL(res.ReviewURL)
+		pc.Commit, pc.Base = target.Head, target.Base
+		if !res.Approved && !res.ApproveUnknown {
+			pc.ApproveNote = receiptText(res.ApproveError, maxReceiptText)
+		}
+	}
+	stored, err := retryRecord(ctx, func(wctx context.Context) (bool, error) {
+		return worklist.SettleComment(wctx, h.store, userID, thread, key, pc, h.now().UTC())
+	})
+	if !stored {
+		slog.WarnContext(ctx, "thread comment posted, but not recorded in the thread", "user", userID, "err", err)
+	}
+	return !stored, false
+}
+
+// recordRetries are the pauses before each retry of a failed record write.
+var recordRetries = []time.Duration{200 * time.Millisecond, time.Second}
+
+// retryRecord runs write, each attempt bounded by recordWriteTimeout, again after
+// each pause in recordRetries while it fails with an error (a store failure); an
+// answer without an error (written, or nothing to write) is final.
+func retryRecord(ctx context.Context, write func(context.Context) (bool, error)) (bool, error) {
+	var err error
+	for attempt := 0; ; attempt++ {
+		wctx, cancel := context.WithTimeout(ctx, recordWriteTimeout)
+		var ok bool
+		ok, err = write(wctx)
+		cancel()
+		if err == nil || attempt == len(recordRetries) {
+			return ok, err
+		}
+		select {
+		case <-time.After(recordRetries[attempt]):
+		case <-ctx.Done():
+			return false, err
+		}
+	}
 }
 
 // approveNeedsWords refuses Approve PR for a comment that does not ask for an
