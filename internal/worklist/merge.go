@@ -3,6 +3,7 @@ package worklist
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -17,7 +18,8 @@ import (
 // A run OWNS what it derives from the source: the GitHub reference, type, signals,
 // the scoring metadata, and whether the item is completed. The OWNER's state always
 // comes from the stored item: the conversation thread (its messages and their hidden
-// flags), the read cursor, the hidden-item flag, and when gofer first saw the item.
+// flags), the read cursor, the hidden-item flag, whether the owner added the item
+// by hand (AddedAt), and when gofer first saw the item.
 // A run adds to the thread only through AppendReply, and never changes the
 // hidden-item flag. While an item is hidden, a write-back keeps only the run's
 // GitHub fields, completion and labels: its signals and scoring are stripped
@@ -49,10 +51,31 @@ import (
 // stored copy and takes everything else from the run. A new item carries no owner
 // state: a run cannot create a thread. A field the run read cut to size (Project)
 // and returned unchanged takes its stored value again.
+//
+// Whether the owner added an item (AddedAt) is theirs, and the "added" reason is
+// derived from it here, whatever the run sent (SyncAddedReason). Two rules guard it:
+// a write that would retire an added item stands only if its run read the add now
+// stored (StaleRetirement), so a refresh that read the item before the owner added
+// it cannot take it off the radar; and a retired added item that a search finds
+// open again resumes being tracked only within MaxAddedItems, otherwise it comes
+// back as an ordinary item.
 func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	stored := make(map[string]WorkItem, len(current))
+	openAdded := 0
 	for _, it := range current {
 		stored[it.ID] = it
+		if it.IsAdded() && it.Meta.CompletedAt.IsZero() {
+			openAdded++
+		}
+	}
+	incoming = lastPerID(incoming)
+	// A retirement of an open added item in this write-back frees its slot before any
+	// reopening below claims one, whatever their order in the batch.
+	for _, it := range incoming {
+		if old, ok := stored[it.ID]; ok && old.IsAdded() && old.Meta.CompletedAt.IsZero() &&
+			!it.Meta.CompletedAt.IsZero() && !StaleRetirement(it, old) {
+			openAdded--
+		}
 	}
 	out := make([]WorkItem, 0, len(incoming))
 	for _, it := range incoming {
@@ -62,6 +85,8 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.ThreadReadAt = time.Time{}
 			it.ThreadReadThrough = ""
 			it.Meta.HiddenAt = time.Time{}
+			it.AddedAt = time.Time{}
+			SyncAddedReason(&it)
 			it.Projected = nil
 			read, readBase, readRev := carriedCIRead(&it)
 			SettleCI(&it, WorkItem{}, read, readBase, readRev)
@@ -69,11 +94,31 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			out = append(out, it)
 			continue
 		}
+		if StaleRetirement(it, old) {
+			continue // the item stays as stored
+		}
 		restoreProjected(&it, old)
 		it.Thread = old.Thread
 		it.ThreadReadAt = old.ThreadReadAt
 		it.ThreadReadThrough = old.ThreadReadThrough
 		it.Meta.HiddenAt = old.Meta.HiddenAt
+		it.AddedAt = old.AddedAt
+		if it.IsAdded() && !old.Meta.CompletedAt.IsZero() && it.Meta.CompletedAt.IsZero() {
+			// A retired added item reopened, found by a search: it is tracked again
+			// only while the owner has room for another added item. Past the limit it
+			// comes back as an ordinary item, unless it is another contributor's draft,
+			// which the searches keep off the radar: that one stays retired, still
+			// added, until a refresh finds room for it.
+			switch {
+			case openAdded < MaxAddedItems:
+				openAdded++
+			case it.othersDraft():
+				it.Meta.CompletedAt = old.Meta.CompletedAt
+			default:
+				it.AddedAt = time.Time{}
+			}
+		}
+		SyncAddedReason(&it)
 		if !old.CreatedAt.IsZero() {
 			it.CreatedAt = old.CreatedAt
 		}
@@ -93,6 +138,32 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		out = append(out, it)
 	}
 	return out
+}
+
+// lastPerID keeps, of several writes of one item, only the last, as the store would
+// apply them, so each item's change is judged (and counted against MaxAddedItems)
+// once. The writes kept stay in their order.
+func lastPerID(items []WorkItem) []WorkItem {
+	last := make(map[string]int, len(items))
+	for i, it := range items {
+		last[it.ID] = i
+	}
+	if len(last) == len(items) {
+		return items
+	}
+	out := make([]WorkItem, 0, len(last))
+	for i, it := range items {
+		if last[it.ID] == i {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// othersDraft reports whether the item is a draft pull request the owner did not
+// author, which the searches leave off the radar.
+func (w WorkItem) othersDraft() bool {
+	return w.Type == TypePullRequest && w.GitHub.Draft && !slices.Contains(w.Signals.Reasons, ReasonAuthor)
 }
 
 // KeepCI fills in a pull request's CI summary from the stored item when the

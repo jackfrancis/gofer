@@ -458,5 +458,16 @@ body {
 }
 .zz-search-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
 .zz-search-empty { margin: 0 0 16px; }
+/* Add Work: its own row of the toolbar's lead group, between the filters and the
+   item count. */
+.zz-addwork { flex-basis: 100%; margin: 0; display: flex; gap: 8px; align-items: center; }
+.zz-addwork-input {
+  flex: 1 1 auto; min-width: 0; max-width: 480px; padding: 5px 10px;
+  border: 1px solid var(--border); border-radius: 6px;
+  font: inherit; font-size: 14px; color: var(--fg); background: #fff;
+}
+.zz-addwork-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
+.zz-addwork-note { flex-basis: 100%; margin: 0; font-size: 13px; color: var(--muted); }
+.zz-addwork-note--failed { color: var(--attention); }
 /* Beside the bulk actions while a title search is active: they ignore it. */
 .zz-search-scope { flex-basis: 100%; margin: 0; font-size: 12px; color: var(--attention); text-align: right; }

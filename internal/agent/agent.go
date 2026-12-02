@@ -11,6 +11,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -194,6 +195,14 @@ func reserveContext(ctx context.Context, reserve time.Duration) (context.Context
 }
 
 // writeBack persists items through the sink in bounded batches (writeBackChunk).
+// retiredFirst orders a retirement (0) before every other write (1).
+func retiredFirst(it worklist.WorkItem) int {
+	if !it.Meta.CompletedAt.IsZero() {
+		return 0
+	}
+	return 1
+}
+
 func writeBack(ctx context.Context, sink Sink, items []worklist.WorkItem) error {
 	for start := 0; start < len(items); start += writeBackChunk {
 		if err := sink.Ingest(ctx, items[start:min(start+writeBackChunk, len(items))]); err != nil {
@@ -274,6 +283,18 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	if lerr != nil {
 		return fmt.Errorf("ingest: read existing items: %w", lerr)
 	}
+	// The items the owner added by hand that the searches did not return are read
+	// directly: an open one joins the hits, and one GitHub shows closed or gone is
+	// retired, partial fetch or not (readAdded). Retirement by absence skips them.
+	now := time.Now().UTC()
+	added := readAdded(ctx, gh, holder.Token(), fetch.Viewer, fetch.Items, fetch.OthersDrafts, existing, now)
+	if rerr := holder.Reconnect(); rerr != nil {
+		return fmt.Errorf("read added items: %w", rerr)
+	}
+	if n := len(added.open) + len(added.retired) + added.unread; n > 0 {
+		log.Info("ingest: read added items", "open", len(added.open), "retired", len(added.retired), "unread", added.unread)
+	}
+	items = append(slices.Clone(items), added.open...)
 	// A hit older than the stored state does not write its GitHub fields
 	// (keepNewerState), only its review-request membership, and it still proves its
 	// item open, so retirement counts every hit.
@@ -289,7 +310,6 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// Another contributor's draft is different: the fetch SAW it, so it is retired
 	// (and its draft state recorded, even with no stored row) by a partial fetch too,
 	// unless the store holds a newer ready state (retireDrafts).
-	now := time.Now().UTC()
 	if complete {
 		retired := retireMissing(fetch.Items, existing, fetch.OthersDrafts, now)
 		if len(retired) > 0 {
@@ -303,6 +323,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 		log.Info("ingest: retired other contributors' drafts", "count", len(drafts))
 		items = append(items, drafts...)
 	}
+	items = append(items, added.retired...)
 	// An empty write-back does not mean there is nothing to enrich: a live item the
 	// search found as an older copy is left out when nothing about it changed
 	// (settlePins), yet its CI may have moved on the same commit, and a request kept
@@ -312,6 +333,11 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 		return nil
 	}
 	if len(items) > 0 {
+		// Retirements first: one freeing an added item's slot then lands no later than
+		// a reopening claiming one, even when they fall in different chunks.
+		slices.SortStableFunc(items, func(a, b worklist.WorkItem) int {
+			return cmp.Compare(retiredFirst(a), retiredFirst(b))
+		})
 		if err := writeBack(ctx, sink, items); err != nil {
 			return fmt.Errorf("ingest: %w", err)
 		}
@@ -445,7 +471,8 @@ func retireMissing(fetched, existing []worklist.WorkItem, drafts map[string]work
 	var retired []worklist.WorkItem
 	for _, it := range existing {
 		_, draft := drafts[it.ID]
-		if it.Source != "github" || open[it.ID] || draft || !it.Meta.CompletedAt.IsZero() {
+		// An added item is never retired for being absent: readAdded reads it.
+		if it.Source != "github" || open[it.ID] || draft || it.IsAdded() || !it.Meta.CompletedAt.IsZero() {
 			continue
 		}
 		retired = append(retired, retire(it, now))
@@ -478,7 +505,9 @@ func retireDrafts(drafts map[string]worklist.WorkItem, existing []worklist.WorkI
 			out = append(out, retire(d, now))
 			continue
 		}
-		if it.Source != "github" || readyAfterDraft(it, d) {
+		// The owner asked for an added item by name, another contributor's draft or
+		// not; readAdded reads it like any other added item.
+		if it.Source != "github" || it.IsAdded() || readyAfterDraft(it, d) {
 			continue
 		}
 		seen := d.GitHub.UpdatedAt

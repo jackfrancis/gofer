@@ -149,6 +149,7 @@ type Handler struct {
 	options     []ModelOption // model picker options, default first (options[0]); nil when AI is disabled
 	reconnect   Reconnector   // nil: never prompt to sign in again
 	commenter   Commenter     // nil: no bulk comment (comment.go)
+	finder      WorkFinder    // nil: no Add Work (addwork.go)
 	batches     batches       // bulk comment batches, by owner and form key (comment.go)
 	epoch       [8]byte       // this process's part of every comment form key
 	keySecret   [32]byte      // binds a comment form key to its account (comment.go)
@@ -390,6 +391,12 @@ type pageData struct {
 	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
 	ReceiptReloadURL         string                    // thread: the no-script reload of a submitted receipt while its refresh runs (asks the backend whether it ended)
 	ThreadComment            *threadCommentData        // thread: the composer's comment mode and the last comment's outcome (threadcomment.go); nil when commenting is not configured
+	// Add Work (addwork.go): offered on the worklist when AddWorkEnabled; the notice
+	// reports the last add, and a failed one refills the box with what was asked.
+	AddWorkEnabled bool
+	AddWorkNotice  string
+	AddWorkFailed  bool
+	AddWorkRef     string
 }
 
 // Index handles GET /. It renders the sign-in view for anonymous visitors, the
@@ -1456,6 +1463,9 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 			Labels: labels, LabelsFiltered: labelSel != nil, SelectedLabels: selectedLabels, LabelsOffered: offeredLabels(labels),
 			Authors: authors, AuthorsFiltered: authorSel != nil, SelectedAuthors: selectedAuthors, AuthorsOffered: offeredAuthors(authors),
 			Filtered: selected != nil || labelSel != nil || authorSel != nil,
+		}
+		if data.AddWorkEnabled = h.addWorkEnabled(user.Provider); data.AddWorkEnabled {
+			data.AddWorkNotice, data.AddWorkFailed, data.AddWorkRef = addWorkNotice(r.URL.Query())
 		}
 		// The checklist draws every label on the radar in its color, so the stylesheet
 		// covers every listed item, not only the shown ones.
