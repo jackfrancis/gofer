@@ -827,6 +827,11 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 //   - a stored row, not yet retired, under a repository's former name, whose
 //     canonical path the batch writes for another GitHub item, is retired: that
 //     address now names the other item, partial fetch or not.
+//   - a stored live row of an observed item under another ID (its former address)
+//     is retired too, partial fetch or not, whether or not it holds a conversation
+//     to move: the fetch saw the item at its path, and one GitHub item is one row.
+//     A row the batch already writes (retired, or replaced by another item) is left
+//     to that write.
 func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried map[string]bool, now time.Time) []worklist.WorkItem {
 	observed := make(map[string]bool, len(fetch.Items)+len(fetch.OthersDrafts)+len(fetch.Closed))
 	for _, it := range fetch.Items {
@@ -876,6 +881,20 @@ func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried m
 		}
 		items[i].GitHub.Relocate = true
 	}
+	observedAt := make(map[int64]string) // issue ID -> the path the fetch saw it at
+	for _, it := range items {
+		if it.GitHub.IssueID != 0 && observed[it.ID] {
+			observedAt[it.GitHub.IssueID] = it.ID
+		}
+	}
+	for _, r := range existing {
+		at, ok := observedAt[r.GitHub.IssueID]
+		if !ok || r.GitHub.IssueID == 0 || at == r.ID || !r.Meta.CompletedAt.IsZero() || strings.Contains(r.ID, "@") || len(writes[r.ID]) > 0 {
+			continue
+		}
+		items = append(items, retire(r, now))
+		writes[r.ID] = append(writes[r.ID], items[len(items)-1])
+	}
 	for _, r := range existing {
 		canon, ok := fetch.Renamed[strings.ToLower(r.GitHub.Repo)]
 		if !ok || !r.Meta.CompletedAt.IsZero() || strings.Contains(r.ID, "@") {
@@ -915,6 +934,10 @@ func confirmedClosures(closed map[string]worklist.WorkItem, existing []worklist.
 	}
 	var out []worklist.WorkItem
 	for _, c := range closed {
+		// Read directly at its path just now: the proof a write about an item
+		// archived from this ID needs (MergeRunItems), so a confirmed return that is
+		// closed is recorded, displacing the other item held there.
+		c.GitHub.AtPath = true
 		cur, ok := stored[c.ID]
 		switch {
 		case !ok || !sameItem(cur, c):

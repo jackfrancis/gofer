@@ -82,8 +82,9 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	// same refresh is found too), a live row before an archive, then the newest; the
 	// destination holds no conversation of that item. A write about an item archived
 	// from its own ID, while another item holds it, is left to the archive rules
-	// below. movedOut names the sources, each given up once; written names every ID
-	// the batch writes.
+	// below, unless that archive is empty (its state moved on), when the state comes
+	// from the row holding it. movedOut names the sources, each given up once;
+	// written names every ID the batch writes.
 	moves := make(map[string]WorkItem)
 	movedOut := make(map[string]bool)
 	written := make(map[string]bool, len(incoming))
@@ -98,7 +99,11 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			if SameGitHubItem(it, dest) && HoldsOwnerState(dest) {
 				continue // one conversation is never overwritten by another
 			}
-			if _, was := FindArchive(current, it); was && !SameGitHubItem(it, dest) {
+			if a, was := FindArchive(current, it); was && !SameGitHubItem(it, dest) && (!it.GitHub.AtPath || HoldsOwnerState(a)) {
+				// A write about the item archived from this ID: dropped unless read at
+				// its path (below), and then its archive gives the owner state back,
+				// unless the archive is empty (its state moved on): the archive
+				// confirms the identity, and the state comes from the row holding it.
 				continue
 			}
 		}

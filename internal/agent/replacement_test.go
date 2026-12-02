@@ -1369,3 +1369,111 @@ func TestRunIngestContestedPathReadNamesAnotherRepository(t *testing.T) {
 		t.Fatalf("an answer naming another repository was used: title=%q state=%q onRadar=%v", got.GitHub.Title, got.GitHub.State, got.OnRadar())
 	}
 }
+
+// A rename was positively confirmed by the repository lookup and both PR searches;
+// only the unrelated issue search was incomplete. A PR that has never been
+// discussed or hidden still needs exactly one active row.
+func TestRunIngestAliasWithoutConversationIsRetired(t *testing.T) {
+	a := prItem(1)
+	a.GitHub.IssueID = 101
+	a.GitHub.Title = "A"
+	a.GitHub.UpdatedAt = mustTime(tieAt)
+	a.Signals.OpenedAt = mustTime(tieOpened)
+	store := worklist.NewMemoryStore()
+	store.Seed("owner", a)
+	base := redirectServer(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		if r.URL.Path == "/search/issues" && strings.Contains(q, "is:issue") {
+			fmt.Fprint(w, `{"total_count":0,"items":[],"incomplete_results":true}`)
+			return
+		}
+		base.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	ctx := context.Background()
+	if err := Run(ctx, Params{JobType: JobIngest, GitHubBaseURL: srv.URL, Client: srv.Client()}, fakeVendor{token: "tok"}, NewStoreSink(store, "owner")); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.List(ctx, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var active []string
+	for _, it := range rows {
+		if it.GitHub.IssueID == 101 && it.OnRadar() {
+			active = append(active, it.ID)
+		}
+	}
+	if len(active) != 1 || active[0] != "github:o/new#1" {
+		t.Fatalf("confirmed rename o/r → o/new; active rows for issue 101: %v", active)
+	}
+}
+
+// A -> new path, and another issue B takes the old one; then A returns. The first
+// refresh intentionally archives A's former path empty, because its state went to
+// the new path. That empty archive must not shadow the row that holds its state.
+func TestRunIngestEmptyArchiveDoesNotShadowTheConversation(t *testing.T) {
+	s, a := seedMoved(t, true, false)
+	b := moveHit(202, "o/r", 1, "B takes the former path", tieLater)
+	away := moveHit(101, "o/new", 1, "A renamed", tieAt)
+	runMoveRefresh(t, s, []string{away, b}, nil, nil, nil)
+	if got, empty := getItem(s, "github:o/new#1"), getItem(s, worklist.ArchivedID(a)); !got.IsHidden() || len(got.Thread) != 1 || empty.GitHub.IssueID != 101 || len(empty.Thread) != 0 {
+		t.Fatal("bad first-move precondition")
+	}
+	const updated = "2026-03-01T10:00:00Z"
+	back := moveHit(101, "o/r", 1, "A returns", updated)
+	oldAlias := moveHit(101, "o/new", 1, "A returns", updated)
+	pull := withIssueID(tiePull(1, "A returns", tieOpened, updated, false), 1101)
+	runMoveRefresh(t, s, []string{back}, []string{oldAlias}, map[string]string{"o/new": "o/r"}, map[string]string{"/repos/o/r/issues/1": back, "/repos/o/r/pulls/1": pull})
+	cur, former := getItem(s, a.ID), getItem(s, "github:o/new#1")
+	if cur.GitHub.IssueID != 101 || cur.OnRadar() || !cur.IsHidden() || len(cur.Thread) != 1 {
+		t.Fatalf("A returned: current id=%d hidden=%v turns=%d; former name still has hidden=%v turns=%d", cur.GitHub.IssueID, cur.IsHidden(), len(cur.Thread), former.IsHidden(), len(former.Thread))
+	}
+}
+
+// When a contested direct read confirms the archived A is back and closed at its
+// old path, its closure is a directly verified return (not a stale write about A).
+func TestRunIngestContestedPathClosureOfAnArchivedItem(t *testing.T) {
+	s, a := returnFixture(t, false)
+	if cur := getItem(s, a.ID); !cur.OnRadar() || cur.GitHub.IssueID != 202 {
+		t.Fatal("bad fixture: B should be the active row")
+	}
+	hitA := moveHit(101, "o/r", 1, "Old A search hit", tieAt)
+	hitB := moveHit(202, "o/r", 1, "Old B search hit", tieAt)
+	const updated = "2026-03-01T10:00:00Z"
+	close := func(raw string) string { return strings.Replace(raw, `"state":"open"`, `"state":"closed"`, 1) }
+	direct := map[string]string{"/repos/o/r/issues/1": close(moveHit(101, "o/r", 1, "A is back but closed", updated)), "/repos/o/r/pulls/1": close(withIssueID(tiePull(1, "A is back but closed", tieOpened, updated, false), 1101))}
+	runMoveRefresh(t, s, []string{hitB}, []string{hitA}, nil, direct)
+	got := getItem(s, a.ID)
+	if got.GitHub.IssueID != 101 || got.OnRadar() || got.GitHub.State != "closed" || !got.GitHub.UpdatedAt.Equal(mustTime(updated)) {
+		t.Fatalf("direct read: issue 101 closed at %s; stored id=%d onRadar=%v title=%q state=%q", updated, got.GitHub.IssueID, got.OnRadar(), got.GitHub.Title, got.GitHub.State)
+	}
+}
+
+// Title and assignments are from the same winning issue snapshot. Only discovery
+// by the review-requested search is evidence independent of that snapshot.
+func TestRunIngestContestedPathReadDecidesAssignment(t *testing.T) {
+	for _, nowAssigned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("direct-assigned-%t", nowAssigned), func(t *testing.T) {
+			assigned := func(raw string, v bool) string {
+				if !v {
+					return raw
+				}
+				return strings.Replace(raw, `"number":1`, `"number":1,"assignees":[{"login":"me"}]`, 1)
+			}
+			s := worklist.NewMemoryStore()
+			hitB := assigned(moveHit(202, "o/r", 1, "Search snapshot", tieAt), !nowAssigned)
+			hitA := moveHit(101, "o/r", 1, "Old occupant", tieEarlier)
+			direct := map[string]string{"/repos/o/r/issues/1": assigned(moveHit(202, "o/r", 1, "New direct title", tieLater), nowAssigned), "/repos/o/r/pulls/1": assigned(withIssueID(tiePull(1, "New direct title", tieOpened, tieLater, false), 1202), nowAssigned)}
+			runMoveRefresh(t, s, []string{hitB}, []string{hitA}, nil, direct)
+			got := getItem(s, "github:o/r#1")
+			if got.GitHub.IssueID != 202 || got.GitHub.Title != "New direct title" {
+				t.Fatal("setup: the direct copy did not win")
+			}
+			if slices.Contains(got.Signals.Reasons, worklist.ReasonAssignee) != nowAssigned {
+				t.Fatalf("newer direct issue assigned=%v; scored reasons=%v despite persisting direct title and timestamp", nowAssigned, got.Signals.Reasons)
+			}
+		})
+	}
+}

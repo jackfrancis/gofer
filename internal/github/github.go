@@ -331,6 +331,10 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 					continue
 				}
 				h.item = read
+				// What the payload proves (author, assignee) comes from the copy that
+				// won, as its title and time do; the review search's membership is
+				// separate evidence, added by issue ID below.
+				h.reasons = reasonsFor(worklist.ReasonInvolved, read, viewer)
 			}
 		}
 		h, repo := cands[0].h, cands[0].repo

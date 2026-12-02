@@ -122,9 +122,11 @@ GitHub items claim one path, a direct read of the path decides which is there
 naming another repository supplies nothing; at most `maxPathReads` a fetch, stopping
 `gateTimeReserve` before the deadline so the rest of the fetch is written), never
 which was updated last, and the read is a copy of that item like any hit: newer, it
-wins, and closed, no hit stands for the path and the close is reported
-(`github.Fetch.Closed`) and recorded with its state and time
-(`agent.confirmedClosures`), so an older open hit later cannot undo it; unsettled,
+wins (with what its payload proves, author and assignee, the review search's
+membership kept apart), and closed, no hit stands for the path and the close is
+reported (`github.Fetch.Closed`) and recorded with its state and time
+(`agent.confirmedClosures`, with `AtPath`, the read's proof, so it also records an
+archived item's return closed), so an older open hit later cannot undo it; unsettled,
 neither is kept and the fetch counts as incomplete (the review search too). Ingest
 marks each observation whose issue ID a stored row under another ID records
 (`agent.relocate`, `GitHubRef.Relocate`, write-only), and the merge
@@ -132,7 +134,9 @@ marks each observation whose issue ID a stored row under another ID records
 creation time to it from the row that holds them, chosen by issue ID inside the
 store's transaction (`worklist.HoldsOwnerState` on the full rows, never the run's
 threadless read; a live row before an archive, so a source archived by an earlier
-write-back chunk of the same refresh is still found), whenever its own row is
+write-back chunk of the same refresh is still found; an empty archive of the item at
+its own path confirms its return but never stands in for the row holding its
+state), whenever its own row is
 absent, another item, or the same item holding no conversation (a rename and back),
 and even when another item takes the old path in the same batch; never over a
 conversation the destination holds, and the source is left retired empty (archived
@@ -140,8 +144,9 @@ empty when the path was reused). A move never rolls the state back: when a store
 row of the item records a newer state (a confirmed merge), the write is that row's
 snapshot at the new path, with its labels, relationships and radar eligibility (a
 close or another contributor's draft retires it), as a confirmed return is written
-(`agent.returning`). A row under a former name whose canonical path now holds
-another GitHub item
+(`agent.returning`). Any other live row of an observed item (its former address)
+is retired, partial fetch or not, whether or not it held a conversation to move. A
+row under a former name whose canonical path now holds another GitHub item
 is retired, partial fetch or not. The fetch still
 counts as complete, and it names the drafts it saw with their `updated_at`
 (`github.Fetch.OthersDrafts`), so a stored PR converted back to draft is retired
