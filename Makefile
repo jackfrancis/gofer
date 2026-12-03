@@ -88,9 +88,13 @@ IMAGE ?= localhost/gofer:dev
 RUNTIME_IMAGE ?= localhost/gofer-runtime:dev
 # The registry the DURABLE substrate (ate) pulls actor images from, by digest. In dev
 # this is the local registry `make install-agent-substrate` stands up on the AEI side
-# (published on the host at localhost:5001 and wired into the kind nodes). In a real
-# deployment point this at a registry the substrate can pull (e.g. ghcr.io/you) and
-# your CI pushes there. Only AGENT_PROVIDER_CLASS=durable uses it.
+# (published on the host at localhost:5001 and wired into the kind nodes). The
+# aei-controller also reads the image's entrypoint from it, and accepts an internal
+# registry like this one only through its AEI_REGISTRY_REWRITE, which AEI's
+# `make agent-substrate-enable` sets for ITS SUBSTRATE_REGISTRY: change this value
+# there too, or durable actors are never created. In a real deployment point this at
+# a public HTTPS registry the substrate can pull (e.g. ghcr.io/you), which needs no
+# rewrite, and your CI pushes there. Only AGENT_PROVIDER_CLASS=durable uses it.
 SUBSTRATE_REGISTRY ?= localhost:5001
 RUNTIME_REGISTRY_IMAGE := $(SUBSTRATE_REGISTRY)/gofer-runtime:dev
 KIND_CLUSTER ?= gofer
@@ -568,6 +572,7 @@ dev-up: cluster-up kind-load kind-load-runtime aei-check
 		curl -sSf -o /dev/null http://$(SUBSTRATE_REGISTRY)/v2/ 2>/dev/null || { \
 			echo "ERROR: substrate registry $(SUBSTRATE_REGISTRY) is not reachable."; \
 			echo "       Run 'make install-agent-substrate' on the AEI side first (it stands up the registry),"; \
+			echo "       then 'make agent-substrate-enable' (it lets the aei-controller read that registry),"; \
 			echo "       or set SUBSTRATE_REGISTRY=<a registry ate can pull>."; \
 			exit 1; }; \
 		echo "durable: pushing $(RUNTIME_IMAGE) -> $(RUNTIME_REGISTRY_IMAGE)"; \
