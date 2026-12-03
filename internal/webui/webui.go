@@ -357,7 +357,7 @@ type pageData struct {
 	RefreshRefused           bool                      // the item refresh this page returned from was refused by the backend (refreshRefused)
 	RefreshingItem           string                    // the item an in-flight one-item refresh covers, if any (ItemRefresher.LocalItemRefresh)
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
-	ReplyStalled             bool                      // a pending reply has not arrived within reviewStaleAfter (thread view)
+	ReplyStalled             bool                      // a pending reply has not arrived within its window (replyWindow) (thread view)
 	StalledTurn              string                    // the stalled turn's key, which the Retry form names; "" offers no Retry (thread view)
 	RetryOptions             []ModelOption             // the models Retry may use (retryChoices); a picker when more than one
 	RetryRefused             bool                      // the last Retry was refused by the backend, so no run started
@@ -448,6 +448,10 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 	// running here (or an item awaiting its refresh) gets the watch that reloads the
 	// page once it ends.
 	rr := h.readRefresh(r, user)
+	// Also before the item: a run seen answering a turn here that ends before the
+	// read has its answer in the item read, so the page never calls an answered turn
+	// stalled.
+	win := h.replyWindow(r.Context(), user.ID, id)
 	items, err := h.store.List(r.Context(), user.ID)
 	if err != nil {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -503,7 +507,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 				data.ConvEnabled, data.SecondOpinionEnabled = false, false
 				data.ReadOnly = true
 				data.ItemArchived = worklist.IsArchivedID(it.ID)
-			} else if it.ReplyPending(now, reviewStaleAfter) {
+			} else if it.ReplyPending(now, win) {
 				data.RefreshSecs = 3 // a reply is plausibly in flight — poll for it
 				// The <noscript> refresh names this page without the redirect's
 				// threadEnd: a refresh to the URL shown, #end included, is an in-page
@@ -511,12 +515,12 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 				// parameters (retry=refused, …) and carries no quote into the attribute.
 				data.FallbackURL = "/items/thread?" + r.URL.Query().Encode()
 				data.ReplyPending = true
-			} else if it.ReplyStalled(now, reviewStaleAfter) {
+			} else if it.ReplyStalled(now, win) {
 				// No reply within the window: stop spinning and offer to retry the turn,
 				// with the models a retry of it may use. A turn the user hid is not
 				// offered (RetryableTurn), nor one no model can retry.
 				data.ReplyStalled = true
-				if i, ok := it.RetryableTurn(now, reviewStaleAfter); ok {
+				if i, ok := it.RetryableTurn(now, win); ok {
 					if choices, _, ok := h.retryChoices(it, i); ok {
 						data.StalledTurn = it.TurnKey(i)
 						data.RetryOptions = choices
@@ -530,7 +534,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 				// A consensus synthesis that failed (or declined for a missing review)
 				// stays retryable even after the owner has written since: it is not
 				// necessarily the last turn (RetryableSynthesis).
-				if i, ok := it.RetryableSynthesis(now, reviewStaleAfter); ok {
+				if i, ok := it.RetryableSynthesis(now, win); ok {
 					if choices, _, ok := h.retryChoices(it, i); ok {
 						data.ReplyStalled = true
 						data.StalledHidden = false
@@ -547,7 +551,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 				// A stalled synthesis no retry can answer: its reviews are all there but
 				// too large to read together. Say so, rather than offer a Retry that would
 				// only decline again.
-				if i, ok := it.StalledSynthesis(now, reviewStaleAfter); ok {
+				if i, ok := it.StalledSynthesis(now, win); ok {
 					key := it.TurnKey(i)
 					data.SynthesisTooLarge = it.SynthesisReady(key) && !it.SynthesisFits(key)
 				}
@@ -556,11 +560,11 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			// no-script refresh also asks the backend whether it ended (refreshCheck).
 			threadRefreshState(r, rr, &data)
 			if !threadReadOnly(it) {
-				data.Draft = h.draftThreadView(r.Context(), user, it, now)
+				data.Draft = h.draftThreadView(r.Context(), user, it, now, win)
 				if data.Draft != nil {
 					// The flag describes the attempt the redirect came from: once a later one
 					// is running (a retry in another tab, say), it is not shown.
-					data.Draft.ReviewRefused = r.URL.Query().Get("review_refused") == "1" && !it.ReplyPending(now, reviewStaleAfter)
+					data.Draft.ReviewRefused = r.URL.Query().Get("review_refused") == "1" && !it.ReplyPending(now, win)
 				}
 				if data.Draft != nil && data.Draft.Index >= 0 {
 					// The draft's Create button posts same-origin only; this lets it send
@@ -781,6 +785,9 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 		return
 	}
+	// A turn a run is still answering is not offered for retry, however old (the
+	// page waits for it); read before the store, as the page reads it.
+	win := h.replyWindow(r.Context(), user.ID, id)
 	at := h.now().UTC()
 	choice := strings.TrimSpace(r.FormValue("choice"))
 	var (
@@ -795,11 +802,11 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 			if it.ID != id {
 				continue
 			}
-			i, ok := it.RetryableTurn(at, reviewStaleAfter)
+			i, ok := it.RetryableTurn(at, win)
 			if !ok || it.TurnKey(i) != want {
 				// Not the last turn: it may be a consensus synthesis a later Discuss turn
 				// followed (RetryableSynthesis).
-				i, ok = it.RetryableSynthesis(at, reviewStaleAfter)
+				i, ok = it.RetryableSynthesis(at, win)
 			}
 			if !ok || it.TurnKey(i) != want || threadReadOnly(it) {
 				// Answered, still plausibly in flight, hidden by the user (the turn, or
@@ -815,7 +822,7 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 			}
 			opt = pickOption(choices, choice)
 			// Start a new attempt: the turn is pending again, a second retry within
-			// reviewStaleAfter finds nothing to do, and only this attempt's own notice
+			// the window finds nothing to do, and only this attempt's own notice
 			// can end it (worklist.Restamp).
 			stamp = it.Restamp(i, at)
 			turn = want
@@ -1201,11 +1208,39 @@ const independentReviewPrompt = worklist.IndependentReviewPrompt
 // finished or failed (a rate-limited converse dies fast), so the thread stops
 // spinning and offers Retry (ThreadRetry), and "Review all PRs" re-dispatches the
 // item — making the button self-healing. Both retry the turn under its existing key.
-// It is a heuristic, not run-status tracking: a genuinely slow run re-dispatched here
-// may still reply, and the retry run then finds the turn answered and does nothing;
-// if both were already under way, the store keeps the first answer and drops the
-// other (worklist.AppendReply).
+// It is a heuristic for a run gofer knows nothing about: an item's own pages (the
+// thread and its forms) first ask the pipeline which of its turns a run is still
+// answering (replyWindow, TurnProber), and wait for those whatever their age, up to
+// the run's deadline, since a slow model can take longer than this. The radar's bulk
+// actions use it alone (staleWindow): a genuinely slow run re-dispatched there
+// shares the run in flight (ingest.ErrRunShared), and the store keeps the first
+// answer and drops any other (worklist.AppendReply).
 const reviewStaleAfter = 5 * time.Minute
+
+// staleWindow is reviewStaleAfter with no run's state: the radar's bulk actions,
+// which judge many items and ask the backend about none.
+var staleWindow = worklist.StaleAfter(reviewStaleAfter)
+
+// TurnProber optionally reports which of an item's turns a run is still answering
+// (ingest.Ingestor.RunningTurns), asking the backend. A Pipeline without it leaves
+// every pending turn to reviewStaleAfter.
+type TurnProber interface {
+	RunningTurns(ctx context.Context, ownerID, itemID string) map[string]bool
+}
+
+// replyWindow is the window an item's own page or form judges its pending turns by:
+// reviewStaleAfter, and the turns a run is still answering (TurnProber), asked
+// within statusTimeout. Read it before the store, so a run seen running here that
+// ends before the read has its answer in the item read.
+func (h *Handler) replyWindow(ctx context.Context, ownerID, itemID string) worklist.Window {
+	win := staleWindow
+	if p, ok := h.pipeline.(TurnProber); ok {
+		ctx, cancel := context.WithTimeout(ctx, statusTimeout)
+		win.Running = p.RunningTurns(ctx, ownerID, itemID)
+		cancel()
+	}
+	return win
+}
 
 // undoRetryTimeout bounds putting back a refused retry's turn (ThreadRetry), which
 // runs detached from the request so a browser that went away cannot stop it.
@@ -1245,7 +1280,7 @@ func (h *Handler) ReviewAllPRs(w http.ResponseWriter, r *http.Request) {
 		var changed []worklist.WorkItem
 		refs, retries = refs[:0], retries[:0]
 		for _, it := range current {
-			if !scope.includes(it) || !it.NeedsReview(at, reviewStaleAfter) {
+			if !scope.includes(it) || !it.NeedsReview(at, staleWindow) {
 				// Outside the page's projects, labels and authors, or not a first review this batch
 				// may dispatch (WorkItem.NeedsReview, the same check the radar's count
 				// uses): off the radar or waiting on someone else, already reviewed, a
@@ -1256,7 +1291,7 @@ func (h *Handler) ReviewAllPRs(w http.ResponseWriter, r *http.Request) {
 			// prompt (refresh its timestamp) rather than stacking a second one. This is
 			// what makes the button self-healing after a rate-limited batch.
 			ref := worklist.TurnRef{Item: it.ID}
-			if stamp, retry := it.RetryStalled(at, reviewStaleAfter); retry {
+			if stamp, retry := it.RetryStalled(at, staleWindow); retry {
 				ref.Turn, ref.Attempt = stamp.Key, stamp.Attempt
 				retries = append(retries, stamp)
 			} else {
@@ -1343,11 +1378,12 @@ func (h *Handler) SecondOpinion(w http.ResponseWriter, r *http.Request) {
 	// update, so it always differs from the first reviewer even if a review landed
 	// since the page rendered (panelChoices). The consensus synthesis is chained by the
 	// agent plane once there are reviews to compare.
+	win := h.replyWindow(r.Context(), user.ID, id)
 	at := h.now().UTC()
 	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleUser, Content: independentReviewPrompt, Kind: worklist.KindReviewRequest, At: at}
 	var opt ModelOption
 	ready := func(it worklist.WorkItem) bool {
-		if it.ReplyPending(at, reviewStaleAfter) {
+		if it.ReplyPending(at, win) {
 			return false
 		}
 		choices := h.panelChoices(it)
@@ -1402,7 +1438,7 @@ func (h *Handler) SecondOpinionAllPRs(w http.ResponseWriter, r *http.Request) {
 		var eligible []worklist.WorkItem
 		firstModels := map[string]struct{}{}
 		for _, it := range current {
-			if scope.includes(it) && it.NeedsSecondOpinion(now, reviewStaleAfter) {
+			if scope.includes(it) && it.NeedsSecondOpinion(now, staleWindow) {
 				eligible = append(eligible, it)
 				firstModels[it.FirstReviewModel()] = struct{}{}
 			}
@@ -1576,10 +1612,10 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		var reviewCount, secondCount, resetCount int
 		firstModels := map[string]struct{}{}
 		for _, it := range shown {
-			if it.NeedsReview(now, reviewStaleAfter) {
+			if it.NeedsReview(now, staleWindow) {
 				reviewCount++
 			}
-			if it.NeedsSecondOpinion(now, reviewStaleAfter) {
+			if it.NeedsSecondOpinion(now, staleWindow) {
 				secondCount++
 				firstModels[it.FirstReviewModel()] = struct{}{}
 			}

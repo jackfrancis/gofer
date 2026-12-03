@@ -1365,7 +1365,7 @@ func TestRefusedReviewDispatchIsShown(t *testing.T) {
 		t.Errorf("a refused new review: no message, or not retryable at once:\n%s", page)
 	}
 	it, _, _ := store.Get(context.Background(), "github:42", draftItemID)
-	if it.ReplyPending(time.Now(), reviewStaleAfter) {
+	if it.ReplyPending(time.Now(), worklist.StaleAfter(reviewStaleAfter)) {
 		t.Error("a refused new review still looks pending")
 	}
 	// Retrying an older review after a later answered Discuss turn: the latest turn is
@@ -1382,7 +1382,7 @@ func TestRefusedReviewDispatchIsShown(t *testing.T) {
 	p.err = errors.New("lost answer")
 	rec = postReview(h, "first")
 	it, _, _ = store.Get(context.Background(), "github:42", draftItemID)
-	if !it.ReplyPending(time.Now(), reviewStaleAfter) || strings.Contains(rec.Header().Get("Location"), "review_refused") {
+	if !it.ReplyPending(time.Now(), worklist.StaleAfter(reviewStaleAfter)) || strings.Contains(rec.Header().Get("Location"), "review_refused") {
 		t.Error("an uncertain dispatch was treated as refused")
 	}
 }
@@ -1621,10 +1621,10 @@ func TestRefusedSecondOpinionIsNotPending(t *testing.T) {
 	h.SecondOpinion(httptest.NewRecorder(), req)
 	it, _, _ := store.Get(context.Background(), "github:42", draftItemID)
 	now := time.Now()
-	if it.ReplyPending(now, reviewStaleAfter) {
+	if it.ReplyPending(now, worklist.StaleAfter(reviewStaleAfter)) {
 		t.Error("a refused 2nd opinion is pending")
 	}
-	if i, ok := it.RetryableTurn(now, reviewStaleAfter); !ok || it.TurnKey(i) != it.Thread[len(it.Thread)-1].ID {
+	if i, ok := it.RetryableTurn(now, worklist.StaleAfter(reviewStaleAfter)); !ok || it.TurnKey(i) != it.Thread[len(it.Thread)-1].ID {
 		t.Error("a refused 2nd opinion is not retryable at once")
 	}
 	if page, _ := threadPage(t, h); strings.Contains(page, "zz-pending") {

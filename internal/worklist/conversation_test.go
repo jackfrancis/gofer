@@ -1,6 +1,7 @@
 package worklist
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -40,26 +41,26 @@ func TestReviewStateHelpers(t *testing.T) {
 	pr := func(thread ...Message) WorkItem { return WorkItem{Type: TypePullRequest, Thread: thread} }
 
 	// Unreviewed PR: needs a first review, not a second opinion.
-	if u := pr(); !u.NeedsReview(now, stale) || u.HasReview() || u.NeedsSecondOpinion(now, stale) {
+	if u := pr(); !u.NeedsReview(now, StaleAfter(stale)) || u.HasReview() || u.NeedsSecondOpinion(now, StaleAfter(stale)) {
 		t.Error("empty PR should need a first review only")
 	}
 
 	// A freshly pending review is in flight — not re-dispatched.
-	if f := pr(rr(now.Add(-1 * time.Minute))); f.NeedsReview(now, stale) {
+	if f := pr(rr(now.Add(-1 * time.Minute))); f.NeedsReview(now, StaleAfter(stale)) {
 		t.Error("a freshly pending review should not be re-dispatched")
 	}
 
 	// A stale pending review is treated as failed — eligible for retry.
-	if s := pr(rr(now.Add(-10 * time.Minute))); !s.NeedsReview(now, stale) {
+	if s := pr(rr(now.Add(-10 * time.Minute))); !s.NeedsReview(now, StaleAfter(stale)) {
 		t.Error("a stale pending review should be eligible again")
 	}
 
 	// Reviewed once: eligible for a second opinion, no verdict yet.
 	once := pr(rr(now.Add(-10*time.Minute)), ag(now.Add(-9*time.Minute)))
-	if once.NeedsReview(now, stale) {
+	if once.NeedsReview(now, StaleAfter(stale)) {
 		t.Error("a reviewed PR should not need a first review")
 	}
-	if !once.HasReview() || !once.NeedsSecondOpinion(now, stale) {
+	if !once.HasReview() || !once.NeedsSecondOpinion(now, StaleAfter(stale)) {
 		t.Error("a reviewed-once PR should be eligible for a second opinion")
 	}
 	if once.HasSecondOpinion() || once.ReviewVerdict() != "" {
@@ -71,7 +72,7 @@ func TestReviewStateHelpers(t *testing.T) {
 	if !syn.HasSecondOpinion() || syn.ReviewVerdict() != VerdictAgree {
 		t.Error("a synthesized PR should report its verdict")
 	}
-	if syn.NeedsSecondOpinion(now, stale) {
+	if syn.NeedsSecondOpinion(now, StaleAfter(stale)) {
 		t.Error("a synthesized PR should not be offered a second opinion again")
 	}
 
@@ -80,13 +81,13 @@ func TestReviewStateHelpers(t *testing.T) {
 	if chat.HasReview() {
 		t.Error("a discussion is not a review")
 	}
-	if !chat.NeedsReview(now, stale) {
+	if !chat.NeedsReview(now, StaleAfter(stale)) {
 		t.Error("a discussed-but-unreviewed PR still needs a review")
 	}
 
 	// Issues are never subject to PR review actions.
 	iss := WorkItem{Type: TypeIssue, Thread: []Message{rr(now.Add(-10 * time.Minute)), ag(now.Add(-9 * time.Minute))}}
-	if iss.NeedsReview(now, stale) || iss.NeedsSecondOpinion(now, stale) {
+	if iss.NeedsReview(now, StaleAfter(stale)) || iss.NeedsSecondOpinion(now, StaleAfter(stale)) {
 		t.Error("issues are not subject to PR review actions")
 	}
 }
@@ -107,19 +108,19 @@ func TestOutOfOrderReplies(t *testing.T) {
 	if !w.Answered("r") || w.Answered("f") {
 		t.Fatal("r is answered and f is not, whatever their positions")
 	}
-	if !w.ReplyPending(now, stale) {
+	if !w.ReplyPending(now, StaleAfter(stale)) {
 		t.Fatal("the unanswered follow-up is still pending, though the thread ends on an agent turn")
 	}
-	if w.ReplyStalled(now, stale) {
+	if w.ReplyStalled(now, StaleAfter(stale)) {
 		t.Fatal("a fresh follow-up is not stalled")
 	}
-	if !w.ReplyStalled(now.Add(10*time.Minute), stale) || w.ReplyPending(now.Add(10*time.Minute), stale) {
+	if !w.ReplyStalled(now.Add(10*time.Minute), StaleAfter(stale)) || w.ReplyPending(now.Add(10*time.Minute), StaleAfter(stale)) {
 		t.Fatal("once old, the unanswered follow-up is stalled, not pending")
 	}
 
 	// Answering the follow-up clears both.
 	w.Thread = append(w.Thread, Message{ID: "b", ReplyTo: "f", Role: RoleAgent, Content: "answer", At: now})
-	if w.ReplyPending(now, stale) || w.ReplyStalled(now.Add(10*time.Minute), stale) {
+	if w.ReplyPending(now, StaleAfter(stale)) || w.ReplyStalled(now.Add(10*time.Minute), StaleAfter(stale)) {
 		t.Fatal("every turn is answered")
 	}
 }
@@ -165,13 +166,13 @@ func TestReconnectNotice(t *testing.T) {
 	if it.Answered("q1") || it.HasReview() {
 		t.Error("a notice counted as an answer")
 	}
-	if it.ReplyPending(now, time.Hour) || it.ReplyStalled(now.Add(2*time.Hour), time.Hour) {
+	if it.ReplyPending(now, StaleAfter(time.Hour)) || it.ReplyStalled(now.Add(2*time.Hour), StaleAfter(time.Hour)) {
 		t.Error("a noticed turn reads as pending or stalled")
 	}
 	if !it.NeedsReconnect() {
 		t.Error("NeedsReconnect = false after a reconnect notice")
 	}
-	if !it.NeedsReview(now, time.Hour) {
+	if !it.NeedsReview(now, StaleAfter(time.Hour)) {
 		t.Error("a PR whose review got only a notice should still need a review")
 	}
 	if changed, _ := AppendReply(&it, "q1", Message{ID: "r1", Content: "the review", At: now.Add(time.Minute)}); !changed {
@@ -198,7 +199,7 @@ func TestUndoRetry(t *testing.T) {
 	}
 
 	it := stalled()
-	st, ok := it.RetryStalled(now, 5*time.Minute)
+	st, ok := it.RetryStalled(now, StaleAfter(5*time.Minute))
 	if !ok || st.Key != "t1" || st.Item != "i" || !it.Thread[0].At.Equal(now) || it.Thread[0].Attempt == "a0" || it.Thread[0].Attempt == "" {
 		t.Fatalf("RetryStalled = %+v %v, turn %+v: want a new attempt", st, ok, it.Thread[0])
 	}
@@ -224,7 +225,58 @@ func TestUndoRetry(t *testing.T) {
 
 	hidden := stalled()
 	hidden.Thread[0].Hidden = true
-	if _, ok := hidden.RetryStalled(now, 5*time.Minute); ok || !hidden.Thread[0].At.Equal(prev) {
+	if _, ok := hidden.RetryStalled(now, StaleAfter(5*time.Minute)); ok || !hidden.Thread[0].At.Equal(prev) {
 		t.Fatal("RetryStalled must not retry a hidden turn")
+	}
+}
+
+// A turn a run is known to be answering still (Window.Running) stays pending past
+// the heuristic window, however old: a slow model is not a stalled one. It is
+// neither stalled nor retryable, and holds the bulk actions off, until the window
+// stops naming it; then the heuristic decides again. A notice still ends it.
+func TestWindowRunningKeepsASlowTurnPending(t *testing.T) {
+	now := time.Date(2026, 12, 3, 1, 36, 0, 0, time.UTC)
+	stale := StaleAfter(5 * time.Minute)
+	running := Window{After: 5 * time.Minute, Running: map[string]bool{"q1": true}}
+	it := WorkItem{ID: "a", Type: TypePullRequest, Thread: []Message{
+		{ID: "q1", Role: RoleUser, Kind: KindReviewRequest, Content: "review", Attempt: "a1", At: now.Add(-6 * time.Minute)},
+	}}
+
+	if it.ReplyPending(now, stale) || !it.ReplyStalled(now, stale) {
+		t.Fatal("past the heuristic window with no run known, the turn should read as stalled")
+	}
+	if !it.ReplyPending(now, running) {
+		t.Error("a turn a run is still answering is not pending")
+	}
+	if it.ReplyStalled(now, running) {
+		t.Error("a turn a run is still answering reads as stalled")
+	}
+	if _, ok := it.RetryableTurn(now, running); ok {
+		t.Error("a turn a run is still answering is offered for retry")
+	}
+	if it.NeedsReview(now, running) {
+		t.Error("a review still being answered counts as needing one")
+	}
+	if it.ReplyPending(now, Window{After: 5 * time.Minute, Running: map[string]bool{"other": true}}) {
+		t.Error("another turn's run kept this turn pending")
+	}
+
+	// A refused attempt is not pending, unless a run is answering the turn after all.
+	refused := it
+	refused.Thread = slices.Clone(it.Thread)
+	refused.Thread[0].At = now.Add(-time.Minute)
+	refused.Thread[0].Refused, refused.Thread[0].RefusedAttempt = true, "a1"
+	if refused.ReplyPending(now, stale) || !refused.ReplyStalled(now, stale) {
+		t.Error("a refused attempt should be retryable at once")
+	}
+	if !refused.ReplyPending(now, running) || refused.ReplyStalled(now, running) {
+		t.Error("a turn a run is answering is pending even if a later dispatch was refused")
+	}
+
+	// The run's notice ends the attempt whatever the window says.
+	noticed := it
+	noticed.Thread = append(slices.Clone(it.Thread), Message{ID: "n1", Role: RoleAgent, ReplyTo: "q1", Attempt: "a1", Notice: NoticePanelInputs, Content: PanelInputsNotice, At: now})
+	if noticed.ReplyPending(now, running) {
+		t.Error("a noticed turn reads as pending while the window names its run")
 	}
 }

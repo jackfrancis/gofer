@@ -202,7 +202,7 @@ func TestResolveSplitsWaiting(t *testing.T) {
 	if got := ids(res.OffRadar); got != "github:o/r#5" {
 		t.Fatalf("OffRadar = %q", got)
 	}
-	if waitLow.Actionable() || waitLow.NeedsReview(waitT0, time.Hour) || !mine.NeedsReview(waitT0, time.Hour) {
+	if waitLow.Actionable() || waitLow.NeedsReview(waitT0, StaleAfter(time.Hour)) || !mine.NeedsReview(waitT0, StaleAfter(time.Hour)) {
 		t.Fatal("the bulk review pool should skip waiting items only")
 	}
 }

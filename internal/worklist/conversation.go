@@ -381,7 +381,7 @@ func (w WorkItem) Ended(key string) bool {
 
 // refused reports whether the backend certainly refused the current attempt at turn
 // i (MarkRefused): no run exists for it, so it is neither pending nor waiting out
-// staleAfter before a retry.
+// the stale window (Window.After) before a retry.
 func (w WorkItem) refused(i int) bool {
 	return w.Thread[i].Refused && w.Thread[i].RefusedAttempt == w.Thread[i].Attempt
 }
@@ -793,8 +793,8 @@ func (w WorkItem) synthesisReviews(i int, replies map[string]int) []string {
 // Unlike RetryableTurn it does not need to be the last user turn, so a Discuss turn
 // posted after a failed synthesis does not strand it: the verdict can be recovered
 // without another blind review.
-func (w WorkItem) RetryableSynthesis(now time.Time, staleAfter time.Duration) (int, bool) {
-	i, ok := w.StalledSynthesis(now, staleAfter)
+func (w WorkItem) RetryableSynthesis(now time.Time, win Window) (int, bool) {
+	i, ok := w.StalledSynthesis(now, win)
 	if !ok || !w.SynthesisFits(w.TurnKey(i)) {
 		return 0, false
 	}
@@ -802,9 +802,10 @@ func (w WorkItem) RetryableSynthesis(now time.Time, staleAfter time.Duration) (i
 }
 
 // StalledSynthesis returns the position of the newest synthesis request if it is not
-// hidden, has no answer, and is no longer plausibly in flight (older than staleAfter,
-// or a notice ended its current attempt), whether or not it can be retried.
-func (w WorkItem) StalledSynthesis(now time.Time, staleAfter time.Duration) (int, bool) {
+// hidden, has no answer, and is no longer plausibly in flight (no run is known to be
+// answering it and it is older than the window's After, or a notice ended its
+// current attempt), whether or not it can be retried.
+func (w WorkItem) StalledSynthesis(now time.Time, win Window) (int, bool) {
 	for i := len(w.Thread) - 1; i >= 0; i-- {
 		m := w.Thread[i]
 		if m.Role != RoleUser || m.Kind != KindSynthesisRequest {
@@ -814,7 +815,7 @@ func (w WorkItem) StalledSynthesis(now time.Time, staleAfter time.Duration) (int
 		if m.Hidden || w.Answered(key) {
 			return 0, false
 		}
-		if !w.noticed()[key] && now.Sub(m.At) < staleAfter {
+		if !w.noticed()[key] && (w.running(i, win) || w.young(i, now, win)) {
 			return 0, false // still plausibly in flight
 		}
 		return i, true
@@ -833,16 +834,40 @@ func (w WorkItem) hasSynthesisRequest() bool {
 	return false
 }
 
+// Window decides how long an unanswered user turn counts as plausibly in flight.
+// A turn a run is known to be answering still (Running, by turn key: the backend
+// reports that run running, within its deadline) is in flight while it runs, however
+// long that takes. Any other turn is in flight for After from its stamp, a heuristic
+// for a run gofer knows nothing about (a restart lost its record, or the caller did
+// not ask): past it, the run has almost certainly finished or failed.
+type Window struct {
+	After   time.Duration
+	Running map[string]bool
+}
+
+// StaleAfter is the Window of a caller that knows no run's state: d alone.
+func StaleAfter(d time.Duration) Window { return Window{After: d} }
+
+// running reports whether win says a run is still answering the turn at position i.
+func (w WorkItem) running(i int, win Window) bool { return win.Running[w.TurnKey(i)] }
+
+// young reports whether the turn at position i is within win's heuristic window.
+func (w WorkItem) young(i int, now time.Time, win Window) bool {
+	return now.Sub(w.Thread[i].At) < win.After
+}
+
 // ReplyPending reports whether some user turn has no reply yet and is still
-// plausibly in flight (younger than staleAfter). Past that window the run has almost
-// certainly finished or failed, so the turn is eligible for a retry.
+// plausibly in flight: a run is known to be answering it (Window.Running), or it is
+// younger than the window's After. Past that the run has almost certainly finished
+// or failed, so the turn is eligible for a retry.
 //
 // A turn a system notice replied to is not pending: its run is done. Nor is one whose
-// current attempt the backend certainly refused (MarkRefused): no run started.
-func (w WorkItem) ReplyPending(now time.Time, staleAfter time.Duration) bool {
+// current attempt the backend certainly refused (MarkRefused), unless a run is known
+// to be answering it still: no run started for that attempt.
+func (w WorkItem) ReplyPending(now time.Time, win Window) bool {
 	answered, noticed := w.replies(), w.noticed()
 	for i, m := range w.Thread {
-		if m.Role != RoleUser || now.Sub(m.At) >= staleAfter || w.refused(i) {
+		if m.Role != RoleUser || !w.running(i, win) && (!w.young(i, now, win) || w.refused(i)) {
 			continue
 		}
 		key := w.TurnKey(i)
@@ -853,25 +878,26 @@ func (w WorkItem) ReplyPending(now time.Time, staleAfter time.Duration) bool {
 	return false
 }
 
-// ReplyStalled reports whether the most recent user turn has no reply and is past
-// staleAfter, so its run has almost certainly failed and the turn can be retried, or
-// its current attempt was certainly refused (no run started), so it can be retried at
-// once. A turn a system notice replied to has not stalled: the notice says what to do.
-func (w WorkItem) ReplyStalled(now time.Time, staleAfter time.Duration) bool {
+// ReplyStalled reports whether the most recent user turn has no reply, no run is
+// known to be answering it (Window.Running), and it is past the window's After, so
+// its run has almost certainly failed and the turn can be retried, or its current
+// attempt was certainly refused (no run started), so it can be retried at once. A
+// turn a system notice replied to has not stalled: the notice says what to do.
+func (w WorkItem) ReplyStalled(now time.Time, win Window) bool {
 	i, ok := w.LastUserTurn()
 	if !ok {
 		return false
 	}
 	key := w.TurnKey(i)
-	return (now.Sub(w.Thread[i].At) >= staleAfter || w.refused(i)) && !w.Answered(key) && !w.noticed()[key]
+	return !w.running(i, win) && (!w.young(i, now, win) || w.refused(i)) && !w.Answered(key) && !w.noticed()[key]
 }
 
 // RetryableTurn returns the position of the turn RetryStalled would retry: the
 // stalled most recent user turn (ReplyStalled), unless the user has hidden it. A
 // hidden turn is out of the model's context, and a retry would send it back as the
 // prompt, so it is not retried until the user unhides it.
-func (w WorkItem) RetryableTurn(now time.Time, staleAfter time.Duration) (int, bool) {
-	if !w.ReplyStalled(now, staleAfter) {
+func (w WorkItem) RetryableTurn(now time.Time, win Window) (int, bool) {
+	if !w.ReplyStalled(now, win) {
 		return 0, false
 	}
 	i, _ := w.LastUserTurn()
@@ -883,14 +909,14 @@ func (w WorkItem) RetryableTurn(now time.Time, staleAfter time.Duration) (int, b
 
 // RetryStalled prepares the RetryableTurn for a retry under its existing key: it
 // re-stamps the turn's time to now, so the turn is pending again and a second retry
-// within staleAfter finds nothing to do, and returns the stamp (RetryStamp), whose key
+// within the window finds nothing to do, and returns the stamp (RetryStamp), whose key
 // and attempt a dispatch must name.
 // It changes nothing and reports false when there is no such turn. The caller
 // persists the item in the same Store.Update that read it. A retry never adds a
 // turn, and the store keeps one answer per turn (AppendReply), so a first run that
 // answers late and its retry leave one reply.
-func (w *WorkItem) RetryStalled(now time.Time, staleAfter time.Duration) (RetryStamp, bool) {
-	i, ok := w.RetryableTurn(now, staleAfter)
+func (w *WorkItem) RetryStalled(now time.Time, win Window) (RetryStamp, bool) {
+	i, ok := w.RetryableTurn(now, win)
 	if !ok {
 		return RetryStamp{}, false
 	}
@@ -954,11 +980,11 @@ func (w *WorkItem) UndoRetry(s RetryStamp) bool {
 // would retry it through its ordinary dispatch, letting it read the conversation
 // while it still counts as independent. The radar's count and the action both use
 // this, so the button shows only what it will review.
-func (w WorkItem) NeedsReview(now time.Time, staleAfter time.Duration) bool {
-	if w.Type != TypePullRequest || !w.Actionable() || w.HasReview() || w.ReplyPending(now, staleAfter) {
+func (w WorkItem) NeedsReview(now time.Time, win Window) bool {
+	if w.Type != TypePullRequest || !w.Actionable() || w.HasReview() || w.ReplyPending(now, win) {
 		return false
 	}
-	if i, ok := w.RetryableTurn(now, staleAfter); ok && w.Thread[i].IsPanelReview() {
+	if i, ok := w.RetryableTurn(now, win); ok && w.Thread[i].IsPanelReview() {
 		return false
 	}
 	return true
@@ -967,8 +993,8 @@ func (w WorkItem) NeedsReview(now time.Time, staleAfter time.Duration) bool {
 // NeedsSecondOpinion reports whether the pull request has been reviewed once but has
 // no consensus synthesis yet (and none in flight), and is on the radar and not waiting
 // on someone else (Actionable) — the pool the bulk "Get 2nd Opinion" action draws from.
-func (w WorkItem) NeedsSecondOpinion(now time.Time, staleAfter time.Duration) bool {
-	return w.Type == TypePullRequest && w.Actionable() && w.HasReview() && !w.hasSynthesisRequest() && !w.ReplyPending(now, staleAfter)
+func (w WorkItem) NeedsSecondOpinion(now time.Time, win Window) bool {
+	return w.Type == TypePullRequest && w.Actionable() && w.HasReview() && !w.hasSynthesisRequest() && !w.ReplyPending(now, win)
 }
 
 // ToolDef describes a read-only tool the assistant may call during a turn.

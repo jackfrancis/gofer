@@ -479,3 +479,54 @@ func TestThreadRetryRefusedAfterDisconnect(t *testing.T) {
 		t.Fatal("reopening the thread must offer Retry again")
 	}
 }
+
+// turnPipeline is a recordPipeline that reports which turns a run is still answering
+// (TurnProber), as ingest.Ingestor does from the backend.
+type turnPipeline struct {
+	*recordPipeline
+	running map[string]bool
+	asked   []string // the owner and item of each RunningTurns call
+}
+
+func (p *turnPipeline) RunningTurns(_ context.Context, ownerID, itemID string) map[string]bool {
+	p.asked = append(p.asked, ownerID+" "+itemID)
+	return p.running
+}
+
+// A 2nd opinion whose run is still working past reviewStaleAfter (a slow model
+// reading the repository for ten minutes) is not stalled: while the backend reports
+// its run running, the thread keeps waiting and offers no Retry, and a Retry posted
+// anyway dispatches nothing. Once the run is no longer running and the turn is
+// still unanswered, the heuristic decides again and Retry is offered.
+func TestThreadWaitsForATurnARunIsStillAnswering(t *testing.T) {
+	now := retryNow
+	store := worklist.NewMemoryStore()
+	store.Seed("u1", worklist.WorkItem{ID: "pr1", Type: worklist.TypePullRequest, Thread: []worklist.Message{
+		{ID: "r1", Role: worklist.RoleUser, Kind: worklist.KindReviewRequest, Content: "Review this PR.", Model: "default", At: now.Add(-time.Hour)},
+		{ID: "a1", Role: worklist.RoleAgent, ReplyTo: "r1", Content: "Looks good.", Model: "default", At: now.Add(-time.Hour)},
+		{ID: "t1", Role: worklist.RoleUser, Kind: worklist.KindReviewRequest, Content: independentReviewPrompt, Model: "alt", At: now.Add(-10 * time.Minute)},
+	}})
+	pipe := &turnPipeline{recordPipeline: &recordPipeline{}, running: map[string]bool{"t1": true}}
+	h := New(fakeSessions{&session.User{ID: "u1"}}, store, pipe, nil, true, retryOptions)
+	h.now = func() time.Time { return now }
+
+	page := openThread(t, h, "pr1")
+	if strings.Contains(page, retryForm) || strings.Contains(page, "hasn&rsquo;t responded") {
+		t.Fatalf("a turn a run is still answering must not read as stalled, got:\n%s", page)
+	}
+	if !strings.Contains(page, "zz-pending") {
+		t.Fatalf("a turn a run is still answering must show the working cue, got:\n%s", page)
+	}
+	if len(pipe.asked) == 0 || pipe.asked[0] != "u1 pr1" {
+		t.Fatalf("the page must ask about this owner's item, asked %v", pipe.asked)
+	}
+	postRetry(h, url.Values{"id": {"pr1"}, "turn": {"t1"}})
+	if len(pipe.turns) != 0 {
+		t.Fatalf("Retry of a turn a run is still answering dispatched %+v", pipe.turns)
+	}
+
+	pipe.running = nil // the run ended without answering
+	if page := openThread(t, h, "pr1"); !strings.Contains(page, retryForm) || !strings.Contains(page, `name="turn" value="t1"`) {
+		t.Fatalf("once no run is answering it, the stalled turn must offer Retry, got:\n%s", page)
+	}
+}

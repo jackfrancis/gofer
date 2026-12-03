@@ -518,6 +518,19 @@ Wired on the web-tier side; they define what a runtime must respect:
   parameter `turn`). Review and pending state (`HasReview`, `ReplyPending`, …) follow
   those links. Turns stored before IDs are keyed by position (`WorkItem.TurnKey`),
   and a legacy reply answers the user turn directly before it.
+- An unanswered turn is pending (`ReplyPending`) or stalled (`ReplyStalled`, Retry
+  offered) by a `worklist.Window`: a turn a run is known to be answering still
+  (`Window.Running`) is pending however old, and any other for `After` from its stamp
+  (`webui.reviewStaleAfter`, 5m), a heuristic for a run gofer knows nothing about. A
+  converse run may take `converseDeadline` (15m), longer than that, so an item's own
+  page and forms (the thread, Retry, 2nd opinion, review, draft) read
+  `webui.replyWindow` BEFORE the store: `ingest.Ingestor.RunningTurns` (the
+  `webui.TurnProber` interface, asserted in `internal/server`) names the item's turns
+  whose converse run is within its deadline and not reported ended, asking the backend
+  once per call (a failed status read counts it, as a refresh's does). Converse
+  records are in memory, so after a restart the heuristic decides alone. The radar's
+  bulk actions and counts ask nothing (`webui.staleWindow`): a retry there shares the
+  run in flight. Never judge a thread's pending state by the turn's age alone.
 - The read cursor (`WorkItem.ThreadReadThrough`) is the key of the newest agent
   turn the owner has seen, never a time: reply times are stamped by the run and
   replies land out of order. Delivering the thread page is the read receipt (the UI

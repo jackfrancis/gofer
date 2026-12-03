@@ -952,6 +952,44 @@ func (i *Ingestor) ScheduledResearch(ctx context.Context, ownerID, itemID string
 	return err == nil, err
 }
 
+// RunningTurns reports the turns of ownerID's item itemID (by turn key) that a
+// github-converse run is still answering, so the thread waits for a slow run instead
+// of calling its turn stalled (worklist.Window). A run counts while it is within its
+// deadline (converseDeadline from acceptance) and not seen to end: being submitted,
+// or accepted and, asked once per call (Dispatcher.Status), not reported terminal. A
+// failed status read counts it, as a refresh's does: the run may still answer, and
+// the deadline bounds the wait. A run the backend gave no id to probe
+// (NoopDispatcher) does not count, nor does one gofer has no record of (a restart
+// loses converse records): the caller's heuristic window covers those.
+func (i *Ingestor) RunningTurns(ctx context.Context, ownerID, itemID string) map[string]bool {
+	now := time.Now()
+	type candidate struct {
+		key     runKey
+		pending bool
+	}
+	var cands []candidate
+	i.mu.Lock()
+	for k, r := range i.runs {
+		if k.task == taskConverse && k.owner == ownerID && k.item == itemID && !r.expired(now) && r.liveLocally() {
+			cands = append(cands, candidate{key: k, pending: r.pending})
+		}
+	}
+	i.mu.Unlock()
+	var running map[string]bool
+	for _, c := range cands {
+		if !c.pending {
+			if failed, succeeded, _, err := i.probeRun(ctx, c.key); err == nil && (failed || succeeded) {
+				continue
+			}
+		}
+		if running == nil {
+			running = make(map[string]bool)
+		}
+		running[c.key.turn] = true
+	}
+	return running
+}
+
 // converseInFlight reports whether a github-converse run for ownerID's item itemID
 // still counts as in flight, as far as gofer knows without asking the backend.
 func (i *Ingestor) converseInFlight(ownerID, itemID string) bool {

@@ -23,13 +23,13 @@ func TestPostedCommentAsksNothing(t *testing.T) {
 		{ID: "r", Role: RoleAgent, ReplyTo: "q", Content: "looks fine", At: now.Add(-time.Hour)},
 		postedTurn("c", now),
 	}}
-	if it.ReplyPending(now, time.Minute) || it.ReplyStalled(now.Add(time.Hour), time.Minute) {
+	if it.ReplyPending(now, StaleAfter(time.Minute)) || it.ReplyStalled(now.Add(time.Hour), StaleAfter(time.Minute)) {
 		t.Error("a posted comment waits for a reply")
 	}
 	if i, ok := it.LastUserTurn(); !ok || it.TurnKey(i) != "q" {
 		t.Errorf("LastUserTurn = %d %v", i, ok)
 	}
-	if _, ok := it.RetryableTurn(now.Add(time.Hour), time.Minute); ok {
+	if _, ok := it.RetryableTurn(now.Add(time.Hour), StaleAfter(time.Minute)); ok {
 		t.Error("a posted comment is retryable")
 	}
 	if !it.HasDiscussion() {
