@@ -410,6 +410,7 @@ type pageData struct {
 	DraftResult              *draftResult              // draft-review-result view
 	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
 	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
+	HoldRefresh              bool                      // thread: no <noscript> timed refresh (the owner is editing a draft); a manual reload of FallbackURL instead
 	ReceiptReloadURL         string                    // thread: the no-script reload of a submitted receipt while its refresh runs (asks the backend whether it ended)
 	ThreadComment            *threadCommentData        // thread: the composer's comment mode and the last comment's outcome (threadcomment.go); nil when commenting is not configured
 	// Add Work (addwork.go): offered on the worklist when AddWorkEnabled; the notice
@@ -575,8 +576,21 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 					// Editing and its outcome concern only a draft the thread offers and nobody
 					// confirmed yet: a receipt shows what was sent instead.
 					if v := data.Draft; v.Index >= 0 && v.Receipt == nil {
-						v.Editing = r.URL.Query().Get("edit_draft") == "1"
-						v.EditNote = draftEditNote(r.URL.Query().Get("draft_edit"))
+						q := r.URL.Query()
+						key := it.TurnKey(v.Index)
+						if q.Get("msg") == key && q.Get("digest") == v.Digest {
+							// The selection and the save's outcome name this very draft.
+							v.Sel = readDraftSelection(q)
+							v.EditNote = draftEditNote(q.Get("draft_edit"))
+						}
+						v.Editing = q.Get("edit_draft") == "1"
+						v.CancelURL = draftThreadURL(it.ID, draftQuery(key, v.Digest, v.Sel, nil))
+						if v.Editing {
+							// No timed reload over unsaved text: without script, the page offers
+							// a manual one (the fallback's own URL) instead. With script,
+							// thread.js and reload.js already wait while a box holds an edit.
+							data.HoldRefresh = true
+						}
 					}
 				}
 				if data.Draft != nil && data.Draft.Index >= 0 {

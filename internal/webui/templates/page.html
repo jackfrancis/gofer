@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>gofer</title>
-  {{if .RefreshSecs}}{{if eq .View "thread"}}<noscript><meta http-equiv="refresh" content="{{.RefreshSecs}}; url={{.FallbackURL}}"></noscript>{{else}}<meta http-equiv="refresh" content="{{.RefreshSecs}}">{{end}}{{end}}
+  {{if .RefreshSecs}}{{if eq .View "thread"}}{{if not .HoldRefresh}}<noscript><meta http-equiv="refresh" content="{{.RefreshSecs}}; url={{.FallbackURL}}"></noscript>{{end}}{{else}}<meta http-equiv="refresh" content="{{.RefreshSecs}}">{{end}}{{end}}
   <link rel="stylesheet" href="/static/app.css">
   {{with .LabelCSS}}<link rel="stylesheet" href="{{.}}">{{end}}
   {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script><script src="/static/search.js" defer></script>{{end}}
   {{if and (eq .View "worklist") .CommentConnected}}<script src="/static/comment.js" defer></script>{{end}}
   {{if and (eq .View "thread") .ThreadComment}}{{if .ThreadComment.Offered}}<script src="/static/comment.js" defer></script>{{end}}{{end}}
-  {{if .WatchRefresh}}{{if and .Refreshing (or (eq .View "worklist") (and (eq .View "thread") (not .RefreshSecs) .FallbackURL))}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}"{{if .WatchStopIdle}} data-stop-idle="1"{{end}} defer></script>{{end}}
+  {{if .WatchRefresh}}{{if and .Refreshing (or (eq .View "worklist") (and (eq .View "thread") (not .RefreshSecs) (not .HoldRefresh) .FallbackURL))}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}"{{if .WatchStopIdle}} data-stop-idle="1"{{end}} defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
@@ -174,6 +174,8 @@
               <input type="hidden" name="id" value="{{$.Item.ID}}">
               <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
               <input type="hidden" name="digest" value="{{$.Draft.Digest}}">
+              {{/* The selection, carried across the save (draftSelection): an edit never checks again what was left out. */}}
+              {{with $.Draft.Sel}}<input type="hidden" name="sel" value="1">{{range $j, $c := $m.Draft.Comments}}{{if $.Draft.PickComment $j}}<input type="hidden" name="c" value="{{$j}}">{{end}}{{end}}{{if $.Draft.PickSummary}}<input type="hidden" name="summary" value="1">{{end}}{{if $.Draft.PickApprove}}<input type="hidden" name="approve" value="1">{{end}}{{end}}
               <fieldset>
                 <legend>Edit the pending review on {{$m.Draft.Repo}} #{{$m.Draft.Number}}, at commit <code>{{shortSHA $m.Draft.Commit}}</code> against <code>{{$m.Draft.BaseRef}}</code>:</legend>
                 {{range $j, $c := $m.Draft.Comments}}
@@ -195,8 +197,9 @@
               </fieldset>
               <div class="zz-actions">
                 <button class="btn btn-sm btn-primary" type="submit" title="Saves your text as this draft. Nothing is sent to GitHub.">Save edits</button>
-                <a class="btn btn-sm" href="/items/thread?id={{$.Item.ID}}#draft-review">Cancel</a>
+                <a class="btn btn-sm" href="{{$.Draft.CancelURL}}">Cancel</a>
               </div>
+              {{if and $.HoldRefresh $.FallbackURL}}<noscript><p class="zz-meta">This page does not reload by itself while you edit. <a href="{{$.FallbackURL}}">Reload</a> to see what landed since (unsaved edits are lost).</p></noscript>{{end}}
               <p class="zz-meta">Saving sends nothing to GitHub: you check the saved text, then create the pending review. Empty a comment to remove it. A line starting with a bot command (/lgtm, /hold, &hellip;) is saved as code, so it does nothing on GitHub: the approval checkbox is the only way to send /lgtm and /approve. The assistant&rsquo;s reply above keeps what it drafted.</p>
             </form>
             {{else}}
@@ -205,29 +208,34 @@
               <input type="hidden" name="id" value="{{$.Item.ID}}">
               <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
               <input type="hidden" name="digest" value="{{$.Draft.Digest}}">
+              <input type="hidden" name="sel" value="1">
               {{with $.Draft.EditNote}}<p class="zz-meta" role="status">{{.}}</p>{{end}}
               <fieldset>
-                <legend>Pending review on {{$m.Draft.Repo}} #{{$m.Draft.Number}}, at commit <code>{{shortSHA $m.Draft.Commit}}</code> against <code>{{$m.Draft.BaseRef}}</code>{{if $m.Draft.Edited}}, as you edited it{{end}}. Exactly this text is sent: <a href="/items/thread?id={{$.Item.ID}}&amp;edit_draft=1#draft-review">Edit text</a></legend>
+                <legend>Pending review on {{$m.Draft.Repo}} #{{$m.Draft.Number}}, at commit <code>{{shortSHA $m.Draft.Commit}}</code> against <code>{{$m.Draft.BaseRef}}</code>{{if $m.Draft.Edited}}, as you edited it{{end}}. Exactly this text is sent:</legend>
                 {{range $j, $c := $m.Draft.Comments}}
                 <div class="zz-draft-pick">
-                  <label><input type="checkbox" name="c" value="{{$j}}" checked> {{add1 $j}}. <code>{{$c.Path}}</code> line {{$c.Line}}{{if eq $c.Side "LEFT"}} (removed line){{end}}</label>
+                  <label><input type="checkbox" name="c" value="{{$j}}"{{if $.Draft.PickComment $j}} checked{{end}}> {{add1 $j}}. <code>{{$c.Path}}</code> line {{$c.Line}}{{if eq $c.Side "LEFT"}} (removed line){{end}}</label>
                   <pre class="zz-draft-text">{{$c.Body}}</pre>
                 </div>
                 {{end}}
                 {{if $m.Draft.Body}}
                 <div class="zz-draft-pick">
-                  <label><input type="checkbox" name="summary" value="1" checked> Review summary</label>
+                  <label><input type="checkbox" name="summary" value="1"{{if $.Draft.PickSummary}} checked{{end}}> Review summary</label>
                   <pre class="zz-draft-text">{{$m.Draft.Body}}</pre>
                 </div>
                 {{end}}
                 {{if $m.Draft.Approve}}
                 <div class="zz-draft-pick">
-                  <label><input type="checkbox" name="approve" value="1" checked> Approval (a general comment, after the summary)</label>
+                  <label><input type="checkbox" name="approve" value="1"{{if $.Draft.PickApprove}} checked{{end}}> Approval (a general comment, after the summary)</label>
                   <pre class="zz-draft-text">{{approvalCommands}}</pre>
                 </div>
                 {{end}}
               </fieldset>
-              <button class="btn btn-sm btn-primary" type="submit" title="Creates a pending review on GitHub as you. It is a draft only you can see until you submit it on GitHub.">Create pending review on GitHub</button>
+              <div class="zz-actions">
+                <button class="btn btn-sm btn-primary" type="submit" title="Creates a pending review on GitHub as you. It is a draft only you can see until you submit it on GitHub.">Create pending review on GitHub</button>
+                {{/* Opens the edit mode with this form's selection in the query, so the save keeps what is unchecked. */}}
+                <button class="btn btn-sm" type="submit" formmethod="get" formaction="/items/thread#draft-review" name="edit_draft" value="1" title="Edit the text of the comments and the summary first. Nothing is sent to GitHub.">Edit text</button>
+              </div>
               <p class="zz-meta">gofer creates the review as a draft (pending) on GitHub, as you{{with userHandle $.User}} ({{.}}){{end}}, once per draft. Nothing is submitted: open the pull request on GitHub to edit, submit or discard it.</p>
             </form>
             {{end}}{{end}}

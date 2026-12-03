@@ -519,8 +519,10 @@ func (w WorkItem) latestDraft() (req, reply int) {
 // its draft never counts as redundant: the thread keeps the button, as it did then.
 // A toggle after
 // the request but before its run read the thread counts too, which errs toward
-// offering the button. A confirmed draft (any receipt) is used up: the thread says to
-// draft again to start over. A retired draft (an empty redraft, a hidden request or
+// offering the button. An edited draft (DraftReview.Edited) is no longer what the
+// drafter would repeat: an edit can remove a comment but never put one back, so
+// drafting again is how the owner recovers what they removed. A confirmed draft (any
+// receipt) is used up: the thread says to draft again to start over. A retired draft (an empty redraft, a hidden request or
 // reply, another pull request) leaves drafting open.
 //
 // The head the draft is anchored to is not compared with the item's: gofer has no
@@ -532,7 +534,7 @@ func (w WorkItem) RedraftRedundant() bool {
 	if i < 0 {
 		return false
 	}
-	if !w.Thread[i].Draft.For(w) || !w.Thread[i].Draft.Current() || w.Thread[i].DraftReceipt != nil {
+	if d := w.Thread[i].Draft; !d.For(w) || !d.Current() || d.Edited > 0 || w.Thread[i].DraftReceipt != nil {
 		return false
 	}
 	if w.toggledSince(req) {
@@ -709,10 +711,17 @@ type DraftEdit struct {
 // offers), whether it changed anything, and whether gofer stored any text other than
 // what the owner typed (Adjusted: a command line neutralized, or text past its bound
 // cut; line endings and surrounding space do not count).
+//
+// Kept maps each comment of the draft now to its position before the edit (an
+// emptied comment is gone, so later ones move up), and HadSummary says whether the
+// draft had a summary before it, so the caller can carry the owner's selection
+// across the edit.
 type EditResult struct {
-	Digest   string
-	Changed  bool
-	Adjusted bool
+	Digest     string
+	Changed    bool
+	Adjusted   bool
+	Kept       []int
+	HadSummary bool
 }
 
 // EditDraft saves the owner's edit of their draft (item itemID, turn key, digest),
@@ -769,6 +778,15 @@ func EditDraft(ctx context.Context, store Store, ownerID, itemID, key, digest st
 			bounded := BoundDraft(&next)
 			if bounded == nil {
 				return nil, ErrDraftEditEmpty
+			}
+			res.HadSummary = d.Body != ""
+			for j, c := range next.Comments {
+				if strings.TrimSpace(c.Body) != "" { // as BoundDraft drops an emptied comment; a stored one is otherwise valid
+					res.Kept = append(res.Kept, j)
+				}
+			}
+			if len(res.Kept) != len(bounded.Comments) {
+				res.Kept = nil // not expected; the caller then knows no positions
 			}
 			if bounded.Digest() == d.Digest() {
 				res.Digest = digest

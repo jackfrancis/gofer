@@ -172,3 +172,51 @@ func TestReconcileTurnKeepsTheEditedOrConfirmedDraft(t *testing.T) {
 		t.Errorf("kept %q, want the confirmed draft", got.Draft.Body)
 	}
 }
+
+// An edit reports where each remaining comment came from, and whether the draft had
+// a summary, so a selection can follow it.
+func TestEditDraftReportsPositions(t *testing.T) {
+	ctx := context.Background()
+	store, draft := draftEditFixture(t)
+	res, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), DraftEdit{Comments: map[int]string{0: " "}})
+	if err != nil || len(res.Kept) != 1 || res.Kept[0] != 1 || !res.HadSummary {
+		t.Fatalf("result %+v %v", res, err)
+	}
+	res, err = EditDraft(ctx, store, "o", "github:o/r#1", "a", res.Digest, DraftEdit{Comments: map[int]string{0: "Why remove it?"}})
+	if err != nil || len(res.Kept) != 1 || res.Kept[0] != 0 {
+		t.Fatalf("result %+v %v", res, err)
+	}
+}
+
+// An edited draft is not redundant: drafting again is how a removed comment comes
+// back.
+func TestEditedDraftIsNotRedundant(t *testing.T) {
+	item := draftPR(
+		Message{ID: "d", Role: RoleUser, Kind: KindDraftReviewRequest, Content: "draft", ReadRevKnown: true},
+		Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "drafted", Draft: pinned("x")},
+	)
+	if !item.RedraftRedundant() {
+		t.Fatal("the fixture's draft is not redundant")
+	}
+	item.Thread[1].Draft.Edited = 1
+	if item.RedraftRedundant() {
+		t.Error("an edited draft counts as redundant")
+	}
+}
+
+// Two copies whose receipts record different confirmations keep the draft of the
+// confirmation kept: the later claim's.
+func TestReconcileTurnKeepsTheDraftOfTheKeptConfirmation(t *testing.T) {
+	early, late := pinned("first text"), pinned("edited, then confirmed again")
+	late.Edited = 1
+	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r1 := &DraftReceipt{State: DraftCreated, Body: "first text", At: t1}
+	r2 := &DraftReceipt{State: DraftCreated, Body: "edited, then confirmed again", At: t1.Add(time.Hour)}
+	a := Message{ID: "a", Role: RoleAgent, Draft: early, DraftReceipt: r1}
+	b := Message{ID: "a", Role: RoleAgent, Draft: late, DraftReceipt: r2}
+	for _, got := range []Message{reconcileTurn(a, b), reconcileTurn(b, a)} {
+		if got.Draft != late || got.DraftReceipt == nil || !got.DraftReceipt.At.Equal(r2.At) {
+			t.Errorf("kept draft %q with receipt %+v", got.Draft.Body, got.DraftReceipt)
+		}
+	}
+}

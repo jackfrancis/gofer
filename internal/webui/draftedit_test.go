@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackfrancis/gofer/internal/comment"
+	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
 func postEdit(h *Handler, form url.Values, header ...string) *httptest.ResponseRecorder {
@@ -49,7 +50,8 @@ func TestThreadOffersDraftEditing(t *testing.T) {
 	th[3].Draft.Approve, th[3].Draft.Diff = true, draftDiff
 	h, _, _ := draftFixture(t, c, th)
 	page, _ := threadPage(t, h)
-	if !strings.Contains(page, `id="draft-review" method="post" action="/items/draft-review/create"`) || !strings.Contains(page, `edit_draft=1#draft-review">Edit text</a>`) {
+	if !strings.Contains(page, `id="draft-review" method="post" action="/items/draft-review/create"`) || !strings.Contains(page, `<input type="hidden" name="sel" value="1">`) ||
+		!strings.Contains(page, `formmethod="get" formaction="/items/thread#draft-review" name="edit_draft" value="1"`) {
 		t.Fatalf("the selection offers no edit:\n%s", page)
 	}
 	got := getThread(h, "/items/thread?id="+url.QueryEscape(draftItemID)+"&edit_draft=1")
@@ -135,5 +137,105 @@ func TestDraftEditOutcomes(t *testing.T) {
 	}
 	if rec := postEdit(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {d.Digest()}, "body-0": {""}, "body-1": {""}, "summary-text": {""}}, "Sec-Fetch-Site", "same-origin"); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "uncheck it instead") {
 		t.Errorf("an edit leaving nothing: status %d", rec.Code)
+	}
+}
+
+// threadWith requests the thread with query values q (the item added).
+func threadWith(t *testing.T, h *Handler, q url.Values) string {
+	t.Helper()
+	q.Set("id", draftItemID)
+	got := getThread(h, "/items/thread?"+q.Encode())
+	if got.Code != http.StatusOK {
+		t.Fatalf("thread: status %d", got.Code)
+	}
+	return got.Body.String()
+}
+
+// What the owner unchecked stays unchecked through Edit text, Save edits and Cancel:
+// an edit never checks the approval again, and a comment that survives an edit keeps
+// its mark at its new position.
+func TestDraftEditKeepsTheSelection(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	th[3].Draft.Approve, th[3].Draft.Diff = true, draftDiff
+	h, _, store := draftFixture(t, c, th)
+	digest := th[3].Draft.Digest()
+	// The selection form's Edit text: comment 0 and the approval unchecked.
+	page := threadWith(t, h, url.Values{"msg": {"a"}, "digest": {digest}, "sel": {"1"}, "c": {"1"}, "summary": {"1"}, "edit_draft": {"1"}})
+	for _, want := range []string{`name="sel" value="1"`, `<input type="hidden" name="c" value="1">`, `<input type="hidden" name="summary" value="1">`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("edit mode does not carry the selection: lacks %s", want)
+		}
+	}
+	if strings.Contains(page, `<input type="hidden" name="approve"`) || strings.Contains(page, `<input type="hidden" name="c" value="0">`) {
+		t.Error("edit mode checks what was left out")
+	}
+	cancel := page[strings.Index(page, "Save edits"):]
+	if i := strings.Index(cancel, ">Cancel</a>"); i < 0 || !strings.Contains(cancel[:i], "sel=1") || strings.Contains(cancel[:i], "approve=1") || !strings.Contains(cancel[:i], "c=1") {
+		t.Errorf("Cancel does not keep the selection: %s", cancel[:min(len(cancel), 400)])
+	}
+	// Saved with no change: the approval is still unchecked.
+	sel := url.Values{"sel": {"1"}, "c": {"1"}, "summary": {"1"}}
+	form := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {digest}, "body-0": {"Rename x."}}
+	for k, v := range sel {
+		form[k] = v
+	}
+	page = editLanding(t, h, postEdit(h, form, "Sec-Fetch-Site", "same-origin"), draftEditUnchanged)
+	if !strings.Contains(page, `name="approve" value="1">`) || strings.Contains(page, `name="approve" value="1" checked`) ||
+		strings.Contains(page, `name="c" value="0" checked`) || !strings.Contains(page, `name="c" value="1" checked`) {
+		t.Fatalf("an unchanged save checked again what was left out")
+	}
+	// Comment 0 removed: comment 1 moves up, still checked; the approval stays out.
+	form.Set("body-0", "")
+	page = editLanding(t, h, postEdit(h, form, "Sec-Fetch-Site", "same-origin"), draftEditSaved)
+	stored, _, _ := store.Get(context.Background(), "github:42", draftItemID)
+	if len(stored.Thread[3].Draft.Comments) != 1 || !strings.Contains(page, `name="c" value="0" checked`) || strings.Contains(page, `name="approve" value="1" checked`) {
+		t.Errorf("after removing a comment: %+v", stored.Thread[3].Draft.Comments)
+	}
+}
+
+// The save's notice and selection describe the draft the redirect names: once another
+// save changed the draft, reopening the old landing shows neither.
+func TestDraftEditNoticeIsBoundToTheDraft(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	h, _, _ := draftFixture(t, c, th)
+	page := threadWith(t, h, url.Values{"msg": {"a"}, "digest": {"0" + th[3].Draft.Digest()[1:]}, "draft_edit": {draftEditSaved}, "sel": {"1"}})
+	if strings.Contains(page, "Your edits are saved") || !strings.Contains(page, `name="c" value="0" checked`) {
+		t.Error("an outcome or selection for another draft revision was shown")
+	}
+	page = threadWith(t, h, url.Values{"msg": {"a"}, "digest": {th[3].Draft.Digest()}, "draft_edit": {draftEditSaved}})
+	if !strings.Contains(page, "Your edits are saved") {
+		t.Error("the outcome for this draft is not shown")
+	}
+}
+
+// Without script, the thread does not reload itself while a draft is being edited,
+// whatever it waits for: it offers a manual reload instead.
+func TestDraftEditHoldsTheTimedRefresh(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	th := append(draftedThread(time.Now().Add(-time.Hour)), worklist.Message{ID: "u", Role: worklist.RoleUser, Content: "And y?", At: time.Now()})
+	h, _, _ := draftFixture(t, c, th)
+	if page := threadWith(t, h, url.Values{}); !strings.Contains(page, `http-equiv="refresh"`) {
+		t.Fatal("a pending reply sets no refresh: the fixture is wrong")
+	}
+	page := threadWith(t, h, url.Values{"edit_draft": {"1"}})
+	if strings.Contains(page, `http-equiv="refresh"`) || !strings.Contains(page, "does not reload by itself while you edit") || !strings.Contains(page, `action="/items/draft-review/edit"`) {
+		t.Errorf("edit mode with a pending reply:\n%s", page)
+	}
+}
+
+// An edited draft leaves drafting open: an edit can remove a comment but not bring
+// it back.
+func TestEditedDraftCanBeRedrafted(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	h, _, _ := draftFixture(t, c, th)
+	if page, _ := threadPage(t, h); strings.Contains(page, `action="/items/draft-review"`) {
+		t.Fatal("the fixture's draft is not redundant")
+	}
+	postEdit(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "body-0": {""}}, "Sec-Fetch-Site", "same-origin")
+	if page, _ := threadPage(t, h); !strings.Contains(page, `action="/items/draft-review"`) {
+		t.Error("after removing a comment, drafting again is not offered")
 	}
 }

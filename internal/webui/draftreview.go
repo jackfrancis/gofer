@@ -115,9 +115,101 @@ type draftThread struct {
 	ReviewRefused bool
 	// Editing shows the offered, unconfirmed draft's text in boxes to edit (query
 	// edit_draft=1), in place of the selection; EditNote says what the last saved edit
-	// did (query draft_edit, EditDraftReview's landing).
+	// did (query draft_edit, EditDraftReview's landing), only while the query names the
+	// offered draft (msg, digest), so a later edit's text is never shown as saved by
+	// this one.
 	Editing  bool
 	EditNote string
+	// Sel is the owner's selection carried through editing (draftSelection), applied
+	// only while the query names the offered draft; nil checks every part. CancelURL
+	// leaves the edit mode keeping it.
+	Sel       *draftSelection
+	CancelURL string
+}
+
+// PickComment, PickSummary and PickApprove report whether the selection checks
+// comment j, the summary, or the approval.
+func (v *draftThread) PickComment(j int) bool { return v.Sel == nil || v.Sel.Comments[j] }
+func (v *draftThread) PickSummary() bool      { return v.Sel == nil || v.Sel.Summary }
+func (v *draftThread) PickApprove() bool      { return v.Sel == nil || v.Sel.Approve }
+
+// draftSelection is which parts of the offered draft the owner has checked, carried
+// through "Edit text", "Save edits" and "Cancel" so editing never checks again a part
+// the owner left out (an approval, above all). It travels in the query as the
+// selection form posts it (c, summary, approve) with sel=1 marking that it is there;
+// without that mark every part is checked, as the draft is first offered. A selection
+// names positions in one draft, so it is read only while the query also names that
+// draft (msg, digest).
+type draftSelection struct {
+	Comments map[int]bool
+	Summary  bool
+	Approve  bool
+}
+
+// readDraftSelection reads a selection from form values, or nil when they carry none.
+func readDraftSelection(q url.Values) *draftSelection {
+	if q.Get("sel") != "1" {
+		return nil
+	}
+	s := &draftSelection{Comments: map[int]bool{}, Summary: q.Get("summary") == "1", Approve: q.Get("approve") == "1"}
+	for _, v := range q["c"] {
+		if j, err := strconv.Atoi(v); err == nil && j >= 0 && j < worklist.MaxDraftComments {
+			s.Comments[j] = true
+		}
+	}
+	return s
+}
+
+// values encodes the selection into q, as readDraftSelection reads it; nil adds
+// nothing.
+func (s *draftSelection) values(q url.Values) {
+	if s == nil {
+		return
+	}
+	q.Set("sel", "1")
+	for j := range worklist.MaxDraftComments {
+		if s.Comments[j] {
+			q.Add("c", strconv.Itoa(j))
+		}
+	}
+	if s.Summary {
+		q.Set("summary", "1")
+	}
+	if s.Approve {
+		q.Set("approve", "1")
+	}
+}
+
+// across is the selection after an edit res: each comment that survived keeps its
+// mark at its new position, the approval its own, and the summary its own, or checked
+// when the edit wrote the draft's first summary. Positions the edit could not report
+// check every comment rather than guess.
+func (s *draftSelection) across(res worklist.EditResult) *draftSelection {
+	if s == nil {
+		return nil
+	}
+	out := &draftSelection{Comments: map[int]bool{}, Summary: s.Summary || !res.HadSummary, Approve: s.Approve}
+	if res.Kept == nil {
+		for j := range worklist.MaxDraftComments {
+			out.Comments[j] = true
+		}
+		return out
+	}
+	for now, before := range res.Kept {
+		out.Comments[now] = s.Comments[before]
+	}
+	return out
+}
+
+// draftQuery is the thread's query naming the offered draft (turn key, digest) and
+// carrying sel, plus extra values.
+func draftQuery(key, digest string, sel *draftSelection, extra url.Values) url.Values {
+	q := url.Values{"msg": {key}, "digest": {digest}}
+	sel.values(q)
+	for k, v := range extra {
+		q[k] = v
+	}
+	return q
 }
 
 // Review actions a ReviewAgain form names (form "review"), each checked against its
@@ -773,13 +865,10 @@ func draftEditNote(v string) string {
 	return ""
 }
 
-// draftThreadURL is the thread, scrolled to the offered draft, with extra query
-// values (the edit mode, or the outcome of an edit).
-func draftThreadURL(id string, extra url.Values) string {
-	q := url.Values{"id": {id}}
-	for k, v := range extra {
-		q[k] = v
-	}
+// draftThreadURL is the thread, scrolled to the offered draft, with query q (the
+// draft it names, the selection, the outcome of an edit).
+func draftThreadURL(id string, q url.Values) string {
+	q.Set("id", id)
 	return "/items/thread?" + q.Encode() + "#" + draftAnchor
 }
 
@@ -790,7 +879,9 @@ func draftThreadURL(id string, extra url.Values) string {
 // digest). The edit is saved to the stored draft (worklist.EditDraft), bounded as any
 // draft is, and nothing reaches GitHub: confirming still reads the draft from the
 // store, so what the thread shows after saving is exactly what Create sends. It
-// redirects back to the thread's selection, saying what the save did.
+// redirects back to the thread's selection, naming the draft as saved (its turn and
+// new digest), saying what the save did, and carrying the owner's selection (form
+// sel, c, summary, approve: draftSelection) across the edit.
 func (h *Handler) EditDraftReview(w http.ResponseWriter, r *http.Request) {
 	user := h.sessions.CurrentUser(r)
 	_, creates := h.reviewCreator()
@@ -848,7 +939,8 @@ func (h *Handler) EditDraftReview(w http.ResponseWriter, r *http.Request) {
 	case !res.Changed:
 		outcome = draftEditUnchanged
 	}
-	http.Redirect(w, r, draftThreadURL(id, url.Values{"draft_edit": {outcome}}), http.StatusSeeOther)
+	sel := readDraftSelection(r.PostForm).across(res)
+	http.Redirect(w, r, draftThreadURL(id, draftQuery(key, res.Digest, sel, url.Values{"draft_edit": {outcome}})), http.StatusSeeOther)
 }
 
 // SubmitDraftReview handles POST /items/draft-review/submit (same-origin only), the

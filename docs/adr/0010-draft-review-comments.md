@@ -413,8 +413,8 @@ and the paste box stays for that path.
 ### Editing the text before confirming
 
 The owner may want a comment worded their way before it goes out under their name.
-Under the offered draft, "Edit text" (`?edit_draft=1`) shows each comment's and the
-summary's stored text in a box; **"Save edits"** (`POST /items/draft-review/edit`,
+Under the offered draft, "Edit text" (a GET of the selection form, `edit_draft=1`)
+shows each comment's and the summary's stored text in a box; **"Save edits"** (`POST /items/draft-review/edit`,
 `webui.EditDraftReview`, same-origin only) saves them as the draft's text
 (`worklist.EditDraft`, one store update), and sends nothing to GitHub. The thread then
 shows the selection again, with the saved text, and confirming reads it from the store
@@ -432,12 +432,24 @@ would take and transform on the way out.
   commands still come from the checkbox alone, so a typed `/approve` cannot skip the
   revision check that guards them. When gofer stored anything other than what was
   typed, the thread says so (`draft_edit=adjusted`).
+- **The selection survives editing.** What the owner unchecked stays unchecked: the
+  selection travels with Edit text, Save edits and Cancel (`webui.draftSelection`,
+  query `sel`, `c`, `summary`, `approve`), a surviving comment keeps its mark at its
+  new position (`EditResult.Kept`), and a newly written summary is checked. An edit
+  never checks the approval again. The selection and the save's notice
+  (`draft_edit`) apply only while the query names the offered draft (turn key and
+  digest), so reopening an old landing after another save shows neither.
 - **Each edit is a new draft.** `DraftReview.Edited` counts saved edits and is part of
   the `Digest`, so a page rendered before an edit can neither confirm nor edit (the
   `OfferedDraft` check), and an edit that changes nothing writes nothing. Only the web
-  tier sets it: `AppendReply` clears whatever a run sends. Of two copies of one turn
-  (an archive merge), the confirmed copy's draft is kept, else the more edited one
-  (`reconcileTurn`).
+  tier sets it: `AppendReply` clears whatever a run sends. An edited draft is never
+  redundant (`RedraftRedundant`): an edit can remove a comment but not bring it back,
+  so drafting again recovers it. Of two copies of one turn (an archive merge), the
+  draft kept is the one belonging to the confirmation `mergeReceipt` keeps, else the
+  more edited one (`mergeDraft`).
+- **No reload over unsaved text.** In edit mode the thread's `<noscript>` timed
+  refreshes are held (`pageData.HoldRefresh`) and a manual reload is offered; with
+  script, the pollers already wait while a box holds an edit.
 - **Before confirming only.** A draft with a receipt is what was sent; it is not
   editable (`ErrDraftConfirmed`). After creation the review is edited on GitHub.
 - **The reply keeps what was drafted.** The agent turn's text, which later runs read,
