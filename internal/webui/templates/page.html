@@ -115,26 +115,22 @@
       </div>{{end}}
       <div class="zz-chat">
         {{range $i, $m := .Item.Thread}}
-          {{if isSynthesisRequest $m}}{{else if isSecondOpinionRequest $m}}
-          <div class="zz-notice">{{userHandle $.User}} has requested a 2nd review</div>
+          {{/* A marker keeps its look when hidden (Hide all hides them too), and offers its Unhide: a hidden request leaves its draft or verdict unused until unhidden. */}}
+          {{if isSynthesisRequest $m}}{{if $m.Hidden}}
+          <div class="zz-hidden"><span>Hidden consensus request</span>{{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}</div>
+          {{end}}{{else if isSecondOpinionRequest $m}}
+          <div class="zz-notice">{{userHandle $.User}} has requested a 2nd review{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if isDraftReviewRequest $m}}
-          <div class="zz-notice">{{userHandle $.User}} asked for draft review comments</div>
+          <div class="zz-notice">{{userHandle $.User}} asked for draft review comments{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if eq $m.Notice "reconnect"}}
-          <div class="zz-notice zz-notice--reconnect">{{$m.Content}} <a href="/auth/{{$.User.Provider}}/login">Sign in again</a></div>
+          <div class="zz-notice zz-notice--reconnect">{{$m.Content}} <a href="/auth/{{$.User.Provider}}/login">Sign in again</a>{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if eq $m.Notice "panel_inputs"}}
-          <div class="zz-notice">{{$m.Content}}</div>
+          <div class="zz-notice">{{$m.Content}}{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if $m.Hidden}}
           <div class="zz-hidden">
             {{/* A comment's GitHub delivery may be unknown: say only what gofer did. */}}
             <span>{{if eq $m.Role "comment"}}Comment hidden in gofer{{else}}Hidden {{if eq $m.Role "agent"}}reply{{else}}message{{end}}{{end}}</span>
-            {{if not $.ReadOnly}}
-            <form method="post" action="/items/thread/hide">
-              <input type="hidden" name="id" value="{{$.Item.ID}}">
-              <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
-              <input type="hidden" name="hidden" value="false">
-              <button class="zz-linkbtn" type="submit">Unhide</button>
-            </form>
-            {{end}}
+            {{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}
           </div>
           {{else}}
           <div class="zz-msg zz-msg--{{$m.Role}}">
@@ -224,6 +220,14 @@
         {{end}}
         {{if .ReplyPending}}
         <div class="zz-msg zz-msg--agent zz-pending" role="status"><span class="zz-pending-dot" aria-hidden="true"></span>Working on a reply &mdash; this page updates when it lands.</div>
+        {{end}}
+        {{if .HideAllOffered}}
+        {{/* The form names the GitHub item shown: the handler hides nothing if another item took this path since. */}}
+        <form class="zz-hide-all" method="post" action="/items/thread/hide-all">
+          <input type="hidden" name="id" value="{{.Item.ID}}">
+          <input type="hidden" name="key" value="{{itemIdentity .Item}}">
+          <button class="zz-linkbtn" type="submit" title="Hide every message in this conversation from the thread and from future model context, so the next conversation starts clean; a reply still on its way lands hidden too. Each one can be unhidden on its own. For a comment you posted, only gofer's copy is hidden: the comment stays on GitHub, where the assistant can still read it, and one still being posted is left as it is.">Hide all</button>
+        </form>
         {{end}}
       </div>
       {{if .ReplyStalled}}
@@ -616,6 +620,13 @@
 </body>
 </html>
 {{/* The page's filters, posted back by each bulk form: the projects (scope), labels and authors it shows. */}}
+{{define "unhideTurn"}}{{if not .ReadOnly}}<form class="zz-unhide" method="post" action="/items/thread/hide">
+  <input type="hidden" name="id" value="{{.ID}}">
+  <input type="hidden" name="msg" value="{{.Key}}">
+  <input type="hidden" name="hidden" value="false">
+  <button class="zz-linkbtn" type="submit">Unhide</button>
+</form>{{end}}{{end}}
+
 {{define "copyIcons"}}<svg class="zz-icon zz-icon-copy" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="5.5" y="5.5" width="9" height="9" rx="1.75"/><path d="M3.5 10.5h-.25A1.75 1.75 0 0 1 1.5 8.75v-5.5A1.75 1.75 0 0 1 3.25 1.5h5.5a1.75 1.75 0 0 1 1.75 1.75v.25"/></svg><svg class="zz-icon zz-icon-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 8.5l3.25 3.25L13 5"/></svg><svg class="zz-icon zz-icon-fail" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v3.5M8 11.25h.01"/></svg><span class="zz-copy-fail" aria-hidden="true">Copy failed</span>{{end}}
 {{/* submittedReceipt is a created review gofer knows is no longer pending (a submittedView), on the thread's receipt and the result page alike. */}}
 {{define "submittedReceipt"}}{{if eq .Submitted "approved" "commented"}}

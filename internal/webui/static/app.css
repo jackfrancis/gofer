@@ -299,6 +299,7 @@ body {
 .zz-thread-head .zz-item { margin-bottom: 0; }
 
 .zz-chat { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+.zz-hide-all { align-self: flex-end; margin: 0; }
 .zz-msg { padding: 10px 14px; border-radius: 10px; max-width: 85%; font-size: 14px; }
 .zz-msg :first-child { margin-top: 0; }
 .zz-msg :last-child { margin-bottom: 0; }
@@ -364,6 +365,7 @@ body {
 @media (prefers-reduced-motion: reduce) { .zz-pending-dot { animation: none; } }
 .zz-notice { align-self: center; margin: 2px 0; font-size: 12px; font-style: italic; color: var(--muted); }
 .zz-notice--reconnect { font-style: normal; color: var(--danger); }
+.zz-notice .zz-unhide { display: inline; margin: 0 0 0 6px; }
 .zz-reconnect { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--danger); border-radius: 6px; color: var(--danger); font-size: 14px; }
 .zz-reconnect a { color: inherit; font-weight: 600; }
 

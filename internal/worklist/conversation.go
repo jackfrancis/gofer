@@ -122,6 +122,13 @@ type Message struct {
 	// the time, assigned inside the store update that saved it (WorkItem.SetHidden).
 	// Zero for a turn never toggled, or toggled before gofer recorded it.
 	HiddenRev int `json:"hidden_rev,omitempty"`
+	// HiddenByAll marks a turn hidden when Hide all ran (WorkItem.HideAll: hidden by
+	// it, or already hidden then) and not toggled since. No run answers it from then
+	// on (agent.turnToAnswer), and a reply already underway (its run was still
+	// answering, though the page saw none pending) is stored hidden too (AppendReply),
+	// so the conversation the owner cleared stays clear. A hide or unhide of the turn
+	// alone clears it.
+	HiddenByAll bool `json:"hidden_by_all,omitempty"`
 	// ReadRev is, on a draft-review request, the thread's visibility revision when the
 	// request was saved, read inside that store update: a turn before it with a higher
 	// HiddenRev was hidden or unhidden since, so the draft may have read it otherwise

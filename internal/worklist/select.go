@@ -229,6 +229,10 @@ const LatestUserTurn = "@latest-user"
 // would read that item's GitHub context; a turn held only there is not found here
 // (the run has nothing to answer), though a reply already computed is still routed to
 // it. Only a missing turn costs the lookup.
+//
+// A target the owner cleared with Hide all (clearedTarget) is not served: the read
+// holds the item with no thread, so a run of any runtime finds nothing to answer and
+// sends nothing to a model, a worker dispatched before the clear included.
 func ReadItem(ctx context.Context, store Store, ownerID, id, turn string) (WorkItem, bool, error) {
 	if IsArchivedID(id) {
 		// An archive's path is another item's now: a run reading it would take that
@@ -252,7 +256,31 @@ func ReadItem(ctx context.Context, store Store, ownerID, id, turn string) (WorkI
 	if !ok {
 		return WorkItem{}, false, nil
 	}
+	if clearedTarget(it, turn) {
+		bare := it
+		bare.Thread = nil
+		return ThreadWindow(bare, "", MaxItemBytes), true, nil
+	}
 	return ThreadWindow(it, turn, MaxItemBytes), true, nil
+}
+
+// clearedTarget reports whether turn (a key, or LatestUserTurn resolved against the
+// whole thread) names a user turn of it that Hide all cleared: hidden, marked
+// Message.HiddenByAll. No run answers such a turn (ReadItem, agent.turnToAnswer).
+func clearedTarget(it WorkItem, turn string) bool {
+	var (
+		i  int
+		ok bool
+	)
+	switch turn {
+	case "":
+		return false // research: its window never holds a hidden turn
+	case LatestUserTurn:
+		i, ok = it.LastUserTurn()
+	default:
+		i, ok = it.TurnIndex(turn)
+	}
+	return ok && it.Thread[i].Role == RoleUser && it.Thread[i].Hidden && it.Thread[i].HiddenByAll
 }
 
 // movedTurnRow finds the live row holding turn among those a conversation addressed
@@ -475,7 +503,7 @@ func truncateMessage(m Message, budget int) Message {
 	original := len(m.Content)
 	note := fmt.Sprintf(truncationNote, original)
 	content := m.Content
-	n := budget - messageSize(Message{ID: m.ID, ReplyTo: m.ReplyTo, Role: m.Role, Model: m.Model, Kind: m.Kind, Verdict: m.Verdict, Reviews: m.Reviews, Attempt: m.Attempt, Hidden: m.Hidden, Notice: m.Notice, Comment: m.Comment, Head: m.Head, At: m.At}) - len(note)
+	n := budget - messageSize(Message{ID: m.ID, ReplyTo: m.ReplyTo, Role: m.Role, Model: m.Model, Kind: m.Kind, Verdict: m.Verdict, Reviews: m.Reviews, Attempt: m.Attempt, Hidden: m.Hidden, HiddenByAll: m.HiddenByAll, Notice: m.Notice, Comment: m.Comment, Head: m.Head, At: m.At}) - len(note)
 	for range 64 {
 		if n <= 0 {
 			break

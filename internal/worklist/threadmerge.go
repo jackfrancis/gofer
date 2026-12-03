@@ -233,11 +233,14 @@ func spliceThread(merged, other []Message) ([]Message, bool) {
 // different copies of the item: kept, with the owner's edits of other it lacks. A
 // hide on either copy stands (hiding withholds a turn from the model until the owner
 // unhides it, and the two copies' revisions cannot be ordered), with that copy's
-// revision; a draft that only other records is taken from it, and the receipts of its
+// revision, and so does a Hide all's mark on a hidden copy (HiddenByAll); a draft that only other records is taken from it, and the receipts of its
 // confirmation are reconciled (mergeReceipt).
 func reconcileTurn(kept, other Message) Message {
 	if other.Hidden && !kept.Hidden {
-		kept.Hidden, kept.HiddenRev = true, other.HiddenRev
+		kept.Hidden, kept.HiddenRev, kept.HiddenByAll = true, other.HiddenRev, other.HiddenByAll
+	} else if other.Hidden {
+		// Both hidden: a Hide all on either copy stands, whatever the merge order.
+		kept.HiddenByAll = kept.HiddenByAll || other.HiddenByAll
 	}
 	if kept.Draft == nil && other.Draft != nil {
 		kept.Draft = other.Draft

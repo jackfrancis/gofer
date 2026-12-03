@@ -357,6 +357,7 @@ type pageData struct {
 	RefreshRefused           bool                      // the item refresh this page returned from was refused by the backend (refreshRefused)
 	RefreshingItem           string                    // the item an in-flight one-item refresh covers, if any (ItemRefresher.LocalItemRefresh)
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
+	HideAllOffered           bool                      // thread: "Hide all" hides every visible turn (HideAllMessages); not while read-only or a reply is pending
 	ReplyStalled             bool                      // a pending reply has not arrived within its window (replyRuns) (thread view)
 	StalledTurn              string                    // the stalled turn's key, which the Retry form names; "" offers no Retry (thread view)
 	RetryOptions             []ModelOption             // the models Retry may use (retryChoices); a picker when more than one
@@ -548,6 +549,8 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			// The handler refuses the same cases, judged against the item as stored then.
+			data.HideAllOffered = !data.ReadOnly && !data.ReplyPending && it.CanHideAll(now, commentFlightWindow)
 			if i, ok := it.TurnIndex(data.StalledTurn); ok && data.StalledTurn != "" && isSynthesisRequest(it.Thread[i]) {
 				data.StalledSynthesis = true
 			}
@@ -1128,6 +1131,63 @@ func (h *Handler) HideMessage(w http.ResponseWriter, r *http.Request) {
 		return nil, nil
 	})
 	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
+}
+
+// HideAllMessages handles POST /items/thread/hide-all ("Hide all" on the Discuss
+// page). It hides every visible turn of one item's thread (worklist.HideAll) in one
+// store update, so a conversation started after it begins with a clean context: no
+// model read sends a hidden turn, and a reply still on its way to a turn it hid lands
+// hidden (Message.HiddenByAll). Each turn can still be unhidden on its own.
+//
+// The form names the GitHub item the page showed (worklist.Identity, form "key"), and
+// nothing changes unless the item stored at that ID is still that one: an ID is a
+// path, which another GitHub item can take (the earlier one archived), and its
+// conversation is not the one the owner saw. Nothing changes either on a read-only
+// thread (a hidden item or an archive) or while a reply is plausibly in flight (the
+// thread offers no Hide all then). It redirects back to the thread
+// (Post/Redirect/Get); a failed write renders an error that says nothing was hidden,
+// as HideItem does. SameSite=Lax cookies give baseline CSRF protection, as for
+// HideMessage.
+func (h *Handler) HideAllMessages(w http.ResponseWriter, r *http.Request) {
+	user := h.sessions.CurrentUser(r)
+	if user == nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	id := r.FormValue("id")
+	if id == "" {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	back := "/items/thread?id=" + url.QueryEscape(id) + threadEnd
+	key := r.FormValue("key")
+	at := h.now().UTC()
+	runs := h.replyRuns(r.Context(), user.ID, id, at)
+	err := h.store.Update(r.Context(), user.ID, func(current []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		for i := range current {
+			if current[i].ID != id {
+				continue
+			}
+			if key == "" || worklist.Identity(current[i]) != key {
+				return nil, nil // another GitHub item at this path now, or a form naming none
+			}
+			if threadReadOnly(current[i]) || current[i].ReplyPending(at, runs.Window(current[i], reviewStaleAfter)) {
+				return nil, nil
+			}
+			if !current[i].HideAll(at, commentFlightWindow) {
+				return nil, nil // nothing to hide or mark
+			}
+			return current[i : i+1], nil
+		}
+		return nil, nil
+	})
+	if err != nil {
+		// "Try again" returns to the thread, which still offers Hide all.
+		h.render(w, http.StatusInternalServerError, pageData{View: "error", User: user, RetryURL: back,
+			Failure: "gofer couldn't hide this conversation. Nothing was hidden; try again."})
+		return
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 // HideItem handles POST /items/hide. It hides one whole item ("hidden", default
@@ -1861,6 +1921,8 @@ var funcs = template.FuncMap{
 	"isSecondOpinionRequest": isSecondOpinionRequest,
 	"isSynthesisRequest":     isSynthesisRequest,
 	"isDraftReviewRequest":   isDraftReviewRequest,
+	"unhideTurn":             newUnhideTurn,
+	"itemIdentity":           worklist.Identity,
 	"commentPosting":         commentPosting,
 	"postedTurn":             postedTurn,
 	"commentInterrupted":     commentInterrupted,
@@ -1927,6 +1989,18 @@ func hasConversation(it worklist.WorkItem) bool {
 // small system notice rather than a chat bubble, since the user never typed it.
 func isSecondOpinionRequest(m worklist.Message) bool {
 	return m.IsPanelReview()
+}
+
+// unhideTurn is what a hidden turn's Unhide control posts (the "unhideTurn"
+// template): the item, the turn's key, and whether the thread is read-only, which
+// offers no control.
+type unhideTurn struct {
+	ID, Key  string
+	ReadOnly bool
+}
+
+func newUnhideTurn(it worklist.WorkItem, i int, readOnly bool) unhideTurn {
+	return unhideTurn{ID: it.ID, Key: it.TurnKey(i), ReadOnly: readOnly}
 }
 
 // isSynthesisRequest reports whether a thread turn is the programmatic consensus
