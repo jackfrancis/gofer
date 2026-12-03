@@ -150,7 +150,7 @@ func TestThreadCommentPostsAndRecordsTurn(t *testing.T) {
 		t.Fatalf("thread = %+v", th)
 	}
 	it, _, _ := h.store.Get(context.Background(), commentOwner, id)
-	if it.ReplyPending(h.now(), reviewStaleAfter) || it.ReplyStalled(h.now().Add(10*reviewStaleAfter), reviewStaleAfter) {
+	if it.ReplyPending(h.now(), worklist.StaleAfter(reviewStaleAfter)) || it.ReplyStalled(h.now().Add(10*reviewStaleAfter), worklist.StaleAfter(reviewStaleAfter)) {
 		t.Error("a posted comment waits for a reply")
 	}
 	for _, want := range []string{"zz-msg--comment", "Thanks, this reads well.", "Commented on a/one #1 on GitHub", "view comment"} {

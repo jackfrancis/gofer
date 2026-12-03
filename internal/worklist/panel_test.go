@@ -95,7 +95,7 @@ func TestChainSynthesis(t *testing.T) {
 			if !w.SynthesisReady(key) {
 				t.Fatal("a freshly chained synthesis has its reviews")
 			}
-			if !w.ReplyPending(t2, 5*t1.Sub(t0)) {
+			if !w.ReplyPending(t2, StaleAfter(5*t1.Sub(t0))) {
 				t.Fatal("the chained synthesis turn awaits its answer")
 			}
 		})
@@ -201,55 +201,55 @@ func TestRetryableSynthesis(t *testing.T) {
 		Message{ID: "d2", Role: RoleAgent, ReplyTo: "d1", Content: "they pass", At: t2},
 	)
 	w := WorkItem{ID: "a", Thread: th}
-	if _, ok := w.RetryableTurn(now, stale); ok {
+	if _, ok := w.RetryableTurn(now, StaleAfter(stale)); ok {
 		t.Fatal("the last turn is answered: RetryableTurn offers nothing")
 	}
-	i, ok := w.RetryableSynthesis(now, stale)
+	i, ok := w.RetryableSynthesis(now, StaleAfter(stale))
 	if !ok || w.TurnKey(i) != "s1" {
 		t.Fatalf("the stranded synthesis must be retryable, got %d %v", i, ok)
 	}
-	if _, ok := w.RetryableSynthesis(t2.Add(time.Minute), stale); ok {
+	if _, ok := w.RetryableSynthesis(t2.Add(time.Minute), StaleAfter(stale)); ok {
 		t.Fatal("a synthesis still plausibly in flight is not retryable")
 	}
 
 	// Declined for a hidden review: not retryable until it is unhidden.
 	w.Thread = append(slices.Clone(th), Message{ID: "n1", Role: RoleAgent, ReplyTo: "s1", Notice: NoticePanelInputs, Content: PanelInputsNotice, At: t2.Add(time.Second)})
 	w.Thread[1].Hidden = true
-	if _, ok := w.RetryableSynthesis(t2.Add(time.Minute), stale); ok {
+	if _, ok := w.RetryableSynthesis(t2.Add(time.Minute), StaleAfter(stale)); ok {
 		t.Fatal("a synthesis missing a review is not retryable")
 	}
 	w.Thread[1].Hidden = false
-	if _, ok := w.RetryableSynthesis(t2.Add(time.Minute), stale); !ok {
+	if _, ok := w.RetryableSynthesis(t2.Add(time.Minute), StaleAfter(stale)); !ok {
 		t.Fatal("a declined synthesis is retryable at once once its reviews are back")
 	}
-	if w.ReplyPending(t2.Add(time.Minute), stale) {
+	if w.ReplyPending(t2.Add(time.Minute), StaleAfter(stale)) {
 		t.Fatal("a declined synthesis is not pending")
 	}
 	// The retry starts a new attempt: the notice ended the earlier one, so the turn is
 	// pending again and not offered twice.
 	retry := t2.Add(2 * time.Minute)
 	stamp := w.Restamp(4, retry)
-	if !w.ReplyPending(retry, stale) {
+	if !w.ReplyPending(retry, StaleAfter(stale)) {
 		t.Fatal("a retried synthesis is pending")
 	}
-	if _, ok := w.RetryableSynthesis(retry, stale); ok {
+	if _, ok := w.RetryableSynthesis(retry, StaleAfter(stale)); ok {
 		t.Fatal("a just-retried synthesis is not retryable again")
 	}
 	// The earlier attempt's run finishes late and posts its notice after the retry
 	// (whatever its clock says): the retry is still in flight.
 	w.Thread = append(w.Thread, Message{ID: "n0", Role: RoleAgent, ReplyTo: "s1", Notice: NoticePanelInputs, Content: PanelInputsNotice, At: retry.Add(time.Second)})
-	if !w.ReplyPending(retry, stale) {
+	if !w.ReplyPending(retry, StaleAfter(stale)) {
 		t.Fatal("a late notice from an earlier attempt must not end the retry")
 	}
 	// The retry's own notice ends it.
 	w.Thread = append(w.Thread, Message{ID: "n2", Role: RoleAgent, ReplyTo: "s1", Notice: NoticePanelInputs, Attempt: stamp.Attempt, Content: PanelInputsNotice, At: retry})
-	if w.ReplyPending(retry, stale) {
+	if w.ReplyPending(retry, StaleAfter(stale)) {
 		t.Fatal("the retry's own notice ends it")
 	}
 
 	// Answered, or superseded by a newer synthesis: nothing to retry.
 	w.Thread = append(slices.Clone(th), Message{ID: "v1", Role: RoleAgent, ReplyTo: "s1", Content: "agree", Verdict: VerdictAgree, At: t2})
-	if _, ok := w.RetryableSynthesis(now, stale); ok {
+	if _, ok := w.RetryableSynthesis(now, StaleAfter(stale)); ok {
 		t.Fatal("an answered synthesis is not retryable")
 	}
 }

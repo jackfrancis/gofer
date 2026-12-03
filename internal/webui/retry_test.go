@@ -479,3 +479,273 @@ func TestThreadRetryRefusedAfterDisconnect(t *testing.T) {
 		t.Fatal("reopening the thread must offer Retry again")
 	}
 }
+
+// turnPipeline is a recordPipeline that reports the owner's runs still answering a
+// turn (TurnProber), as ingest.Ingestor does: running is what the backend would
+// report; local, what gofer knows without asking (LocalRunningTurns). RunningTurns
+// asks about the runs its probe filter accepts and reports the rest as local does.
+type turnPipeline struct {
+	*recordPipeline
+	running []worklist.TurnRef
+	local   []worklist.TurnRef
+	asked   []worklist.TurnRef // every run RunningTurns asked the backend about
+	probes  int                // RunningTurns calls
+}
+
+func (p *turnPipeline) LocalRunningTurns(string) []worklist.TurnRef { return p.local }
+
+func (p *turnPipeline) RunningTurns(_ context.Context, _ string, probe func(worklist.TurnRef) bool) []worklist.TurnRef {
+	p.probes++
+	var out []worklist.TurnRef
+	for _, ref := range p.running {
+		if probe(ref) {
+			p.asked = append(p.asked, ref)
+			out = append(out, ref)
+		}
+	}
+	for _, ref := range p.local {
+		if !probe(ref) {
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
+func turnHandler(store worklist.Store, pipe *turnPipeline, now *time.Time) *Handler {
+	h := New(fakeSessions{&session.User{ID: "u1"}}, store, pipe, nil, true, retryOptions)
+	h.now = func() time.Time { return *now }
+	return h
+}
+
+// reviewedWithSecondOpinion is a PR reviewed by the default model an hour ago, with a
+// 2nd opinion asked for ten minutes ago (turn "so", answered by nothing yet).
+func reviewedWithSecondOpinion(id string, now time.Time) worklist.WorkItem {
+	return worklist.WorkItem{ID: id, Type: worklist.TypePullRequest, Thread: []worklist.Message{
+		{ID: "r1", Role: worklist.RoleUser, Kind: worklist.KindReviewRequest, Content: "Review this PR.", At: now.Add(-time.Hour)},
+		{ID: "a1", Role: worklist.RoleAgent, ReplyTo: "r1", Content: "Looks good.", Model: "default", At: now.Add(-time.Hour)},
+		{ID: "so", Role: worklist.RoleUser, Kind: worklist.KindReviewRequest, Content: independentReviewPrompt, At: now.Add(-10 * time.Minute)},
+	}}
+}
+
+// A 2nd opinion whose run is still working past reviewStaleAfter (a slow model
+// reading the repository for ten minutes) is not stalled: while the backend reports
+// its run running, the thread keeps waiting and offers no Retry, and a Retry posted
+// anyway dispatches nothing. Once the run is no longer running and the turn is
+// still unanswered, the heuristic decides again and Retry is offered.
+func TestThreadWaitsForATurnARunIsStillAnswering(t *testing.T) {
+	now := retryNow
+	store := worklist.NewMemoryStore()
+	store.Seed("u1", reviewedWithSecondOpinion("pr1", now))
+	pipe := &turnPipeline{recordPipeline: &recordPipeline{}, running: []worklist.TurnRef{{Item: "pr1", Turn: "so"}}}
+	h := turnHandler(store, pipe, &now)
+
+	page := openThread(t, h, "pr1")
+	if strings.Contains(page, retryForm) || strings.Contains(page, "hasn&rsquo;t responded") {
+		t.Fatalf("a turn a run is still answering must not read as stalled, got:\n%s", page)
+	}
+	if !strings.Contains(page, "zz-pending") {
+		t.Fatalf("a turn a run is still answering must show the working cue, got:\n%s", page)
+	}
+	postRetry(h, url.Values{"id": {"pr1"}, "turn": {"so"}})
+	if len(pipe.turns) != 0 {
+		t.Fatalf("Retry of a turn a run is still answering dispatched %+v", pipe.turns)
+	}
+
+	pipe.running = nil // the run ended without answering
+	if page := openThread(t, h, "pr1"); !strings.Contains(page, retryForm) || !strings.Contains(page, `name="turn" value="so"`) {
+		t.Fatalf("once no run is answering it, the stalled turn must offer Retry, got:\n%s", page)
+	}
+}
+
+// A rename moves the conversation to a new item ID while its run works: the run was
+// dispatched under the old ID, and the thread at the new one still waits for it by
+// the turn's own ID, offering no Retry and dispatching none.
+func TestThreadWaitsForARunAcrossAMove(t *testing.T) {
+	now := retryNow
+	store := worklist.NewMemoryStore()
+	store.Seed("u1", reviewedWithSecondOpinion("github:o/new#1", now))
+	pipe := &turnPipeline{recordPipeline: &recordPipeline{}, running: []worklist.TurnRef{{Item: "github:o/old#1", Turn: "so"}}}
+	h := turnHandler(store, pipe, &now)
+
+	if page := openThread(t, h, "github:o/new#1"); strings.Contains(page, retryForm) || !strings.Contains(page, "zz-pending") {
+		t.Fatalf("the moved thread must wait for the run dispatched before the move, got:\n%s", page)
+	}
+	postRetry(h, url.Values{"id": {"github:o/new#1"}, "turn": {"so"}})
+	if len(pipe.turns) != 0 {
+		t.Fatalf("Retry of a moved turn whose run is still going dispatched %+v", pipe.turns)
+	}
+}
+
+// While every unanswered turn is younger than reviewStaleAfter, the page waits for it
+// whatever its run is doing, so it asks the backend nothing. Once one is past the
+// window, each render asks about that turn's run only.
+func TestThreadAsksTheBackendOnlyWhenAgeCannotDecide(t *testing.T) {
+	now := retryNow
+	store := worklist.NewMemoryStore()
+	it := reviewedWithSecondOpinion("pr1", now)
+	it.Thread[2].At = now.Add(-time.Minute)
+	store.Seed("u1", it)
+	pipe := &turnPipeline{recordPipeline: &recordPipeline{}, running: []worklist.TurnRef{{Item: "pr1", Turn: "so"}, {Item: "pr2", Turn: "x"}}}
+	h := turnHandler(store, pipe, &now)
+
+	for range 3 {
+		if page := openThread(t, h, "pr1"); !strings.Contains(page, "zz-pending") {
+			t.Fatalf("a fresh turn must show the working cue, got:\n%s", page)
+		}
+	}
+	if len(pipe.asked) != 0 {
+		t.Fatalf("a fresh turn's renders asked the backend about %v", pipe.asked)
+	}
+
+	now = now.Add(10 * time.Minute)
+	if page := openThread(t, h, "pr1"); !strings.Contains(page, "zz-pending") {
+		t.Fatalf("a turn past the window whose run is going must still wait, got:\n%s", page)
+	}
+	if len(pipe.asked) != 1 || pipe.asked[0] != (worklist.TurnRef{Item: "pr1", Turn: "so"}) {
+		t.Fatalf("past the window the page must ask about this turn's run only, asked %v", pipe.asked)
+	}
+}
+
+// The radar's bulk actions and counts never dispatch a second run for a review still
+// running past reviewStaleAfter, judged from what gofer already knows of the owner's
+// runs (LocalRunningTurns, no backend call): Get 2nd Opinion would ask again under a
+// new turn that no gate could share, and Review all PRs would ask for a first review
+// again once a later Discuss turn was answered.
+func TestBulkActionsSkipAReviewStillRunning(t *testing.T) {
+	now := retryNow
+	user := fakeSessions{&session.User{ID: "u1"}}
+
+	t.Run("second opinion", func(t *testing.T) {
+		store := worklist.NewMemoryStore()
+		store.Seed("u1", reviewedWithSecondOpinion("pr1", now))
+		pipe := &turnPipeline{recordPipeline: &recordPipeline{}, local: []worklist.TurnRef{{Item: "pr1", Turn: "so"}}}
+		h := &Handler{sessions: user, store: store, pipeline: pipe, convEnabled: true, options: retryOptions, now: func() time.Time { return now }}
+		if data, _ := h.signedInView(httptest.NewRequest(http.MethodGet, "/", nil), user.user); data.SecondOpinionCount != 0 {
+			t.Fatalf("the radar counts a PR whose 2nd opinion is still running: %d", data.SecondOpinionCount)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/items/second-opinion-all", strings.NewReader("choice=c1|alt"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		h.SecondOpinionAllPRs(httptest.NewRecorder(), req)
+		if len(pipe.turns) != 0 || len(storedItem(t, store, "pr1").Thread) != 3 {
+			t.Fatalf("Get 2nd Opinion asked again while one is running: %+v", pipe.turns)
+		}
+		if pipe.probes != 0 {
+			t.Fatalf("the radar asked the backend %d times", pipe.probes)
+		}
+	})
+
+	t.Run("review all", func(t *testing.T) {
+		store := worklist.NewMemoryStore()
+		store.Seed("u1", worklist.WorkItem{ID: "pr1", Type: worklist.TypePullRequest, Thread: []worklist.Message{
+			{ID: "rv", Role: worklist.RoleUser, Kind: worklist.KindReviewRequest, Content: reviewPrompt, At: now.Add(-10 * time.Minute)},
+			{ID: "d1", Role: worklist.RoleUser, Content: "And the tests?", At: now.Add(-8 * time.Minute)},
+			{ID: "d1a", Role: worklist.RoleAgent, ReplyTo: "d1", Content: "They pass.", At: now.Add(-7 * time.Minute)},
+		}})
+		pipe := &turnPipeline{recordPipeline: &recordPipeline{}, local: []worklist.TurnRef{{Item: "pr1", Turn: "rv"}}}
+		h := &Handler{sessions: user, store: store, pipeline: pipe, convEnabled: true, options: retryOptions, now: func() time.Time { return now }}
+		if data, _ := h.signedInView(httptest.NewRequest(http.MethodGet, "/", nil), user.user); data.ReviewCount != 0 {
+			t.Fatalf("the radar counts a PR whose review is still running: %d", data.ReviewCount)
+		}
+		h.ReviewAllPRs(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/items/review-all", nil))
+		if len(pipe.turns) != 0 || len(storedItem(t, store, "pr1").Thread) != 3 {
+			t.Fatalf("Review all asked again while the review is running: %+v", pipe.turns)
+		}
+
+		pipe.local = nil // the run is gone: Review all may ask again
+		if data, _ := h.signedInView(httptest.NewRequest(http.MethodGet, "/", nil), user.user); data.ReviewCount != 1 {
+			t.Fatalf("with no run going, the radar must count the PR: %d", data.ReviewCount)
+		}
+		h.ReviewAllPRs(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/items/review-all", nil))
+		if len(pipe.turns) != 1 {
+			t.Fatalf("with no run going, Review all must ask again: %+v", pipe.turns)
+		}
+	})
+}
+
+// tickingClock returns base, then base plus step for each later call: a request whose
+// reads take time, so a turn just under reviewStaleAfter crosses it mid-request.
+func tickingClock(base time.Time, step time.Duration) func() time.Time {
+	n := 0
+	return func() time.Time {
+		t := base.Add(time.Duration(n) * step)
+		n++
+		return t
+	}
+}
+
+// One clock judges a request: a turn just under reviewStaleAfter when the request
+// decides which runs to ask about is judged at that same moment, however long the
+// reads after it take. The thread keeps waiting (no Retry, polling on), and a 2nd
+// opinion posted then dispatches nothing while the first is pending.
+func TestOneClockJudgesARequest(t *testing.T) {
+	base := retryNow
+	almost := base.Add(-(reviewStaleAfter - 5*time.Millisecond))
+
+	t.Run("thread", func(t *testing.T) {
+		store := worklist.NewMemoryStore()
+		it := reviewedWithSecondOpinion("pr1", base)
+		it.Thread[2].At = almost
+		store.Seed("u1", it)
+		pipe := &turnPipeline{recordPipeline: &recordPipeline{}}
+		h := New(fakeSessions{&session.User{ID: "u1"}}, store, pipe, nil, true, retryOptions)
+		h.now = tickingClock(base, 10*time.Millisecond)
+		if page := openThread(t, h, "pr1"); strings.Contains(page, retryForm) || !strings.Contains(page, "zz-pending") {
+			t.Fatalf("a turn young when the request began must still be pending, got:\n%s", page)
+		}
+	})
+
+	t.Run("second opinion", func(t *testing.T) {
+		store := worklist.NewMemoryStore()
+		it := reviewedWithSecondOpinion("pr1", base)
+		it.Thread[2].At = almost
+		store.Seed("u1", it)
+		pipe := &turnPipeline{recordPipeline: &recordPipeline{}}
+		h := New(fakeSessions{&session.User{ID: "u1"}}, store, pipe, nil, true, retryOptions)
+		h.now = tickingClock(base, 10*time.Millisecond)
+		req := httptest.NewRequest(http.MethodPost, "/items/second-opinion", strings.NewReader("id=pr1&choice=c1|alt"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		h.SecondOpinion(httptest.NewRecorder(), req)
+		if len(pipe.turns) != 0 || len(storedItem(t, store, "pr1").Thread) != 3 {
+			t.Fatalf("a 2nd opinion was dispatched while one young at the request's start was pending: %+v", pipe.turns)
+		}
+	})
+}
+
+// getFailStore fails its next fails Get calls, then reads as the store it wraps.
+type getFailStore struct {
+	worklist.Store
+	fails int
+}
+
+func (s *getFailStore) Get(ctx context.Context, ownerID, id string) (worklist.WorkItem, bool, error) {
+	if s.fails > 0 {
+		s.fails--
+		return worklist.WorkItem{}, false, errors.New("transient read failure")
+	}
+	return s.Store.Get(ctx, ownerID, id)
+}
+
+// When the item cannot be read before the backend would be asked, nothing is asked
+// and gofer's own records of the owner's runs decide: a 2nd opinion still running
+// past reviewStaleAfter holds off another, whose new turn no gate could share.
+func TestReadFailureKeepsLocalRuns(t *testing.T) {
+	now := retryNow
+	mem := worklist.NewMemoryStore()
+	mem.Seed("u1", reviewedWithSecondOpinion("pr1", now))
+	store := &getFailStore{Store: mem, fails: 1}
+	pipe := &turnPipeline{recordPipeline: &recordPipeline{}, local: []worklist.TurnRef{{Item: "pr1", Turn: "so"}}}
+	h := New(fakeSessions{&session.User{ID: "u1"}}, store, pipe, nil, true, retryOptions)
+	h.now = func() time.Time { return now }
+	req := httptest.NewRequest(http.MethodPost, "/items/second-opinion", strings.NewReader("id=pr1&choice=c1|alt"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.SecondOpinion(httptest.NewRecorder(), req)
+	if store.fails != 0 {
+		t.Fatal("the preliminary read was not attempted")
+	}
+	if len(pipe.turns) != 0 || len(storedItem(t, mem, "pr1").Thread) != 3 {
+		t.Fatalf("a failed read let a second 2nd opinion through: %+v", pipe.turns)
+	}
+	if len(pipe.asked) != 0 {
+		t.Fatalf("with the item unread, the backend was asked about %v", pipe.asked)
+	}
+}

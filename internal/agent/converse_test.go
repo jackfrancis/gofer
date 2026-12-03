@@ -246,7 +246,7 @@ func TestConverseFollowUpAfterOutOfOrderReply(t *testing.T) {
 	if !it.HasReview() || it.FirstReviewModel() != "x" {
 		t.Fatalf("the review answered out of order must count: HasReview=%v FirstReviewModel=%q", it.HasReview(), it.FirstReviewModel())
 	}
-	if it.ReplyPending(t0.Add(2*time.Minute), 5*time.Minute) {
+	if it.ReplyPending(t0.Add(2*time.Minute), worklist.StaleAfter(5*time.Minute)) {
 		t.Fatal("nothing is pending once both turns are answered")
 	}
 }

@@ -186,7 +186,7 @@ func TestOnRadarGatesBulkPredicates(t *testing.T) {
 		{ID: "q", Role: RoleUser, Kind: KindReviewRequest, At: t0},
 		{ID: "a", Role: RoleAgent, ReplyTo: "q", At: t1},
 	}}
-	if !unreviewed.OnRadar() || !unreviewed.NeedsReview(now, stale) || !reviewed.NeedsSecondOpinion(now, stale) {
+	if !unreviewed.OnRadar() || !unreviewed.NeedsReview(now, StaleAfter(stale)) || !reviewed.NeedsSecondOpinion(now, StaleAfter(stale)) {
 		t.Fatal("a visible, open PR is on the radar and eligible for the bulk actions")
 	}
 	for name, off := range map[string]func(*WorkItem){
@@ -199,10 +199,10 @@ func TestOnRadarGatesBulkPredicates(t *testing.T) {
 		if u.OnRadar() || r.OnRadar() {
 			t.Errorf("%s: a %s item is off the radar", name, name)
 		}
-		if u.NeedsReview(now, stale) {
+		if u.NeedsReview(now, StaleAfter(stale)) {
 			t.Errorf("%s: Review all must not draw a %s PR", name, name)
 		}
-		if r.NeedsSecondOpinion(now, stale) {
+		if r.NeedsSecondOpinion(now, StaleAfter(stale)) {
 			t.Errorf("%s: the second-opinion batch must not draw a %s PR", name, name)
 		}
 	}

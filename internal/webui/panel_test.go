@@ -274,7 +274,7 @@ func TestRetrySharingARunKeepsItsAttempt(t *testing.T) {
 		}
 		// The shared run's notice (dispatched as a0) ends the wait.
 		_ = worklist.ApplyReply(context.Background(), store, "u1", "pr1", "t1", worklist.Message{ID: "n1", Notice: worklist.NoticeReconnect, Content: worklist.ReconnectNotice, Attempt: "a0", At: now})
-		if storedItem(t, store, "pr1").ReplyPending(now, reviewStaleAfter) {
+		if storedItem(t, store, "pr1").ReplyPending(now, worklist.StaleAfter(reviewStaleAfter)) {
 			t.Fatal("the shared run's notice must end the wait")
 		}
 	}

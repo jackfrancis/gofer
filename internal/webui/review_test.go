@@ -430,7 +430,7 @@ func TestResetConversationsClearsThreads(t *testing.T) {
 	}
 
 	// Every PR is a first-review candidate again — the point of the reset.
-	if !byID["pr1"].NeedsReview(read, reviewStaleAfter) {
+	if !byID["pr1"].NeedsReview(read, worklist.StaleAfter(reviewStaleAfter)) {
 		t.Error("pr1 should need a review again after the reset")
 	}
 

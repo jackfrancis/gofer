@@ -178,14 +178,14 @@ func (h *Handler) reviewBlocker(it worklist.WorkItem, after int) string {
 // flight (the page polls while one is). Visible, as an approval counts it
 // (WorkItem.LatestReviewAt): a review whose request or answer is hidden is out of
 // the conversation, approves nothing, and so does not stand in the way of a new one.
-func firstReviewable(it worklist.WorkItem, now time.Time) bool {
-	return it.Type == worklist.TypePullRequest && it.OnRadar() && it.LatestReviewAt() < 0 && !it.ReplyPending(now, reviewStaleAfter)
+func firstReviewable(it worklist.WorkItem, now time.Time, win worklist.Window) bool {
+	return it.Type == worklist.TypePullRequest && it.OnRadar() && it.LatestReviewAt() < 0 && !it.ReplyPending(now, win)
 }
 
 // againReviewable reports whether the thread may act on a review of the current
 // revision now: the latest review is outdated and no reply is plausibly in flight.
-func againReviewable(it worklist.WorkItem, now time.Time) bool {
-	return it.Type == worklist.TypePullRequest && it.OnRadar() && it.ReviewOutdated() && !it.ReplyPending(now, reviewStaleAfter)
+func againReviewable(it worklist.WorkItem, now time.Time, win worklist.Window) bool {
+	return it.Type == worklist.TypePullRequest && it.OnRadar() && it.ReviewOutdated() && !it.ReplyPending(now, win)
 }
 
 // reviewCreator returns the commenter's pending-review side, if it has one.
@@ -207,7 +207,7 @@ func (h *Handler) reviewSubmitter() (ReviewSubmitter, bool) {
 }
 
 // draftThreadView builds the thread's draft-review state for item it.
-func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it worklist.WorkItem, now time.Time) *draftThread {
+func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it worklist.WorkItem, now time.Time, win worklist.Window) *draftThread {
 	if _, ok := h.reviewCreator(); !ok || !h.convEnabled || it.Type != worklist.TypePullRequest || !it.OnRadar() {
 		return nil
 	}
@@ -219,7 +219,7 @@ func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it wo
 	switch {
 	case connected && it.RedraftRedundant():
 		v.Redundant = true
-	case it.ReplyPending(now, reviewStaleAfter):
+	case it.ReplyPending(now, win):
 		// Before the discussion check: a first answer still running is a wait.
 		v.Why = "Wait for the reply in progress, so the draft includes it."
 	case !it.HasDiscussion():
@@ -232,7 +232,7 @@ func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it wo
 	// comments can come from any discussion, but an approval is pinned to the
 	// revision a review read, so a draft that withheld one says to ask for a review,
 	// and the thread must offer it.
-	if firstReviewable(it, now) {
+	if firstReviewable(it, now, win) {
 		switch j := h.retryCandidate(it, -1); {
 		case j >= 0:
 			v.RetryKey = it.TurnKey(j)
@@ -251,7 +251,7 @@ func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it wo
 	if it.ReviewOutdated() {
 		v.ReviewOutdated = true
 		switch {
-		case it.ReplyPending(now, reviewStaleAfter):
+		case it.ReplyPending(now, win):
 			v.AgainWhy = "Wait for the reply in progress."
 		case h.retryCandidate(it, it.LatestReviewAt()) >= 0:
 			v.AgainKey = it.TurnKey(h.retryCandidate(it, it.LatestReviewAt()))
@@ -331,8 +331,8 @@ func submitEvent(approve bool) string {
 // offered, whatever its redundancy, and refused otherwise, never falling back to the
 // ordinary check: once anything replaced the draft (a redraft from another tab, say,
 // and a discussion since), a stale result page must not retire the newer one.
-func draftable(it worklist.WorkItem, now time.Time, redraft *draftRef) bool {
-	if it.Type != worklist.TypePullRequest || !it.OnRadar() || !it.HasDiscussion() || it.ReplyPending(now, reviewStaleAfter) {
+func draftable(it worklist.WorkItem, now time.Time, win worklist.Window, redraft *draftRef) bool {
+	if it.Type != worklist.TypePullRequest || !it.OnRadar() || !it.HasDiscussion() || it.ReplyPending(now, win) {
 		return false
 	}
 	if redraft != nil {
@@ -368,6 +368,7 @@ func (h *Handler) DraftReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := h.now().UTC()
+	runs := h.replyRuns(r.Context(), user.ID, id, now)
 	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleUser, Content: draftReviewPrompt, Kind: worklist.KindDraftReviewRequest, At: now}
 	appended := false
 	err := h.store.Update(r.Context(), user.ID, func(current []worklist.WorkItem) ([]worklist.WorkItem, error) {
@@ -376,7 +377,7 @@ func (h *Handler) DraftReview(w http.ResponseWriter, r *http.Request) {
 			if current[i].ID != id {
 				continue
 			}
-			if !draftable(current[i], now, redraft) {
+			if !draftable(current[i], now, runs.Window(current[i], reviewStaleAfter), redraft) {
 				return nil, nil // a stale page: no review yet, a reply in flight, a draft already last, or off the radar
 			}
 			req := msg
@@ -421,6 +422,7 @@ func (h *Handler) ReviewAgain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := h.now().UTC()
+	runs := h.replyRuns(r.Context(), user.ID, id, now)
 	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleUser, Kind: worklist.KindReviewRequest, Content: reviewAgainPrompt, At: now}
 	if action != reviewAgain {
 		msg.Content = reviewPrompt
@@ -438,8 +440,9 @@ func (h *Handler) ReviewAgain(w http.ResponseWriter, r *http.Request) {
 			if it.ID != id {
 				continue
 			}
-			again := againReviewable(it, now)
-			first := firstReviewable(it, now)
+			win := runs.Window(it, reviewStaleAfter)
+			again := againReviewable(it, now, win)
+			first := firstReviewable(it, now, win)
 			switch action {
 			case reviewFirst:
 				if !first || h.retryCandidate(it, -1) >= 0 || h.reviewBlocker(it, -1) != "" {

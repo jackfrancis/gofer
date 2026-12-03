@@ -27,6 +27,11 @@ import (
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
+// The thread waits for a turn a run is still answering only through this optional
+// interface, so a signature drift must fail the build rather than bring back the
+// fixed stall window.
+var _ webui.TurnProber = (*ingest.Ingestor)(nil)
+
 // New builds the fully wired HTTP handler for the web tier over injected
 // dependencies. The agent-runtime backend is injected as an ingest.Dispatcher, so
 // swapping backends (a no-op, AEI, agent-sandbox, …) never changes this package: the
