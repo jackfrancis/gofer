@@ -310,17 +310,10 @@
       {{else if .ReadOnly}}
       <p class="zz-meta">This item is hidden.{{if .Assistant}} Unhide it to discuss it.{{end}}</p>
       {{else if .ConvEnabled}}
-      {{/* Comment mode (threadcomment.go): the mode picker sends the box as the owner's comment on GitHub instead of a question for the assistant. The server reads the mode, so it works without script; comment.js hides what the other mode does not use. */}}
+      {{/* Comment mode (threadcomment.go): the mode picker (below the box) sends the box as the owner's comment on GitHub instead of a question for the assistant. The server reads the mode, so it works without script; comment.js hides what the other mode does not use. */}}
       <form class="zz-chat-form" method="post" action="/items/thread"{{with .ThreadComment}}{{if .Offered}} id="zz-thread-comment" data-repo="{{.Repo}}"{{end}}{{end}}>
         <input type="hidden" name="id" value="{{.Item.ID}}">
         {{with .ThreadComment}}{{if .Offered}}
-        <label class="zz-model-picker zz-compose-mode">
-          <span class="zz-model-picker-label">Send as</span>
-          <select name="mode" data-compose-mode>
-            <option value="review"{{if ne .Mode "comment"}} selected{{end}}>Review</option>
-            <option value="comment"{{if eq .Mode "comment"}} selected{{end}}>Comment</option>
-          </select>
-        </label>
         {{/* The key makes this comment post at most once (comment.go); the item names its destination and the revision Approve PR approves. */}}<input type="hidden" name="key" value="{{.Key}}">
         <input type="hidden" name="item" value="{{.Item}}">
         {{end}}{{end}}
@@ -328,6 +321,14 @@
           {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" placeholder="e.g. draft a review request for this PR" aria-label="Message"{{with .ThreadComment}}{{if .Offered}} data-mentions data-review-placeholder="e.g. draft a review request for this PR" data-comment-placeholder="Your comment, posted on GitHub as you"{{end}}{{end}}>{{with .ThreadComment}}{{.Body}}{{end}}</textarea>
         </div>
         <div class="zz-chat-actions">
+          {{with .ThreadComment}}{{if .Offered}}
+          <label class="zz-model-picker zz-compose-mode">
+            <select name="mode" data-compose-mode aria-label="Where Send sends the message">
+              <option value="review"{{if ne .Mode "comment"}} selected{{end}}>Send to Discussion Thread</option>
+              <option value="comment"{{if eq .Mode "comment"}} selected{{end}}>Send to {{if eq $.Item.Type "pull_request"}}PR{{else}}Issue{{end}} as Comment</option>
+            </select>
+          </label>
+          {{end}}{{end}}
           {{if gt (len .ModelOptions) 1}}
           <label class="zz-model-picker" data-review-only>
             <span class="zz-model-picker-label">Model</span>
@@ -344,9 +345,9 @@
         {{if .Approve}}<p class="zz-compose-hint" data-approve-hint{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}}>Approve PR posts this comment, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code> (what gofer last read). Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since; one found pushed to right before the approval keeps the comment and skips the approval. Neither can be taken back from gofer.</p>{{end}}
         {{/* Without script the hints above never show and the hidden Approve PR never appears: say what Comment does, and offer Approve PR outright (it posts as a comment whatever the picker says; the server checks the words). */}}
         <noscript>
-          <p class="zz-compose-hint">With Send as Comment, Send posts the box on GitHub as you{{with userHandle $.User}} ({{.}}){{end}}, as a comment on this {{if eq $.Item.Type "pull_request"}}pull request{{else}}issue{{end}}, and records it in this conversation; no model is asked. gofer cannot take it back once it is posted.</p>
+          <p class="zz-compose-hint">With Send to {{if eq $.Item.Type "pull_request"}}PR{{else}}Issue{{end}} as Comment chosen, Send posts the box on GitHub as you{{with userHandle $.User}} ({{.}}){{end}}, as a comment on this {{if eq $.Item.Type "pull_request"}}pull request{{else}}issue{{end}}, and records it in this conversation; no model is asked. gofer cannot take it back once it is posted.</p>
           {{if .Approve}}<div class="zz-chat-actions"><button class="btn" type="submit" name="action" value="approve" title="Posts this comment on the pull request, then approves it as you">Approve PR</button></div>
-          <p class="zz-compose-hint">Approve PR posts the box as a comment, whichever Send as is chosen, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code>. The comment must say lgtm or approve. Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since. Neither can be taken back from gofer.</p>{{end}}
+          <p class="zz-compose-hint">Approve PR posts the box as a comment, whichever destination is chosen, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code>. The comment must say lgtm or approve. Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since. Neither can be taken back from gofer.</p>{{end}}
         </noscript>
         {{if .RevisionChanged}}<p class="zz-stalled" role="alert">The pull request has a new commit or base branch since you asked to approve it. Look at the changes before approving the revision shown now.</p>{{end}}
         {{end}}{{end}}

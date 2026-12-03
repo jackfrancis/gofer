@@ -354,7 +354,7 @@ body {
 .zz-posted-ok { color: var(--success); }
 .zz-posted-fail { color: var(--danger); }
 .zz-posted-unknown { color: var(--attention); }
-.zz-compose-mode { align-self: flex-start; }
+.zz-compose-mode { margin-right: auto; }
 [data-review-only][hidden] { display: none; }
 .zz-hidden { align-self: center; display: flex; gap: 8px; align-items: center; font-size: 12px; font-style: italic; color: var(--muted); }
 .zz-hidden form { margin: 0; }

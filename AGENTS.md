@@ -1506,7 +1506,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   `Approver` at compile time). Enrich must ship with the web tier: CI stored by an
   older runtime has no base, so Approve PR refuses those rows until a refresh.
 - The thread composer's comment mode (ADR 0013, `internal/webui/threadcomment.go`): a
-  picker above the box (Review, the default, or Comment; shown only while commenting
+  picker below the box ("Send to Discussion Thread", the default, or "Send to PR as
+  Comment" / "Send to Issue as Comment"; shown only while commenting
   is connected and the item is on the radar) makes Send post the box as the owner's
   comment on the thread's item, and Approve PR shows beside it while the comment asks
   for an approval, on a pull request whose revision gofer vouches for (shown beside
