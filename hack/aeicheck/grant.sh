@@ -9,9 +9,9 @@
 # An AEI whose AgentProviderClass CRD has no identityGrants field predates grants:
 # there is nothing to check, and the script passes, unless gofer would run with
 # AGENT_REQUIRE_ORIGIN=true, which such an AEI's tokens, carrying no origin, would all
-# fail: the deploy's AGENT_REQUIRE_ORIGIN (read from the environment, as data), or when
-# it gives none, the value gofer-config already holds, which the deploy keeps. An
-# explicit AGENT_REQUIRE_ORIGIN=false lets a deploy recover from a stored true.
+# fail: the deploy's AGENT_REQUIRE_ORIGIN (GOFER_RAW_AGENT_REQUIRE_ORIGIN, as data), or
+# when it gives none, the value gofer-config already holds, which the deploy keeps, read
+# as gofer reads it. An explicit AGENT_REQUIRE_ORIGIN=false recovers from a stored true.
 #
 # With GRANT_APPLY=1 (`make aei-grant`, an AEI administrator's action) it also writes
 # the grant gofer needs when the class has none for gofer's namespace and app: exactly
@@ -71,6 +71,10 @@ fi
 errfile=$(mktemp)
 trap 'rm -f "$errfile"' EXIT
 
+# parse_bool, shared with hack/deploycheck/config.sh: values read as gofer reads them.
+# shellcheck source=hack/deploycheck/lib.sh
+source "${BASH_SOURCE[0]%/*}/../deploycheck/lib.sh"
+
 # gofer dispatches runs only for "github:<numeric id>" subjects (ingest.GitHubSubject,
 # internal/auth); a subject prefix covers all of them when it is a prefix of this.
 subject_root="github:"
@@ -91,19 +95,21 @@ if [[ -z $field ]]; then
         echo "       identityGrants field), so there is nothing to grant: its runs need none." >&2
         exit 1
     fi
-    require=${AGENT_REQUIRE_ORIGIN:-}
+    # The deploy's value (raw, as data; params-check refuses a malformed one), or when
+    # it gives none, the value gofer-config holds and the deploy keeps, read as gofer
+    # reads it (strconv.ParseBool after trimming), so a stored "1" counts as true.
+    require=$(parse_bool "${GOFER_RAW_AGENT_REQUIRE_ORIGIN:-}" 2>/dev/null || true)
     from="AGENT_REQUIRE_ORIGIN=true"
-    if [[ -z $require ]]; then
-        if require=$("${kubectl[@]}" -n "$deploy_namespace" get configmap gofer-config \
-            -o 'jsonpath={.data.AGENT_REQUIRE_ORIGIN}' 2>"$errfile"); then
-            from="gofer-config holds AGENT_REQUIRE_ORIGIN=true, which this deploy keeps, but"
-        elif grep -q NotFound "$errfile"; then
-            require=""
-        else
-            echo "ERROR: could not read gofer-config in namespace $deploy_namespace:" >&2
-            sed 's/^/         /' "$errfile" >&2
+    if [[ -z ${GOFER_RAW_AGENT_REQUIRE_ORIGIN:-} ]]; then
+        ns=$deploy_namespace
+        stored=$(live_config AGENT_REQUIRE_ORIGIN) || exit 1
+        if ! require=$(parse_bool "$stored"); then
+            echo "ERROR: gofer-config holds an AGENT_REQUIRE_ORIGIN gofer cannot read as true or false, so it" >&2
+            echo "       would not start. Deploy with AGENT_REQUIRE_ORIGIN=false (or true) to replace it." >&2
+            echo "       Nothing was applied." >&2
             exit 1
         fi
+        from="gofer-config holds AGENT_REQUIRE_ORIGIN=true, which this deploy keeps, but"
     fi
     if [[ $require == true ]]; then
         if [[ $from == AGENT_REQUIRE_ORIGIN=true ]]; then

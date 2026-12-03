@@ -40,7 +40,7 @@ cmd/runtime/         agent runtime entrypoint (one-line shim over internal/runti
 cmd/snapshot/        takes and prunes data-volume snapshots (the backup CronJob runs it from the web image)
 hack/restore/       guarded restore script + fake-kubectl regression tests (make restore)
 hack/aeicheck/      the deploy-time AEI checks (dispatch listener, identity grant) + fake-kubectl tests (make aei-check; make aei-grant adds a missing grant)
-hack/deploycheck/   the gofer-config deploy parameters: validate, check prerequisites, write before the base (config.sh; tested in hack/aeicheck)
+hack/deploycheck/   the gofer-config deploy parameters: validate, check prerequisites, render into the base (config.sh, lib.sh; tested in hack/aeicheck and internal/config)
 internal/runtime/    the backend contract (doc.go)
 internal/runtime/aei/  the AEI backend: dispatcher (aei.go) + workload entrypoint (workload.go)
 internal/config/     env configuration
@@ -394,14 +394,21 @@ Wired on the web-tier side; they define what a runtime must respect:
   `GITHUB_WRITE_TOKENS`, `AGENT_REQUIRE_ORIGIN`, `BASE_URL`/`TLS_HOST`), so an
   environment can be rebuilt from the recipes plus its parameter values and secrets.
   Never make one a hand-applied patch only; add a parameter. They reach
-  `hack/deploycheck/config.sh` as exported environment variables, never pasted into
-  shell source; it validates them (`params-check`), checks what the effective settings
-  need, given or kept (`secrets-check`: write tokens need the write client and an
-  https or loopback base URL; `grant.sh`: a stored `AGENT_REQUIRE_ORIGIN=true` needs an
-  AEI that stamps origins), and writes the keys outside the base manifest into
-  `gofer-config` BEFORE the base is applied (`seed`), so no pod starts without them.
-  `aei-check` runs `grant.sh` with `GRANT_APPLY` cleared, so it never writes, and
-  `aei-grant` refuses the Makefile's default class.
+  `hack/deploycheck/config.sh` raw (`GOFER_RAW_<NAME> := $(value NAME)`, exported:
+  never expanded by make, never pasted into shell source). It validates them
+  (`params-check`); refuses what gofer would not start with on the settings it will run
+  with, given or kept (`prereqs`, in `secrets-check` and `dev-up`: kept values parsed as
+  gofer parses them, the write client as `validateGitHubWrite` judges it, the
+  effective `BASE_URL` with `SecureOrLoopback`'s rules; `grant.sh` refuses a given or
+  kept `AGENT_REQUIRE_ORIGIN=true` on an AEI that stamps no origins); and writes every
+  setting, given or kept, plus `BASE_URL`/`COOKIE_SECURE` from the transport, into the
+  `gofer-config` the base apply sends (`render`, called by `model-gateway.sh
+  apply-base`), since a client-side apply deletes a key its last manifest had and this
+  one lacks. Values are read with the shared `hack/deploycheck/lib.sh`, whose URL
+  check `internal/config`'s `TestDeployCheckMatchesSecureOrLoopback` holds to
+  `SecureOrLoopback` over a shared corpus: extend it when either changes. `aei-check`
+  runs `grant.sh` with `GRANT_APPLY` cleared, so it never writes, and `aei-grant`
+  refuses the Makefile's default class.
 - The web tier fails fast at startup without `AEI_DISPATCH_ENDPOINT` and `AEI_APP`,
   or when `AEI_DISPATCH_TOKEN_PATH` is set but holds no readable token.
   With them set but no reachable aei-controller (e.g. `make run`), sign-in works but

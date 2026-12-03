@@ -483,7 +483,11 @@ do_apply_base() {
         print
     }' "$tmp/kustomized.yaml" >"$tmp/imaged.yaml"
     (do_render <"$tmp/imaged.yaml") >"$tmp/base.rendered.yaml"
-    kube apply -f "$tmp/base.rendered.yaml"
+    # gofer-config's deploy settings, given or kept (hack/deploycheck/config.sh): in
+    # the ConfigMap this apply sends, so it can never delete them.
+    KUBE_NS=$ns bash "${BASH_SOURCE[0]%/*}/../deploycheck/config.sh" render "${kubectl[@]}" \
+        <"$tmp/base.rendered.yaml" >"$tmp/base.final.yaml" || fail "could not write gofer-config's deploy settings into the rendered base."
+    kube apply -f "$tmp/base.final.yaml"
 }
 
 do_sync() {

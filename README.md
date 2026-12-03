@@ -165,15 +165,20 @@ same apply step after its kind-specific setup. The other kubectl targets
 (`dev-forward`, `dev-logs`, `dev-down`) accept `KUBECONFIG=` the same way.
 
 Some `gofer-config` settings are not in the base manifest, so `make deploy` writes
-them only when given, and keeps them across later deploys that omit them. They are
-written before the base manifest is applied (creating `gofer-config` on a first
-deploy), so no pod ever starts without them. Before anything is applied, the deploy
-refuses a value gofer would not start with, never printing it, and checks what the
-settings gofer will run with need, whether given or kept: `GITHUB_WRITE_TOKENS=true`
-needs the write client in `gofer-secrets` and an https (or loopback) base URL, and
-`AGENT_REQUIRE_ORIGIN=true` an AEI that stamps origins. The values reach the scripts
-as environment variables, never pasted into shell source
-(`hack/deploycheck/config.sh`).
+them only when given, and keeps them across later deploys that omit them. Each one,
+given or kept, is written into the `gofer-config` the base apply sends, together with
+`BASE_URL` and `COOKIE_SECURE` resolved from `BASE_URL` and `TLS_HOST` (without either,
+the base's `http://localhost:8080`), so the apply can never delete one and the first
+pod starts with the final values.
+
+Before anything is applied (on `dev-up` too), the deploy refuses what gofer would not
+start with, judged as gofer judges it on the settings it will run with, given or kept:
+a value it cannot parse (a kept `1` counts as true, as gofer reads it);
+`GITHUB_WRITE_TOKENS=true` without a usable write client in `gofer-secrets` (both
+halves, GitHub sign-in beside it, a different app) or with a base URL that is neither
+https nor loopback; and `AGENT_REQUIRE_ORIGIN=true` on an AEI that stamps no origins.
+No value or secret is printed. The values reach `hack/deploycheck/config.sh` raw, as
+given: make neither expands them nor pastes them into shell source.
 
 | Parameter | Values | What it sets |
 | --- | --- | --- |

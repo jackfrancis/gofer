@@ -2,6 +2,7 @@ package aeicheck_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -79,9 +80,22 @@ case "$*" in
 	fi
 	key=$(printf '%s\n' "$*" | sed 's/.*jsonpath={\.data\.\([A-Z_]*\)}.*/\1/')
 	eval "printf '%s' \"\${MOCK_LIVE_$key:-}\"" ;;
-*"get secret gofer-secrets"*GITHUB_WRITE_CLIENT*)
-	[ -n "$MOCK_NO_WRITE_CLIENT" ] || printf 'eA==' ;;
-*"get secret gofer-secrets"*) printf 'eA==' ;;
+*" kustomize "*)
+	# The base renders as on a real deploy: kustomize needs no cluster.
+	for a; do last=$a; done
+	exec "$REAL_KUBECTL" kustomize "$last" ;;
+*"apply -f "*base.final.yaml*)
+	# The base apply: keep what it sent, to test the ConfigMap rather than the calls.
+	for a; do last=$a; done
+	cp "$last" "$MOCK_DIR/applied.yaml" ;;
+*"get secret gofer-secrets"*)
+	# Each key holds its own name (distinct client IDs), unless MOCK_SECRET_<KEY> says
+	# otherwise ("-" for absent); MOCK_NO_WRITE_CLIENT empties the write pair.
+	key=$(printf '%s\n' "$*" | sed -n 's/.*jsonpath={\.data\.\([A-Z_]*\)}.*/\1/p')
+	case $key in GITHUB_WRITE_CLIENT_*) [ -z "$MOCK_NO_WRITE_CLIENT" ] || exit 0 ;; esac
+	eval "v=\${MOCK_SECRET_$key:-}"
+	if [ "$v" = - ]; then exit 0; fi
+	if [ -n "$v" ]; then printf '%s' "$v"; else printf '%s' "$key" | base64; fi ;;
 *"get secret aei-signing"*) printf 'eA==' ;;
 *"config current-context"*) echo review-fake ;;
 *"get cronjob gofer-snapshot"*) exit 1 ;;
@@ -94,6 +108,7 @@ type result struct {
 	output string
 	err    error
 	calls  []string
+	dir    string // the fake's directory: applied.yaml is the base apply's manifest
 }
 
 // index returns the position of the first call containing part, or -1.
@@ -119,10 +134,14 @@ func run(t *testing.T, scenario string, env []string, args ...string) result {
 // get.forbidden to refuse those reads.
 func runWith(t *testing.T, scenario string, files map[string]string, env []string, args ...string) result {
 	t.Helper()
-	for _, tool := range []string{"make", "bash", "awk", "sed", "jq"} {
+	for _, tool := range []string{"make", "bash", "awk", "sed", "jq", "base64"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("aei-check tests need %s: %v", tool, err)
 		}
+	}
+	realKubectl, err := exec.LookPath("kubectl")
+	if err != nil {
+		t.Skipf("aei-check tests need kubectl (for kustomize, which needs no cluster): %v", err)
 	}
 	dir := t.TempDir()
 	kubectl := filepath.Join(dir, "kubectl")
@@ -152,13 +171,13 @@ func runWith(t *testing.T, scenario string, files map[string]string, env []strin
 	// configuration from the caller.
 	cmd.Env = append([]string{
 		"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir, "LC_ALL=C",
-		"MOCK_DIR=" + dir, "MOCK_SCENARIO=" + scenario,
+		"MOCK_DIR=" + dir, "MOCK_SCENARIO=" + scenario, "REAL_KUBECTL=" + realKubectl,
 	}, env...)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
 		t.Fatalf("make timed out: %s", out)
 	}
-	r := result{output: string(out), err: err}
+	r := result{output: string(out), err: err, dir: dir}
 	if b, readErr := os.ReadFile(filepath.Join(dir, "calls")); readErr == nil {
 		r.calls = strings.Split(strings.TrimSpace(string(b)), "\n")
 	}
@@ -603,35 +622,66 @@ func TestAEIGrantAddsOnlyTheMissingGrant(t *testing.T) {
 	}
 }
 
-// configPatch returns the deploy's patch of gofer-config naming key, or "".
-func (r result) configPatch(key string) string {
-	for _, c := range r.calls {
-		if strings.Contains(c, "patch configmap gofer-config") && strings.Contains(c, key) {
-			return c
-		}
+// applied returns the data of the gofer-config ConfigMap the deploy's base apply sent,
+// each value as written in the manifest (a JSON string where the deploy set it).
+func (r result) applied(t *testing.T) map[string]string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(r.dir, "applied.yaml"))
+	if err != nil {
+		t.Fatalf("the base was not applied: %v\n%s", err, r.output)
 	}
-	return ""
+	data := map[string]string{}
+	for _, doc := range strings.Split(string(b), "\n---\n") {
+		if !strings.Contains(doc, "\nkind: ConfigMap\n") || !strings.Contains(doc, "\n  name: gofer-config\n") {
+			continue
+		}
+		in := false
+		for _, line := range strings.Split(doc, "\n") {
+			switch {
+			case line == "data:":
+				in = true
+			case in && strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   "):
+				k, v, _ := strings.Cut(strings.TrimPrefix(line, "  "), ": ")
+				data[k] = v
+			case in && !strings.HasPrefix(line, " "):
+				in = false
+			}
+		}
+		return data
+	}
+	t.Fatalf("no gofer-config ConfigMap in the applied base:\n%s", b)
+	return nil
+}
+
+// optionalKeys are the settings outside the base manifest.
+var optionalKeys = []string{"ALLOWED_GITHUB_LOGINS", "GITHUB_CLIENT_KIND", "GITHUB_WRITE_TOKENS", "AGENT_REQUIRE_ORIGIN"}
+
+// secretValues are what the fake's gofer-secrets holds by default: never printed.
+func secretValues() []string {
+	var v []string
+	for _, k := range []string{"GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "GITHUB_WRITE_CLIENT_ID", "GITHUB_WRITE_CLIENT_SECRET"} {
+		v = append(v, base64.StdEncoding.EncodeToString([]byte(k)))
+	}
+	return v
 }
 
 // GITHUB_CLIENT_KIND, GITHUB_WRITE_TOKENS and AGENT_REQUIRE_ORIGIN are deploy
-// parameters: each given one is written into gofer-config, none is written when none
-// is given, a bad value stops the deploy before it writes anything and is never
-// echoed, and AGENT_REQUIRE_ORIGIN=true is refused against an AEI whose tokens carry
-// no origin.
+// parameters, written into the gofer-config the base apply sends, given or kept, and
+// nothing else when none is given or stored; a bad value stops the deploy before it
+// writes anything and is never echoed, and AGENT_REQUIRE_ORIGIN=true is refused against
+// an AEI whose tokens carry no origin.
 func TestDeployWritesTheConfigSettings(t *testing.T) {
 	t.Run("given", func(t *testing.T) {
 		r := run(t, "ok", nil, "GITHUB_CLIENT_KIND=github-app", "GITHUB_WRITE_TOKENS=true", "deploy")
 		if r.err != nil {
 			t.Fatalf("deploy: %v\n%s", r.err, r.output)
 		}
-		c := r.configPatch("GITHUB_CLIENT_KIND")
-		for _, w := range []string{`"GITHUB_CLIENT_KIND":"github-app"`, `"GITHUB_WRITE_TOKENS":"true"`} {
-			if !strings.Contains(c, w) {
-				t.Errorf("gofer-config patch lacks %s: %q", w, c)
-			}
+		d := r.applied(t)
+		if d["GITHUB_CLIENT_KIND"] != `"github-app"` || d["GITHUB_WRITE_TOKENS"] != `"true"` {
+			t.Errorf("applied gofer-config: %v", d)
 		}
-		if strings.Contains(c, "AGENT_REQUIRE_ORIGIN") {
-			t.Errorf("wrote AGENT_REQUIRE_ORIGIN, which was not given: %q", c)
+		if _, ok := d["AGENT_REQUIRE_ORIGIN"]; ok {
+			t.Errorf("wrote AGENT_REQUIRE_ORIGIN, which was neither given nor stored: %v", d)
 		}
 	})
 	t.Run("require origin on an AEI that stamps it", func(t *testing.T) {
@@ -640,19 +690,23 @@ func TestDeployWritesTheConfigSettings(t *testing.T) {
 		if r.err != nil {
 			t.Fatalf("deploy: %v\n%s", r.err, r.output)
 		}
-		if c := r.configPatch("AGENT_REQUIRE_ORIGIN"); !strings.Contains(c, `"AGENT_REQUIRE_ORIGIN":"true"`) {
-			t.Errorf("gofer-config patch lacks AGENT_REQUIRE_ORIGIN: %q", c)
+		if d := r.applied(t); d["AGENT_REQUIRE_ORIGIN"] != `"true"` {
+			t.Errorf("applied gofer-config lacks AGENT_REQUIRE_ORIGIN: %v", d)
 		}
 	})
-	t.Run("none given", func(t *testing.T) {
+	t.Run("none given or stored", func(t *testing.T) {
 		r := run(t, "ok", nil, "deploy")
 		if r.err != nil {
 			t.Fatalf("deploy: %v\n%s", r.err, r.output)
 		}
-		for _, k := range []string{"GITHUB_CLIENT_KIND", "GITHUB_WRITE_TOKENS", "AGENT_REQUIRE_ORIGIN"} {
-			if c := r.configPatch(k); c != "" {
-				t.Errorf("wrote %s, which was not given: %q", k, c)
+		d := r.applied(t)
+		for _, k := range optionalKeys {
+			if v, ok := d[k]; ok {
+				t.Errorf("wrote %s=%s, which was neither given nor stored", k, v)
 			}
+		}
+		if d["BASE_URL"] != "http://localhost:8080" || d["COOKIE_SECURE"] != `"false"` {
+			t.Errorf("the base's transport settings changed: %v", d)
 		}
 	})
 	for _, bad := range []string{"GITHUB_CLIENT_KIND=ghp_secretsecret", "GITHUB_WRITE_TOKENS=ghp_secretsecret", "AGENT_REQUIRE_ORIGIN=ghp_secretsecret"} {
@@ -697,68 +751,120 @@ func TestAEICheckNeverWrites(t *testing.T) {
 	}
 }
 
-// The settings outside the base manifest are in gofer-config before the base (and so
-// the StatefulSet) is applied, on a first deploy too, where gofer-config is created
-// first so the base apply keeps them; no pod starts without them.
-func TestDeploySeedsTheSettingsBeforeTheBase(t *testing.T) {
-	for _, first := range []bool{false, true} {
-		var env []string
-		if first {
-			env = []string{"MOCK_NO_CONFIGMAP=1"}
-		}
-		r := run(t, "ok", env, "ALLOWED_GITHUB_LOGINS=octocat", "GITHUB_CLIENT_KIND=github-app", "AGENT_REQUIRE_ORIGIN=false", "deploy")
-		if r.err != nil {
-			t.Fatalf("first=%v: deploy: %v\n%s", first, r.err, r.output)
-		}
-		c := r.configPatch("GITHUB_CLIENT_KIND")
-		for _, w := range []string{`"ALLOWED_GITHUB_LOGINS":"octocat"`, `"GITHUB_CLIENT_KIND":"github-app"`, `"AGENT_REQUIRE_ORIGIN":"false"`} {
-			if !strings.Contains(c, w) {
-				t.Errorf("first=%v: gofer-config patch lacks %s: %q", first, w, c)
+// The deploy settings are in the gofer-config the base apply sends, so the apply can
+// never delete them (a client-side apply deletes a key its previous manifest had and
+// this one lacks), and the first pod starts with them: given ones, kept ones (stored
+// in gofer-config, perhaps in its last-applied record too), and the transport
+// (BASE_URL and COOKIE_SECURE) resolved once from BASE_URL and TLS_HOST.
+func TestDeployRendersTheSettingsIntoTheBase(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+		args []string
+		want map[string]string
+		not  []string
+	}{
+		{name: "given", args: []string{"ALLOWED_GITHUB_LOGINS=octocat", "GITHUB_CLIENT_KIND=github-app", "AGENT_REQUIRE_ORIGIN=false"},
+			want: map[string]string{"ALLOWED_GITHUB_LOGINS": `"octocat"`, "GITHUB_CLIENT_KIND": `"github-app"`, "AGENT_REQUIRE_ORIGIN": `"false"`}},
+		{name: "first deploy", env: []string{"MOCK_NO_CONFIGMAP=1"}, args: []string{"ALLOWED_GITHUB_LOGINS=octocat"},
+			want: map[string]string{"ALLOWED_GITHUB_LOGINS": `"octocat"`}, not: []string{"GITHUB_CLIENT_KIND"}},
+		{name: "kept", env: []string{"MOCK_LIVE_ALLOWED_GITHUB_LOGINS=octocat,hubot", "MOCK_LIVE_GITHUB_CLIENT_KIND=github-app"},
+			want: map[string]string{"ALLOWED_GITHUB_LOGINS": `"octocat,hubot"`, "GITHUB_CLIENT_KIND": `"github-app"`}},
+		{name: "given replaces kept", env: []string{"MOCK_LIVE_ALLOWED_GITHUB_LOGINS=octocat"}, args: []string{"ALLOWED_GITHUB_LOGINS=hubot"},
+			want: map[string]string{"ALLOWED_GITHUB_LOGINS": `"hubot"`}},
+		{name: "TLS host", args: []string{"TLS_HOST=gofer.example.test"},
+			want: map[string]string{"BASE_URL": `"https://gofer.example.test"`, "COOKIE_SECURE": `"true"`}},
+		{name: "BASE_URL over TLS host", args: []string{"TLS_HOST=gofer.example.test", "BASE_URL=https://alias.example.test"},
+			want: map[string]string{"BASE_URL": `"https://alias.example.test"`, "COOKIE_SECURE": `"true"`}},
+		{name: "neither: the base's", env: []string{"MOCK_LIVE_BASE_URL=https://stored.example.test"},
+			want: map[string]string{"BASE_URL": "http://localhost:8080", "COOKIE_SECURE": `"false"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run(t, "ok", tc.env, append(append([]string{}, tc.args...), "deploy")...)
+			if r.err != nil {
+				t.Fatalf("deploy: %v\n%s", r.err, r.output)
 			}
-		}
-		seed, base := r.index(c), r.index("base.rendered.yaml")
-		if seed < 0 || base < 0 || seed > base {
-			t.Errorf("first=%v: the settings (call %d) were not written before the base (call %d):\n%s", first, seed, base, strings.Join(r.calls, "\n"))
-		}
-		create := r.index("create configmap gofer-config --save-config")
-		switch {
-		case first && (create < 0 || create > seed):
-			t.Errorf("first deploy: gofer-config was not created before the settings (create %d, patch %d)", create, seed)
-		case !first && create >= 0:
-			t.Errorf("gofer-config exists, yet the deploy created it")
-		}
+			d := r.applied(t)
+			for k, v := range tc.want {
+				if d[k] != v {
+					t.Errorf("applied %s = %q, want %q", k, d[k], v)
+				}
+			}
+			for _, k := range tc.not {
+				if _, ok := d[k]; ok {
+					t.Errorf("applied %s, which was neither given nor kept", k)
+				}
+			}
+			for _, c := range r.calls {
+				if strings.Contains(c, "patch configmap gofer-config") {
+					t.Errorf("gofer-config was patched outside the apply: %q", c)
+				}
+			}
+		})
 	}
 }
 
 // With AGENT_REQUIRE_ORIGIN omitted, the deploy keeps what gofer-config holds, so the
-// check judges that: a stored true on an AEI whose tokens carry no origin stops the
-// deploy, and an explicit false lets it recover.
+// check judges that, read as gofer reads it (strconv.ParseBool after trimming): a stored
+// true, 1 or " TRUE " on an AEI whose tokens carry no origin stops the deploy, a value
+// gofer cannot read stops it too, and an explicit false lets it recover.
 func TestDeployChecksTheStoredOriginSetting(t *testing.T) {
-	stored := []string{"MOCK_LIVE_AGENT_REQUIRE_ORIGIN=true"}
-	r := run(t, "ok", stored, "-j4", "deploy")
-	if r.err == nil {
-		t.Fatalf("deploy passed with a stored AGENT_REQUIRE_ORIGIN=true on a pre-grants AEI:\n%s", r.output)
+	for _, stored := range []string{"true", "1", " TRUE ", "t"} {
+		r := run(t, "ok", []string{"MOCK_LIVE_AGENT_REQUIRE_ORIGIN=" + stored}, "-j4", "deploy")
+		if r.err == nil {
+			t.Fatalf("stored %q: deploy passed on a pre-grants AEI:\n%s", stored, r.output)
+		}
+		if !strings.Contains(r.output, "gofer-config holds AGENT_REQUIRE_ORIGIN=true") || !strings.Contains(r.output, "AGENT_REQUIRE_ORIGIN=false") {
+			t.Errorf("stored %q: output does not explain the stored value or the way out:\n%s", stored, r.output)
+		}
+		if w := r.writes(); len(w) > 0 {
+			t.Errorf("stored %q: deploy wrote to the cluster:\n%s", stored, strings.Join(w, "\n"))
+		}
 	}
-	if !strings.Contains(r.output, "gofer-config holds AGENT_REQUIRE_ORIGIN=true") || !strings.Contains(r.output, "AGENT_REQUIRE_ORIGIN=false") {
-		t.Errorf("output does not explain the stored value or the way out:\n%s", r.output)
-	}
-	if w := r.writes(); len(w) > 0 {
-		t.Errorf("deploy wrote to the cluster:\n%s", strings.Join(w, "\n"))
+	r := run(t, "ok", []string{"MOCK_LIVE_AGENT_REQUIRE_ORIGIN=yes"}, "-j4", "deploy")
+	if r.err == nil || !strings.Contains(r.output, "cannot read as true or false") {
+		t.Errorf("a stored value gofer cannot read passed, or was not explained:\n%s", r.output)
 	}
 
-	r = run(t, "ok", stored, "AGENT_REQUIRE_ORIGIN=false", "deploy")
+	r = run(t, "ok", []string{"MOCK_LIVE_AGENT_REQUIRE_ORIGIN=true"}, "AGENT_REQUIRE_ORIGIN=false", "deploy")
 	if r.err != nil {
 		t.Fatalf("deploy with AGENT_REQUIRE_ORIGIN=false: %v\n%s", r.err, r.output)
 	}
-	if c := r.configPatch("AGENT_REQUIRE_ORIGIN"); !strings.Contains(c, `"AGENT_REQUIRE_ORIGIN":"false"`) {
-		t.Errorf("the recovery did not write false: %q", c)
+	if d := r.applied(t); d["AGENT_REQUIRE_ORIGIN"] != `"false"` {
+		t.Errorf("the recovery did not write false: %v", d)
 	}
 }
 
-// GITHUB_WRITE_TOKENS on, given or stored, needs the write client in gofer-secrets and
-// an https or loopback base URL, or gofer will not start: the deploy refuses first,
-// without printing a secret.
+// Every value gofer will read on its next start is checked the way gofer reads it
+// before anything is applied: kept ones too, since the deploy keeps them.
+func TestDeployChecksStoredValues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{name: "client kind", env: []string{"MOCK_LIVE_GITHUB_CLIENT_KIND=github-application"}, want: "GITHUB_CLIENT_KIND gofer refuses"},
+		{name: "write tokens unreadable", env: []string{"MOCK_LIVE_GITHUB_WRITE_TOKENS=yes please"}, want: "GITHUB_WRITE_TOKENS gofer cannot read"},
+		{name: "write tokens 1, no write client", env: []string{"MOCK_LIVE_GITHUB_WRITE_TOKENS=1", "MOCK_NO_WRITE_CLIENT=1"}, want: "GITHUB_WRITE_TOKENS is on"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run(t, "ok", tc.env, "-j4", "deploy")
+			if r.err == nil || !strings.Contains(r.output, tc.want) {
+				t.Errorf("deploy passed, or did not say %q:\n%s", tc.want, r.output)
+			}
+			if w := r.writes(); len(w) > 0 {
+				t.Errorf("deploy wrote to the cluster:\n%s", strings.Join(w, "\n"))
+			}
+		})
+	}
+}
+
+// What GITHUB_WRITE_TOKENS on (given or stored) and the write client need, as gofer's
+// startup judges them (validateGitHubWrite, SecureOrLoopback on the BASE_URL the pod
+// will get: BASE_URL, else https://TLS_HOST, else the base's), refused before anything
+// is applied, without printing a secret.
 func TestDeployChecksWriteTokenPrerequisites(t *testing.T) {
+	signIn := base64.StdEncoding.EncodeToString([]byte("GITHUB_CLIENT_ID"))
 	for _, tc := range []struct {
 		name string
 		env  []string
@@ -768,18 +874,21 @@ func TestDeployChecksWriteTokenPrerequisites(t *testing.T) {
 	}{
 		{name: "https base URL", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=https://gofer.example.test"}, ok: true},
 		{name: "TLS host", args: []string{"GITHUB_WRITE_TOKENS=true", "TLS_HOST=gofer.example.test"}, ok: true},
-		{name: "stored loopback base URL", env: []string{"MOCK_LIVE_BASE_URL=http://localhost:8080"}, args: []string{"GITHUB_WRITE_TOKENS=true"}, ok: true},
+		{name: "neither: the base's loopback URL", args: []string{"GITHUB_WRITE_TOKENS=true"}, ok: true},
+		{name: "a stored URL is not what the pod gets", env: []string{"MOCK_LIVE_BASE_URL=http://10.0.0.1"}, args: []string{"GITHUB_WRITE_TOKENS=true"}, ok: true},
 		{name: "127.0.0.1", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://127.0.0.1:8080"}, ok: true},
-		{name: "[::1]", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://[::1]:8080/"}, ok: true},
+		{name: "[0:0:0:0:0:0:0:1]", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://[0:0:0:0:0:0:0:1]:8080/"}, ok: true},
 		{name: "*.localhost", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://gofer.localhost"}, ok: true},
+		{name: "plain http", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://gofer.example.test"}, want: "neither https nor"},
+		{name: "a port that is not one", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://localhost:not-a-port"}, want: "neither https nor"},
+		{name: "a lookalike of loopback", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://127.0.0.1.example.test"}, want: "neither https nor"},
 		{name: "no write client", env: []string{"MOCK_NO_WRITE_CLIENT=1"}, args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=https://gofer.example.test"},
 			want: "no GITHUB_WRITE_CLIENT_ID"},
-		{name: "plain http", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://gofer.example.test"}, want: "neither https nor loopback"},
-		{name: "a lookalike of loopback", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://127.0.0.1.example.test"}, want: "neither https nor loopback"},
-		{name: "localhost as a subdomain", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://localhost.example.test"}, want: "neither https nor loopback"},
-		{name: "stored http base URL", env: []string{"MOCK_LIVE_BASE_URL=http://10.0.0.1"}, args: []string{"GITHUB_WRITE_TOKENS=true"}, want: "neither https nor loopback"},
-		{name: "stored tokens, no write client", env: []string{"MOCK_LIVE_GITHUB_WRITE_TOKENS=true", "MOCK_NO_WRITE_CLIENT=1"}, want: "no GITHUB_WRITE_CLIENT_ID"},
-		{name: "tokens off", env: []string{"MOCK_NO_WRITE_CLIENT=1"}, args: []string{"GITHUB_WRITE_TOKENS=false", "BASE_URL=http://gofer.example.test"}, ok: true},
+		{name: "stored tokens, no write client", env: []string{"MOCK_LIVE_GITHUB_WRITE_TOKENS=true", "MOCK_NO_WRITE_CLIENT=1"}, want: "GITHUB_WRITE_TOKENS is on"},
+		{name: "half a write client", env: []string{"MOCK_SECRET_GITHUB_WRITE_CLIENT_SECRET=-"}, want: "only one of GITHUB_WRITE_CLIENT_ID"},
+		{name: "write client without sign-in", env: []string{"MOCK_SECRET_GITHUB_CLIENT_SECRET=-"}, want: "not GitHub sign-in"},
+		{name: "write client is the sign-in app", env: []string{"MOCK_SECRET_GITHUB_WRITE_CLIENT_ID=" + signIn}, want: "same app as GITHUB_CLIENT_ID"},
+		{name: "tokens off, no write client", env: []string{"MOCK_NO_WRITE_CLIENT=1"}, args: []string{"GITHUB_WRITE_TOKENS=false", "BASE_URL=http://gofer.example.test"}, ok: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := run(t, "ok", tc.env, append(append([]string{}, tc.args...), "secrets-check")...)
@@ -789,8 +898,10 @@ func TestDeployChecksWriteTokenPrerequisites(t *testing.T) {
 			if tc.want != "" && !strings.Contains(r.output, tc.want) {
 				t.Errorf("output does not mention %q:\n%s", tc.want, r.output)
 			}
-			if strings.Contains(r.output, "eA==") {
-				t.Errorf("output prints a secret value:\n%s", r.output)
+			for _, v := range secretValues() {
+				if strings.Contains(r.output, v) {
+					t.Errorf("output prints a secret value:\n%s", r.output)
+				}
 			}
 		})
 	}
@@ -803,38 +914,58 @@ func TestDeployChecksWriteTokenPrerequisites(t *testing.T) {
 	}
 }
 
-// A parameter value is data: make never pastes it into shell source, so quotes or
-// metacharacters in a mistaken value change nothing, are refused, and are not printed,
-// in params-check and in the origin check that runs beside it.
+// dev-up skips secrets-check (it creates the Secret itself), but checks the same
+// prerequisites once the Secret exists, before applying anything of gofer's.
+func TestDevUpChecksPrerequisites(t *testing.T) {
+	env := []string{"MINT_PUBLIC_KEY=test-key", "GITHUB_CLIENT_ID=test-client", "MOCK_NO_WRITE_CLIENT=1"}
+	skip := []string{"-o", "cluster-up", "-o", "kind-load", "-o", "kind-load-runtime", "GITHUB_WRITE_TOKENS=true", "dev-up"}
+	r := run(t, "ok", env, skip...)
+	if r.err == nil || !strings.Contains(r.output, "GITHUB_WRITE_TOKENS is on") {
+		t.Fatalf("dev-up passed without the write client, or did not say why:\n%s", r.output)
+	}
+	for _, c := range r.calls {
+		if strings.Contains(c, "base.final.yaml") || strings.Contains(c, "rollout") {
+			t.Errorf("dev-up went on to %q", c)
+		}
+	}
+}
+
+// A parameter value is data: make never expands it or pastes it into shell source, so
+// quotes, metacharacters or an unexpanded make reference in a mistaken value change
+// nothing, are refused, and are not printed.
 func TestDeployParametersAreData(t *testing.T) {
 	for _, arg := range []string{
 		`GITHUB_CLIENT_KIND=x";echo PWNED;"`,
 		`GITHUB_WRITE_TOKENS=x';echo PWNED;'`,
 		`AGENT_REQUIRE_ORIGIN=true";echo PWNED;"`,
-		"ALLOWED_GITHUB_LOGINS=a`echo PWNED`",
+		`GITHUB_CLIENT_KIND=$(UNDEFINED)`,
+		`GITHUB_WRITE_TOKENS=$(UNDEFINED)`,
+		`AGENT_REQUIRE_ORIGIN=$(UNDEFINED)`,
+		`ALLOWED_GITHUB_LOGINS=$(UNDEFINED)`,
 	} {
-		t.Run(strings.SplitN(arg, "=", 2)[0], func(t *testing.T) {
+		t.Run(arg, func(t *testing.T) {
 			r := run(t, "ok", nil, arg, "-j4", "deploy")
 			if strings.Contains(r.output, "PWNED") || strings.Contains(r.output, "syntax error") {
 				t.Errorf("the value ran as shell, or reached a shell diagnostic:\n%s", r.output)
 			}
-			if !strings.HasPrefix(arg, "ALLOWED_GITHUB_LOGINS") {
-				if r.err == nil || !strings.Contains(r.output, "Nothing was applied") {
-					t.Errorf("deploy did not refuse it:\n%s", r.output)
-				}
-				if w := r.writes(); len(w) > 0 {
-					t.Errorf("deploy wrote to the cluster:\n%s", strings.Join(w, "\n"))
-				}
-				return
+			if r.err == nil || !strings.Contains(r.output, "Nothing was applied") {
+				t.Errorf("deploy did not refuse it:\n%s", r.output)
 			}
-			// A login list is free text: it is written as given, as data.
-			if r.err != nil {
-				t.Fatalf("deploy: %v\n%s", r.err, r.output)
-			}
-			if c := r.configPatch("ALLOWED_GITHUB_LOGINS"); !strings.Contains(c, "a`echo PWNED`") {
-				t.Errorf("the login list was not written literally: %q", c)
+			if w := r.writes(); len(w) > 0 {
+				t.Errorf("deploy wrote to the cluster:\n%s", strings.Join(w, "\n"))
 			}
 		})
+	}
+	// A login list is free text: written as given, as data.
+	r := run(t, "ok", nil, "ALLOWED_GITHUB_LOGINS=a`echo PWNED`", "deploy")
+	if r.err != nil {
+		t.Fatalf("deploy: %v\n%s", r.err, r.output)
+	}
+	if strings.Contains(r.output, "PWNED") && !strings.Contains(r.output, "a`echo PWNED`") {
+		t.Errorf("the login list ran as shell:\n%s", r.output)
+	}
+	if d := r.applied(t); d["ALLOWED_GITHUB_LOGINS"] != "\"a`echo PWNED`\"" {
+		t.Errorf("the login list was not written literally: %q", d["ALLOWED_GITHUB_LOGINS"])
 	}
 }
 
@@ -846,11 +977,11 @@ func TestDeployStopsWhenTheSettingsCannotBeRendered(t *testing.T) {
 	if r.err == nil {
 		t.Fatalf("deploy passed with a failing jq:\n%s", r.output)
 	}
-	if !strings.Contains(r.output, "could not build gofer-config's settings") {
+	if !strings.Contains(r.output, "gofer-config's deploy settings") && !strings.Contains(r.output, "could not render gofer-config's settings") {
 		t.Errorf("output does not say the settings failed:\n%s", r.output)
 	}
 	for _, c := range r.calls {
-		if strings.Contains(c, "base.rendered.yaml") || strings.Contains(c, "rollout") {
+		if strings.Contains(c, "base.final.yaml") || strings.Contains(c, "rollout") {
 			t.Errorf("deploy went on to %q", c)
 		}
 	}

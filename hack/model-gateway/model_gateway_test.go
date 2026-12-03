@@ -66,7 +66,13 @@ case "$1 $2" in
 	f="$S/secret.$3.json"; a="$S/secret.$3.ann.json"
 	[ -f "$a" ] || a=/dev/null
 	if [ -f "$f" ]; then jq --slurpfile a "$a" '{metadata: {annotations: ($a[0] // {})}, data: .}' "$f"; else case "$*" in *--ignore-not-found*) ;; *) exit 1;; esac; fi ;;
-"get configmap") jq '{data: .}' "$S/configmap.json" ;;
+"get configmap")
+	case "$*" in
+	*"jsonpath={.data."*) # one key, as kubectl's jsonpath prints it (nothing when absent)
+		k=$(printf '%s\n' "$*" | sed -n 's/.*jsonpath={\.data\.\([A-Za-z0-9_]*\)}.*/\1/p')
+		jq -r --arg k "$k" '.[$k] // empty' "$S/configmap.json" | tr -d '\n' ;;
+	*) jq '{data: .}' "$S/configmap.json" ;;
+	esac ;;
 "get deployment")
 	if [ -f "$S/deployment" ]; then
 		case "$*" in *"-o json"*) jq -n --arg u "$(cat "$S/deployment")" '{metadata: {annotations: {"gofer/model-gateway-upstream": $u}}}';; esac
@@ -699,7 +705,7 @@ func TestDeployRefusesBeforeApplying(t *testing.T) {
 			if err == nil || !strings.HasPrefix(out, "apply-base:") {
 				t.Fatalf("deploy = %v, %s; want the render to refuse", err, out)
 			}
-			if has(c.calls(), "base.rendered.yaml") {
+			if has(c.calls(), "base.final.yaml") {
 				t.Fatal("applied after a refused render")
 			}
 		})
@@ -729,7 +735,7 @@ func TestSyncChecksTheEndpoints(t *testing.T) {
 	cfg := c.config()
 	cfg["AI_CONNECTIONS"] = customConns // AI_GATEWAY_URL is still set
 	c.writeJSON("configmap.json", cfg)
-	err, out := c.deploy(base, "MOCK_DROP=base.rendered.yaml")
+	err, out := c.deploy(base, "MOCK_DROP=base.final.yaml")
 	if err == nil || !strings.HasPrefix(out, "sync:") {
 		t.Fatalf("deploy = %v, %s; want sync to catch the endpoints still on the provider", err, out)
 	}

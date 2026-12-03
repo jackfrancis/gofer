@@ -139,8 +139,10 @@ PUBLIC_SERVICE ?= false
 PUBLIC_SERVICE_ANNOTATIONS ?=
 PUBLIC_SOURCE_RANGES ?=
 # The browser-facing base URL, written into gofer-config on every deploy when set
-# (the OAuth callback is BASE_URL/auth/github/callback). Empty keeps the configmap's
-# value (http://localhost:8080, the port-forward). With a public Service it is the
+# (the OAuth callback is BASE_URL/auth/github/callback). Empty means https://TLS_HOST
+# when TLS_HOST is given, else the base manifest's http://localhost:8080 (the
+# port-forward): a stored BASE_URL is not kept. Whichever applies is written into the
+# gofer-config the base apply sends (hack/deploycheck/config.sh render). With a public Service it is the
 # address `make public-address` prints, or the static IP's DNS name.
 BASE_URL ?=
 # Who may sign in: comma-separated GitHub logins, written into gofer-config when set.
@@ -166,10 +168,18 @@ GITHUB_CLIENT_KIND ?=
 GITHUB_WRITE_TOKENS ?=
 AGENT_REQUIRE_ORIGIN ?=
 # The deploy scripts (hack/deploycheck/config.sh, hack/aeicheck/grant.sh) read these
-# from their environment, so a value is only ever data: make never pastes it into shell
-# source, where a quote or metacharacter in a mistaken value could change what runs or
-# print it in a shell diagnostic.
-export GITHUB_CLIENT_KIND GITHUB_WRITE_TOKENS AGENT_REQUIRE_ORIGIN ALLOWED_GITHUB_LOGINS BASE_URL TLS_HOST
+# raw from their environment: $(value) is the text as given, before make expands any
+# reference in it, and an exported simply-expanded variable reaches the scripts (and a
+# sub-make) unchanged. So a value is only ever data: make never pastes it into shell
+# source, and a stray $(NAME) reaches the validator as written instead of vanishing.
+GOFER_RAW_GITHUB_CLIENT_KIND := $(value GITHUB_CLIENT_KIND)
+GOFER_RAW_GITHUB_WRITE_TOKENS := $(value GITHUB_WRITE_TOKENS)
+GOFER_RAW_AGENT_REQUIRE_ORIGIN := $(value AGENT_REQUIRE_ORIGIN)
+GOFER_RAW_ALLOWED_GITHUB_LOGINS := $(value ALLOWED_GITHUB_LOGINS)
+GOFER_RAW_BASE_URL := $(value BASE_URL)
+GOFER_RAW_TLS_HOST := $(value TLS_HOST)
+export GOFER_RAW_GITHUB_CLIENT_KIND GOFER_RAW_GITHUB_WRITE_TOKENS GOFER_RAW_AGENT_REQUIRE_ORIGIN \
+	GOFER_RAW_ALLOWED_GITHUB_LOGINS GOFER_RAW_BASE_URL GOFER_RAW_TLS_HOST
 # How long public-address waits for the cloud to assign the address, in seconds.
 PUBLIC_ADDRESS_TIMEOUT ?= 300
 # HTTPS (see README, "HTTPS"). `make install-ingress` installs Traefik and cert-manager
@@ -451,9 +461,9 @@ secrets-check:
 			echo "       Create it before deploying (template: deploy/k8s/base/secret.example.yaml)."; \
 			exit 1; }; \
 	done
-	@# With GITHUB_WRITE_TOKENS on (given, or kept from an earlier deploy), gofer also
-	@# needs the write client and an https (or loopback) base URL, or it will not start.
-	@KUBE_NS="$(KUBE_NS)" bash hack/deploycheck/config.sh writetokens $(KUBECTL)
+	@# Refuse a deploy gofer would not start after, judged on the settings it will run
+	@# with, given or kept (hack/deploycheck/config.sh prereqs).
+	@KUBE_NS="$(KUBE_NS)" bash hack/deploycheck/config.sh prereqs $(KUBECTL)
 
 # The checks are prerequisites and the apply is a sub-make, so nothing is applied
 # until every check has passed, also under `make -j`, where sibling prerequisites run
@@ -526,14 +536,12 @@ deploy-apply:
 	@# installed, the gateway endpoints built from the saved provider connections. The
 	@# script renders and applies from its own temporary directory, so concurrent
 	@# deploys never share files, and a failed render applies nothing.
-	@# The settings outside the base manifest (ALLOWED_GITHUB_LOGINS, GITHUB_CLIENT_KIND,
-	@# GITHUB_WRITE_TOKENS, AGENT_REQUIRE_ORIGIN) go in BEFORE the base, creating
-	@# gofer-config on a first deploy, so no pod ever starts without them; the base
-	@# apply keeps keys it does not manage. BASE_URL and COOKIE_SECURE are in the base,
-	@# so they are written after it, and the restart below picks them up.
-	@KUBE_NS="$(KUBE_NS)" bash hack/deploycheck/config.sh seed $(KUBECTL)
-	IMAGE="$(IMAGE)" $(MODEL_GATEWAY_SH) apply-base $(KUBECTL)
-	@[ -z "$(BASE_URL)" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc --arg v "$(BASE_URL)" '{data:{BASE_URL:$$v}}')"
+	@# apply-base also writes the deploy settings into the gofer-config it applies
+	@# (hack/deploycheck/config.sh render): ALLOWED_GITHUB_LOGINS, GITHUB_CLIENT_KIND,
+	@# GITHUB_WRITE_TOKENS and AGENT_REQUIRE_ORIGIN, given or kept, and BASE_URL and
+	@# COOKIE_SECURE from the transport. The apply can never delete a key it sends, and
+	@# the first pod starts with the final values.
+	KUBE_NS="$(KUBE_NS)" IMAGE="$(IMAGE)" $(MODEL_GATEWAY_SH) apply-base $(KUBECTL)
 	@[ "$(PUBLIC_SERVICE)" != true ] || $(MAKE) --no-print-directory deploy-public
 	@[ -z "$(TLS_HOST)" ] || $(MAKE) --no-print-directory deploy-tls
 	@# With the model gateway installed, confirm gofer-config routes every connection
@@ -628,8 +636,8 @@ deploy-tls:
 		'{spec: {ipAllowList: {sourceRange: (if $$r == "" then ["0.0.0.0/0", "::/0"] else ($$r | split(",") | map(select(. != ""))) end)}}}')" | \
 		$(KUBECTL) apply -f -
 	sed 's|__TLS_HOST__|$(TLS_HOST)|g' deploy/k8s/tls/ingress.yaml | $(KUBECTL) apply -f -
-	$(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc \
-		--arg b "$(if $(BASE_URL),$(BASE_URL),https://$(TLS_HOST))" '{data: {BASE_URL: $$b, COOKIE_SECURE: "true"}}')"
+	@# BASE_URL=https://TLS_HOST and COOKIE_SECURE=true were written with the base
+	@# (apply-base), before gofer's pod could start without them.
 	@echo "HTTPS route applied for $(TLS_HOST) ($(ACME_ENV) certificate). Watch it with: make tls-status"
 
 # The certificate's progress: Ready once Let's Encrypt has issued it. Orders and
@@ -643,6 +651,8 @@ dev-up: cluster-up kind-load kind-load-runtime params-check aei-check
 	@# then the apply) until aei-check has passed, also under make -j. A target-specific
 	@# variable does not reach a sub-make, so pass the reclaim policy on.
 	@$(MAKE) --no-print-directory dev-secrets
+	@# The secrets exist only now: refuse what gofer would not start with before applying.
+	@KUBE_NS="$(KUBE_NS)" bash hack/deploycheck/config.sh prereqs $(KUBECTL)
 	@$(MAKE) --no-print-directory deploy-apply DATA_RECLAIM_POLICY=$(DATA_RECLAIM_POLICY)
 	@# Durable pulls actor images from a registry BY DIGEST (a tag invalidates ate's golden
 	@# snapshot; kind-loaded images are not registry-pullable). So for the durable class,
