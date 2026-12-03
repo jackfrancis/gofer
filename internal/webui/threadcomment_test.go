@@ -102,7 +102,9 @@ func TestThreadCommentModeOffered(t *testing.T) {
 			t.Errorf("thread lacks %s", want)
 		}
 	}
-	if strings.Index(page, `data-compose-mode`) < strings.Index(page, `<textarea name="content"`) {
+	if box, picker := strings.Index(page, `<textarea name="content"`), strings.Index(page, `data-compose-mode`); box < 0 || picker < 0 {
+		t.Errorf("box at %d, picker at %d: one is missing", box, picker)
+	} else if picker < box {
 		t.Error("the mode picker is not below the box")
 	}
 	if rec.Header().Get("Referrer-Policy") != "same-origin" {
