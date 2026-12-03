@@ -86,11 +86,26 @@ endif
 KIND_ENGINE ?= $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/null)
 IMAGE ?= localhost/gofer:dev
 RUNTIME_IMAGE ?= localhost/gofer-runtime:dev
-# The registry the DURABLE substrate (ate) pulls actor images from, by digest. In dev
-# this is the local registry `make install-agent-substrate` stands up on the AEI side
-# (published on the host at localhost:5001 and wired into the kind nodes). In a real
-# deployment point this at a registry the substrate can pull (e.g. ghcr.io/you) and
-# your CI pushes there. Only AGENT_PROVIDER_CLASS=durable uses it.
+# The registry `make dev-up` pushes the runtime image to for the DURABLE substrate
+# (ate), which pulls actor images by digest: the local registry
+# `make install-agent-substrate` stands up on the AEI side, published on the host at
+# localhost:5001 and wired into the kind nodes. Only dev-up and push-runtime with
+# AGENT_PROVIDER_CLASS=durable use it.
+#
+# The aei-controller also reads the image's entrypoint before creating the actor, and
+# reads an internal registry only through an AEI_REGISTRY_REWRITE entry
+# `<this registry>=<where the controller reaches it>`. AEI's
+# `make agent-substrate-enable` writes
+# `<SUBSTRATE_REGISTRY>=http://<SUBSTRATE_REGISTRY_SERVICE>`, whose defaults (localhost:5001 and the kind registry's Service) match this one. For
+# another internal registry, pass agent-substrate-enable both the same
+# SUBSTRATE_REGISTRY and a SUBSTRATE_REGISTRY_SERVICE the controller can reach, or set
+# that rewrite on the controller yourself: matching names alone send its reads to the
+# kind registry, which has no such digest. dev-up prints the rewrite it finds.
+#
+# A real cluster does not use this: push the runtime with `make push` and pass the
+# digest-pinned image to `make deploy` as
+# RUNTIME_IMAGE=<registry>/gofer-runtime@sha256:<digest>. If the controller can read
+# that registry directly over public HTTPS, no rewrite is needed.
 SUBSTRATE_REGISTRY ?= localhost:5001
 RUNTIME_REGISTRY_IMAGE := $(SUBSTRATE_REGISTRY)/gofer-runtime:dev
 KIND_CLUSTER ?= gofer
@@ -568,8 +583,22 @@ dev-up: cluster-up kind-load kind-load-runtime aei-check
 		curl -sSf -o /dev/null http://$(SUBSTRATE_REGISTRY)/v2/ 2>/dev/null || { \
 			echo "ERROR: substrate registry $(SUBSTRATE_REGISTRY) is not reachable."; \
 			echo "       Run 'make install-agent-substrate' on the AEI side first (it stands up the registry),"; \
+			echo "       then 'make agent-substrate-enable' (it lets the aei-controller read that registry),"; \
 			echo "       or set SUBSTRATE_REGISTRY=<a registry ate can pull>."; \
 			exit 1; }; \
+		rewrite=$$($(KUBECTL) -n aei-system get deployment aei-controller \
+			-o jsonpath='{.spec.template.spec.containers[?(@.name=="manager")].env[?(@.name=="AEI_REGISTRY_REWRITE")].value}' 2>/dev/null | \
+			tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$$//' | \
+			awk -v reg="$(SUBSTRATE_REGISTRY)" 'index($$0, reg "=") == 1 { print substr($$0, length(reg) + 2) }' | tail -1); \
+		if [ -n "$$rewrite" ]; then \
+			echo "durable: the aei-controller reads $(SUBSTRATE_REGISTRY) images from $$rewrite (AEI_REGISTRY_REWRITE)."; \
+			echo "         If that registry does not hold what dev-up pushes, durable actors fail to start."; \
+		else \
+			echo "WARNING: found no AEI_REGISTRY_REWRITE entry for $(SUBSTRATE_REGISTRY) on the aei-controller (or could not read it)."; \
+			echo "         The controller then refuses to read the runtime image, and durable actors are never created."; \
+			echo "         Run 'make agent-substrate-enable SUBSTRATE_REGISTRY=$(SUBSTRATE_REGISTRY)' on the AEI side,"; \
+			echo "         with SUBSTRATE_REGISTRY_SERVICE set to where the controller reaches this registry."; \
+		fi; \
 		echo "durable: pushing $(RUNTIME_IMAGE) -> $(RUNTIME_REGISTRY_IMAGE)"; \
 		$(KIND_ENGINE) tag $(RUNTIME_IMAGE) $(RUNTIME_REGISTRY_IMAGE); \
 		$(KIND_ENGINE) push $(RUNTIME_PUSH_FLAGS) $(RUNTIME_REGISTRY_IMAGE); \
