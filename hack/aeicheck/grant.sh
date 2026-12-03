@@ -18,6 +18,11 @@
 # the AgentApp's audience), GRANT_SCOPES (the scopes gofer's runs request, space
 # separated). Arguments: kubectl and its cluster-selection flags.
 #
+# The class is read as JSON and judged with jq, comparing whole strings as AEI does, so
+# a value holding a newline or tab (a YAML block scalar can end in one) is never
+# mistaken for the one gofer needs. With no class named, the grants come from the same
+# list that finds the default, so 'list' alone suffices there.
+#
 # Keep kubectl and its cluster-selection flags as separate arguments; never eval a
 # command string. macOS ships bash 3.2: no case-changing expansions, and no expansion
 # of an empty array under set -u.
@@ -55,8 +60,8 @@ fi
 errfile=$(mktemp)
 trap 'rm -f "$errfile"' EXIT
 
-# Gofer's subjects are "github:<numeric id>" (internal/auth); a subject prefix covers
-# all of them when it is a prefix of this.
+# gofer dispatches runs only for "github:<numeric id>" subjects (ingest.GitHubSubject,
+# internal/auth); a subject prefix covers all of them when it is a prefix of this.
 subject_root="github:"
 
 if ! field=$("${kubectl[@]}" get crd agentproviderclasses.agents.x-k8s.io \
@@ -73,14 +78,31 @@ if [[ -z $field ]]; then
     exit 0 # an AEI from before identity grants: runs need none
 fi
 
+command -v jq >/dev/null 2>&1 || {
+    echo "ERROR: the identity-grant check needs jq (README, \"Deploy to another cluster\")." >&2
+    exit 1
+}
+
 # With no class named, AEI dispatches to the class annotated as the cluster default.
 # AEI takes whichever such class its list returns first, in no promised order, so every
-# class so annotated must grant gofer.
+# class so annotated must grant gofer. Either way, $classes ends up a JSON array of the
+# class objects to judge.
 if [[ -n $class ]]; then
-    classes=$class
+    if ! one=$("${kubectl[@]}" get agentproviderclass "$class" -o json 2>"$errfile"); then
+        echo "ERROR: could not read AgentProviderClass $class:" >&2
+        sed 's/^/         /' "$errfile" >&2
+        if grep -q NotFound "$errfile"; then
+            echo "       gofer's AgentApp dispatches to this class (AGENT_PROVIDER_CLASS). Install it on" >&2
+            echo "       the AEI side, or pass the name of a class that exists." >&2
+        else
+            echo "       The deploying identity needs 'get' on agentproviderclasses/$class (README," >&2
+            echo "       \"Deploy permissions\")." >&2
+        fi
+        exit 1
+    fi
+    classes=$(jq -c '[.]' <<<"$one") || { echo "ERROR: AgentProviderClass $class did not read as JSON." >&2; exit 1; }
 else
-    if ! listed=$("${kubectl[@]}" get agentproviderclasses \
-        -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.annotations.agents\.x-k8s\.io/is-default-class}{"\n"}{end}' 2>"$errfile"); then
+    if ! listed=$("${kubectl[@]}" get agentproviderclasses -o json 2>"$errfile"); then
         echo "ERROR: gofer's AgentApp names no provider class, so AEI uses the cluster default, and" >&2
         echo "       listing AgentProviderClasses to find it failed:" >&2
         sed 's/^/         /' "$errfile" >&2
@@ -88,103 +110,77 @@ else
         echo "       agentproviderclasses (README, \"Deploy permissions\"). Nothing was applied." >&2
         exit 1
     fi
-    classes=$(awk -F'\t' '$2 == "true" { print $1 }' <<<"$listed")
-    if [[ -z $classes ]]; then
+    classes=$(jq -c '[.items[]? | select(.metadata.annotations["agents.x-k8s.io/is-default-class"]? == "true")]' <<<"$listed") ||
+        { echo "ERROR: the AgentProviderClass list did not read as JSON." >&2; exit 1; }
+    names=$(jq -r '[.[].metadata.name] | join(" ")' <<<"$classes")
+    if [[ -z $names ]]; then
         echo "ERROR: gofer's AgentApp names no provider class and no AgentProviderClass is annotated" >&2
         echo "       agents.x-k8s.io/is-default-class: \"true\", so AEI refuses every gofer run. Pass" >&2
         echo "       AGENT_PROVIDER_CLASS=<class>, or have an AEI administrator mark a default." >&2
         echo "       Nothing was applied." >&2
         exit 1
     fi
-    if [[ $(wc -l <<<"$classes") -gt 1 ]]; then
-        echo "WARNING: several AgentProviderClasses are marked as the cluster default ($(tr '\n' ' ' <<<"$classes" | sed 's/ $//'));" >&2
+    if [[ $names == *" "* ]]; then
+        echo "WARNING: several AgentProviderClasses are marked as the cluster default ($names);" >&2
         echo "         AEI may dispatch gofer's runs to any of them, so each must grant gofer." >&2
     fi
 fi
 
-# check_class reports what one class's grant for gofer lacks, and returns non-zero
-# when AEI would refuse gofer's runs on it.
-check_class() {
-    local c=$1 grants problems p fatal=0
-    # One line per grant, then one per list entry: kind<TAB>value. jsonpath prints an
-    # explicit empty subject ("") as an empty value, which a workload-only grant uses.
-    if ! grants=$("${kubectl[@]}" get agentproviderclass "$c" -o jsonpath='{range .spec.identityGrants[*]}{"grant\t"}{.namespace}{"\t"}{.app}{"\n"}{range .audiences[*]}{"aud\t"}{@}{"\n"}{end}{range .maxScopes[*]}{"scope\t"}{@}{"\n"}{end}{range .subjects[*]}{"sub\t"}{@}{"\n"}{end}{range .subjectPrefixes[*]}{"prefix\t"}{@}{"\n"}{end}{end}' 2>"$errfile"); then
-        echo "ERROR: could not read AgentProviderClass $c:" >&2
-        sed 's/^/         /' "$errfile" >&2
-        if grep -q NotFound "$errfile"; then
-            echo "       gofer's AgentApp dispatches to this class (AGENT_PROVIDER_CLASS). Install it on" >&2
-            echo "       the AEI side, or pass the name of a class that exists." >&2
-        else
-            echo "       The deploying identity needs 'get' on agentproviderclasses/$c (README," >&2
-            echo "       \"Deploy permissions\")." >&2
-        fi
-        return 2
-    fi
-
-    # One problem per line ("missing", "duplicate", "audience", "scope <s>", "nousers",
-    # "someusers"); nothing when the grant covers every gofer run. A subject prefix of
-    # "github:" covers every user; a longer prefix under it, or an exact "github:<id>"
-    # subject, covers some; anything else (no subjects, only "", other providers'
-    # principals) covers no gofer user, and AEI refuses every run.
-    problems=$(awk -F'\t' -v ns="$namespace" -v app="$app" -v aud="$audience" -v scopes="$scopes" -v root="$subject_root" '
-        function under(s) { return index(s, root) == 1 && length(s) > length(root) }
-        $1 == "grant" { mine = ($2 == ns && $3 == app); if (mine) found++; next }
-        !mine || found > 1 { next }
-        $1 == "aud" && $2 == aud { has_aud = 1 }
-        $1 == "scope" { granted[$2] = 1 }
-        $1 == "prefix" && $2 != "" && index(root, $2) == 1 { covered = 1 }
-        $1 == "prefix" && under($2) { some = 1 }
-        $1 == "sub" && under($2) { some = 1 }
-        END {
-            if (!found) { print "missing"; exit }
-            if (found > 1) { print "duplicate"; exit }
-            if (!has_aud) print "audience"
-            n = split(scopes, want, " ")
-            for (i = 1; i <= n; i++) if (!(want[i] in granted)) print "scope " want[i]
-            if (!covered) print (some ? "someusers" : "nousers")
-        }' <<<"$grants")
-
-    while IFS= read -r p; do
-        case $p in
-        "") ;;
-        missing)
-            echo "ERROR: AgentProviderClass $c has no identity grant for $namespace/$app." >&2
-            fatal=1 ;;
-        duplicate)
-            echo "ERROR: AgentProviderClass $c has more than one identity grant for $namespace/$app;" >&2
-            echo "       AEI treats that as malformed and refuses every run." >&2
-            fatal=1 ;;
-        audience)
-            echo "ERROR: the identity grant for $namespace/$app on $c does not list audience $audience." >&2
-            fatal=1 ;;
-        "scope "*)
-            echo "ERROR: the identity grant for $namespace/$app on $c does not list scope ${p#scope }." >&2
-            fatal=1 ;;
-        nousers)
-            echo "ERROR: the identity grant for $namespace/$app on $c authorizes no gofer user: every run" >&2
-            echo "       acts for a \"$subject_root<id>\" subject, and it lists none (an empty subject is a" >&2
-            echo "       workload-only token, which gofer refuses)." >&2
-            fatal=1 ;;
-        someusers)
-            # Exact subjects are a legitimate, narrower grant: only the users listed can
-            # run anything. Say so, but deploy.
-            echo "WARNING: the identity grant for $namespace/$app on $c has no subject prefix covering" >&2
-            echo "         every \"$subject_root<id>\" subject; only the users it names can start runs." >&2 ;;
-        esac
-    done <<<"$problems"
-    return $fatal
-}
+# One "<class><TAB><problem>" line per problem: missing, duplicate, audience,
+# scope <s>, nousers, someusers; nothing for a class that covers every gofer run.
+# Strings are compared whole, as AEI compares them. A subject prefix that is a prefix
+# of "github:" covers every gofer user; a longer prefix of digits under it, or an exact
+# "github:<digits>" subject, covers some; anything else (no subjects, only the
+# workload-only "", a login such as "github:octocat", other providers' principals)
+# covers no subject gofer dispatches, and AEI refuses every run.
+problems=$(jq -r --arg ns "$namespace" --arg app "$app" --arg aud "$audience" \
+    --arg scopes "$scopes" --arg root "$subject_root" '
+    def strs: if type == "array" then map(select(type == "string")) else [] end;
+    def gofer_id: type == "string" and test("\\Agithub:[0-9]+\\z");
+    .[] | .metadata.name as $c
+    | [(.spec.identityGrants? // [])[]? | select(.namespace == $ns and ((.app // "") == $app))] as $g
+    | if ($g | length) == 0 then "\($c)\tmissing"
+      elif ($g | length) > 1 then "\($c)\tduplicate"
+      else $g[0] as $x
+        | ($x.audiences | strs) as $auds
+        | ($x.maxScopes | strs) as $granted
+        | ($x.subjectPrefixes | strs) as $prefixes
+        | ($x.subjects | strs) as $subjects
+        | (if ($auds | index([$aud])) == null then "\($c)\taudience" else empty end),
+          ($scopes | split(" ") | map(select(. != ""))[] as $s
+            | if ($granted | index([$s])) == null then "\($c)\tscope \($s)" else empty end),
+          (if any($prefixes[]; . as $p | $p != "" and ($root | startswith($p))) then empty
+           elif any($prefixes[]; gofer_id) or any($subjects[]; gofer_id) then "\($c)\tsomeusers"
+           else "\($c)\tnousers" end)
+      end' <<<"$classes") || { echo "ERROR: could not judge the identity grants (jq failed)." >&2; exit 1; }
 
 failed=""
-while IFS= read -r c; do
-    status=0
-    check_class "$c" || status=$?
-    case $status in
-    0) ;;
-    1) failed="$failed $c" ;;
-    *) exit 1 ;; # the class could not be read: already explained
+while IFS=$'\t' read -r c p; do
+    case $p in
+    "") ;;
+    missing)
+        echo "ERROR: AgentProviderClass $c has no identity grant for $namespace/$app." >&2 ;;
+    duplicate)
+        echo "ERROR: AgentProviderClass $c has more than one identity grant for $namespace/$app;" >&2
+        echo "       AEI treats that as malformed and refuses every run." >&2 ;;
+    audience)
+        echo "ERROR: the identity grant for $namespace/$app on $c does not list audience $audience." >&2 ;;
+    "scope "*)
+        echo "ERROR: the identity grant for $namespace/$app on $c does not list scope ${p#scope }." >&2 ;;
+    nousers)
+        echo "ERROR: the identity grant for $namespace/$app on $c authorizes no subject gofer dispatches:" >&2
+        echo "       every run acts for \"$subject_root<numeric id>\", and it lists none (a login such as" >&2
+        echo "       $subject_root""octocat never matches; an empty subject is a workload-only token, which" >&2
+        echo "       gofer refuses)." >&2 ;;
+    someusers)
+        # Exact subjects are a legitimate, narrower grant: only the users listed can
+        # run anything. Say so, but deploy.
+        echo "WARNING: the identity grant for $namespace/$app on $c has no subject prefix covering" >&2
+        echo "         every \"$subject_root<id>\" subject; only the users it names can start runs." >&2
+        continue ;;
     esac
-done <<<"$classes"
+    [[ -z $p || " $failed " == *" $c "* ]] || failed="$failed $c"
+done <<<"$problems"
 [[ -n $failed ]] || exit 0
 
 echo "       AEI refuses every gofer run until an AEI administrator grants it. On" >&2

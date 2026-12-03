@@ -184,7 +184,10 @@ spec:
 ```
 
 The prefix delegates to gofer the check that a run acts for a signed-in user, which
-gofer makes at sign-in (`ALLOWED_GITHUB_LOGINS` narrows who that is). An
+gofer makes at sign-in (`ALLOWED_GITHUB_LOGINS` narrows who that is). gofer dispatches
+runs only for GitHub accounts (`ingest.GitHubSubject`: `github:` and the numeric
+account ID): a Google or Microsoft session has no GitHub work to fetch, so it starts no
+run and its radar says to sign in with GitHub. An
 administrator who wants AEI itself to bound the users can list exact `subjects`
 (`github:<numeric id>`) instead; then only those users can start runs. When upgrading
 AEI, install its CRDs, add the grant, and only then upgrade the controller: an
@@ -193,12 +196,15 @@ before the CRD knows the field is silently dropped.
 
 `deploy` and `dev-up` check the grant before they apply anything (`make aei-check`,
 `hack/aeicheck/grant.sh`). Against an AEI from before grants there is nothing to
-check. Otherwise a missing grant, audience or scope, or subjects that cover no gofer
-user (none at all, only the workload-only `""`, or other providers' principals), stops
-the deploy and prints the entry to add; subjects that cover only some users (exact
-`github:<id>` entries, or a longer prefix) are a warning. With `AGENT_PROVIDER_CLASS`
-empty, the check finds the cluster default as AEI does (the class annotated
-`agents.x-k8s.io/is-default-class: "true"`) and checks every class so marked. The
+check. Otherwise a missing grant, audience or scope, or subjects that cover no
+subject gofer dispatches (none at all, only the workload-only `""`, a login such as
+`github:octocat`, or other providers' principals), stops the deploy and prints the
+entry to add; subjects that cover only some users (exact `github:<numeric id>`
+entries, or a longer prefix of digits) are a warning. Values are compared whole, as
+AEI compares them, so an audience with a trailing newline (a YAML block scalar) does
+not pass. With `AGENT_PROVIDER_CLASS` empty, the check finds the cluster default as
+AEI does (the class annotated `agents.x-k8s.io/is-default-class: "true"`), judges
+every class so marked from that one list, and needs only `list`. The
 grant is keyed on the namespace the manifests deploy gofer to (`gofer`), so a
 `KUBE_NS` naming any other is refused before anything else.
 

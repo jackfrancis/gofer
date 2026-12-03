@@ -336,8 +336,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   every run; `make aei-check` (`hack/aeicheck/grant.sh`) checks it before deploying
   (README, "AEI identity grant"): every class AEI could use (the cluster default,
   as AEI resolves it, when `AGENT_PROVIDER_CLASS` is empty), for the namespace the
-  manifests deploy to (a different `KUBE_NS` is refused), failing on subjects that
-  cover no gofer user. Without a complete origin (an image-only upgrade leaves
+  manifests deploy to (a different `KUBE_NS` is refused), judged as JSON with jq
+  (whole strings, as AEI compares them; the default class from the list alone),
+  failing on subjects that cover no subject gofer dispatches. gofer dispatches runs
+  only for GitHub accounts: every run goes through `Ingestor.submit`, which refuses
+  a subject that is not `ingest.GitHubSubject` (`github:<numeric id>`), and a
+  non-GitHub account's empty radar says so (`ingest.NotGitHubAccount`). Without a complete origin (an image-only upgrade leaves
   `AGENT_ORIGIN_NAMESPACE` unset) gofer refuses every token that names an origin.
   `principal.ScopeAll` counts only for a `KindUser` principal: a run credential
   naming `*` holds no route's scope.

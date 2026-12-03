@@ -2,6 +2,7 @@ package aeicheck_test
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,37 +39,25 @@ case "$*" in
 		exit 1 ;;
 	*) printf 'array' ;;
 	esac ;;
-*"get agentproviderclasses "*)
-	case "$MOCK_DEFAULTS" in
-	one) printf 'durable\t\nisolated\ttrue\nk8s-job\tfalse\n' ;;
-	two) printf 'isolated\ttrue\nk8s-job\ttrue\n' ;;
-	none) printf 'isolated\t\nk8s-job\t\n' ;;
-	forbidden)
+*"get agentproviderclasses -o json"*)
+	if [ -f "$MOCK_DIR/list.forbidden" ]; then
 		echo 'Error from server (Forbidden): agentproviderclasses.agents.x-k8s.io is forbidden: User "deployer" cannot list resource "agentproviderclasses"' >&2
-		exit 1 ;;
-	esac ;;
-*"get agentproviderclass k8s-job"*) printf 'grant\tteam-a\tpyfer\naud\tpyfer-agent\n' ;;
-*"get agentproviderclass isolated"*)
-	grant='grant\tgofer\tgofer\naud\tgofer-agent\n'
-	scopes='scope\tsignals:read\nscope\tmetadata:write\n'
-	other='grant\tteam-a\tpyfer\naud\tgofer-agent\nscope\tsignals:read\nscope\tmetadata:write\nprefix\tgithub:\n'
-	case "$MOCK_GRANTS" in
-	ok) printf "$other$grant$scopes"'prefix\tgithub:\n' ;;
-	short-prefix) printf "$grant$scopes"'prefix\tgit\n' ;;
-	missing) printf "$other" ;;
-	none) ;;
-	noaud) printf 'grant\tgofer\tgofer\naud\tpyfer-agent\n'"$scopes"'prefix\tgithub:\n' ;;
-	noscope) printf "$grant"'scope\tsignals:read\nprefix\tgithub:\n' ;;
-	exact) printf "$grant$scopes"'sub\tgithub:1\n' ;;
-	narrow-prefix) printf "$grant$scopes"'prefix\tgithub:1\n' ;;
-	workload-only) printf "$grant$scopes"'sub\t\n' ;;
-	nosubjects) printf "$grant$scopes" ;;
-	otherprovider) printf "$grant$scopes"'sub\tgoogle:1\nsub\tgithub:\nprefix\tuser:\n' ;;
-	dup) printf "$grant$scopes"'prefix\tgithub:\n'"$grant$scopes" ;;
-	class-notfound)
-		echo 'Error from server (NotFound): agentproviderclasses.agents.x-k8s.io "isolated" not found' >&2
-		exit 1 ;;
-	esac ;;
+		exit 1
+	fi
+	cat "$MOCK_DIR/list.json" 2>/dev/null || printf '{"items":[]}' ;;
+*"get agentproviderclass "*)
+	# A deployer with only 'list' (the default-class path) may not get a class.
+	if [ -f "$MOCK_DIR/get.forbidden" ]; then
+		echo 'Error from server (Forbidden): agentproviderclasses.agents.x-k8s.io is forbidden: User "deployer" cannot get resource "agentproviderclasses"' >&2
+		exit 1
+	fi
+	name=$(printf '%s\n' "$*" | sed 's/.*get agentproviderclass \([^ ]*\).*/\1/')
+	if [ -f "$MOCK_DIR/class-$name.json" ]; then
+		cat "$MOCK_DIR/class-$name.json"
+	else
+		echo "Error from server (NotFound): agentproviderclasses.agents.x-k8s.io \"$name\" not found" >&2
+		exit 1
+	fi ;;
 *"get secret gofer-secrets"*) printf 'eA==' ;;
 *"get secret aei-signing"*) printf 'eA==' ;;
 *"config current-context"*) echo review-fake ;;
@@ -99,7 +88,15 @@ func (r result) index(part string) int {
 // never word-splits its path (a TMPDIR with a space in it).
 func run(t *testing.T, scenario string, env []string, args ...string) result {
 	t.Helper()
-	for _, tool := range []string{"make", "bash", "awk", "sed"} {
+	return runWith(t, scenario, nil, env, args...)
+}
+
+// runWith is run with files the fake reads from its directory: class-<name>.json for
+// `get agentproviderclass <name>`, list.json for the list, and list.forbidden or
+// get.forbidden to refuse those reads.
+func runWith(t *testing.T, scenario string, files map[string]string, env []string, args ...string) result {
+	t.Helper()
+	for _, tool := range []string{"make", "bash", "awk", "sed", "jq"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("aei-check tests need %s: %v", tool, err)
 		}
@@ -108,6 +105,11 @@ func run(t *testing.T, scenario string, env []string, args ...string) result {
 	kubectl := filepath.Join(dir, "kubectl")
 	if err := os.WriteFile(kubectl, []byte(fakeKubectl), 0o700); err != nil {
 		t.Fatal(err)
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	wd, err := os.Getwd()
 	if err != nil {
@@ -258,58 +260,155 @@ func TestDevUpWritesNothingUntilTheChecksPass(t *testing.T) {
 	}
 }
 
+// grant is one entry of an AgentProviderClass's spec.identityGrants.
+type grant map[string]any
+
+// goferGrant is the grant gofer needs, edited by each case.
+func goferGrant(edit ...func(grant)) grant {
+	g := grant{
+		"namespace": "gofer", "app": "gofer",
+		"audiences":       []string{"gofer-agent"},
+		"maxScopes":       []string{"signals:read", "metadata:write"},
+		"subjectPrefixes": []string{"github:"},
+	}
+	for _, e := range edit {
+		e(g)
+	}
+	return g
+}
+
+// otherGrant belongs to another tenant, with everything gofer would need.
+var otherGrant = grant{
+	"namespace": "team-a", "app": "pyfer", "audiences": []string{"gofer-agent"},
+	"maxScopes": []string{"signals:read", "metadata:write"}, "subjectPrefixes": []string{"github:"},
+}
+
+// classJSON renders an AgentProviderClass as kubectl -o json would.
+func classJSON(t *testing.T, name string, isDefault bool, grants ...grant) map[string]any {
+	t.Helper()
+	meta := map[string]any{"name": name}
+	if isDefault {
+		meta["annotations"] = map[string]string{"agents.x-k8s.io/is-default-class": "true"}
+	}
+	spec := map[string]any{"provider": "agent-sandbox"}
+	if grants != nil {
+		spec["identityGrants"] = grants
+	}
+	return map[string]any{"apiVersion": "agents.x-k8s.io/v1alpha1", "kind": "AgentProviderClass", "metadata": meta, "spec": spec}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func set(k string, v any) func(grant) { return func(g grant) { g[k] = v } }
+func drop(k string) func(grant)       { return func(g grant) { delete(g, k) } }
+
+func checkOutput(t *testing.T, r result, ok bool, want, not []string) {
+	t.Helper()
+	if ok != (r.err == nil) {
+		t.Fatalf("aei-check ok = %v, want %v:\n%s", r.err == nil, ok, r.output)
+	}
+	for _, w := range want {
+		if !strings.Contains(r.output, w) {
+			t.Errorf("output does not mention %q:\n%s", w, r.output)
+		}
+	}
+	for _, w := range not {
+		if strings.Contains(r.output, w) {
+			t.Errorf("output mentions %q:\n%s", w, r.output)
+		}
+	}
+}
+
 // From agent-execution-interface PR #32 on, AEI mints gofer's run credentials only
 // under an administrator's grant on the provider class, for gofer's exact namespace
 // and app; without one every run is refused. The check passes against an AEI from
-// before grants, and otherwise names what the grant lacks and the entry to add.
+// before grants, and otherwise names what the grant lacks and the entry to add. It
+// compares whole strings, as AEI does, and counts only the subjects gofer dispatches
+// ("github:<numeric id>").
 func TestAEICheckRequiresTheIdentityGrant(t *testing.T) {
 	entry := []string{"- namespace: gofer", "app: gofer", "audiences: [gofer-agent]",
 		"maxScopes: [signals:read, metadata:write]", `subjectPrefixes: ["github:"]`, "Nothing was applied"}
+	noUser := append([]string{"authorizes no subject gofer dispatches"}, entry...)
+	exactOnly := func(subjects ...string) func(grant) {
+		return func(g grant) { delete(g, "subjectPrefixes"); g["subjects"] = subjects }
+	}
 	for _, tc := range []struct {
-		grants string
+		name   string
+		grants []grant // nil: the class has no identityGrants
 		ok     bool
 		want   []string
 		not    []string
 	}{
-		{grants: "", ok: true, not: []string{"grant"}},
-		{grants: "ok", ok: true, not: []string{"WARNING", "ERROR"}},
-		{grants: "short-prefix", ok: true, not: []string{"WARNING", "ERROR"}},
-		{grants: "exact", ok: true, want: []string{"WARNING", "only the users it names"}, not: []string{"ERROR"}},
-		{grants: "narrow-prefix", ok: true, want: []string{"WARNING", "only the users it names"}, not: []string{"ERROR"}},
-		{grants: "workload-only", want: append([]string{"authorizes no gofer user", "workload-only"}, entry...), not: []string{"WARNING"}},
-		{grants: "nosubjects", want: append([]string{"authorizes no gofer user"}, entry...), not: []string{"WARNING"}},
-		{grants: "otherprovider", want: append([]string{"authorizes no gofer user"}, entry...), not: []string{"WARNING"}},
-		{grants: "missing", want: append([]string{"no identity grant for gofer/gofer"}, entry...)},
-		{grants: "none", want: append([]string{"no identity grant for gofer/gofer"}, entry...)},
-		{grants: "noaud", want: append([]string{"does not list audience gofer-agent"}, entry...)},
-		{grants: "noscope", want: append([]string{"does not list scope metadata:write"}, entry...),
-			not: []string{"does not list scope signals:read"}},
-		{grants: "dup", want: []string{"more than one identity grant", "malformed"}},
-		{grants: "crd-forbidden", want: []string{"is forbidden", "customresourcedefinitions/agentproviderclasses.agents.x-k8s.io", "whatever AEI version", "Deploy permissions"}},
-		{grants: "class-notfound", want: []string{`"isolated" not found`, "AGENT_PROVIDER_CLASS"}},
+		{name: "granted", grants: []grant{otherGrant, goferGrant()}, ok: true, not: []string{"WARNING", "ERROR"}},
+		{name: "shorter prefix", grants: []grant{goferGrant(set("subjectPrefixes", []string{"git"}))}, ok: true, not: []string{"WARNING", "ERROR"}},
+		{name: "exact numeric subject", grants: []grant{goferGrant(exactOnly("github:1"))}, ok: true,
+			want: []string{"WARNING", "only the users it names"}, not: []string{"ERROR"}},
+		{name: "narrower numeric prefix", grants: []grant{goferGrant(set("subjectPrefixes", []string{"github:12"}))}, ok: true,
+			want: []string{"WARNING", "only the users it names"}, not: []string{"ERROR"}},
+		{name: "login subject", grants: []grant{goferGrant(exactOnly("github:octocat"))}, want: noUser, not: []string{"WARNING"}},
+		{name: "login prefix", grants: []grant{goferGrant(set("subjectPrefixes", []string{"github:octo"}))}, want: noUser, not: []string{"WARNING"}},
+		{name: "workload only", grants: []grant{goferGrant(exactOnly(""))}, want: append([]string{"workload-only"}, noUser...), not: []string{"WARNING"}},
+		{name: "no subjects", grants: []grant{goferGrant(drop("subjectPrefixes"))}, want: noUser, not: []string{"WARNING"}},
+		{name: "other providers", grants: []grant{goferGrant(exactOnly("google:1", "microsoft:1", "github:"), set("subjectPrefixes", []string{"user:"}))},
+			want: noUser, not: []string{"WARNING"}},
+		{name: "subject with a trailing newline", grants: []grant{goferGrant(exactOnly("github:1\n"))}, want: noUser, not: []string{"WARNING"}},
+		{name: "prefix with a trailing newline", grants: []grant{goferGrant(set("subjectPrefixes", []string{"github:\n"}))}, want: noUser},
+		{name: "another tenant's grant only", grants: []grant{otherGrant}, want: append([]string{"no identity grant for gofer/gofer"}, entry...)},
+		{name: "a declarative grant for the namespace", grants: []grant{goferGrant(drop("app"))}, want: append([]string{"no identity grant for gofer/gofer"}, entry...)},
+		{name: "no grants", want: append([]string{"no identity grant for gofer/gofer"}, entry...)},
+		{name: "no audience", grants: []grant{goferGrant(set("audiences", []string{"pyfer-agent"}))},
+			want: append([]string{"does not list audience gofer-agent"}, entry...)},
+		{name: "audience with a trailing newline", grants: []grant{goferGrant(set("audiences", []string{"gofer-agent\n"}))},
+			want: append([]string{"does not list audience gofer-agent"}, entry...)},
+		{name: "missing scope", grants: []grant{goferGrant(set("maxScopes", []string{"signals:read"}))},
+			want: append([]string{"does not list scope metadata:write"}, entry...), not: []string{"does not list scope signals:read"}},
+		{name: "scope with a tab", grants: []grant{goferGrant(set("maxScopes", []string{"signals:read", "metadata:write\t"}))},
+			want: append([]string{"does not list scope metadata:write"}, entry...)},
+		{name: "duplicate", grants: []grant{goferGrant(), goferGrant()}, want: []string{"more than one identity grant", "malformed"}},
 	} {
-		t.Run("grants="+tc.grants, func(t *testing.T) {
-			r := run(t, "ok", []string{"MOCK_GRANTS=" + tc.grants}, "aei-check")
-			if tc.ok != (r.err == nil) {
-				t.Fatalf("aei-check ok = %v, want %v:\n%s", r.err == nil, tc.ok, r.output)
-			}
-			for _, w := range tc.want {
-				if !strings.Contains(r.output, w) {
-					t.Errorf("output does not mention %q:\n%s", w, r.output)
-				}
-			}
-			for _, w := range tc.not {
-				if strings.Contains(r.output, w) {
-					t.Errorf("output mentions %q:\n%s", w, r.output)
-				}
-			}
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"class-isolated.json": mustJSON(t, classJSON(t, "isolated", false, tc.grants...))}
+			r := runWith(t, "ok", files, []string{"MOCK_GRANTS=on"}, "aei-check")
+			checkOutput(t, r, tc.ok, tc.want, tc.not)
 		})
 	}
 }
 
+// The reads the check makes, and what it says when it cannot make them.
+func TestAEICheckGrantReads(t *testing.T) {
+	t.Run("an AEI from before grants", func(t *testing.T) {
+		r := runWith(t, "ok", nil, nil, "aei-check")
+		checkOutput(t, r, true, nil, []string{"grant", "WARNING"})
+		if r.index("get agentproviderclass") >= 0 {
+			t.Errorf("read a provider class although AEI has no grants:\n%s", strings.Join(r.calls, "\n"))
+		}
+	})
+	t.Run("CRD unreadable", func(t *testing.T) {
+		r := runWith(t, "ok", nil, []string{"MOCK_GRANTS=crd-forbidden"}, "aei-check")
+		checkOutput(t, r, false, []string{"is forbidden", "customresourcedefinitions/agentproviderclasses.agents.x-k8s.io",
+			"whatever AEI version", "Deploy permissions"}, nil)
+	})
+	t.Run("class not found", func(t *testing.T) {
+		r := runWith(t, "ok", nil, []string{"MOCK_GRANTS=on"}, "aei-check")
+		checkOutput(t, r, false, []string{`"isolated" not found`, "AGENT_PROVIDER_CLASS"}, nil)
+	})
+	t.Run("class unreadable", func(t *testing.T) {
+		r := runWith(t, "ok", map[string]string{"get.forbidden": ""}, []string{"MOCK_GRANTS=on"}, "aei-check")
+		checkOutput(t, r, false, []string{"cannot get", "'get' on agentproviderclasses/isolated"}, nil)
+	})
+}
+
 // A deploy onto an AEI that would refuse every gofer run applies nothing.
 func TestDeployAppliesNothingWithoutTheIdentityGrant(t *testing.T) {
-	r := run(t, "ok", []string{"MOCK_GRANTS=missing"}, "-j4", "deploy")
+	files := map[string]string{"class-isolated.json": mustJSON(t, classJSON(t, "isolated", false, otherGrant))}
+	r := runWith(t, "ok", files, []string{"MOCK_GRANTS=on"}, "-j4", "deploy")
 	if r.err == nil {
 		t.Fatalf("deploy passed without an identity grant:\n%s", r.output)
 	}
@@ -321,38 +420,38 @@ func TestDeployAppliesNothingWithoutTheIdentityGrant(t *testing.T) {
 // With no AGENT_PROVIDER_CLASS, AEI dispatches to the class annotated as the cluster
 // default, and enforces that class's grant: the check finds it the same way, checks
 // every class so marked (AEI picks among several in no promised order), and refuses
-// to deploy when there is none or it cannot list them.
+// to deploy when there is none or it cannot list them. It judges the grants from the
+// list itself, so 'list' is the only permission it needs there.
 func TestAEICheckResolvesTheDefaultClass(t *testing.T) {
+	list := func(items ...map[string]any) string { return mustJSON(t, map[string]any{"items": items}) }
 	for _, tc := range []struct {
-		name     string
-		defaults string
-		grants   string
-		ok       bool
-		want     []string
-		not      []string
+		name  string
+		files map[string]string
+		ok    bool
+		want  []string
+		not   []string
 	}{
-		{name: "one default, granted", defaults: "one", grants: "ok", ok: true, not: []string{"WARNING", "ERROR"}},
-		{name: "one default, not granted", defaults: "one", grants: "missing", want: []string{"AgentProviderClass isolated has no identity grant"}},
-		{name: "two defaults, one not granted", defaults: "two", grants: "ok",
+		{name: "one default, granted", ok: true, not: []string{"WARNING", "ERROR"}, files: map[string]string{
+			"list.json": list(classJSON(t, "durable", false), classJSON(t, "isolated", true, goferGrant()), classJSON(t, "k8s-job", false))}},
+		{name: "list only, no get", ok: true, not: []string{"WARNING", "ERROR"}, files: map[string]string{
+			"get.forbidden": "", "list.json": list(classJSON(t, "isolated", true, goferGrant()))}},
+		{name: "one default, not granted", want: []string{"AgentProviderClass isolated has no identity grant"}, files: map[string]string{
+			"list.json": list(classJSON(t, "isolated", true, otherGrant), classJSON(t, "k8s-job", false, goferGrant()))}},
+		{name: "two defaults, one not granted", files: map[string]string{
+			"list.json": list(classJSON(t, "isolated", true, goferGrant()), classJSON(t, "k8s-job", true, otherGrant))},
 			want: []string{"several AgentProviderClasses", "isolated k8s-job", "AgentProviderClass k8s-job has no identity grant", "On\n       AgentProviderClass k8s-job,"},
 			not:  []string{"AgentProviderClass isolated has no"}},
-		{name: "no default", defaults: "none", grants: "ok", want: []string{"no AgentProviderClass is annotated", "AGENT_PROVIDER_CLASS=<class>"}},
-		{name: "cannot list", defaults: "forbidden", grants: "ok", want: []string{"cannot list", "AGENT_PROVIDER_CLASS=<class>", "'list' on"}},
+		{name: "no default", files: map[string]string{"list.json": list(classJSON(t, "isolated", false, goferGrant()))},
+			want: []string{"no AgentProviderClass is annotated", "AGENT_PROVIDER_CLASS=<class>"}},
+		{name: "cannot list", files: map[string]string{"list.forbidden": ""},
+			want: []string{"cannot list", "AGENT_PROVIDER_CLASS=<class>", "'list' on"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := run(t, "ok", []string{"MOCK_GRANTS=" + tc.grants, "MOCK_DEFAULTS=" + tc.defaults}, "AGENT_PROVIDER_CLASS=", "aei-check")
-			if tc.ok != (r.err == nil) {
-				t.Fatalf("aei-check ok = %v, want %v:\n%s", r.err == nil, tc.ok, r.output)
-			}
-			for _, w := range tc.want {
-				w = strings.ReplaceAll(w, "\\n", "\n")
-				if !strings.Contains(r.output, w) {
-					t.Errorf("output does not mention %q:\n%s", w, r.output)
-				}
-			}
-			for _, w := range tc.not {
-				if strings.Contains(r.output, w) {
-					t.Errorf("output mentions %q:\n%s", w, r.output)
+			r := runWith(t, "ok", tc.files, []string{"MOCK_GRANTS=on"}, "AGENT_PROVIDER_CLASS=", "aei-check")
+			checkOutput(t, r, tc.ok, tc.want, tc.not)
+			for _, c := range r.calls {
+				if strings.Contains(c, "get agentproviderclass ") {
+					t.Errorf("read a class by name on the default-class path: %q", c)
 				}
 			}
 		})
@@ -364,8 +463,9 @@ func TestAEICheckResolvesTheDefaultClass(t *testing.T) {
 // grant instructions, which would name a namespace gofer never dispatches from, and
 // whatever AEI is installed.
 func TestAEICheckRefusesAnotherNamespace(t *testing.T) {
-	for _, grants := range []string{"", "missing"} {
-		r := run(t, "ok", []string{"MOCK_GRANTS=" + grants}, "KUBE_NS=staging", "aei-check")
+	files := map[string]string{"class-isolated.json": mustJSON(t, classJSON(t, "isolated", false, otherGrant))}
+	for _, grants := range []string{"", "on"} {
+		r := runWith(t, "ok", files, []string{"MOCK_GRANTS=" + grants}, "KUBE_NS=staging", "aei-check")
 		if r.err == nil {
 			t.Fatalf("grants=%q: aei-check passed with KUBE_NS=staging:\n%s", grants, r.output)
 		}

@@ -61,6 +61,35 @@ type Dispatcher interface {
 // ErrNotAccepted marks a Submit error after which the backend certainly holds no run.
 var ErrNotAccepted = errors.New("the backend did not accept the run")
 
+// GitHubSubject reports whether subject is a GitHub account as gofer names one at
+// sign-in: "github:" followed by the account's numeric ID (internal/auth). gofer's
+// runs work a GitHub worklist with that account's delegated GitHub credential, so a
+// run acts only for such a subject: another provider's session (google:, microsoft:)
+// has no GitHub credential for a run to vend, and AEI's identity grant for gofer
+// covers only GitHub subjects (README, "AEI identity grant").
+func GitHubSubject(subject string) bool {
+	id, ok := strings.CutPrefix(subject, "github:")
+	if !ok || id == "" {
+		return false
+	}
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// submit is the one way a run reaches the backend: it refuses, as a definite
+// refusal, a run that does not act for a GitHub account (GitHubSubject), and submits
+// everything else.
+func (i *Ingestor) submit(ctx context.Context, spec RunSpec) (string, error) {
+	if !GitHubSubject(spec.Subject) {
+		return "", fmt.Errorf("ingest: %s run not dispatched: runs act only for a GitHub account: %w", spec.TaskRef, ErrNotAccepted)
+	}
+	return i.d.Submit(ctx, spec)
+}
+
 // ErrRunShared marks a converse dispatch that submitted no run because one for the
 // same turn is already in flight (the in-flight gate): the request shares that run.
 // It is not a failure; it tells a retry that no run of its own started, so the turn
@@ -279,10 +308,21 @@ const AIAuthGateway = "gateway"
 // drives the "Discovering…" view cannot pile up runs against a backend that really
 // executes them. A failed or stale run (older than retryAfter) is re-dispatched, so a
 // reload retries after a failure or a lost run.
+//
+// An account that is not GitHub's has no GitHub worklist to backfill: nothing is
+// dispatched, and BackfillFailure says why, so the radar shows that instead of an
+// error.
 func (i *Ingestor) EnsureBackfill(ctx context.Context, ownerID string) error {
+	if !GitHubSubject(ownerID) {
+		return nil
+	}
 	_, err := i.dispatchIngest(ctx, ownerID, ingestGate, true)
 	return err
 }
+
+// NotGitHubAccount is the message the radar shows an account of another provider,
+// whose work gofer cannot fetch (GitHubSubject).
+const NotGitHubAccount = "gofer works on GitHub work items: sign in with a GitHub account to see yours."
 
 // Refresh requests a github-ingest run for ownerID so a user who just created or
 // updated work can pull it onto the radar on demand. Like a scheduled tick, it starts
@@ -700,7 +740,7 @@ func (i *Ingestor) dispatchIngestItem(ctx context.Context, ownerID string, g gat
 	if rank != "" {
 		params[FocusItemsParam] = rank
 	}
-	id, err := i.d.Submit(sctx, RunSpec{
+	id, err := i.submit(sctx, RunSpec{
 		TaskRef:    taskIngest,
 		Parameters: params,
 		Subject:    ownerID,
@@ -783,6 +823,9 @@ func (i *Ingestor) probeRun(ctx context.Context, key runKey) (failed, succeeded 
 // error reports failed=false so the caller keeps waiting. With a backend that runs
 // nothing (NoopDispatcher) no run can fail, so this always reports "not failed".
 func (i *Ingestor) BackfillFailure(ctx context.Context, ownerID string) (bool, string, error) {
+	if !GitHubSubject(ownerID) {
+		return true, NotGitHubAccount, nil // EnsureBackfill dispatched nothing
+	}
 	failed, _, message, err := i.probeRun(ctx, ingestKey(ownerID))
 	if err != nil {
 		return false, "", err
@@ -892,7 +935,7 @@ func (i *Ingestor) dispatchConverse(ctx context.Context, ownerID string, ref wor
 		// keeps that run's attempt.
 		return &RunSharedError{Ref: ref}
 	}
-	id, err := i.d.Submit(ctx, RunSpec{
+	id, err := i.submit(ctx, RunSpec{
 		TaskRef:    taskConverse,
 		Parameters: params,
 		Subject:    ownerID,
@@ -940,7 +983,7 @@ func (i *Ingestor) ScheduledResearch(ctx context.Context, ownerID, itemID string
 	params["item"] = itemID
 	sctx, cancel := context.WithTimeout(ctx, submitTimeout)
 	defer cancel()
-	id, err := i.d.Submit(sctx, RunSpec{
+	id, err := i.submit(sctx, RunSpec{
 		TaskRef:    taskResearch,
 		Parameters: params,
 		Subject:    ownerID,
