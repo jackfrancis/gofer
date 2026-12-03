@@ -317,8 +317,11 @@ func postNotice(ctx context.Context, sink Sink, itemID, triggerKey, attempt, not
 // context. key names the turn the run was dispatched for (Params.Turn); empty picks
 // the most recent user turn. It reports false when there is nothing to answer: the
 // turn is gone (the owner cleared the thread), or it already has a reply (another run
-// answered it first). Answering the dispatched turn, not whatever is last, keeps a
-// follow-up posted while an earlier run worked from being skipped or answered twice.
+// answered it first), or the owner cleared it with Hide all (Message.HiddenByAll)
+// since it was dispatched: a run queued or restarted after that never sends the
+// cleared turn to the model (a reply already underway lands hidden, AppendReply).
+// Answering the dispatched turn, not whatever is last, keeps a follow-up posted
+// while an earlier run worked from being skipped or answered twice.
 func turnToAnswer(item worklist.WorkItem, key string) (worklist.Message, string, []worklist.Message, bool) {
 	var (
 		idx int
@@ -333,7 +336,7 @@ func turnToAnswer(item worklist.WorkItem, key string) (worklist.Message, string,
 		return worklist.Message{}, "", nil, false
 	}
 	key = item.TurnKey(idx)
-	if item.Answered(key) {
+	if item.Answered(key) || (item.Thread[idx].Hidden && item.Thread[idx].HiddenByAll) {
 		return worklist.Message{}, "", nil, false
 	}
 	var history []worklist.Message

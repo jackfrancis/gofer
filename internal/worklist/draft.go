@@ -582,20 +582,24 @@ func (w *WorkItem) SetHidden(i int, hidden bool) bool {
 // post may still be running (CommentInFlight, with now and window), as the owner
 // cannot hide one turn by turn either. Every turn it hides takes one new visibility
 // revision, the thread's next (SetHidden): one change, saved by one store update.
-// Each is marked HiddenByAll, so a reply that lands for it later is stored hidden
-// (AppendReply). It reports how many turns it hid. Call it inside the store update
-// that saves it.
+// Every hidden turn, those it hides and those already hidden (their revisions kept),
+// is marked HiddenByAll, so no run answers it from now on (agent.turnToAnswer) and a
+// reply already underway lands hidden (AppendReply). It reports how many turns it
+// hid; marking an already-hidden turn alone is no change to save. Call it inside the
+// store update that saves it.
 func (w *WorkItem) HideAll(now time.Time, window time.Duration) int {
 	rev := w.VisibilityRev() + 1
 	n := 0
 	for i := range w.Thread {
-		if w.Thread[i].Hidden || w.CommentInFlight(i, now, window) {
+		if w.CommentInFlight(i, now, window) {
 			continue
 		}
-		w.Thread[i].Hidden = true
-		w.Thread[i].HiddenRev = rev
+		if !w.Thread[i].Hidden {
+			w.Thread[i].Hidden = true
+			w.Thread[i].HiddenRev = rev
+			n++
+		}
 		w.Thread[i].HiddenByAll = true
-		n++
 	}
 	return n
 }

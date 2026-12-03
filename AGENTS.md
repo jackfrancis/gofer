@@ -679,11 +679,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   visible turn of one item's thread in one store update (`WorkItem.HideAll`, all at
   the thread's next visibility revision), so the next conversation starts with a
   clean context; each turn can still be unhidden on its own, request markers and
-  notices included (the `unhideTurn` template). Each turn it hides is marked
-  `Message.HiddenByAll`, and `AppendReply` stores a reply to such a turn hidden at
-  its revision, so a run still answering when the page judged none pending (after
-  a restart, the 5m heuristic alone) never reenters the cleared conversation; a
-  hide or unhide of the turn alone (`SetHidden`) clears the mark. The form names
+  notices included (the `unhideTurn` template). Every turn hidden when it runs (by
+  it, or already hidden, its revision kept) is marked `Message.HiddenByAll`: a run
+  that reads such a turn as its target answers nothing and calls no model
+  (`agent.turnToAnswer`), and `AppendReply` stores a reply already underway hidden
+  at the turn's revision, so a run the page judged ended (after a restart, the 5m
+  heuristic alone) never reenters the cleared conversation. A hide or unhide of the
+  turn alone (`SetHidden`) clears the mark; an archive merge keeps it if either
+  hidden copy has it (`reconcileTurn`). The runtime must ship with the web tier. The form names
   the item shown (`worklist.Identity`, form `key`) and nothing changes unless the
   stored item at that ID is still it. It skips a comment still being posted
   (`CommentInFlight`), is neither offered nor applied on a read-only thread or

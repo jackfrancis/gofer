@@ -28,8 +28,8 @@ func TestHideAllHidesEveryVisibleTurn(t *testing.T) {
 	for _, m := range w.Thread {
 		switch m.ID {
 		case "a1":
-			if !m.Hidden || m.HiddenRev != 2 {
-				t.Errorf("a turn already hidden keeps its revision, got %+v", m)
+			if !m.Hidden || m.HiddenRev != 2 || !m.HiddenByAll {
+				t.Errorf("a turn already hidden keeps its revision and is marked, got %+v", m)
 			}
 		case "c1":
 			if m.Hidden || m.HiddenRev != 0 {
@@ -91,10 +91,39 @@ func TestReplyToTurnHiddenByAllLandsHidden(t *testing.T) {
 	}
 }
 
-// Merging two copies of a turn keeps a Hide all on either copy, with its mark.
+// Merging two copies of a turn keeps a Hide all on either copy, with its mark,
+// whichever copy is kept, also when both are hidden.
 func TestReconcileTurnKeepsHiddenByAll(t *testing.T) {
 	got := reconcileTurn(Message{ID: "q"}, Message{ID: "q", Hidden: true, HiddenRev: 3, HiddenByAll: true})
 	if !got.Hidden || got.HiddenRev != 3 || !got.HiddenByAll {
-		t.Fatalf("got %+v", got)
+		t.Fatalf("a hidden copy over a visible one: got %+v", got)
+	}
+	alone := Message{ID: "q", Hidden: true, HiddenRev: 1}
+	byAll := Message{ID: "q", Hidden: true, HiddenRev: 2, HiddenByAll: true}
+	for _, pair := range [][2]Message{{alone, byAll}, {byAll, alone}} {
+		if got := reconcileTurn(pair[0], pair[1]); !got.Hidden || !got.HiddenByAll || got.HiddenRev != pair[0].HiddenRev {
+			t.Fatalf("both hidden (kept %+v): got %+v, want the kept revision and the mark", pair[0], got)
+		}
+	}
+}
+
+// Hide all covers a question the owner had already hidden on its own and left
+// unanswered: its revision stays, and a late answer to it lands hidden.
+func TestHideAllCoversQuestionAlreadyHidden(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	w := WorkItem{ID: "pr1", Thread: []Message{
+		{ID: "q1", Role: RoleUser, Content: "hidden earlier, unanswered", At: now.Add(-10 * time.Minute)},
+		{ID: "q2", Role: RoleUser, Content: "visible", At: now.Add(-9 * time.Minute)},
+		{ID: "a2", Role: RoleAgent, ReplyTo: "q2", Content: "a2"},
+	}}
+	w.SetHidden(0, true)
+	if n := w.HideAll(now, time.Minute); n != 2 {
+		t.Fatalf("HideAll hid %d turns, want 2", n)
+	}
+	if q := w.Thread[0]; !q.Hidden || q.HiddenRev != 1 || !q.HiddenByAll {
+		t.Fatalf("an already hidden question keeps its revision and is marked, got %+v", q)
+	}
+	if ok, _ := AppendReply(&w, "q1", Message{ID: "late", Content: "late"}); !ok || !w.Thread[3].Hidden {
+		t.Fatalf("a late answer to it lands hidden, got %+v", w.Thread[3])
 	}
 }
