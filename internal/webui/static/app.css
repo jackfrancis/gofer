@@ -354,7 +354,8 @@ body {
 .zz-posted-ok { color: var(--success); }
 .zz-posted-fail { color: var(--danger); }
 .zz-posted-unknown { color: var(--attention); }
-.zz-compose-mode { align-self: flex-start; }
+.zz-compose-mode { margin-right: auto; max-width: 100%; }
+.zz-compose-mode select { max-width: 100%; }
 [data-review-only][hidden] { display: none; }
 .zz-hidden { align-self: center; display: flex; gap: 8px; align-items: center; font-size: 12px; font-style: italic; color: var(--muted); }
 .zz-hidden form { margin: 0; }
@@ -375,7 +376,9 @@ body {
   font-family: inherit; font-size: 14px; resize: vertical;
 }
 .zz-chat-form button { align-self: flex-end; }
-.zz-chat-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+/* Wraps when the destination picker, Model picker and Send do not fit (a phone),
+   so the destination picker is never pushed off the left edge. */
+.zz-chat-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; }
 .zz-model-picker { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
 .zz-model-picker select {
   padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px;

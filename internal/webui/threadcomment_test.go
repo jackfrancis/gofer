@@ -84,7 +84,7 @@ func storedThread(t *testing.T, h *Handler, id string) []worklist.Message {
 	return it.Thread
 }
 
-// The composer offers comment mode, above the box, only while commenting is
+// The composer offers comment mode, below the box, only while commenting is
 // connected; Approve PR only on a pull request whose revision gofer read, hidden
 // until the comment asks for an approval.
 func TestThreadCommentModeOffered(t *testing.T) {
@@ -93,8 +93,8 @@ func TestThreadCommentModeOffered(t *testing.T) {
 	rec := getThread(h, threadURL("github:a/one#1"))
 	page := rec.Body.String()
 	for _, want := range []string{
-		`id="zz-thread-comment"`, `name="mode" data-compose-mode`, `<option value="review" selected>Review</option>`,
-		`<option value="comment">Comment</option>`, `name="key"`, `name="item"`, `data-review-only`, `data-comment-only hidden`,
+		`id="zz-thread-comment"`, `name="mode" data-compose-mode`, `<option value="review" selected>Send to Discussion Thread</option>`,
+		`<option value="comment">Send to PR as Comment</option>`, `name="key"`, `name="item"`, `data-review-only`, `data-comment-only hidden`,
 		`/static/comment.js`, `data-repo="a/one"`, `name="action" value="approve" data-comment-approve hidden`,
 		`data-approve-hint hidden`, "<code>0123456</code> against <code>main</code>",
 	} {
@@ -102,13 +102,15 @@ func TestThreadCommentModeOffered(t *testing.T) {
 			t.Errorf("thread lacks %s", want)
 		}
 	}
-	if strings.Index(page, `data-compose-mode`) > strings.Index(page, `<textarea name="content"`) {
-		t.Error("the mode picker is not above the box")
+	if box, picker := strings.Index(page, `<textarea name="content"`), strings.Index(page, `data-compose-mode`); box < 0 || picker < 0 {
+		t.Errorf("box at %d, picker at %d: one is missing", box, picker)
+	} else if picker < box {
+		t.Error("the mode picker is not below the box")
 	}
 	if rec.Header().Get("Referrer-Policy") != "same-origin" {
 		t.Error("the comment form cannot send its Origin")
 	}
-	if issue := threadOf(t, h, threadURL("github:d/issue#6")); !strings.Contains(issue, `data-compose-mode`) || strings.Contains(issue, "data-comment-approve") {
+	if issue := threadOf(t, h, threadURL("github:d/issue#6")); !strings.Contains(issue, `<option value="comment">Send to Issue as Comment</option>`) || strings.Contains(issue, "data-comment-approve") {
 		t.Error("an issue should take comments, never Approve PR")
 	}
 
@@ -539,7 +541,7 @@ func TestThreadCommentWithoutScript(t *testing.T) {
 	c := &approvingCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
 	h, p := threadCommentFixture(t, c)
 	page := threadOf(t, h, threadURL("github:a/one#1"))
-	i := strings.Index(page, "<noscript>\n          <p class=\"zz-compose-hint\">With Send as Comment")
+	i := strings.Index(page, "<noscript>\n          <p class=\"zz-compose-hint\">With Send to PR as Comment chosen")
 	if i < 0 {
 		t.Fatalf("no no-script disclosure:\n%s", page)
 	}
