@@ -165,6 +165,11 @@ ALLOWED_GITHUB_LOGINS ?=
 GITHUB_CLIENT_KIND ?=
 GITHUB_WRITE_TOKENS ?=
 AGENT_REQUIRE_ORIGIN ?=
+# The deploy scripts (hack/deploycheck/config.sh, hack/aeicheck/grant.sh) read these
+# from their environment, so a value is only ever data: make never pastes it into shell
+# source, where a quote or metacharacter in a mistaken value could change what runs or
+# print it in a shell diagnostic.
+export GITHUB_CLIENT_KIND GITHUB_WRITE_TOKENS AGENT_REQUIRE_ORIGIN ALLOWED_GITHUB_LOGINS BASE_URL TLS_HOST
 # How long public-address waits for the cloud to assign the address, in seconds.
 PUBLIC_ADDRESS_TIMEOUT ?= 300
 # HTTPS (see README, "HTTPS"). `make install-ingress` installs Traefik and cert-manager
@@ -408,23 +413,17 @@ aei-check:
 	@# From agent-execution-interface PR #32 on, AEI mints gofer's run credentials only
 	@# under an administrator's identity grant on the provider class; without one every
 	@# run is refused. This reads the class and its CRD (README, "Deploy permissions").
-	@GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(AGENTAPP_NS)" GRANT_POD_NAMESPACE="$(STATEFULSET_NS)" \
+	@# GRANT_APPLY is cleared, not inherited: the check never writes.
+	@GRANT_APPLY= GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(AGENTAPP_NS)" GRANT_POD_NAMESPACE="$(STATEFULSET_NS)" \
 		GRANT_DEPLOY_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
 		GRANT_AUDIENCE="$(AGENT_AUDIENCE_NAME)" GRANT_SCOPES="$(AGENT_SCOPES)" \
-		GRANT_REQUIRE_ORIGIN="$(AGENT_REQUIRE_ORIGIN)" \
 		bash hack/aeicheck/grant.sh $(KUBECTL)
 
 # The gofer-config settings a deploy writes (GITHUB_CLIENT_KIND, GITHUB_WRITE_TOKENS,
 # AGENT_REQUIRE_ORIGIN) must be values gofer accepts, or the pod would fail to start
-# after the apply. A bad value is never echoed: someone may have put a credential in
-# the wrong variable, and this output lands in CI logs.
+# after the apply. A bad value is never echoed (hack/deploycheck/config.sh).
 params-check:
-	@case "$(GITHUB_CLIENT_KIND)" in ""|oauth-app|github-app) ;; *) \
-		echo "ERROR: GITHUB_CLIENT_KIND must be oauth-app or github-app (ADR 0007). Nothing was applied."; exit 1;; esac
-	@case "$(GITHUB_WRITE_TOKENS)" in ""|true|false) ;; *) \
-		echo "ERROR: GITHUB_WRITE_TOKENS must be true or false (ADR 0011). Nothing was applied."; exit 1;; esac
-	@case "$(AGENT_REQUIRE_ORIGIN)" in ""|true|false) ;; *) \
-		echo "ERROR: AGENT_REQUIRE_ORIGIN must be true or false. Nothing was applied."; exit 1;; esac
+	@bash hack/deploycheck/config.sh values
 
 # An AEI administrator's action: add gofer's identity grant to the provider class
 # (AGENT_PROVIDER_CLASS, named explicitly), exactly the entry aei-check asks for, from
@@ -432,6 +431,11 @@ params-check:
 # write with the class's resourceVersion, and checks the result. It needs 'patch' on
 # the cluster-scoped class, which tenants must not have (README, "AEI identity grant").
 aei-grant: deploy-target
+	@# The class must be the administrator's choice: the Makefile's default is not one.
+	@case "$(origin AGENT_PROVIDER_CLASS)" in "command line"|environment|"environment override"|override) ;; *) \
+		echo "ERROR: name the AgentProviderClass to grant on: make aei-grant AGENT_PROVIDER_CLASS=<class>."; \
+		echo "       The Makefile's default class is not used here, so a grant never lands on a class"; \
+		echo "       nobody chose. Nothing was written."; exit 1;; esac
 	@GRANT_APPLY=1 GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(AGENTAPP_NS)" \
 		GRANT_POD_NAMESPACE="$(STATEFULSET_NS)" GRANT_DEPLOY_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
 		GRANT_AUDIENCE="$(AGENT_AUDIENCE_NAME)" GRANT_SCOPES="$(AGENT_SCOPES)" \
@@ -447,6 +451,9 @@ secrets-check:
 			echo "       Create it before deploying (template: deploy/k8s/base/secret.example.yaml)."; \
 			exit 1; }; \
 	done
+	@# With GITHUB_WRITE_TOKENS on (given, or kept from an earlier deploy), gofer also
+	@# needs the write client and an https (or loopback) base URL, or it will not start.
+	@KUBE_NS="$(KUBE_NS)" bash hack/deploycheck/config.sh writetokens $(KUBECTL)
 
 # The checks are prerequisites and the apply is a sub-make, so nothing is applied
 # until every check has passed, also under `make -j`, where sibling prerequisites run
@@ -519,14 +526,14 @@ deploy-apply:
 	@# installed, the gateway endpoints built from the saved provider connections. The
 	@# script renders and applies from its own temporary directory, so concurrent
 	@# deploys never share files, and a failed render applies nothing.
+	@# The settings outside the base manifest (ALLOWED_GITHUB_LOGINS, GITHUB_CLIENT_KIND,
+	@# GITHUB_WRITE_TOKENS, AGENT_REQUIRE_ORIGIN) go in BEFORE the base, creating
+	@# gofer-config on a first deploy, so no pod ever starts without them; the base
+	@# apply keeps keys it does not manage. BASE_URL and COOKIE_SECURE are in the base,
+	@# so they are written after it, and the restart below picks them up.
+	@KUBE_NS="$(KUBE_NS)" bash hack/deploycheck/config.sh seed $(KUBECTL)
 	IMAGE="$(IMAGE)" $(MODEL_GATEWAY_SH) apply-base $(KUBECTL)
 	@[ -z "$(BASE_URL)" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc --arg v "$(BASE_URL)" '{data:{BASE_URL:$$v}}')"
-	@[ -z "$(ALLOWED_GITHUB_LOGINS)" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc --arg v "$(ALLOWED_GITHUB_LOGINS)" '{data:{ALLOWED_GITHUB_LOGINS:$$v}}')"
-	@# The settings params-check validated, only those given (an empty one keeps the
-	@# cluster's value).
-	@patch=$$(jq -nc --arg kind "$(GITHUB_CLIENT_KIND)" --arg tokens "$(GITHUB_WRITE_TOKENS)" --arg origin "$(AGENT_REQUIRE_ORIGIN)" \
-		'{data: ({GITHUB_CLIENT_KIND: $$kind, GITHUB_WRITE_TOKENS: $$tokens, AGENT_REQUIRE_ORIGIN: $$origin} | with_entries(select(.value != "")))} | select(.data != {})'); \
-		[ -z "$$patch" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$patch"
 	@[ "$(PUBLIC_SERVICE)" != true ] || $(MAKE) --no-print-directory deploy-public
 	@[ -z "$(TLS_HOST)" ] || $(MAKE) --no-print-directory deploy-tls
 	@# With the model gateway installed, confirm gofer-config routes every connection

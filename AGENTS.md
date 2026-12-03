@@ -40,6 +40,7 @@ cmd/runtime/         agent runtime entrypoint (one-line shim over internal/runti
 cmd/snapshot/        takes and prunes data-volume snapshots (the backup CronJob runs it from the web image)
 hack/restore/       guarded restore script + fake-kubectl regression tests (make restore)
 hack/aeicheck/      the deploy-time AEI checks (dispatch listener, identity grant) + fake-kubectl tests (make aei-check; make aei-grant adds a missing grant)
+hack/deploycheck/   the gofer-config deploy parameters: validate, check prerequisites, write before the base (config.sh; tested in hack/aeicheck)
 internal/runtime/    the backend contract (doc.go)
 internal/runtime/aei/  the AEI backend: dispatcher (aei.go) + workload entrypoint (workload.go)
 internal/config/     env configuration
@@ -390,10 +391,17 @@ Wired on the web-tier side; they define what a runtime must respect:
   `agent.Sink`.
 - Every `gofer-config` setting a deployment needs beyond the base manifest is a
   `make deploy` parameter (`ALLOWED_GITHUB_LOGINS`, `GITHUB_CLIENT_KIND`,
-  `GITHUB_WRITE_TOKENS`, `AGENT_REQUIRE_ORIGIN`, `BASE_URL`/`TLS_HOST`), validated by
-  `params-check` before anything is applied, so an environment can be rebuilt from the
-  recipes plus its parameter values and secrets. Never make one a hand-applied patch
-  only; add a parameter.
+  `GITHUB_WRITE_TOKENS`, `AGENT_REQUIRE_ORIGIN`, `BASE_URL`/`TLS_HOST`), so an
+  environment can be rebuilt from the recipes plus its parameter values and secrets.
+  Never make one a hand-applied patch only; add a parameter. They reach
+  `hack/deploycheck/config.sh` as exported environment variables, never pasted into
+  shell source; it validates them (`params-check`), checks what the effective settings
+  need, given or kept (`secrets-check`: write tokens need the write client and an
+  https or loopback base URL; `grant.sh`: a stored `AGENT_REQUIRE_ORIGIN=true` needs an
+  AEI that stamps origins), and writes the keys outside the base manifest into
+  `gofer-config` BEFORE the base is applied (`seed`), so no pod starts without them.
+  `aei-check` runs `grant.sh` with `GRANT_APPLY` cleared, so it never writes, and
+  `aei-grant` refuses the Makefile's default class.
 - The web tier fails fast at startup without `AEI_DISPATCH_ENDPOINT` and `AEI_APP`,
   or when `AEI_DISPATCH_TOKEN_PATH` is set but holds no readable token.
   With them set but no reachable aei-controller (e.g. `make run`), sign-in works but

@@ -7,9 +7,11 @@
 # (403) and no run ever starts, while the web pod still turns Ready.
 #
 # An AEI whose AgentProviderClass CRD has no identityGrants field predates grants:
-# there is nothing to check, and the script passes, unless the deploy sets
-# AGENT_REQUIRE_ORIGIN=true (GRANT_REQUIRE_ORIGIN), which such an AEI's tokens, carrying
-# no origin, would all fail.
+# there is nothing to check, and the script passes, unless gofer would run with
+# AGENT_REQUIRE_ORIGIN=true, which such an AEI's tokens, carrying no origin, would all
+# fail: the deploy's AGENT_REQUIRE_ORIGIN (read from the environment, as data), or when
+# it gives none, the value gofer-config already holds, which the deploy keeps. An
+# explicit AGENT_REQUIRE_ORIGIN=false lets a deploy recover from a stored true.
 #
 # With GRANT_APPLY=1 (`make aei-grant`, an AEI administrator's action) it also writes
 # the grant gofer needs when the class has none for gofer's namespace and app: exactly
@@ -89,11 +91,29 @@ if [[ -z $field ]]; then
         echo "       identityGrants field), so there is nothing to grant: its runs need none." >&2
         exit 1
     fi
-    if [[ ${GRANT_REQUIRE_ORIGIN:-} == true ]]; then
-        echo "ERROR: AGENT_REQUIRE_ORIGIN=true, but this AEI predates identity grants and origin" >&2
+    require=${AGENT_REQUIRE_ORIGIN:-}
+    from="AGENT_REQUIRE_ORIGIN=true"
+    if [[ -z $require ]]; then
+        if require=$("${kubectl[@]}" -n "$deploy_namespace" get configmap gofer-config \
+            -o 'jsonpath={.data.AGENT_REQUIRE_ORIGIN}' 2>"$errfile"); then
+            from="gofer-config holds AGENT_REQUIRE_ORIGIN=true, which this deploy keeps, but"
+        elif grep -q NotFound "$errfile"; then
+            require=""
+        else
+            echo "ERROR: could not read gofer-config in namespace $deploy_namespace:" >&2
+            sed 's/^/         /' "$errfile" >&2
+            exit 1
+        fi
+    fi
+    if [[ $require == true ]]; then
+        if [[ $from == AGENT_REQUIRE_ORIGIN=true ]]; then
+            echo "ERROR: AGENT_REQUIRE_ORIGIN=true, but this AEI predates identity grants and origin" >&2
+        else
+            echo "ERROR: $from this AEI predates identity grants and origin" >&2
+        fi
         echo "       claims (its AgentProviderClass CRD has no identityGrants field): none of its" >&2
         echo "       run credentials carries an origin, so gofer would refuse every run. Deploy" >&2
-        echo "       without it, or upgrade AEI first. Nothing was applied." >&2
+        echo "       with AGENT_REQUIRE_ORIGIN=false, or upgrade AEI first. Nothing was applied." >&2
         exit 1
     fi
     exit 0 # an AEI from before identity grants: runs need none
@@ -217,11 +237,13 @@ if [[ ${GRANT_APPLY:-} == 1 && -n $problems ]]; then
 fi
 
 failed=""
+missing=""
 while IFS=$'\t' read -r c p; do
     case $p in
     "") ;;
     missing)
-        echo "ERROR: AgentProviderClass $c has no identity grant for $namespace/$app." >&2 ;;
+        echo "ERROR: AgentProviderClass $c has no identity grant for $namespace/$app." >&2
+        missing="$missing $c" ;;
     duplicate)
         echo "ERROR: AgentProviderClass $c has more than one identity grant for $namespace/$app;" >&2
         echo "       AEI treats that as malformed and refuses every run." >&2 ;;
@@ -258,10 +280,16 @@ if [[ $apply_refused -eq 1 ]]; then
     echo "       make aei-grant only adds a missing grant: it never edits one that exists, which" >&2
     echo "       an administrator may have narrowed on purpose. Edit it on the class." >&2
 else
-    for c in $failed; do
-        echo "       An administrator can add it with: make aei-grant AGENT_PROVIDER_CLASS=$c" >&2
+    # make aei-grant only adds a grant a class lacks; suggest it only there.
+    for c in $missing; do
+        echo "       An administrator can add it to $c with: make aei-grant AGENT_PROVIDER_CLASS=$c" >&2
+        echo "       (with the cluster flags), which writes exactly this entry." >&2
     done
-    echo "       (with the cluster flags), which writes exactly this entry." >&2
+    for c in $failed; do
+        [[ " $missing " == *" $c "* ]] && continue
+        echo "       On $c the grant exists but falls short: an administrator edits it there by hand" >&2
+        echo "       (make aei-grant never edits an existing grant)." >&2
+    done
 fi
 echo "       (README, \"AEI identity grant\"). Nothing was applied." >&2
 exit 1

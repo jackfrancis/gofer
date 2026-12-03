@@ -165,8 +165,15 @@ same apply step after its kind-specific setup. The other kubectl targets
 (`dev-forward`, `dev-logs`, `dev-down`) accept `KUBECONFIG=` the same way.
 
 Some `gofer-config` settings are not in the base manifest, so `make deploy` writes
-them only when given, and keeps them across later deploys that omit them (a bad value
-stops the deploy before it applies anything, and is never printed):
+them only when given, and keeps them across later deploys that omit them. They are
+written before the base manifest is applied (creating `gofer-config` on a first
+deploy), so no pod ever starts without them. Before anything is applied, the deploy
+refuses a value gofer would not start with, never printing it, and checks what the
+settings gofer will run with need, whether given or kept: `GITHUB_WRITE_TOKENS=true`
+needs the write client in `gofer-secrets` and an https (or loopback) base URL, and
+`AGENT_REQUIRE_ORIGIN=true` an AEI that stamps origins. The values reach the scripts
+as environment variables, never pasted into shell source
+(`hack/deploycheck/config.sh`).
 
 | Parameter | Values | What it sets |
 | --- | --- | --- |
@@ -189,7 +196,8 @@ ask for all three (audience `gofer-agent`, scopes `signals:read` and
 run: the web pod turns Ready, but refreshes say they were refused and nothing is
 ever ingested. An AEI administrator adds, on the class gofer dispatches to
 (`AGENT_PROVIDER_CLASS`), the entry below; `make aei-grant AGENT_PROVIDER_CLASS=<class>
-KUBECONFIG=<file>` writes exactly it, from gofer's own manifests:
+KUBECONFIG=<file>` writes exactly it, from gofer's own manifests. The class must be
+named: `aei-grant` never uses the Makefile's default class.
 
 ```yaml
 spec:
@@ -242,8 +250,10 @@ the pod's own (`AGENT_ORIGIN_NAMESPACE`, set by the StatefulSet) and the app is
 once the cluster's AEI stamps origins, deploy with `AGENT_REQUIRE_ORIGIN=true` (or set
 it on the live `gofer-config` and restart `gofer-0`) to refuse those too. `aei-check`
 refuses `AGENT_REQUIRE_ORIGIN=true` against an AEI whose CRD has no grants, whose tokens
-carry no origin; it cannot tell an upgraded CRD from an upgraded controller, so during
-an AEI upgrade set it only after the controller. Without
+carry no origin: the value the deploy gives, or when it gives none, the one
+`gofer-config` holds and the deploy keeps (deploy with `AGENT_REQUIRE_ORIGIN=false` to
+recover from a stored `true`). It cannot tell an upgraded CRD from an upgraded
+controller, so during an AEI upgrade set it only after the controller. Without
 `AGENT_ORIGIN_NAMESPACE` (an image-only upgrade, `kubectl set image`, does not add it)
 gofer cannot name its own origin, so it refuses every token that names one and logs a
 warning at startup: against an AEI that stamps origins, apply the StatefulSet

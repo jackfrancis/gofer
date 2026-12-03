@@ -66,6 +66,21 @@ case "$*" in
 		echo "Error from server (NotFound): agentproviderclasses.agents.x-k8s.io \"$name\" not found" >&2
 		exit 1
 	fi ;;
+*"get configmap gofer-config -o name"*)
+	if [ -n "$MOCK_NO_CONFIGMAP" ]; then
+		echo 'Error from server (NotFound): configmaps "gofer-config" not found' >&2
+		exit 1
+	fi
+	echo configmap/gofer-config ;;
+*"get configmap gofer-config -o jsonpath={.data."*)
+	if [ -n "$MOCK_NO_CONFIGMAP" ]; then
+		echo 'Error from server (NotFound): configmaps "gofer-config" not found' >&2
+		exit 1
+	fi
+	key=$(printf '%s\n' "$*" | sed 's/.*jsonpath={\.data\.\([A-Z_]*\)}.*/\1/')
+	eval "printf '%s' \"\${MOCK_LIVE_$key:-}\"" ;;
+*"get secret gofer-secrets"*GITHUB_WRITE_CLIENT*)
+	[ -n "$MOCK_NO_WRITE_CLIENT" ] || printf 'eA==' ;;
 *"get secret gofer-secrets"*) printf 'eA==' ;;
 *"get secret aei-signing"*) printf 'eA==' ;;
 *"config current-context"*) echo review-fake ;;
@@ -115,7 +130,11 @@ func runWith(t *testing.T, scenario string, files map[string]string, env []strin
 		t.Fatal(err)
 	}
 	for name, body := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+		mode := os.FileMode(0o600)
+		if name == "jq" { // an executable stand-in for jq, found first on PATH
+			mode = 0o700
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), mode); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -372,7 +391,8 @@ func TestAEICheckRequiresTheIdentityGrant(t *testing.T) {
 			want: noUser, not: []string{"WARNING"}},
 		{name: "subject with a trailing newline", grants: []grant{goferGrant(exactOnly("github:1\n"))}, want: noUser, not: []string{"WARNING"}},
 		{name: "prefix with a trailing newline", grants: []grant{goferGrant(set("subjectPrefixes", []string{"github:\n"}))}, want: noUser},
-		{name: "another tenant's grant only", grants: []grant{otherGrant}, want: append([]string{"no identity grant for gofer/gofer"}, entry...)},
+		{name: "another tenant's grant only", grants: []grant{otherGrant},
+			want: append([]string{"no identity grant for gofer/gofer", "make aei-grant AGENT_PROVIDER_CLASS=isolated"}, entry...)},
 		{name: "a declarative grant for the namespace", grants: []grant{goferGrant(drop("app"))}, want: append([]string{"no identity grant for gofer/gofer"}, entry...)},
 		{name: "no grants", want: append([]string{"no identity grant for gofer/gofer"}, entry...)},
 		{name: "no audience", grants: []grant{goferGrant(set("audiences", []string{"pyfer-agent"}))},
@@ -380,7 +400,8 @@ func TestAEICheckRequiresTheIdentityGrant(t *testing.T) {
 		{name: "audience with a trailing newline", grants: []grant{goferGrant(set("audiences", []string{"gofer-agent\n"}))},
 			want: append([]string{"does not list audience gofer-agent"}, entry...)},
 		{name: "missing scope", grants: []grant{goferGrant(set("maxScopes", []string{"signals:read"}))},
-			want: append([]string{"does not list scope metadata:write"}, entry...), not: []string{"does not list scope signals:read"}},
+			want: append([]string{"does not list scope metadata:write", "edits it there by hand"}, entry...),
+			not:  []string{"does not list scope signals:read", "make aei-grant AGENT_PROVIDER_CLASS"}},
 		{name: "scope with a tab", grants: []grant{goferGrant(set("maxScopes", []string{"signals:read", "metadata:write\t"}))},
 			want: append([]string{"does not list scope metadata:write"}, entry...)},
 		{name: "duplicate", grants: []grant{goferGrant(), goferGrant()}, want: []string{"more than one identity grant", "malformed"}},
@@ -520,7 +541,13 @@ func TestAEIGrantAddsOnlyTheMissingGrant(t *testing.T) {
 		patch  []string // substrings of the one patch expected; nil: no patch
 		want   []string
 		not    []string
+		// omitClass leaves AGENT_PROVIDER_CLASS off the command line.
+		omitClass bool
 	}{
+		{name: "class omitted", omitClass: true, after: []grant{goferGrant()},
+			want: []string{"name the AgentProviderClass to grant on", "default class is not used"}, not: []string{"Added"}},
+		{name: "class from the environment", omitClass: true, env: []string{"AGENT_PROVIDER_CLASS=isolated"}, after: []grant{goferGrant()}, ok: true,
+			patch: []string{guard}, want: []string{"Added the identity grant"}},
 		{name: "no grants yet", after: []grant{goferGrant()}, ok: true,
 			patch: []string{guard, `{"op":"add","path":"/spec/identityGrants","value":[` + entry + `]}`},
 			want:  []string{"Added the identity grant for gofer/gofer to AgentProviderClass isolated"}, not: []string{"ERROR"}},
@@ -553,7 +580,11 @@ func TestAEIGrantAddsOnlyTheMissingGrant(t *testing.T) {
 					files["patch.conflict"] = ""
 				}
 			}
-			r := runWith(t, "ok", files, env, append(append([]string{}, tc.args...), "aei-grant")...)
+			var args []string
+			if !tc.omitClass {
+				args = append(args, "AGENT_PROVIDER_CLASS=isolated")
+			}
+			r := runWith(t, "ok", files, env, append(append(args, tc.args...), "aei-grant")...)
 			checkOutput(t, r, tc.ok, tc.want, tc.not)
 			p := r.patches()
 			switch {
@@ -650,4 +681,177 @@ func TestDeployWritesTheConfigSettings(t *testing.T) {
 			t.Errorf("deploy wrote to the cluster:\n%s", strings.Join(w, "\n"))
 		}
 	})
+}
+
+// aei-check never writes, whatever its environment says: an inherited GRANT_APPLY=1
+// must not turn the check into aei-grant.
+func TestAEICheckNeverWrites(t *testing.T) {
+	files := map[string]string{
+		"class-isolated.json":       mustJSON(t, classJSON(t, "isolated", false, otherGrant)),
+		"class-isolated.after.json": mustJSON(t, classJSON(t, "isolated", false, otherGrant, goferGrant())),
+	}
+	r := runWith(t, "ok", files, []string{"MOCK_GRANTS=on", "GRANT_APPLY=1"}, "aei-check")
+	checkOutput(t, r, false, []string{"no identity grant for gofer/gofer"}, []string{"Added"})
+	if p := r.patches(); len(p) > 0 {
+		t.Errorf("aei-check wrote the class:\n%s", strings.Join(p, "\n"))
+	}
+}
+
+// The settings outside the base manifest are in gofer-config before the base (and so
+// the StatefulSet) is applied, on a first deploy too, where gofer-config is created
+// first so the base apply keeps them; no pod starts without them.
+func TestDeploySeedsTheSettingsBeforeTheBase(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		var env []string
+		if first {
+			env = []string{"MOCK_NO_CONFIGMAP=1"}
+		}
+		r := run(t, "ok", env, "ALLOWED_GITHUB_LOGINS=octocat", "GITHUB_CLIENT_KIND=github-app", "AGENT_REQUIRE_ORIGIN=false", "deploy")
+		if r.err != nil {
+			t.Fatalf("first=%v: deploy: %v\n%s", first, r.err, r.output)
+		}
+		c := r.configPatch("GITHUB_CLIENT_KIND")
+		for _, w := range []string{`"ALLOWED_GITHUB_LOGINS":"octocat"`, `"GITHUB_CLIENT_KIND":"github-app"`, `"AGENT_REQUIRE_ORIGIN":"false"`} {
+			if !strings.Contains(c, w) {
+				t.Errorf("first=%v: gofer-config patch lacks %s: %q", first, w, c)
+			}
+		}
+		seed, base := r.index(c), r.index("base.rendered.yaml")
+		if seed < 0 || base < 0 || seed > base {
+			t.Errorf("first=%v: the settings (call %d) were not written before the base (call %d):\n%s", first, seed, base, strings.Join(r.calls, "\n"))
+		}
+		create := r.index("create configmap gofer-config --save-config")
+		switch {
+		case first && (create < 0 || create > seed):
+			t.Errorf("first deploy: gofer-config was not created before the settings (create %d, patch %d)", create, seed)
+		case !first && create >= 0:
+			t.Errorf("gofer-config exists, yet the deploy created it")
+		}
+	}
+}
+
+// With AGENT_REQUIRE_ORIGIN omitted, the deploy keeps what gofer-config holds, so the
+// check judges that: a stored true on an AEI whose tokens carry no origin stops the
+// deploy, and an explicit false lets it recover.
+func TestDeployChecksTheStoredOriginSetting(t *testing.T) {
+	stored := []string{"MOCK_LIVE_AGENT_REQUIRE_ORIGIN=true"}
+	r := run(t, "ok", stored, "-j4", "deploy")
+	if r.err == nil {
+		t.Fatalf("deploy passed with a stored AGENT_REQUIRE_ORIGIN=true on a pre-grants AEI:\n%s", r.output)
+	}
+	if !strings.Contains(r.output, "gofer-config holds AGENT_REQUIRE_ORIGIN=true") || !strings.Contains(r.output, "AGENT_REQUIRE_ORIGIN=false") {
+		t.Errorf("output does not explain the stored value or the way out:\n%s", r.output)
+	}
+	if w := r.writes(); len(w) > 0 {
+		t.Errorf("deploy wrote to the cluster:\n%s", strings.Join(w, "\n"))
+	}
+
+	r = run(t, "ok", stored, "AGENT_REQUIRE_ORIGIN=false", "deploy")
+	if r.err != nil {
+		t.Fatalf("deploy with AGENT_REQUIRE_ORIGIN=false: %v\n%s", r.err, r.output)
+	}
+	if c := r.configPatch("AGENT_REQUIRE_ORIGIN"); !strings.Contains(c, `"AGENT_REQUIRE_ORIGIN":"false"`) {
+		t.Errorf("the recovery did not write false: %q", c)
+	}
+}
+
+// GITHUB_WRITE_TOKENS on, given or stored, needs the write client in gofer-secrets and
+// an https or loopback base URL, or gofer will not start: the deploy refuses first,
+// without printing a secret.
+func TestDeployChecksWriteTokenPrerequisites(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+		args []string
+		ok   bool
+		want string
+	}{
+		{name: "https base URL", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=https://gofer.example.test"}, ok: true},
+		{name: "TLS host", args: []string{"GITHUB_WRITE_TOKENS=true", "TLS_HOST=gofer.example.test"}, ok: true},
+		{name: "stored loopback base URL", env: []string{"MOCK_LIVE_BASE_URL=http://localhost:8080"}, args: []string{"GITHUB_WRITE_TOKENS=true"}, ok: true},
+		{name: "127.0.0.1", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://127.0.0.1:8080"}, ok: true},
+		{name: "[::1]", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://[::1]:8080/"}, ok: true},
+		{name: "*.localhost", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://gofer.localhost"}, ok: true},
+		{name: "no write client", env: []string{"MOCK_NO_WRITE_CLIENT=1"}, args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=https://gofer.example.test"},
+			want: "no GITHUB_WRITE_CLIENT_ID"},
+		{name: "plain http", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://gofer.example.test"}, want: "neither https nor loopback"},
+		{name: "a lookalike of loopback", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://127.0.0.1.example.test"}, want: "neither https nor loopback"},
+		{name: "localhost as a subdomain", args: []string{"GITHUB_WRITE_TOKENS=true", "BASE_URL=http://localhost.example.test"}, want: "neither https nor loopback"},
+		{name: "stored http base URL", env: []string{"MOCK_LIVE_BASE_URL=http://10.0.0.1"}, args: []string{"GITHUB_WRITE_TOKENS=true"}, want: "neither https nor loopback"},
+		{name: "stored tokens, no write client", env: []string{"MOCK_LIVE_GITHUB_WRITE_TOKENS=true", "MOCK_NO_WRITE_CLIENT=1"}, want: "no GITHUB_WRITE_CLIENT_ID"},
+		{name: "tokens off", env: []string{"MOCK_NO_WRITE_CLIENT=1"}, args: []string{"GITHUB_WRITE_TOKENS=false", "BASE_URL=http://gofer.example.test"}, ok: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run(t, "ok", tc.env, append(append([]string{}, tc.args...), "secrets-check")...)
+			if tc.ok != (r.err == nil) {
+				t.Fatalf("secrets-check ok = %v, want %v:\n%s", r.err == nil, tc.ok, r.output)
+			}
+			if tc.want != "" && !strings.Contains(r.output, tc.want) {
+				t.Errorf("output does not mention %q:\n%s", tc.want, r.output)
+			}
+			if strings.Contains(r.output, "eA==") {
+				t.Errorf("output prints a secret value:\n%s", r.output)
+			}
+		})
+	}
+	r := run(t, "ok", []string{"MOCK_NO_WRITE_CLIENT=1"}, "GITHUB_WRITE_TOKENS=true", "BASE_URL=https://gofer.example.test", "-j4", "deploy")
+	if r.err == nil {
+		t.Fatalf("deploy passed without the write client:\n%s", r.output)
+	}
+	if w := r.writes(); len(w) > 0 {
+		t.Errorf("deploy wrote to the cluster although secrets-check failed:\n%s", strings.Join(w, "\n"))
+	}
+}
+
+// A parameter value is data: make never pastes it into shell source, so quotes or
+// metacharacters in a mistaken value change nothing, are refused, and are not printed,
+// in params-check and in the origin check that runs beside it.
+func TestDeployParametersAreData(t *testing.T) {
+	for _, arg := range []string{
+		`GITHUB_CLIENT_KIND=x";echo PWNED;"`,
+		`GITHUB_WRITE_TOKENS=x';echo PWNED;'`,
+		`AGENT_REQUIRE_ORIGIN=true";echo PWNED;"`,
+		"ALLOWED_GITHUB_LOGINS=a`echo PWNED`",
+	} {
+		t.Run(strings.SplitN(arg, "=", 2)[0], func(t *testing.T) {
+			r := run(t, "ok", nil, arg, "-j4", "deploy")
+			if strings.Contains(r.output, "PWNED") || strings.Contains(r.output, "syntax error") {
+				t.Errorf("the value ran as shell, or reached a shell diagnostic:\n%s", r.output)
+			}
+			if !strings.HasPrefix(arg, "ALLOWED_GITHUB_LOGINS") {
+				if r.err == nil || !strings.Contains(r.output, "Nothing was applied") {
+					t.Errorf("deploy did not refuse it:\n%s", r.output)
+				}
+				if w := r.writes(); len(w) > 0 {
+					t.Errorf("deploy wrote to the cluster:\n%s", strings.Join(w, "\n"))
+				}
+				return
+			}
+			// A login list is free text: it is written as given, as data.
+			if r.err != nil {
+				t.Fatalf("deploy: %v\n%s", r.err, r.output)
+			}
+			if c := r.configPatch("ALLOWED_GITHUB_LOGINS"); !strings.Contains(c, "a`echo PWNED`") {
+				t.Errorf("the login list was not written literally: %q", c)
+			}
+		})
+	}
+}
+
+// If the settings cannot be rendered, the deploy stops before the base is applied or
+// gofer restarted, rather than treat the failure as "nothing given".
+func TestDeployStopsWhenTheSettingsCannotBeRendered(t *testing.T) {
+	files := map[string]string{"jq": "#!/bin/sh\nexit 3\n"}
+	r := runWith(t, "ok", files, nil, "GITHUB_CLIENT_KIND=github-app", "deploy")
+	if r.err == nil {
+		t.Fatalf("deploy passed with a failing jq:\n%s", r.output)
+	}
+	if !strings.Contains(r.output, "could not build gofer-config's settings") {
+		t.Errorf("output does not say the settings failed:\n%s", r.output)
+	}
+	for _, c := range r.calls {
+		if strings.Contains(c, "base.rendered.yaml") || strings.Contains(c, "rollout") {
+			t.Errorf("deploy went on to %q", c)
+		}
+	}
 }
