@@ -2,6 +2,7 @@ package worklist
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 )
@@ -366,18 +367,228 @@ func TestRelocateMovesTheAdd(t *testing.T) {
 	s := NewMemoryStore()
 	a := pathItem(101, "A", 1, 2)
 	a.AddedAt = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	a.AddedSeen = time.Date(2026, 10, 31, 23, 59, 0, 0, time.UTC)
 	SyncAddedReason(&a)
 	s.Seed("owner", a)
 	b := a
 	b.ID = "github:o/new#1"
 	b.GitHub.Repo = "o/new"
 	b.GitHub.Relocate = true
-	b.AddedAt = time.Time{}
+	b.AddedAt, b.AddedSeen = time.Time{}, time.Time{}
 	writeRun(t, s, b)
-	if got := mustGet(t, s, b.ID); !got.IsAdded() {
-		t.Errorf("renamed added item: added %v, reasons %v", got.IsAdded(), got.Signals.Reasons)
+	if got := mustGet(t, s, b.ID); !got.IsAdded() || !got.AddedSeen.Equal(a.AddedSeen) {
+		t.Errorf("renamed added item: added %v, seen %v, reasons %v", got.IsAdded(), got.AddedSeen, got.Signals.Reasons)
 	}
-	if old := mustGet(t, s, a.ID); old.IsAdded() || old.Meta.CompletedAt.IsZero() {
+	if old := mustGet(t, s, a.ID); old.IsAdded() || !old.AddedSeen.IsZero() || old.Meta.CompletedAt.IsZero() {
 		t.Errorf("former address: added %v, retired %v", old.IsAdded(), !old.Meta.CompletedAt.IsZero())
+	}
+}
+
+// A move whose write retires the added item without the add stored now is a stale
+// retirement, dropped whole: the row it would have emptied keeps its conversation and
+// add, and its destination stays as stored, absent or another item's live row.
+func TestRelocateDroppedStaleRetirementMovesNothing(t *testing.T) {
+	for _, occupied := range []bool{false, true} {
+		a := pathItem(101, "A", 1, 2)
+		a.AddedAt = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+		a.Thread = []Message{{ID: "q", Role: RoleUser, Content: "Open question"}}
+		SyncAddedReason(&a)
+		b := a
+		b.ID = "github:o/new#1"
+		b.GitHub.Repo = "o/new"
+		b.GitHub.State = "closed"
+		b.GitHub.Relocate = true
+		b.AddedAt = time.Time{}
+		b.Thread = nil
+		b.Meta.CompletedAt = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		seed := []WorkItem{a}
+		if occupied {
+			other := pathItem(202, "B", 1, 2)
+			other.ID, other.GitHub.Repo = b.ID, b.GitHub.Repo
+			seed = append(seed, other)
+		}
+		s := NewMemoryStore()
+		s.Seed("owner", seed...) // Seed replaces the owner's items
+		writeRun(t, s, b)
+		if old := mustGet(t, s, a.ID); !old.IsAdded() || len(old.Thread) != 1 || !old.Meta.CompletedAt.IsZero() {
+			t.Errorf("occupied=%v source: added %v, thread %d, retired %v; want it as stored", occupied, old.IsAdded(), len(old.Thread), !old.Meta.CompletedAt.IsZero())
+		}
+		dest, ok, _ := s.Get(context.Background(), "owner", b.ID)
+		if ok != occupied || ok && (dest.GitHub.IssueID != 202 || !dest.Meta.CompletedAt.IsZero()) {
+			t.Errorf("occupied=%v destination: found %v, issue %d, retired %v; want it as stored", occupied, ok, dest.GitHub.IssueID, !dest.Meta.CompletedAt.IsZero())
+		}
+	}
+}
+
+// A dropped stale move writes nothing at its destination, so a valid move out of that
+// row in the same batch still retires it: one conversation is never live at two
+// paths, in either batch order.
+func TestRelocateStaleMoveLeavesAValidMoveWhole(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		a := pathItem(101, "A", 1, 2)
+		a.AddedAt = archiveDay(3)
+		a.Thread = []Message{{ID: "au", Role: RoleUser, Content: "A's thread"}}
+		b := pathItem(202, "B", 1, 2)
+		b.ID, b.GitHub.Repo = "github:o/middle#1", "o/middle"
+		b.Thread = []Message{{ID: "bu", Role: RoleUser, Content: "B's thread"}}
+		s := NewMemoryStore()
+		s.Seed("owner", a, b)
+		stale := a // retires A at B's old path without the add stored now
+		stale.ID, stale.GitHub.Repo = b.ID, b.GitHub.Repo
+		stale.GitHub.Relocate, stale.GitHub.AtPath = true, true
+		stale.GitHub.State = "closed"
+		stale.Meta.CompletedAt = archiveDay(4)
+		stale.AddedAt = time.Time{}
+		stale.Thread = nil
+		good := b // B moving on to its new path
+		good.ID, good.GitHub.Repo = "github:o/new#1", "o/new"
+		good.GitHub.Relocate = true
+		good.Thread = nil
+		batch := []WorkItem{stale, good}
+		if reverse {
+			batch[0], batch[1] = batch[1], batch[0]
+		}
+		if err := s.Update(context.Background(), "owner", func(cur []WorkItem) ([]WorkItem, error) { return MergeRunItems(cur, batch), nil }); err != nil {
+			t.Fatal(err)
+		}
+		a0, b0, b1 := mustGet(t, s, a.ID), mustGet(t, s, b.ID), mustGet(t, s, good.ID)
+		if !a0.IsAdded() || len(a0.Thread) != 1 || len(b1.Thread) != 1 || len(b0.Thread) != 0 || b0.Meta.CompletedAt.IsZero() {
+			t.Errorf("reversed=%v: A added=%v turns=%d; B old path active=%v turns=%d; B new path active=%v turns=%d",
+				reverse, a0.IsAdded(), len(a0.Thread), b0.OnRadar(), len(b0.Thread), b1.OnRadar(), len(b1.Thread))
+		}
+	}
+}
+
+// A and B have both held this path. After a refresh archives A, the owner adds A,
+// back at the path, and a later refresh finds B there again. Add Work brings A's
+// archive home, as the merge does, so A's discussion is kept in exactly one place
+// throughout. (Reproduced in the PR #82 review.)
+func TestAddItemRestoresAReturningItemsArchive(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStore()
+	a := pathItem(101, "A", 1, 2)
+	a.Thread = []Message{{ID: "saved", Role: RoleUser, Content: "Keep this discussion of A"}}
+	a.ThreadReadThrough = "saved"
+	s.Seed("owner", a)
+	b := pathItem(202, "B", 3, 4)
+	b.GitHub.AtPath = true
+	writeRun(t, s, b)
+	if archived := mustGet(t, s, ArchivedID(a)); len(archived.Thread) != 1 {
+		t.Fatal("setup: the original thread was not archived")
+	}
+	fresh := pathItem(101, "A (returned)", 1, 5)
+	if err := s.Update(ctx, "owner", func(current []WorkItem) ([]WorkItem, error) {
+		rows, _ := AddItem(current, fresh, archiveDay(6))
+		return rows, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current := mustGet(t, s, a.ID)
+	t.Logf("after adding A back: canonical ID=%d, canonical turns=%d", current.GitHub.IssueID, len(current.Thread))
+	b.GitHub.AtPath = true
+	writeRun(t, s, b)
+	all, err := s.List(ctx, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, it := range all {
+		for _, m := range it.Thread {
+			if m.ID == "saved" && m.Content == "Keep this discussion of A" {
+				n++
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("after B returned, A's message exists on %d rows; its archive now has %d turns (want exactly one copy)", n, len(mustGet(t, s, ArchivedID(a)).Thread))
+	}
+}
+
+// An item archived under two keys (before and after GitHub's issue ID was recorded)
+// can keep its conversation on one and a hidden flag on the other: a return gathers
+// each piece from the row holding it and empties both, and archiving onto a key that
+// already keeps a conversation never overwrites it.
+func TestReturnGathersOwnerStateFromEveryArchive(t *testing.T) {
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const key = "github:o/r#7"
+	a := WorkItem{ID: key, Source: "github", Type: TypePullRequest, GitHub: GitHubRef{Repo: "o/r", Number: 7, State: "open", UpdatedAt: at}, Signals: Signals{OpenedAt: at}}
+	legacy := a // keyed by type and creation time, hidden on its read-only page
+	legacy.ID = ArchivedID(a)
+	legacy.Meta = Metadata{CompletedAt: at, HiddenAt: at.Add(time.Minute)}
+	withID := a // keyed by the issue ID, holding the conversation
+	withID.GitHub.IssueID = 101
+	withID.ID = ArchivedID(withID)
+	withID.Meta = Metadata{CompletedAt: at}
+	withID.Thread = []Message{{ID: "saved", Role: RoleUser, Content: "Original A"}}
+	withID.ThreadReadThrough = "saved"
+	b := WorkItem{ID: key, Source: "github", Type: TypePullRequest, GitHub: GitHubRef{Repo: "o/r", Number: 7, IssueID: 202, State: "open", UpdatedAt: at}, Signals: Signals{OpenedAt: at.Add(time.Hour)}}
+
+	ret := a
+	ret.GitHub.IssueID, ret.GitHub.AtPath = 101, true
+	out := MergeRunItems([]WorkItem{b, legacy, withID}, []WorkItem{ret})
+	got := map[string]WorkItem{}
+	for _, it := range out {
+		got[it.ID] = it
+	}
+	live := got[key]
+	if len(live.Thread) != 1 || live.ThreadReadThrough != "saved" || !live.IsHidden() {
+		t.Errorf("returned item: turns=%d cursor=%q hidden=%v, want the conversation and the hidden flag", len(live.Thread), live.ThreadReadThrough, live.IsHidden())
+	}
+	for _, id := range []string{legacy.ID, withID.ID} {
+		if r, ok := got[id]; !ok || HoldsOwnerState(r) {
+			t.Errorf("archive %s: written=%v, still holds owner state=%v", id, ok, HoldsOwnerState(r))
+		}
+	}
+
+	// Archiving a row onto a key whose archive already keeps the conversation keeps it.
+	again := archiveOver([]WorkItem{withID}, func() WorkItem { w := a; w.GitHub.IssueID = 101; return w }())
+	if again.ID != withID.ID || len(again.Thread) != 1 {
+		t.Errorf("archiveOver: id=%s turns=%d, want the kept conversation", again.ID, len(again.Thread))
+	}
+}
+
+// Two copies' conversations merge turn by turn: a turn either holds is kept once,
+// turns interleave by time with each thread's own order kept, turns stored before IDs
+// are given stable IDs with their links stated, and the merged thread reads as read
+// only when a copy's cursor names its latest reply.
+func TestOwnerStateOfMergesConversations(t *testing.T) {
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	m := func(id, role string, min int, text string) Message {
+		return Message{ID: id, Role: role, At: at.Add(time.Duration(min) * time.Minute), Content: text}
+	}
+	keys := func(th []Message) []string {
+		var out []string
+		for _, x := range th {
+			out = append(out, x.Content)
+		}
+		return out
+	}
+	a := WorkItem{Thread: []Message{m("q1", RoleUser, 1, "q1"), m("r1", RoleAgent, 2, "r1"), m("q3", RoleUser, 5, "q3")}, ThreadReadThrough: "r1"}
+	b := WorkItem{Thread: []Message{m("q1", RoleUser, 1, "q1"), m("q2", RoleUser, 3, "q2"), m("r2", RoleAgent, 6, "r2")}, ThreadReadThrough: "r2"}
+	got := OwnerStateOf(a, []WorkItem{b})
+	if want := []string{"q1", "r1", "q2", "q3", "r2"}; !slices.Equal(keys(got.Thread), want) {
+		t.Errorf("merged thread %v, want %v", keys(got.Thread), want)
+	}
+	if got.ThreadReadThrough != "r2" {
+		t.Errorf("cursor %q, want r2 (b's cursor names the merged latest reply)", got.ThreadReadThrough)
+	}
+	b.ThreadReadThrough = ""
+	if got := OwnerStateOf(a, []WorkItem{b}); got.ThreadReadThrough != "r1" || !got.HasUnreadReply() {
+		t.Errorf("cursor %q unread=%v, want a's cursor and the unseen reply unread", got.ThreadReadThrough, got.HasUnreadReply())
+	}
+
+	legacy := WorkItem{Thread: []Message{m("", RoleUser, 0, "old q"), m("", RoleAgent, 0, "old r")}, ThreadReadThrough: "pos:1"}
+	withIDs := WorkItem{Thread: []Message{m("n1", RoleUser, 9, "new q")}}
+	got = OwnerStateOf(legacy, []WorkItem{withIDs, legacy})
+	if want := []string{"old q", "old r", "new q"}; !slices.Equal(keys(got.Thread), want) {
+		t.Errorf("legacy merge %v, want %v", keys(got.Thread), want)
+	}
+	// Merging gives legacy turns stable IDs: the cursor follows the reply it named, and
+	// the legacy reply names its question rather than relying on position.
+	if got.ThreadReadThrough != got.Thread[1].ID || got.Thread[1].ID == "" || got.HasUnreadReply() {
+		t.Errorf("legacy cursor %q (reply %q) unread=%v, want the cursor still naming the read reply", got.ThreadReadThrough, got.Thread[1].ID, got.HasUnreadReply())
+	}
+	if got.Thread[0].ID == "" || got.Thread[1].ReplyTo != got.Thread[0].ID {
+		t.Errorf("legacy reply names %q, want its question %q", got.Thread[1].ReplyTo, got.Thread[0].ID)
 	}
 }

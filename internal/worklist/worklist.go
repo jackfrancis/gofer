@@ -148,6 +148,18 @@ type GitHubRef struct {
 	// item's owner state here from the row that holds it (MergeRunItems), chosen
 	// inside the store's transaction, where threads and archives are visible.
 	Relocate bool `json:"relocate,omitempty"`
+	// DirectAt is set by the run, never sent or stored: when it read these GitHub
+	// fields directly (github.Client.FetchItem, Item, the contested-path read), zero
+	// for a search hit or a stored copy. It travels with the snapshot, so whichever
+	// stage replaces the fields replaces it too. A direct read is current: it wins a
+	// same-second tie with any other copy (agent.newerState), and of two direct reads
+	// naming different items at one path, the later one says which holds it (SeenAt).
+	DirectAt time.Time `json:"-"`
+	// SeenAt is set by the run, never sent or stored: when a direct read of this
+	// path named this item, whichever snapshot supplies the write's state (a stored
+	// row the read confirmed, say). Which item holds a path is decided by the latest
+	// such read (agent.oneWritePerItem), apart from which version of it is newest.
+	SeenAt time.Time `json:"-"`
 }
 
 // CISummary is the CI picture of one pull request's head commit: how many jobs
@@ -406,7 +418,13 @@ type WorkItem struct {
 	// for an item only the searches found. It is the owner's state, like the thread:
 	// a run never sets or clears it (MergeRunItems). While the item is open, ingest
 	// reads it directly instead of retiring it when the searches do not return it.
-	AddedAt   time.Time `json:"added_at,omitzero"`
+	AddedAt time.Time `json:"added_at,omitzero"`
+	// AddedSeen is GitHub's update time of the open snapshot Add Work read before
+	// the owner's add (worklist.AddItem), owner state like AddedAt and moving with
+	// it: the version the owner saw open, on GitHub's clock. Ingest compares GitHub
+	// states with it, never with AddedAt (gofer's clock, saved after the read
+	// returned). Zero for an add saved before it was recorded.
+	AddedSeen time.Time `json:"added_seen,omitzero"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	// Projected is set only on an item a run read cut to size (Project): it names

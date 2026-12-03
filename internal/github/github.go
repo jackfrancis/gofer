@@ -157,6 +157,10 @@ type Fetch struct {
 	// Closed maps, by item ID, the paths a direct read settled (two GitHub items
 	// claimed them) to the item there, which the read found closed, newer than the
 	// search's copy: positive evidence, recorded as such by ingest (not an absence).
+	// A search hit whose own payload says closed or merged (GitHub's index can match
+	// an item as open for a while after it closed) is not here: it is in Items as the
+	// payload shows it, for ingest to reconcile as any hit and then retire
+	// (agent.retireClosed).
 	Closed map[string]worklist.WorkItem
 	// Viewer is the signed-in user's login the fetch judged relationships against,
 	// also for reading the items the owner added by hand (Client.Item) the way a hit
@@ -319,9 +323,9 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 				continue
 			}
 			cands = kept
-			if h := cands[0].h; newerState(read, h.item) || read.UpdatedAt.Equal(h.item.UpdatedAt) && read.State == "closed" {
+			if h := cands[0].h; newerState(read, h.item) {
 				read.RepositoryURL = h.item.RepositoryURL // the search's spelling; the path is canonical below
-				if read.State == "closed" {
+				if read.closed() {
 					// Not open work: no hit stands for it. The confirmed close is
 					// reported (Fetch.Closed), so ingest records it and an older open
 					// hit later cannot undo it.
@@ -349,7 +353,11 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		}
 		wi := h.item.workItem(rs, now)
 		wi.ID, wi.GitHub.Repo = path, repo
-		if h.item.othersDraft(viewer) {
+		// A hit whose payload says closed or merged (the index lagged the close) stays a
+		// hit, as the payload shows it: ingest reconciles it with the store like any
+		// other (a newer stored state, a contested path, a rename) and then retires it
+		// (agent.retireClosed).
+		if !h.item.closed() && h.item.othersDraft(viewer) {
 			if drafts == nil {
 				drafts = make(map[string]worklist.WorkItem)
 			}
@@ -393,22 +401,50 @@ func (c *Client) issueAt(ctx context.Context, token, repo string, number int) (i
 	if json.Unmarshal(body, &it) != nil || it.Number != number || it.IssueID == 0 || it.State == "" {
 		return searchItem{}, false
 	}
+	it.directAt = time.Now()
 	if at := c.repoFromAPIURL(it.RepositoryURL); at == "" || !strings.EqualFold(at, repo) {
 		return searchItem{}, false
 	}
 	return it, true
 }
 
-// newerState reports whether search hit a, for the same item as b, is its newer
-// state. The newer updated_at wins. GitHub reports timestamps to the second, so two
-// states can share one: on such a tie a draft beats a ready copy, so the answer never
-// depends on which search returned first, and the item stays off the worklist until
-// a later read shows it ready.
+// newerState reports whether copy a of an item, for the same item as b, holds its
+// newer state, by the one order every stage applies (agent.newerState mirrors it):
+//  1. a merge is final: a merged copy beats an unmerged one, whatever the times;
+//  2. otherwise the later updated_at wins;
+//  3. on a same-second tie (GitHub reports times to the second) a direct read
+//     (issueAt) beats a search copy, since it is current: it tells a close the
+//     search lagged from a reopen within the second, and confirms a close itself;
+//  4. between two copies of one kind, a closed copy beats an open one, then a draft
+//     beats a ready copy, so the answer never depends on which search returned
+//     first, and the item stays off the worklist until a later read shows it open
+//     or ready.
 func newerState(a, b searchItem) bool {
+	if am, bm := a.merged(), b.merged(); am != bm {
+		return am
+	}
 	if c := a.UpdatedAt.Compare(b.UpdatedAt); c != 0 {
 		return c > 0
 	}
+	if ad, bd := !a.directAt.IsZero(), !b.directAt.IsZero(); ad != bd {
+		return ad
+	}
+	if ac, bc := a.closed(), b.closed(); ac != bc {
+		return ac
+	}
 	return a.Draft && !b.Draft
+}
+
+// merged reports a pull request hit whose payload records a merge.
+func (it searchItem) merged() bool {
+	return it.PullRequest != nil && it.PullRequest.MergedAt != nil
+}
+
+// closed reports a hit whose payload says the item is closed or merged. The search
+// asks for is:open, but GitHub's index can keep matching an item as open for a while
+// after it closed, while the payload it returns is current.
+func (it searchItem) closed() bool {
+	return strings.EqualFold(it.State, "closed") || it.merged()
 }
 
 // appendReason adds r to rs if not already present, keeping reasons unique and in
@@ -459,6 +495,9 @@ type searchResponse struct {
 }
 
 type searchItem struct {
+	// directAt is when the item was read directly (issueAt, FetchItem, Item), zero
+	// for a search hit: its work item carries it as GitHubRef.DirectAt.
+	directAt time.Time
 	// IssueID is GitHub's immutable ID for the issue (a pull request's issue): the
 	// item's identity (worklist.Identity). A pull's own "id" is another number.
 	IssueID       int64     `json:"id"`
@@ -581,6 +620,8 @@ func (it searchItem) workItem(reasons []worklist.Reason, now time.Time) worklist
 		Source: "github",
 		Type:   itemType,
 		GitHub: worklist.GitHubRef{
+			DirectAt:    it.directAt,
+			SeenAt:      it.directAt,
 			IssueID:     it.IssueID,
 			Number:      it.Number,
 			Repo:        repo,
@@ -993,6 +1034,7 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 			}
 		}
 	}
+	it.directAt = time.Now()
 	wi := it.workItem(reasonsFor(from, it, viewer), time.Now().UTC())
 	// The canonical name the gate confirmed, not repository_url, which names the API
 	// host it was served from.
@@ -1005,6 +1047,7 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 // now (repo, confirmed public): its ID and repository name where it is, never the path
 // that was read.
 func movedRead(it searchItem, repo, viewer string) ItemRead {
+	it.directAt = time.Now()
 	wi := it.workItem(reasonsFor(worklist.ReasonInvolved, it, viewer), time.Now().UTC())
 	wi.ID = "github:" + repo + "#" + strconv.Itoa(it.Number)
 	wi.GitHub.Repo = repo

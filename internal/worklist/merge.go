@@ -113,13 +113,10 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 	// from its own ID, while another item holds it, is left to the archive rules
 	// below, unless that archive is empty (its state moved on), when the state comes
 	// from the row holding it. movedOut names the sources, each given up once;
-	// written names every ID the batch writes.
+	// written names every ID the batch writes (a dropped stale move writes none).
 	moves := make(map[string]WorkItem)
 	movedOut := make(map[string]bool)
-	written := make(map[string]bool, len(incoming))
-	for _, it := range incoming {
-		written[it.ID] = true
-	}
+	staleMove := make(map[string]bool) // destinations whose write is dropped
 	for _, it := range incoming {
 		if !it.GitHub.Relocate || it.GitHub.IssueID == 0 {
 			continue
@@ -128,7 +125,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			if SameGitHubItem(it, dest) && HoldsOwnerState(dest) {
 				continue // one conversation is never overwritten by another
 			}
-			if a, was := FindArchive(current, it); was && !SameGitHubItem(it, dest) && (!it.GitHub.AtPath || HoldsOwnerState(a)) {
+			if a, _, was := OwnerArchives(current, it); was && !SameGitHubItem(it, dest) && (!it.GitHub.AtPath || HoldsOwnerState(a)) {
 				// A write about the item archived from this ID: dropped unless read at
 				// its path (below), and then its archive gives the owner state back,
 				// unless the archive is empty (its state moved on): the archive
@@ -147,28 +144,47 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 				src, found = r, true
 			}
 		}
-		if found {
+		// A write the move would make a stale retirement (it retires the added item
+		// without the add stored now) is dropped whole: it moves nothing, so the source
+		// keeps its owner state, and writes nothing at its destination, which stays as
+		// stored (absent, or another item's live row).
+		switch {
+		case found && StaleRetirement(it, src):
+			staleMove[it.ID] = true
+		case found:
 			moves[it.ID], movedOut[src.ID] = src, true
 		}
 	}
+	// Only the writes that land count as written: a dropped stale move leaves its
+	// destination as stored, so a valid move out of that row still retires it.
+	written := make(map[string]bool, len(incoming))
 	for _, it := range incoming {
+		if !staleMove[it.ID] {
+			written[it.ID] = true
+		}
+	}
+	for _, it := range incoming {
+		if staleMove[it.ID] {
+			continue
+		}
 		atPath := it.GitHub.AtPath
 		it.GitHub.AtPath, it.GitHub.Relocate = false, false // write-only: never stored
+		it.GitHub.DirectAt, it.GitHub.SeenAt = time.Time{}, time.Time{}
 		old, ok := stored[it.ID]
 		if movedOut[it.ID] {
 			old = emptyArchive(old) // its owner state moved to another ID in this batch
 		}
 		if ok && !SameGitHubItem(it, old) {
-			a, was := FindArchive(current, it)
+			a, archives, was := OwnerArchives(current, it)
 			if was && !atPath {
 				continue // about the item archived from this ID, not read at its path now
 			}
-			out = append(out, archiveIn(current, old))
+			out = append(out, archiveOver(current, old))
 			ok = false
 			if was {
-				// That item, back at its path: its owner state comes home, and the
-				// archive keeps none of it.
-				out = append(out, emptyArchive(a))
+				// That item, back at its path: its owner state comes home, gathered from
+				// every archive of it, and the archives keep none of it.
+				out = append(out, emptied(archives)...)
 				a.ID = it.ID
 				old, ok = a, true
 			}
@@ -188,7 +204,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			it.ThreadReadAt = time.Time{}
 			it.ThreadReadThrough = ""
 			it.Meta.HiddenAt = time.Time{}
-			it.AddedAt = time.Time{}
+			it.AddedAt, it.AddedSeen = time.Time{}, time.Time{}
 			SyncAddedReason(&it)
 			it.Projected = nil
 			read, readBase, readRev := carriedCIRead(&it)
@@ -206,7 +222,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		it.ThreadReadAt = old.ThreadReadAt
 		it.ThreadReadThrough = old.ThreadReadThrough
 		it.Meta.HiddenAt = old.Meta.HiddenAt
-		it.AddedAt = old.AddedAt
+		it.AddedAt, it.AddedSeen = old.AddedAt, old.AddedSeen
 		if it.IsAdded() && !old.Meta.CompletedAt.IsZero() && it.Meta.CompletedAt.IsZero() {
 			// A retired added item reopened, found by a search: it is tracked again
 			// only while the owner has room for another added item. Past the limit it
@@ -219,7 +235,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			case it.othersDraft():
 				it.Meta.CompletedAt = old.Meta.CompletedAt
 			default:
-				it.AddedAt = time.Time{}
+				it.AddedAt, it.AddedSeen = time.Time{}, time.Time{}
 			}
 		}
 		SyncAddedReason(&it)
@@ -276,9 +292,54 @@ func emptyArchive(a WorkItem) WorkItem {
 	a.ThreadReadAt = time.Time{}
 	a.ThreadReadThrough = ""
 	a.Meta.HiddenAt = time.Time{}
-	a.AddedAt = time.Time{}
+	a.AddedAt, a.AddedSeen = time.Time{}, time.Time{}
 	SyncAddedReason(&a)
 	return a
+}
+
+// emptied returns the archives that hold owner state, emptied (emptyArchive): their
+// item took it home.
+func emptied(archives []WorkItem) []WorkItem {
+	var out []WorkItem
+	for _, a := range archives {
+		if HoldsOwnerState(a) {
+			out = append(out, emptyArchive(a))
+		}
+	}
+	return out
+}
+
+// archiveOver returns the stored item it archived (archive) under a key no other
+// item's conversation holds, over whatever current already keeps there: its usual key
+// (ArchivedID), or, when a row of current there is not positively the same item
+// (KnownSameGitHubItem), that key with the first "~n" suffix that is free or holds
+// that item. Rows stored before identities were recorded share a type-only key, and
+// the archive found there may hold another item's conversation, which is never
+// overwritten. A row of the same item at the key (an earlier archiving of it) has its
+// owner state gathered in (OwnerStateOf), so archiving never overwrites a
+// conversation kept there either; OwnerArchives finds every key.
+func archiveOver(current []WorkItem, it WorkItem) WorkItem {
+	a := archive(it)
+	rows := make(map[string]WorkItem)
+	for _, r := range current {
+		if r.ID != it.ID {
+			rows[r.ID] = r
+		}
+	}
+	base := a.ID
+	for n := 2; ; n++ {
+		r, ok := rows[a.ID]
+		switch {
+		case !ok:
+			return a
+		case KnownSameGitHubItem(r, it):
+			if HoldsOwnerState(r) {
+				return OwnerStateOf(a, []WorkItem{r})
+			}
+			return a
+		}
+		a.ID = base + "~" + strconv.Itoa(n)
+	}
 }
 
 // archive returns the stored item it, replaced at its ID by a later GitHub item, as it
@@ -291,31 +352,6 @@ func archive(it WorkItem) WorkItem {
 	}
 	it.Meta.AwaitingRefresh = false
 	return it
-}
-
-// archiveIn is archive(it) under a key no other conversation holds: its usual key
-// (ArchivedID) unless a row of current there is another item, or holds a
-// conversation, then that key with the first free "~n" suffix. Rows stored before
-// identities were recorded share a type-only key, and the archive found there may
-// hold another item's conversation, which is never overwritten. The item's own
-// emptied archive (it returned to its path once) is reused.
-func archiveIn(current []WorkItem, it WorkItem) WorkItem {
-	a := archive(it)
-	rows := make(map[string]WorkItem)
-	for _, r := range current {
-		if r.ID != it.ID {
-			rows[r.ID] = r
-		}
-	}
-	taken := func(id string) bool {
-		r, ok := rows[id]
-		return ok && (!KnownSameGitHubItem(r, it) || HoldsOwnerState(r))
-	}
-	base := a.ID
-	for n := 2; taken(a.ID); n++ {
-		a.ID = base + "~" + strconv.Itoa(n)
-	}
-	return a
 }
 
 // lastPerID keeps, of several writes of one item, only the last, as the store would

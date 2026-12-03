@@ -62,7 +62,8 @@ func (o AddOutcome) Changed() bool {
 // AddItem applies the owner's Add Work to their current items, for Store.Update:
 // fresh is the item as GitHub showed it a moment ago (open, on a public repository,
 // with its ID from GitHubItemID), carrying its GitHub fields and the reasons and
-// labels its payload proves. It returns the items to write (none when nothing
+// labels its payload proves, and in AddedSeen GitHub's update time of that open
+// snapshot, which the add records beside AddedAt. It returns the items to write (none when nothing
 // changed) and what it did.
 //
 // A new item, or a retired one coming back, is stored with no score, flagged
@@ -72,6 +73,18 @@ func (o AddOutcome) Changed() bool {
 // enrich reads it again. An item on the radar keeps everything but gains the mark.
 // A hidden item stays hidden: one in the hidden section is left alone, and one gofer
 // retired is put back there, open, since GitHub just showed it open.
+//
+// A path names where an item is, not which item: when the stored row at fresh's ID is
+// another GitHub item (SameGitHubItem: the issue ID, else type and creation time),
+// or a retired row not positively the same item (otherItem), the path was reused.
+// Nothing of fresh is written onto it: the stored item is archived (archiveOver:
+// retired under ArchivedID, its conversation with it, never over another's). Fresh is
+// stored as a new item, unless it was archived from this path itself
+// (OwnerArchives: a positive identity match), as MergeRunItems brings a returning
+// item back: its owner state (thread, read cursor, hidden flag, creation time) comes
+// home, gathered piece by piece from every archive of it, which keep none of it, so
+// one conversation is never in two places nor lost to a later archiving; it is then
+// added as a retired item coming back.
 func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddOutcome) {
 	open := 0
 	idx := -1
@@ -84,23 +97,24 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 		}
 	}
 	// pre is what must be written first: a stored row that is another GitHub item (a
-	// path reused) is archived with its conversation (archive), never handed to the
-	// item added now; and if that item has its own archive at this path, it comes back
-	// from it, its conversation with it, as a write-back read at its path brings it
-	// (MergeRunItems). A retired row hands its conversation over only on positive
-	// evidence that it is the same item (KnownSameGitHubItem): one stored before its
-	// identity was recorded is archived too, its thread kept apart. A live row, which
-	// refreshes keep reading at its path, is the item unless shown otherwise.
+	// path reused) is archived with its conversation (archiveOver), never handed to the
+	// item added now; and if that item has its own archives at this path, it comes back
+	// from them, its owner state gathered from every one (OwnerArchives), which keep
+	// none of it, as a write-back read at its path brings it (MergeRunItems). A retired
+	// row hands its conversation over only on positive evidence that it is the same
+	// item (KnownSameGitHubItem): one stored before its identity was recorded is
+	// archived too, its thread kept apart. A live row, which refreshes keep reading at
+	// its path, is the item unless shown otherwise.
 	var pre []WorkItem
 	if idx >= 0 && otherItem(current[idx], fresh) {
 		old := current[idx]
 		if old.IsAdded() && old.Meta.CompletedAt.IsZero() {
 			open-- // the archive is retired: its slot is free
 		}
-		pre = append(pre, archiveIn(current, old))
+		pre = append(pre, archiveOver(current, old))
 		idx = -1
-		if a, was := FindArchive(current, fresh); was {
-			pre = append(pre, emptyArchive(a))
+		if a, archives, was := OwnerArchives(current, fresh); was {
+			pre = append(pre, emptied(archives)...)
 			a.ID = fresh.ID
 			out, outcome := addExisting(a, fresh, at, open)
 			switch {
@@ -151,7 +165,7 @@ func addExisting(it, fresh WorkItem, at time.Time, open int) ([]WorkItem, AddOut
 	if !(it.IsAdded() && it.Meta.CompletedAt.IsZero()) && open >= MaxAddedItems {
 		return nil, AddFull
 	}
-	it.AddedAt = at
+	it.AddedAt, it.AddedSeen = at, fresh.AddedSeen
 	if it.IsHidden() {
 		// Hidden and retired, now confirmed open: back in the hidden section, so
 		// the Unhide the notice points to is there. Hiding stays the owner's.
@@ -172,6 +186,14 @@ func addExisting(it, fresh WorkItem, at time.Time, open int) ([]WorkItem, AddOut
 	if it.OnRadar() {
 		if !slices.Contains(it.Signals.Reasons, ReasonAdded) {
 			it.Signals.Reasons = append(slices.Clone(it.Signals.Reasons), ReasonAdded)
+		}
+		if fresh.AddedSeen.After(it.GitHub.UpdatedAt) && !it.GitHub.Merged {
+			// The add read a newer version than the one stored: its state, title and
+			// version are recorded together, so no stored field is ever dated by a
+			// version that did not supply it. An older read changes nothing.
+			it.GitHub.State, it.GitHub.StateReason = fresh.GitHub.State, fresh.GitHub.StateReason
+			it.GitHub.Draft, it.GitHub.Title = fresh.GitHub.Draft, fresh.GitHub.Title
+			it.GitHub.UpdatedAt = fresh.AddedSeen
 		}
 		return []WorkItem{it}, AddKept
 	}

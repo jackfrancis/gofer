@@ -99,7 +99,9 @@ func checkWorkRef(repo, num string) (string, int, bool) {
 // addedItem maps what GitHub showed of an issue or pull request to the item Add
 // Work stores: its GitHub fields, the relationships its payload proves to login (the
 // signed-in user's GitHub handle, "" when unknown), and its labels. GitHub's update
-// time is left unset, so the refresh that follows always writes its own read.
+// time is left out of its GitHub fields, so the refresh that follows always writes its
+// own read; it is kept as the version the owner saw open (AddedSeen), which ingest
+// compares GitHub states with.
 func addedItem(is ghcomment.Issue, login string) worklist.WorkItem {
 	typ := worklist.TypeIssue
 	if is.PullRequest {
@@ -154,7 +156,10 @@ func addedItem(is ghcomment.Issue, login string) worklist.WorkItem {
 			AuthorAvatar: avatarPathOf(is.AuthorAvatar),
 			LabelColors:  colors,
 		},
-		Signals: worklist.Signals{Reasons: reasons, Labels: labels, OpenedAt: is.CreatedAt.UTC()},
+		// The issue ID and creation time are the item's identity (worklist.Identity):
+		// AddItem compares them with the row stored at the path.
+		Signals:   worklist.Signals{Reasons: reasons, Labels: labels, OpenedAt: is.CreatedAt.UTC()},
+		AddedSeen: is.UpdatedAt,
 	}
 }
 

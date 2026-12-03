@@ -64,10 +64,73 @@ func KnownSameGitHubItem(a, b WorkItem) bool {
 // recorded still matches a copy that records it, and one that records no identity
 // matches nothing): the newest such, by GitHub update time.
 func FindArchive(items []WorkItem, it WorkItem) (WorkItem, bool) {
+	return findArchive(items, it)
+}
+
+// OwnerArchives returns what an item returning to its path takes back from its
+// archives: every item archived from it's ID that is positively the GitHub item it is
+// (archives, as FindArchive matches them), and restored, the newest of them with the
+// owner state of all of them gathered piece by piece (OwnerStateOf). One item can
+// have archives under two keys (one made before GitHub's issue ID was recorded, keyed
+// by type and creation time, and a later one by the ID), often at one GitHub version,
+// and each piece of owner state may sit on either: the conversation on one, a hidden
+// flag the owner set on the other's read-only page. Choosing one archive whole could
+// restore one without the conversation, and a later archiving would then overwrite
+// the only copy. The caller empties every archive (emptyArchive) as the item takes
+// restored home, so no piece is ever in two places.
+func OwnerArchives(items []WorkItem, it WorkItem) (restored WorkItem, archives []WorkItem, ok bool) {
+	for _, a := range items {
+		if strings.HasPrefix(a.ID, it.ID+"@") && KnownSameGitHubItem(a, it) {
+			archives = append(archives, a)
+		}
+	}
+	if len(archives) == 0 {
+		return WorkItem{}, nil, false
+	}
+	restored, _ = findArchive(archives, it)
+	if restored.GitHub.IssueID == 0 {
+		// An archive stored before GitHub's issue ID was recorded: the returning item,
+		// positively matched to it, supplies the ID, which names the conversation's
+		// item when its legacy turns are keyed (turnNamespace).
+		restored.GitHub.IssueID = it.GitHub.IssueID
+	}
+	return OwnerStateOf(restored, archives), archives, true
+}
+
+// OwnerStateOf returns base with the owner state of rows, all copies of one GitHub
+// item, gathered piece by piece, each from the row that holds it: the conversation
+// is every turn any row holds, merged with what refers to its turns
+// (mergeConversations), so a turn posted on either copy is never lost and still
+// answers, and is answered by, the turns it did; the hidden flag set when any row
+// carries it, at its latest time (hiding lasts until the owner unhides, and no row's
+// lack of the flag unhides another's); the owner's add, the latest; the creation
+// time, the earliest. base's own owner state counts as one of the rows.
+func OwnerStateOf(base WorkItem, rows []WorkItem) WorkItem {
+	out := base
+	out.Thread, out.ThreadReadThrough, out.ThreadReadAt = mergeConversations(append([]WorkItem{base}, rows...))
+	for _, r := range rows {
+		if r.Meta.HiddenAt.After(out.Meta.HiddenAt) {
+			out.Meta.HiddenAt = r.Meta.HiddenAt
+		}
+		if r.AddedAt.After(out.AddedAt) {
+			out.AddedAt, out.AddedSeen = r.AddedAt, r.AddedSeen
+		}
+		if !r.CreatedAt.IsZero() && (out.CreatedAt.IsZero() || r.CreatedAt.Before(out.CreatedAt)) {
+			out.CreatedAt = r.CreatedAt
+		}
+	}
+	SyncAddedReason(&out)
+	return out
+}
+
+func findArchive(items []WorkItem, it WorkItem) (WorkItem, bool) {
 	var found WorkItem
 	ok := false
 	for _, a := range items {
-		if strings.HasPrefix(a.ID, it.ID+"@") && KnownSameGitHubItem(a, it) && (!ok || a.GitHub.UpdatedAt.After(found.GitHub.UpdatedAt)) {
+		if !strings.HasPrefix(a.ID, it.ID+"@") || !KnownSameGitHubItem(a, it) {
+			continue
+		}
+		if !ok || a.GitHub.UpdatedAt.After(found.GitHub.UpdatedAt) {
 			found, ok = a, true
 		}
 	}

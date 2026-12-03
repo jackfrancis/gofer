@@ -107,9 +107,64 @@ github-ingest, github-enrich, llm-rank, github-converse, github-research.
 
 Ingest leaves out another contributor's draft pull request, whatever the user's
 relationship to it (`github.searchItem.othersDraft`); the user's own drafts stay.
-Hits are reconciled by ID first, and the copy with the newest `updated_at` decides
-the state, since the searches are walked at different moments; GitHub's timestamps
-are to the second, so on a tie the draft wins (`github.newerState`). Copies are
+Every copy of an item, a search hit, a direct read, a stored row, an archive, is
+weighed by one order (`agent.newerState`, mirrored by `github.newerState` for the
+fetch's own copies): a merge is final (a merged copy beats an unmerged one, whatever
+the times); otherwise the later `updated_at` wins; on a same-second tie (GitHub's
+timestamps are to the second) a direct read this run made beats any other copy,
+since it is current; between copies of one kind a closed copy beats an open one,
+then a draft a ready one. Whether a snapshot is a direct read travels with its
+fields (`GitHubRef.DirectAt`, set by the GitHub client on `FetchItem`, `Item` and the
+contested-path read, never sent or stored), so whichever stage keeps or replaces a
+snapshot keeps or replaces its source with it; `AtPath` proves only which item
+holds a path. The owner's add is one such copy: Add Work records the GitHub version
+it read open (`WorkItem.AddedSeen`, owner state moving with `AddedAt`), and ingest
+weighs an open added row as open at that version (`agent.withAddedViews`, in the
+full refresh and the single-item refresh alike), never against `AddedAt`, gofer's
+save time. A version dates only the fields it supplied: an add on a row already on
+the radar records the state, title and version it read together, when newer than
+the stored version (`worklist.AddItem`). A hit whose payload says closed or merged
+(`github.searchItem.closed`: GitHub's index can keep matching an item as `is:open`
+for a while after it closed, while the payload is current) stays a hit, so every
+rule below applies to it as to an open hit, and whatever the reconciliation leaves
+closed or merged is retired, partial fetch or not, keeping a retired copy's
+retirement time (`agent.retireClosed`, `agent.retiredSince`). A same-second tie
+between a stored state and a hit of the other kind is read directly first
+(`agent.resolveTies`, both directions), and every read ends in one write per item
+(the hit replaced by the read, or the stored state held), so the add and owner
+state ride on it; a read naming another GitHub issue ID than the hit is a path
+conflict (a stored row known to be the hit's item is displaced and retired, one of
+unknown identity stays and the hit is dropped), and an unconfirmed close is held as
+stored. The draft exclusion applies only to items the owner did not add, matched by
+immutable issue ID (`agent.addedIssues`). A read of an added item that names
+another issue ID displaces the stored row without recording the other item's state
+on it; where a direct read of the fetch settled that path to the same other item
+(closed, `github.Fetch.Closed`, after a search returned it), it is a later copy of
+that item, kept when newer (`agent.withOtherReads`: a merge confirmed after the
+close replaces it, so a stale open hit cannot resurface it; a reopen joins the hits
+with the relationships both copies prove, and the fetch's observations
+(`Fetch.Items`), so the review search's membership (`reviewHits`) and relocation
+read it like any hit; nothing of the added item
+moves to it),
+and one at a renamed repository's new path settles the search's observation
+there, a hit or another contributor's draft, by the same order
+(`agent.withMovedReads`); the read proves where the item is even when its state is
+older, and relocation weighs it against the stored row. Several stages can each
+produce a write for one path; before relocation and the write-back the occupant is
+decided first, from the reads (the item the latest direct read of the path named,
+by `GitHubRef.SeenAt`, which a write keeps whichever snapshot supplies its state,
+apart from `DirectAt`, which marks a state that is a read's; every read of the
+item at its path counts, recorded before deciding what it writes, so a read whose
+state is older than the store's (closed, or open and held by `keepNewerState`)
+still names the occupant (`readAdded`'s `seen`); a
+read is bound to the item it names, by issue ID or else type and creation time; writes of any other item there, a displaced item's retirement
+included, are dropped), and only then one version within that item by the same
+order (`agent.oneWritePerItem`), so batch order, which only frees add slots first,
+never decides which item holds a path or its state. A write's own retirement carries the owner's add as the
+run read it (`reconcileFetched`, also for a contested read's close), so it passes
+`StaleRetirement`, and a move whose write would be a stale retirement is dropped
+whole, moving nothing, writing nothing at its destination, and not counting as a
+write there (`MergeRunItems`, web tier). Copies are
 grouped by GitHub item (issue ID), across searches and paths, and reasons are merged
 only within one item; the review search's membership is recorded by issue ID, so it
 follows its item and never lands on another. Each item is kept under its
@@ -193,7 +248,41 @@ coming back is flagged `AwaitingRefresh` with no score, and a refresh is asked f
 Unhide asks (`RefreshFollowUp`); an item already on the radar only gains the mark; a
 hidden one in the hidden section is left alone (Unhide brings it back), and a hidden
 one gofer retired is put back in the hidden section, still hidden, now that GitHub
-shows it open, with its last known CI (`AddHiddenReopened`). `WorkItem.AddedAt` is the owner's state:
+shows it open, with its last known CI (`AddHiddenReopened`). A path names where an
+item is, not which: Add Work reads the issue ID and creation time too, and when the
+row stored at the path is another GitHub item (`SameGitHubItem`), it archives that
+row with its conversation and stores the item as new, never writing one item's
+fields onto another, unless the item was itself archived from that path
+(`OwnerArchives`): then, as the merge brings a returning item back, its archives'
+owner state comes home and the archives keep none of it. Both restore every piece
+of owner state from the archives that hold it (`OwnerArchives`, `OwnerStateOf`:
+the conversation is every turn any archive holds, once (`mergeConversations`):
+each copy is first made self-describing (`selfKeyed`: a turn stored before IDs gets
+a stable ID, the same in every copy of its item and never another item's, since a
+reply is routed by turn ID across rows (`legacyTurnID` within `turnNamespace`: the
+item's issue ID whenever a copy or the returning item supplies it, since two items
+can be created in the same second, else its type and creation time), and every position reference in its copy, a
+reply's `ReplyTo`, a synthesis request's `Reviews`, the read cursor, names it, as do
+the links positions implied, a legacy reply's question and a legacy synthesis
+request's reviews, stated as none (`noTurn`) where the source had none to name, so
+the merge never infers one from a turn it placed next to them); then each copy is spliced in its own order (`spliceThread`: a
+missing turn goes after the turn before it in its copy and past unrelated turns no
+later than it, so a reply follows its question whatever a retry did to a turn's
+time), a turn both hold keeps a hide either copy made and the furthest state of a
+draft receipt both record for one attempt, a submission never undone
+(`reconcileTurn`, `mergeReceipt`), a
+merged-in copy's visibility revisions move past the thread's, and a draft-review
+request stops claiming to know what changed since it was saved (`ReadRevKnown`);
+read only if some copy's cursor names the merged latest reply; the hidden flag from any that
+carries it; the add the latest; the creation time the earliest), never one archive
+whole: an item archived before GitHub's issue ID was recorded and again after it
+has two archive keys, often at one GitHub version, and each may hold turns the
+other lacks, or a hidden flag the owner set on its read-only page. Archiving onto a
+key that already keeps the same item's owner state gathers it in (`archiveOver`;
+a key another item holds gets a `~n` suffix), so no archiving overwrites a
+conversation. The add records the GitHub version it read open (`WorkItem.AddedSeen`, which ingest compares states
+with; its GitHub fields carry no update time, so the refresh always writes its own).
+`WorkItem.AddedAt` is the owner's state:
 `MergeRunItems` keeps the stored one and clears a run's claim, so no run adds or
 untracks an item, and derives `ReasonAdded` from it whatever the run sent
 (`SyncAddedReason`). A write that would retire an added item is dropped unless its
@@ -966,9 +1055,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   item's row holds archives that row with its conversation, `worklist.AddItem`, the
   new item starting clean, or coming back from its own archive; a retired row hands
   its conversation over only on a positive match, so one stored with no identity is
-  archived; archiving never overwrites another conversation, `worklist.archiveIn`:
-  a key held by another item, or by any conversation, gets the first free `~n`
-  suffix, since rows stored before identities were recorded share a type-only key),
+  archived; archiving never overwrites another conversation, `worklist.archiveOver`:
+  a key held by a row not positively the same item gets the first `~n` suffix that
+  is free or holds that item, since rows stored before identities were recorded
+  share a type-only key, and the same item's earlier archive is gathered into),
   only
   enrich the other two, and `RefInfo` carries only what that enrich checked, folded into
   the stored summaries per reference by `CheckedAt` (an older check is dropped, the

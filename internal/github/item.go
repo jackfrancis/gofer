@@ -77,5 +77,6 @@ func (c *Client) Item(ctx context.Context, token, repo string, number int, viewe
 		return worklist.WorkItem{}, ErrItemGone
 	}
 	reasons := reasonsFor(worklist.ReasonAdded, it, viewer)
+	it.directAt = time.Now()
 	return it.workItem(reasons, time.Now().UTC()), nil
 }

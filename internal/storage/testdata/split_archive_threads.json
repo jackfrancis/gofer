@@ -1,0 +1,183 @@
+[
+  {
+    "id": "github:o/r#7",
+    "owner_id": "github:1",
+    "source": "github",
+    "type": "pull_request",
+    "github": {
+      "issue_id": 202,
+      "number": 7,
+      "repo": "o/r",
+      "title": "B",
+      "url": "",
+      "state": "closed",
+      "updated_at": "2026-01-01T02:00:00Z"
+    },
+    "signals": {
+      "comments": 0,
+      "participants": 0,
+      "reactions": 0,
+      "influential_actors": 0,
+      "inbound_refs": 0,
+      "other_reviewers": 0,
+      "comment_velocity": 0,
+      "comment_accel": 0,
+      "opened_at": "2026-01-01T00:01:00Z",
+      "last_activity_at": "0001-01-01T00:00:00Z",
+      "awaiting_me_since": "0001-01-01T00:00:00Z",
+      "awaiting_others_since": "0001-01-01T00:00:00Z",
+      "deadline_at": "0001-01-01T00:00:00Z",
+      "reopened": false,
+      "repo_tier": 0,
+      "blocking": 0,
+      "trend_score": 0,
+      "diffuse_interest": 0,
+      "observed_at": "0001-01-01T00:00:00Z"
+    },
+    "gofer": {
+      "relevance": 0,
+      "impact": 0,
+      "engagement": 0,
+      "urgency": 0,
+      "rank": 0,
+      "priority": "",
+      "origin": "",
+      "scored_at": "0001-01-01T00:00:00Z",
+      "updated_at": "0001-01-01T00:00:00Z",
+      "hidden_at": "0001-01-01T00:00:00Z",
+      "completed_at": "2026-01-01T02:00:00Z"
+    },
+    "thread_read_at": "0001-01-01T00:00:00Z",
+    "created_at": "0001-01-01T00:00:00Z",
+    "updated_at": "0001-01-01T00:00:00Z"
+  },
+  {
+    "id": "github:o/r#7@pull_request-2026-01-01T00:00:00Z",
+    "owner_id": "github:1",
+    "source": "github",
+    "type": "pull_request",
+    "github": {
+      "number": 7,
+      "repo": "o/r",
+      "title": "A",
+      "url": "",
+      "state": "open",
+      "updated_at": "2026-01-01T01:00:00Z"
+    },
+    "signals": {
+      "comments": 0,
+      "participants": 0,
+      "reactions": 0,
+      "influential_actors": 0,
+      "inbound_refs": 0,
+      "other_reviewers": 0,
+      "comment_velocity": 0,
+      "comment_accel": 0,
+      "opened_at": "2026-01-01T00:00:00Z",
+      "last_activity_at": "0001-01-01T00:00:00Z",
+      "awaiting_me_since": "0001-01-01T00:00:00Z",
+      "awaiting_others_since": "0001-01-01T00:00:00Z",
+      "deadline_at": "0001-01-01T00:00:00Z",
+      "reopened": false,
+      "repo_tier": 0,
+      "blocking": 0,
+      "trend_score": 0,
+      "diffuse_interest": 0,
+      "observed_at": "0001-01-01T00:00:00Z"
+    },
+    "gofer": {
+      "relevance": 0,
+      "impact": 0,
+      "engagement": 0,
+      "urgency": 0,
+      "rank": 0,
+      "priority": "",
+      "origin": "",
+      "scored_at": "0001-01-01T00:00:00Z",
+      "updated_at": "0001-01-01T00:00:00Z",
+      "hidden_at": "0001-01-01T00:00:00Z",
+      "completed_at": "2026-12-03T00:21:36.33719Z"
+    },
+    "thread": [
+      {
+        "id": "4e0d0298ed7298e6802a3717",
+        "role": "user",
+        "content": "Before numeric IDs, first question",
+        "at": "2026-01-01T04:00:00Z"
+      },
+      {
+        "id": "6f74aea6d9c9535407f589ef",
+        "role": "user",
+        "content": "Before numeric IDs, second question",
+        "at": "2026-01-01T04:00:00Z"
+      }
+    ],
+    "thread_read_at": "0001-01-01T00:00:00Z",
+    "created_at": "0001-01-01T00:00:00Z",
+    "updated_at": "0001-01-01T00:00:00Z"
+  },
+  {
+    "id": "github:o/r#7@gh-101",
+    "owner_id": "github:1",
+    "source": "github",
+    "type": "pull_request",
+    "github": {
+      "issue_id": 101,
+      "number": 7,
+      "repo": "o/r",
+      "title": "A",
+      "url": "",
+      "state": "open",
+      "updated_at": "2026-01-01T03:00:00Z"
+    },
+    "signals": {
+      "reasons": [
+        "added"
+      ],
+      "comments": 0,
+      "participants": 0,
+      "reactions": 0,
+      "influential_actors": 0,
+      "inbound_refs": 0,
+      "other_reviewers": 0,
+      "comment_velocity": 0,
+      "comment_accel": 0,
+      "opened_at": "2026-01-01T00:00:00Z",
+      "last_activity_at": "0001-01-01T00:00:00Z",
+      "awaiting_me_since": "0001-01-01T00:00:00Z",
+      "awaiting_others_since": "0001-01-01T00:00:00Z",
+      "deadline_at": "0001-01-01T00:00:00Z",
+      "reopened": false,
+      "repo_tier": 0,
+      "blocking": 0,
+      "trend_score": 0,
+      "diffuse_interest": 0,
+      "observed_at": "0001-01-01T00:00:00Z"
+    },
+    "gofer": {
+      "relevance": 0,
+      "impact": 0,
+      "engagement": 0,
+      "urgency": 0,
+      "rank": 0,
+      "priority": "",
+      "origin": "",
+      "scored_at": "0001-01-01T00:00:00Z",
+      "updated_at": "0001-01-01T00:00:00Z",
+      "hidden_at": "0001-01-01T00:00:00Z",
+      "completed_at": "2026-12-03T00:21:36.337407Z"
+    },
+    "thread": [
+      {
+        "id": "84587045c2dadbbcfcf7f16b",
+        "role": "user",
+        "content": "After numeric IDs, independent question",
+        "at": "2026-01-01T04:00:00Z"
+      }
+    ],
+    "thread_read_at": "0001-01-01T00:00:00Z",
+    "added_at": "2026-01-01T04:00:00Z",
+    "created_at": "0001-01-01T00:00:00Z",
+    "updated_at": "0001-01-01T00:00:00Z"
+  }
+]

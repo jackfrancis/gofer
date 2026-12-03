@@ -113,6 +113,9 @@ func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkI
 		log.Info("ingest item: another GitHub item at this path now; leaving it to a full refresh")
 		return false, nil, nil
 	}
+	// The owner's add weighs here as in a full refresh: the item open at the version
+	// Add Work read (withAddedViews), so both entry points judge one observation alike.
+	stored = withAddedViews([]worklist.WorkItem{stored})[0]
 	existing := []worklist.WorkItem{stored}
 	now := time.Now().UTC()
 	var items []worklist.WorkItem
@@ -136,7 +139,7 @@ func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkI
 	default:
 		// No review search ran: reconcile as after a partial one, which keeps a stored
 		// request (carried) for the timeline to confirm.
-		kept, pinned := keepNewerState([]worklist.WorkItem{fresh}, existing, nil)
+		kept, pinned := keepNewerState([]worklist.WorkItem{fresh}, existing, nil, nil)
 		kept, carried = reconcileFetched(kept, existing, false)
 		items = settlePins(kept, existing, pinned)
 		open = true
