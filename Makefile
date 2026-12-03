@@ -369,6 +369,13 @@ deploy-target:
 # AEI_DISPATCH_ENDPOINT, which no deploy step overrides.
 AEI_DISPATCH_PORT := $(shell sed -n 's|^ *AEI_DISPATCH_ENDPOINT: *"[a-z]*://[^/:"]*:\([0-9][0-9]*\).*|\1|p' deploy/k8s/base/configmap.yaml)
 
+# What gofer's runs ask AEI to mint, for the identity-grant check (hack/aeicheck/grant.sh):
+# the AgentApp gofer dispatches as and the audience its credentials carry (both from the
+# base gofer-config), and the scopes in the AgentApp's maxScopes, which every run asks for.
+AEI_APP_NAME := $(shell sed -n 's|^ *AEI_APP: *"\([^"]*\)".*|\1|p' deploy/k8s/base/configmap.yaml)
+AGENT_AUDIENCE_NAME := $(shell sed -n 's|^ *AGENT_AUDIENCE: *"\([^"]*\)".*|\1|p' deploy/k8s/base/configmap.yaml)
+AGENT_SCOPES := $(shell sed -n '/^ *maxScopes:/,/^ *[a-zA-Z]/s|^ *- *\([^ \#]*\).*|\1|p' deploy/k8s/overlays/dev/agentapp.yaml)
+
 aei-check:
 	@$(KUBECTL) get crd agentapps.agents.x-k8s.io >/dev/null 2>&1 || { \
 		echo "ERROR: AEI is not installed (agents.x-k8s.io CRDs missing). This build dispatches to"; \
@@ -378,6 +385,12 @@ aei-check:
 	@# for the aei-dispatch audience. An AEI from before that listener has neither. This
 	@# reads the aei-controller Service in aei-system (README, "Deploy permissions").
 	@AEI_DISPATCH_PORT="$(AEI_DISPATCH_PORT)" bash hack/aeicheck/dispatch.sh $(KUBECTL)
+	@# From agent-execution-interface PR #32 on, AEI mints gofer's run credentials only
+	@# under an administrator's identity grant on the provider class; without one every
+	@# run is refused. This reads the class and its CRD (README, "Deploy permissions").
+	@GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
+		GRANT_AUDIENCE="$(AGENT_AUDIENCE_NAME)" GRANT_SCOPES="$(AGENT_SCOPES)" \
+		bash hack/aeicheck/grant.sh $(KUBECTL)
 
 # `deploy` does not create secrets: a real cluster's keys come from your secret manager,
 # not from a make target. It only checks that the ones the server refuses to start

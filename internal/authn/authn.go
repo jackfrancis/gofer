@@ -49,6 +49,12 @@ func (iv identityValidator) Validate(_ *http.Request, token string) (*principal.
 	if !ok {
 		return nil, ErrNoToken
 	}
+	// Every gofer run acts for a signed-in user, and the subject decides whose
+	// worklist and credentials it reaches. AEI can mint a workload token with no
+	// subject (an identity grant listing ""), which must reach nothing here.
+	if strings.TrimSpace(c.Subject) == "" {
+		return nil, ErrNoToken
+	}
 	scopes := make([]principal.Scope, len(c.Scopes))
 	for i, s := range c.Scopes {
 		scopes[i] = principal.Scope(s)

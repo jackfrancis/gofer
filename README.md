@@ -88,6 +88,10 @@ app whose callback is `http://localhost:8080/auth/github/callback`.
    For a lighter setup with no extra substrate, use `PROVIDERS=k8s-job` and skip the
    two installs, then pass `AGENT_PROVIDER_CLASS=k8s-job` below.
 
+   On an AEI with identity grants, the class also needs gofer's grant (see
+   [AEI identity grant](#aei-identity-grant)); `dev-up` stops and prints the entry
+   when it is missing.
+
 2. Deploy gofer, from this checkout:
 
    ```sh
@@ -158,6 +162,48 @@ names another, and refuses to run without an explicit target. `dev-up` runs the
 same apply step after its kind-specific setup. The other kubectl targets
 (`dev-forward`, `dev-logs`, `dev-down`) accept `KUBECONFIG=` the same way.
 
+#### AEI identity grant
+
+From agent-execution-interface PR #32 on, AEI mints a run credential with an
+audience, scopes or a subject only under an administrator's grant on the
+`AgentProviderClass`, for the exact namespace and app that dispatches. gofer's runs
+ask for all three (audience `gofer-agent`, scopes `signals:read` and
+`metadata:write`, subject `github:<user id>`), so without a grant AEI refuses every
+run: the web pod turns Ready, but refreshes say they were refused and nothing is
+ever ingested. An AEI administrator adds, on the class gofer dispatches to
+(`AGENT_PROVIDER_CLASS`):
+
+```yaml
+spec:
+  identityGrants:
+    - namespace: gofer
+      app: gofer
+      audiences: [gofer-agent]
+      maxScopes: [signals:read, metadata:write]
+      subjectPrefixes: ["github:"]
+```
+
+The prefix delegates to gofer the check that a run acts for a signed-in user, which
+gofer makes at sign-in (`ALLOWED_GITHUB_LOGINS` narrows who that is). An
+administrator who wants AEI itself to bound the users can list exact `subjects`
+(`github:<numeric id>`) instead; then only those users can start runs. When upgrading
+AEI, install its CRDs, add the grant, and only then upgrade the controller: an
+upgraded controller refuses gofer's runs until the grant exists, and a grant applied
+before the CRD knows the field is silently dropped.
+
+`deploy` and `dev-up` check the grant before they apply anything (`make aei-check`,
+`hack/aeicheck/grant.sh`): against an AEI from before grants there is nothing to
+check; otherwise a missing grant, audience or scope stops the deploy and prints the
+entry to add, and a grant naming only exact subjects is a warning.
+
+Such an AEI also stamps each run credential with the namespace and app it was
+minted for, and gofer's agent plane refuses a token naming another origin, since
+apps sharing AEI's signing key could be granted the same audience. The namespace is
+the pod's own (`AGENT_ORIGIN_NAMESPACE`, set by the StatefulSet) and the app is
+`AEI_APP`. A token naming no origin, from an AEI before grants, is still accepted;
+once the cluster's AEI stamps origins, set `AGENT_REQUIRE_ORIGIN: "true"` on the live
+`gofer-config` and restart `gofer-0` to refuse those too.
+
 #### Deploy permissions
 
 Before it applies anything, `deploy` (and `dev-up`) checks that AEI serves its
@@ -197,7 +243,29 @@ subjects:
     namespace: <its namespace>
 ```
 
-Without it the check fails with the API server's `Forbidden` and names this
+On an AEI with identity grants, the check also reads the provider class gofer
+dispatches to and its CRD, both cluster-scoped, so the same identity needs:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gofer-deployer-aei-grant-check
+rules:
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    resourceNames: [agentproviderclasses.agents.x-k8s.io]
+    verbs: [get]
+  - apiGroups: [agents.x-k8s.io]
+    resources: [agentproviderclasses]
+    resourceNames: [isolated] # the AGENT_PROVIDER_CLASS you deploy with
+    verbs: [get]
+```
+
+bound with a ClusterRoleBinding to the same subject. It only reads: the grant itself
+is an AEI administrator's to write.
+
+Without them the check fails with the API server's `Forbidden` and names the
 permission; nothing is applied.
 
 ### Example: AKS, end to end

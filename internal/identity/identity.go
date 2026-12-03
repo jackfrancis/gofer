@@ -25,13 +25,61 @@ import (
 const DefaultTTL = 15 * time.Minute
 
 // Claims is the run credential's payload: the run it is bound to, the acting
-// principal, the scopes it may exercise, the audience it is bound to, and expiry.
+// principal, the scopes it may exercise, the audience it is bound to, the origin
+// that dispatched it, and expiry.
+//
+// Namespace and App are the run's origin, as AEI's control plane stamps them
+// (agent-execution-interface PR #32): the namespace that owns the run and the
+// AgentApp that dispatched it. A declarative AgentRun carries a namespace and no
+// app. A control plane from before origin claims stamps neither.
 type Claims struct {
-	RunID    string   `json:"run"`
-	Subject  string   `json:"sub"`
-	Scopes   []string `json:"scp,omitempty"`
-	Audience string   `json:"aud,omitempty"`
-	Exp      int64    `json:"exp"` // unix seconds
+	RunID     string   `json:"run"`
+	Subject   string   `json:"sub"`
+	Scopes    []string `json:"scp,omitempty"`
+	Audience  string   `json:"aud,omitempty"`
+	Namespace string   `json:"namespace,omitempty"`
+	App       string   `json:"app,omitempty"`
+	Exp       int64    `json:"exp"` // unix seconds
+}
+
+// Origin is the namespace and AgentApp whose runs the verifier accepts. Several apps
+// can share one signing key, and an administrator may grant two of them the same
+// audience, so the audience alone does not say which app a token was minted for.
+//
+// With Namespace and App both set, a token that carries any origin claim must carry
+// exactly this origin; a token with none (minted by a control plane from before
+// origin claims) is accepted unless Required. Required with an incomplete Origin
+// accepts no token: it fails closed rather than check nothing.
+type Origin struct {
+	Namespace string
+	App       string
+	Required  bool
+}
+
+// complete reports whether o names an origin to check.
+func (o Origin) complete() bool { return o.Namespace != "" && o.App != "" }
+
+// admits reports whether a token's origin claims satisfy o.
+func (o Origin) admits(c Claims) bool {
+	carried := c.Namespace != "" || c.App != ""
+	switch {
+	case o.Required && !o.complete():
+		return false
+	case !o.complete():
+		return true // no expected origin: nothing to compare (the server warns at startup)
+	case carried:
+		return c.Namespace == o.Namespace && c.App == o.App
+	default:
+		return !o.Required
+	}
+}
+
+// VerifierOption configures a verifier.
+type VerifierOption func(*ed25519Verifier)
+
+// WithOrigin makes the verifier check each token's origin claims against o.
+func WithOrigin(o Origin) VerifierOption {
+	return func(v *ed25519Verifier) { v.origin = o }
 }
 
 // Minter mints a signed run credential from claims. It is the privileged half of
@@ -112,18 +160,25 @@ func (s *ed25519Signer) Verify(token string) (Claims, bool) { return s.ver.Verif
 type ed25519Verifier struct {
 	pub      ed25519.PublicKey
 	audience string
+	origin   Origin
 	now      func() time.Time
 }
 
 // NewEd25519Verifier builds a verify-only identity for the web tier. It holds no
-// private key, so it can never mint a job token. When audience is non-empty, a
-// token whose aud does not match is rejected — the token-level half of keeping the
-// user API and the agent sink disjoint.
-func NewEd25519Verifier(pub ed25519.PublicKey, audience string) Verifier {
-	return &ed25519Verifier{pub: pub, audience: audience, now: time.Now}
+// private key, so it can never mint a job token. A token whose aud is not exactly
+// audience is rejected — the token-level half of keeping the user API and the agent
+// sink disjoint — and an empty audience accepts no token at all, since a token with
+// no audience is a lifecycle credential that authorizes completing its run, never
+// workload access.
+func NewEd25519Verifier(pub ed25519.PublicKey, audience string, opts ...VerifierOption) Verifier {
+	v := &ed25519Verifier{pub: pub, audience: audience, now: time.Now}
+	for _, opt := range opts {
+		opt(v)
+	}
+	return v
 }
 
-// Verify checks the signature, expiry, and (if configured) audience.
+// Verify checks the signature, expiry, audience and origin.
 func (v *ed25519Verifier) Verify(token string) (Claims, bool) {
 	b, sigPart, ok := strings.Cut(token, ".")
 	if !ok {
@@ -144,7 +199,10 @@ func (v *ed25519Verifier) Verify(token string) (Claims, bool) {
 	if v.now().Unix() > c.Exp {
 		return Claims{}, false
 	}
-	if v.audience != "" && c.Audience != v.audience {
+	if v.audience == "" || c.Audience != v.audience {
+		return Claims{}, false
+	}
+	if !v.origin.admits(c) {
 		return Claims{}, false
 	}
 	return c, true

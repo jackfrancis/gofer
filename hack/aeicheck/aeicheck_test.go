@@ -30,6 +30,32 @@ case "$*" in
 		echo 'Error from server (NotFound): services "aei-controller" not found' >&2
 		exit 1 ;;
 	esac ;;
+*"get crd agentproviderclasses.agents.x-k8s.io"*)
+	case "$MOCK_GRANTS" in
+	"") ;; # an AEI from before identity grants: the CRD has no identityGrants field
+	crd-forbidden)
+		echo 'Error from server (Forbidden): customresourcedefinitions.apiextensions.k8s.io "agentproviderclasses.agents.x-k8s.io" is forbidden: User "deployer" cannot get resource "customresourcedefinitions"' >&2
+		exit 1 ;;
+	*) printf 'array' ;;
+	esac ;;
+*"get agentproviderclass isolated"*)
+	grant='grant\tgofer\tgofer\naud\tgofer-agent\n'
+	scopes='scope\tsignals:read\nscope\tmetadata:write\n'
+	other='grant\tteam-a\tpyfer\naud\tgofer-agent\nscope\tsignals:read\nscope\tmetadata:write\nprefix\tgithub:\n'
+	case "$MOCK_GRANTS" in
+	ok) printf "$other$grant$scopes"'prefix\tgithub:\n' ;;
+	short-prefix) printf "$grant$scopes"'prefix\tgit\n' ;;
+	missing) printf "$other" ;;
+	none) ;;
+	noaud) printf 'grant\tgofer\tgofer\naud\tpyfer-agent\n'"$scopes"'prefix\tgithub:\n' ;;
+	noscope) printf "$grant"'scope\tsignals:read\nprefix\tgithub:\n' ;;
+	exact) printf "$grant$scopes"'sub\tgithub:1\nprefix\tgithub:1\n' ;;
+	workload-only) printf "$grant$scopes"'sub\t\n' ;;
+	dup) printf "$grant$scopes"'prefix\tgithub:\n'"$grant$scopes" ;;
+	class-notfound)
+		echo 'Error from server (NotFound): agentproviderclasses.agents.x-k8s.io "isolated" not found' >&2
+		exit 1 ;;
+	esac ;;
 *"get secret gofer-secrets"*) printf 'eA==' ;;
 *"get secret aei-signing"*) printf 'eA==' ;;
 *"config current-context"*) echo review-fake ;;
@@ -216,5 +242,62 @@ func TestDevUpWritesNothingUntilTheChecksPass(t *testing.T) {
 	}
 	if r.index("patch secret gofer-secrets") < 0 {
 		t.Errorf("dev-up did not write gofer-secrets:\n%s", strings.Join(r.calls, "\n"))
+	}
+}
+
+// From agent-execution-interface PR #32 on, AEI mints gofer's run credentials only
+// under an administrator's grant on the provider class, for gofer's exact namespace
+// and app; without one every run is refused. The check passes against an AEI from
+// before grants, and otherwise names what the grant lacks and the entry to add.
+func TestAEICheckRequiresTheIdentityGrant(t *testing.T) {
+	entry := []string{"- namespace: gofer", "app: gofer", "audiences: [gofer-agent]",
+		"maxScopes: [signals:read, metadata:write]", `subjectPrefixes: ["github:"]`, "Nothing was applied"}
+	for _, tc := range []struct {
+		grants string
+		ok     bool
+		want   []string
+		not    []string
+	}{
+		{grants: "", ok: true, not: []string{"grant"}},
+		{grants: "ok", ok: true, not: []string{"WARNING", "ERROR"}},
+		{grants: "short-prefix", ok: true, not: []string{"WARNING", "ERROR"}},
+		{grants: "exact", ok: true, want: []string{"WARNING", "only users it lists exactly"}, not: []string{"ERROR"}},
+		{grants: "workload-only", ok: true, want: []string{"WARNING"}, not: []string{"ERROR"}},
+		{grants: "missing", want: append([]string{"no identity grant for gofer/gofer"}, entry...)},
+		{grants: "none", want: append([]string{"no identity grant for gofer/gofer"}, entry...)},
+		{grants: "noaud", want: append([]string{"does not list audience gofer-agent"}, entry...)},
+		{grants: "noscope", want: append([]string{"does not list scope metadata:write"}, entry...),
+			not: []string{"does not list scope signals:read"}},
+		{grants: "dup", want: []string{"more than one identity grant", "malformed"}},
+		{grants: "crd-forbidden", want: []string{"is forbidden", "customresourcedefinitions/agentproviderclasses.agents.x-k8s.io", "Deploy permissions"}},
+		{grants: "class-notfound", want: []string{`"isolated" not found`, "AGENT_PROVIDER_CLASS"}},
+	} {
+		t.Run("grants="+tc.grants, func(t *testing.T) {
+			r := run(t, "ok", []string{"MOCK_GRANTS=" + tc.grants}, "aei-check")
+			if tc.ok != (r.err == nil) {
+				t.Fatalf("aei-check ok = %v, want %v:\n%s", r.err == nil, tc.ok, r.output)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(r.output, w) {
+					t.Errorf("output does not mention %q:\n%s", w, r.output)
+				}
+			}
+			for _, w := range tc.not {
+				if strings.Contains(r.output, w) {
+					t.Errorf("output mentions %q:\n%s", w, r.output)
+				}
+			}
+		})
+	}
+}
+
+// A deploy onto an AEI that would refuse every gofer run applies nothing.
+func TestDeployAppliesNothingWithoutTheIdentityGrant(t *testing.T) {
+	r := run(t, "ok", []string{"MOCK_GRANTS=missing"}, "-j4", "deploy")
+	if r.err == nil {
+		t.Fatalf("deploy passed without an identity grant:\n%s", r.output)
+	}
+	if w := r.writes(); len(w) > 0 {
+		t.Errorf("deploy wrote to the cluster although the grant check failed:\n%s", strings.Join(w, "\n"))
 	}
 }

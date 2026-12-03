@@ -53,7 +53,8 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 	// runtime's bearer but cannot mint one. Minting is a runtime/control-plane concern;
 	// gofer keeps only the verifier.
 	authenticator := authn.New(sessions, authn.NewIdentityValidator(
-		identity.NewEd25519Verifier(cfg.MintPublicKey, cfg.Audience)))
+		identity.NewEd25519Verifier(cfg.MintPublicKey, cfg.Audience, identity.WithOrigin(cfg.AgentOrigin))))
+	logAgentOrigin(log, cfg.AgentOrigin)
 
 	// gofer brokers the chat model: the non-secret coordinates (endpoint, model) ride
 	// to runtimes as run parameters, and the single shared token is vended per run as
@@ -314,4 +315,19 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// logAgentOrigin says at startup which run credentials the agent plane accepts by
+// origin (config.Config.AgentOrigin), and warns when it checks none.
+func logAgentOrigin(log *slog.Logger, o identity.Origin) {
+	switch {
+	case o.Namespace == "" || o.App == "":
+		log.Warn("agent plane does not check run-credential origin: set AGENT_ORIGIN_NAMESPACE and AEI_APP so a token AEI minted for another app is refused",
+			"namespace", o.Namespace, "app", o.App)
+	case o.Required:
+		log.Info("agent plane requires run-credential origin", "namespace", o.Namespace, "app", o.App)
+	default:
+		log.Info("agent plane checks run-credential origin when a token carries one (AGENT_REQUIRE_ORIGIN=true refuses tokens without it)",
+			"namespace", o.Namespace, "app", o.App)
+	}
 }
