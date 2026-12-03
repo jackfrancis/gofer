@@ -54,7 +54,7 @@ data:
   # namespace (AGENT_ORIGIN_NAMESPACE, set by the StatefulSet). A token naming another
   # origin is refused; one naming none, from an AEI before origin claims, is still
   # accepted. Deliberately absent here: once the cluster's AEI stamps origin claims,
-  # set AGENT_REQUIRE_ORIGIN: "true" on the live ConfigMap and restart gofer-0 to
+  # deploy with AGENT_REQUIRE_ORIGIN=true (a make parameter, kept across deploys) to
   # refuse tokens without them too.
   # The selected agent-runtime backend's own configuration (internal/runtime/aei): the
   # AEI dispatch API (the pre-installed aei-controller's dispatch listener, port 8081,

@@ -7,7 +7,18 @@
 # (403) and no run ever starts, while the web pod still turns Ready.
 #
 # An AEI whose AgentProviderClass CRD has no identityGrants field predates grants:
-# there is nothing to check, and the script passes.
+# there is nothing to check, and the script passes, unless gofer would run with
+# AGENT_REQUIRE_ORIGIN=true, which such an AEI's tokens, carrying no origin, would all
+# fail: the deploy's AGENT_REQUIRE_ORIGIN (GOFER_RAW_AGENT_REQUIRE_ORIGIN, as data), or
+# when it gives none, the value gofer-config already holds, which the deploy keeps, read
+# as gofer reads it. An explicit AGENT_REQUIRE_ORIGIN=false recovers from a stored true.
+#
+# With GRANT_APPLY=1 (`make aei-grant`, an AEI administrator's action) it also writes
+# the grant gofer needs when the class has none for gofer's namespace and app: exactly
+# the entry the check prints, added with a JSON patch guarded by the class's
+# resourceVersion, then checked again. It never edits a grant that exists, which an
+# administrator may have narrowed on purpose, and it acts only on a class named
+# explicitly (GRANT_CLASS).
 #
 # Inputs (environment): GRANT_CLASS (the AgentApp's providerClassName; empty means the
 # cluster default, which AEI resolves as the class annotated
@@ -60,6 +71,10 @@ fi
 errfile=$(mktemp)
 trap 'rm -f "$errfile"' EXIT
 
+# parse_bool, shared with hack/deploycheck/config.sh: values read as gofer reads them.
+# shellcheck source=hack/deploycheck/lib.sh
+source "${BASH_SOURCE[0]%/*}/../deploycheck/lib.sh"
+
 # gofer dispatches runs only for "github:<numeric id>" subjects (ingest.GitHubSubject,
 # internal/auth); a subject prefix covers all of them when it is a prefix of this.
 subject_root="github:"
@@ -75,7 +90,44 @@ if ! field=$("${kubectl[@]}" get crd agentproviderclasses.agents.x-k8s.io \
     exit 1
 fi
 if [[ -z $field ]]; then
+    if [[ ${GRANT_APPLY:-} == 1 ]]; then
+        echo "ERROR: this AEI predates identity grants (its AgentProviderClass CRD has no" >&2
+        echo "       identityGrants field), so there is nothing to grant: its runs need none." >&2
+        exit 1
+    fi
+    # The deploy's value (raw, as data; params-check refuses a malformed one), or when
+    # it gives none, the value gofer-config holds and the deploy keeps, read as gofer
+    # reads it (strconv.ParseBool after trimming), so a stored "1" counts as true.
+    require=$(parse_bool "${GOFER_RAW_AGENT_REQUIRE_ORIGIN:-}" 2>/dev/null || true)
+    from="AGENT_REQUIRE_ORIGIN=true"
+    if [[ -z ${GOFER_RAW_AGENT_REQUIRE_ORIGIN:-} ]]; then
+        ns=$deploy_namespace
+        stored=$(live_config AGENT_REQUIRE_ORIGIN) || exit 1
+        if ! require=$(parse_bool "$stored"); then
+            echo "ERROR: gofer-config holds an AGENT_REQUIRE_ORIGIN gofer cannot read as true or false, so it" >&2
+            echo "       would not start. Deploy with AGENT_REQUIRE_ORIGIN=false (or true) to replace it." >&2
+            echo "       Nothing was applied." >&2
+            exit 1
+        fi
+        from="gofer-config holds AGENT_REQUIRE_ORIGIN=true, which this deploy keeps, but"
+    fi
+    if [[ $require == true ]]; then
+        if [[ $from == AGENT_REQUIRE_ORIGIN=true ]]; then
+            echo "ERROR: AGENT_REQUIRE_ORIGIN=true, but this AEI predates identity grants and origin" >&2
+        else
+            echo "ERROR: $from this AEI predates identity grants and origin" >&2
+        fi
+        echo "       claims (its AgentProviderClass CRD has no identityGrants field): none of its" >&2
+        echo "       run credentials carries an origin, so gofer would refuse every run. Deploy" >&2
+        echo "       with AGENT_REQUIRE_ORIGIN=false, or upgrade AEI first. Nothing was applied." >&2
+        exit 1
+    fi
     exit 0 # an AEI from before identity grants: runs need none
+fi
+
+if [[ ${GRANT_APPLY:-} == 1 && -z $class ]]; then
+    echo "ERROR: name the AgentProviderClass to grant on: make aei-grant AGENT_PROVIDER_CLASS=<class>." >&2
+    exit 1
 fi
 
 command -v jq >/dev/null 2>&1 || {
@@ -156,12 +208,48 @@ problems=$(jq -r --arg ns "$namespace" --arg app "$app" --arg aud "$audience" \
            else "\($c)\tnousers" end)
       end' <<<"$classes") || { echo "ERROR: could not judge the identity grants (jq failed)." >&2; exit 1; }
 
+# make aei-grant: add the missing grant, then check again. A grant that exists but
+# falls short is reported below and left for an administrator to edit.
+apply_refused=0
+if [[ ${GRANT_APPLY:-} == 1 && -z $problems ]]; then
+    echo "AgentProviderClass $class already grants $namespace/$app what gofer's runs ask for; nothing to do." >&2
+    exit 0
+fi
+if [[ ${GRANT_APPLY:-} == 1 && -n $problems ]]; then
+    if grep -q $'\tmissing$' <<<"$problems"; then
+        rv=$(jq -r '.[0].metadata.resourceVersion // empty' <<<"$classes")
+        entry=$(jq -nc --arg ns "$namespace" --arg app "$app" --arg aud "$audience" --arg scopes "$scopes" --arg root "$subject_root" \
+            '{namespace: $ns, app: $app, audiences: [$aud], maxScopes: ($scopes | split(" ") | map(select(. != ""))), subjectPrefixes: [$root]}')
+        if [[ $(jq -r '.[0].spec.identityGrants == null' <<<"$classes") == true ]]; then
+            add=$(jq -nc --argjson e "$entry" '{op: "add", path: "/spec/identityGrants", value: [$e]}')
+        else
+            add=$(jq -nc --argjson e "$entry" '{op: "add", path: "/spec/identityGrants/-", value: $e}')
+        fi
+        [[ -n $rv ]] || { echo "ERROR: AgentProviderClass $class has no resourceVersion to guard the write with." >&2; exit 1; }
+        ops=$(jq -nc --arg rv "$rv" --argjson add "$add" '[{op: "test", path: "/metadata/resourceVersion", value: $rv}, $add]')
+        if ! "${kubectl[@]}" patch agentproviderclass "$class" --type=json -p "$ops" >/dev/null 2>"$errfile"; then
+            echo "ERROR: could not add the identity grant to AgentProviderClass $class:" >&2
+            sed 's/^/         /' "$errfile" >&2
+            echo "       (a failed resourceVersion test means the class changed since it was read:" >&2
+            echo "       run make aei-grant again). Writing the class takes 'patch' on" >&2
+            echo "       agentproviderclasses/$class: an AEI administrator's right." >&2
+            exit 1
+        fi
+        echo "Added the identity grant for $namespace/$app to AgentProviderClass $class; checking it." >&2
+        rm -f "$errfile"
+        exec env GRANT_APPLY= bash "$0" "$@"
+    fi
+    apply_refused=1
+fi
+
 failed=""
+missing=""
 while IFS=$'\t' read -r c p; do
     case $p in
     "") ;;
     missing)
-        echo "ERROR: AgentProviderClass $c has no identity grant for $namespace/$app." >&2 ;;
+        echo "ERROR: AgentProviderClass $c has no identity grant for $namespace/$app." >&2
+        missing="$missing $c" ;;
     duplicate)
         echo "ERROR: AgentProviderClass $c has more than one identity grant for $namespace/$app;" >&2
         echo "       AEI treats that as malformed and refuses every run." >&2 ;;
@@ -194,5 +282,20 @@ echo "           audiences: [$audience]" >&2
 echo "           maxScopes: [${scopes// /, }]" >&2
 echo "           subjectPrefixes: [\"$subject_root\"]" >&2
 echo "" >&2
+if [[ $apply_refused -eq 1 ]]; then
+    echo "       make aei-grant only adds a missing grant: it never edits one that exists, which" >&2
+    echo "       an administrator may have narrowed on purpose. Edit it on the class." >&2
+else
+    # make aei-grant only adds a grant a class lacks; suggest it only there.
+    for c in $missing; do
+        echo "       An administrator can add it to $c with: make aei-grant AGENT_PROVIDER_CLASS=$c" >&2
+        echo "       (with the cluster flags), which writes exactly this entry." >&2
+    done
+    for c in $failed; do
+        [[ " $missing " == *" $c "* ]] && continue
+        echo "       On $c the grant exists but falls short: an administrator edits it there by hand" >&2
+        echo "       (make aei-grant never edits an existing grant)." >&2
+    done
+fi
 echo "       (README, \"AEI identity grant\"). Nothing was applied." >&2
 exit 1

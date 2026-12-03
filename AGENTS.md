@@ -39,7 +39,8 @@ cmd/server/          web tier entrypoint (HTTP, UI); selects the backend
 cmd/runtime/         agent runtime entrypoint (one-line shim over internal/runtime/aei)
 cmd/snapshot/        takes and prunes data-volume snapshots (the backup CronJob runs it from the web image)
 hack/restore/       guarded restore script + fake-kubectl regression tests (make restore)
-hack/aeicheck/      the deploy-time AEI checks (dispatch listener, identity grant) + fake-kubectl tests (make aei-check)
+hack/aeicheck/      the deploy-time AEI checks (dispatch listener, identity grant) + fake-kubectl tests (make aei-check; make aei-grant adds a missing grant)
+hack/deploycheck/   the gofer-config deploy parameters: validate, check prerequisites, render into the base (config.sh, lib.sh; tested in hack/aeicheck and internal/config)
 internal/runtime/    the backend contract (doc.go)
 internal/runtime/aei/  the AEI backend: dispatcher (aei.go) + workload entrypoint (workload.go)
 internal/config/     env configuration
@@ -333,7 +334,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   side, an administrator's identity grant on the provider class for gofer's
   namespace and app must cover what every run asks for (audience `gofer-agent`,
   scopes `signals:read`/`metadata:write`, subjects under `github:`), or AEI refuses
-  every run; `make aei-check` (`hack/aeicheck/grant.sh`) checks it before deploying
+  every run; `make aei-grant` adds it (an administrator's action: add-only, guarded by
+  the class's `resourceVersion`, never editing a grant that exists), and
+  `make aei-check` (`hack/aeicheck/grant.sh`) checks it before deploying
   (README, "AEI identity grant"): every class AEI could use (the cluster default,
   as AEI resolves it, when `AGENT_PROVIDER_CLASS` is empty), for the namespace the
   manifests deploy to (a different `KUBE_NS` is refused), judged as JSON with jq
@@ -386,6 +389,38 @@ Wired on the web-tier side; they define what a runtime must respect:
 - Interfaces are the extension seams: `identity.Authority`, `worklist.Store` /
   `worklist.Ingestor`, `vault.Vault`, `session.Store`, `ingest.Dispatcher`, and the workload's `agent.Vendor` /
   `agent.Sink`.
+- Every `gofer-config` setting a deployment needs beyond the base manifest is a
+  `make deploy` parameter (`ALLOWED_GITHUB_LOGINS`, `GITHUB_CLIENT_KIND`,
+  `GITHUB_WRITE_TOKENS`, `AGENT_REQUIRE_ORIGIN`, `BASE_URL`/`TLS_HOST`), so an
+  environment can be rebuilt from the recipes plus its parameter values and secrets.
+  Never make one a hand-applied patch only; add a parameter. They reach
+  `hack/deploycheck/config.sh` raw (`GOFER_RAW_<NAME> := $(value NAME)`, exported:
+  never expanded by make, never pasted into shell source). It validates them
+  (`params-check`); refuses what gofer would not start with on the settings it will run
+  with, given or kept (`prereqs`, in `secrets-check` and `dev-up`: kept values parsed as
+  gofer parses them, the write client as `validateGitHubWrite` judges it, the
+  effective `BASE_URL` with `SecureOrLoopback`'s rules, and no write tokens while gofer is reachable over plain
+  HTTP, since the token form posts to the browser's origin (`PUBLIC_SERVICE`, or a
+  `gofer-public` Service without `TLS_HOST`); `gofer-config` and `gofer-secrets` are each
+  read once, and a failed read or decode stops the deploy; `grant.sh` refuses a given or
+  kept `AGENT_REQUIRE_ORIGIN=true` on an AEI that stamps no origins); and writes every
+  setting, given or kept, plus `BASE_URL`/`COOKIE_SECURE` from the transport, into the
+  `gofer-config` the base apply sends (`render`, called by `model-gateway.sh
+  apply-base`), since a client-side apply deletes a key its last manifest had and this
+  one lacks. `render` checks the revision it reads (`check_settings`, shared with
+  `prereqs`) and sends its `resourceVersion`; `apply-base` commits `gofer-config` alone,
+  first (`create` when there was none), and the rest of the base only after it succeeds,
+  since a multi-object apply goes on past a failed object: a concurrent change or create
+  stops the deploy before the StatefulSet (it says to run again). With `TLS_HOST` (a
+  lowercase DNS-1123 name, not an IP, `params-check`), `tls-check` verifies the HTTPS
+  route's prerequisites before anything is applied (`deploy` and `dev-up`), and
+  `config.sh unpublish` removes `gofer-public`, confirmed gone, before the base.
+  `PUBLIC_SERVICE` is a literal boolean, read raw by the checks and `deploy-apply` alike. Values are read with the shared
+  `hack/deploycheck/lib.sh`, whose URL
+  check `internal/config`'s `TestDeployCheckMatchesSecureOrLoopback` holds to
+  `SecureOrLoopback` over a shared corpus: extend it when either changes. `aei-check`
+  runs `grant.sh` with `GRANT_APPLY` cleared, so it never writes, and `aei-grant`
+  refuses the Makefile's default class.
 - The web tier fails fast at startup without `AEI_DISPATCH_ENDPOINT` and `AEI_APP`,
   or when `AEI_DISPATCH_TOKEN_PATH` is set but holds no readable token.
   With them set but no reachable aei-controller (e.g. `make run`), sign-in works but
@@ -1680,6 +1715,8 @@ make model-gateway-apply KUBECONFIG=<file>  # optional: agentgateway holds the m
 make model-gateway-test  # the gateway's end-to-end check on this machine (fetches the pinned agentgateway release)
 make install-ingress KUBECONFIG=<file>  # once per cluster: Traefik + cert-manager (pinned charts) for HTTPS
 make deploy ... TLS_HOST=<dns name> ALLOWED_GITHUB_LOGINS=<logins> [ALLOWED_SOURCE_RANGES=...]  # HTTPS with a Let's Encrypt certificate, sign-in limited to those GitHub logins; make tls-status to watch it
+make deploy ... [GITHUB_CLIENT_KIND=github-app] [GITHUB_WRITE_TOKENS=true] [AGENT_REQUIRE_ORIGIN=true]  # gofer-config settings outside the base manifest, kept across deploys that omit them (README, "Deploy to another cluster")
+make aei-grant KUBECONFIG=<file> AGENT_PROVIDER_CLASS=<class>  # AEI administrator: add gofer's identity grant to the class (add-only, then checked)
 ```
 
 See README.md for the kind walkthrough, including the AEI-side install.

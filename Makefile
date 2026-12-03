@@ -11,7 +11,7 @@
         cluster-up cluster-down dev-up dev-down dev-forward dev-logs \
         deploy deploy-target deploy-apply deploy-public public-address public-down \
         install-ingress deploy-tls tls-status \
-        aei-check secrets-check dev-secrets \
+        aei-check aei-grant params-check tls-check secrets-check dev-secrets \
         backup-apply backup-down snapshot snapshots restore \
         model-gateway-apply model-gateway-check model-gateway-down model-gateway-test \
         monitoring-load dev-monitoring dev-monitoring-down dev-forward-grafana dev-forward-prometheus
@@ -139,8 +139,10 @@ PUBLIC_SERVICE ?= false
 PUBLIC_SERVICE_ANNOTATIONS ?=
 PUBLIC_SOURCE_RANGES ?=
 # The browser-facing base URL, written into gofer-config on every deploy when set
-# (the OAuth callback is BASE_URL/auth/github/callback). Empty keeps the configmap's
-# value (http://localhost:8080, the port-forward). With a public Service it is the
+# (the OAuth callback is BASE_URL/auth/github/callback). Empty means https://TLS_HOST
+# when TLS_HOST is given, else the base manifest's http://localhost:8080 (the
+# port-forward): a stored BASE_URL is not kept. Whichever applies is written into the
+# gofer-config the base apply sends (hack/deploycheck/config.sh render). With a public Service it is the
 # address `make public-address` prints, or the static IP's DNS name.
 BASE_URL ?=
 # Who may sign in: comma-separated GitHub logins, written into gofer-config when set.
@@ -149,6 +151,36 @@ BASE_URL ?=
 #   kubectl -n gofer patch configmap gofer-config --type=json -p '[{"op":"remove","path":"/data/ALLOWED_GITHUB_LOGINS"}]'
 # Unset on the cluster, sign-in is open to any account (the server logs a warning).
 ALLOWED_GITHUB_LOGINS ?=
+# More gofer-config settings the base manifest leaves out, each written into
+# gofer-config on every deploy when set and, like ALLOWED_GITHUB_LOGINS, kept across
+# later deploys that omit it (clear one with the same JSON patch as above):
+#   GITHUB_CLIENT_KIND    oauth-app or github-app: how sign-in's GitHub client works
+#                         (ADR 0007); unset means oauth-app
+#   GITHUB_WRITE_TOKENS   true or false: allow commenting with a personal access token
+#                         (ADR 0011); needs the write client in gofer-secrets and an
+#                         https BASE_URL
+#   AGENT_REQUIRE_ORIGIN  true or false: refuse run credentials that carry no origin
+#                         claims. Set true only once the cluster's AEI controller stamps
+#                         origins (agent-execution-interface PR #32 on): aei-check
+#                         refuses it against an AEI whose CRD predates grants, but it
+#                         cannot tell an upgraded CRD from an upgraded controller.
+GITHUB_CLIENT_KIND ?=
+GITHUB_WRITE_TOKENS ?=
+AGENT_REQUIRE_ORIGIN ?=
+# The deploy scripts (hack/deploycheck/config.sh, hack/aeicheck/grant.sh) read these
+# raw from their environment: $(value) is the text as given, before make expands any
+# reference in it, and an exported simply-expanded variable reaches the scripts (and a
+# sub-make) unchanged. So a value is only ever data: make never pastes it into shell
+# source, and a stray $(NAME) reaches the validator as written instead of vanishing.
+GOFER_RAW_GITHUB_CLIENT_KIND := $(value GITHUB_CLIENT_KIND)
+GOFER_RAW_GITHUB_WRITE_TOKENS := $(value GITHUB_WRITE_TOKENS)
+GOFER_RAW_AGENT_REQUIRE_ORIGIN := $(value AGENT_REQUIRE_ORIGIN)
+GOFER_RAW_ALLOWED_GITHUB_LOGINS := $(value ALLOWED_GITHUB_LOGINS)
+GOFER_RAW_BASE_URL := $(value BASE_URL)
+GOFER_RAW_TLS_HOST := $(value TLS_HOST)
+GOFER_RAW_PUBLIC_SERVICE := $(value PUBLIC_SERVICE)
+export GOFER_RAW_GITHUB_CLIENT_KIND GOFER_RAW_GITHUB_WRITE_TOKENS GOFER_RAW_AGENT_REQUIRE_ORIGIN \
+	GOFER_RAW_ALLOWED_GITHUB_LOGINS GOFER_RAW_BASE_URL GOFER_RAW_TLS_HOST GOFER_RAW_PUBLIC_SERVICE
 # How long public-address waits for the cloud to assign the address, in seconds.
 PUBLIC_ADDRESS_TIMEOUT ?= 300
 # HTTPS (see README, "HTTPS"). `make install-ingress` installs Traefik and cert-manager
@@ -392,8 +424,44 @@ aei-check:
 	@# From agent-execution-interface PR #32 on, AEI mints gofer's run credentials only
 	@# under an administrator's identity grant on the provider class; without one every
 	@# run is refused. This reads the class and its CRD (README, "Deploy permissions").
-	@GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(AGENTAPP_NS)" GRANT_POD_NAMESPACE="$(STATEFULSET_NS)" \
+	@# GRANT_APPLY is cleared, not inherited: the check never writes.
+	@GRANT_APPLY= GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(AGENTAPP_NS)" GRANT_POD_NAMESPACE="$(STATEFULSET_NS)" \
 		GRANT_DEPLOY_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
+		GRANT_AUDIENCE="$(AGENT_AUDIENCE_NAME)" GRANT_SCOPES="$(AGENT_SCOPES)" \
+		bash hack/aeicheck/grant.sh $(KUBECTL)
+
+# The gofer-config settings a deploy writes (GITHUB_CLIENT_KIND, GITHUB_WRITE_TOKENS,
+# AGENT_REQUIRE_ORIGIN) must be values gofer accepts, or the pod would fail to start
+# after the apply. A bad value is never echoed (hack/deploycheck/config.sh).
+params-check:
+	@bash hack/deploycheck/config.sh values
+
+# With TLS_HOST, the base apply already writes BASE_URL=https://TLS_HOST and
+# COOKIE_SECURE=true, so everything the HTTPS route needs is checked before anything is
+# applied: a pod is never configured for a route that cannot be installed. Values are
+# read from the raw environment (data, not shell source).
+tls-check:
+	@[ -z "$$GOFER_RAW_TLS_HOST" ] || [ "$$GOFER_RAW_PUBLIC_SERVICE" != true ] || { \
+		echo "ERROR: TLS_HOST and PUBLIC_SERVICE=true are alternatives; drop PUBLIC_SERVICE. Nothing was applied."; exit 1; }
+	@[ -z "$$GOFER_RAW_TLS_HOST" ] || [ -n "$(ACME_SERVER)" ] || { \
+		echo "ERROR: ACME_ENV must be production or staging. Nothing was applied."; exit 1; }
+	@[ -z "$$GOFER_RAW_TLS_HOST" ] || $(KUBECTL) get crd certificates.cert-manager.io middlewares.traefik.io >/dev/null 2>&1 || { \
+		echo "ERROR: cert-manager and Traefik are not installed on this cluster. Run 'make install-ingress' first."; \
+		echo "       Nothing was applied."; exit 1; }
+
+# An AEI administrator's action: add gofer's identity grant to the provider class
+# (AGENT_PROVIDER_CLASS, named explicitly), exactly the entry aei-check asks for, from
+# gofer's own manifests. It only adds a missing grant, never edits one, guards the
+# write with the class's resourceVersion, and checks the result. It needs 'patch' on
+# the cluster-scoped class, which tenants must not have (README, "AEI identity grant").
+aei-grant: deploy-target
+	@# The class must be the administrator's choice: the Makefile's default is not one.
+	@case "$(origin AGENT_PROVIDER_CLASS)" in "command line"|environment|"environment override"|override) ;; *) \
+		echo "ERROR: name the AgentProviderClass to grant on: make aei-grant AGENT_PROVIDER_CLASS=<class>."; \
+		echo "       The Makefile's default class is not used here, so a grant never lands on a class"; \
+		echo "       nobody chose. Nothing was written."; exit 1;; esac
+	@GRANT_APPLY=1 GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(AGENTAPP_NS)" \
+		GRANT_POD_NAMESPACE="$(STATEFULSET_NS)" GRANT_DEPLOY_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
 		GRANT_AUDIENCE="$(AGENT_AUDIENCE_NAME)" GRANT_SCOPES="$(AGENT_SCOPES)" \
 		bash hack/aeicheck/grant.sh $(KUBECTL)
 
@@ -407,11 +475,14 @@ secrets-check:
 			echo "       Create it before deploying (template: deploy/k8s/base/secret.example.yaml)."; \
 			exit 1; }; \
 	done
+	@# Refuse a deploy gofer would not start after, judged on the settings it will run
+	@# with, given or kept (hack/deploycheck/config.sh prereqs).
+	@KUBE_NS="$(KUBE_NS)" bash hack/deploycheck/config.sh prereqs $(KUBECTL)
 
 # The checks are prerequisites and the apply is a sub-make, so nothing is applied
 # until every check has passed, also under `make -j`, where sibling prerequisites run
 # at the same time.
-deploy: deploy-target aei-check secrets-check
+deploy: deploy-target params-check tls-check aei-check secrets-check
 	@$(MAKE) --no-print-directory deploy-apply
 
 # The kind dev loop. SESSION_SECRET and VAULT_ENCRYPTION_KEY are generated;
@@ -479,10 +550,16 @@ deploy-apply:
 	@# installed, the gateway endpoints built from the saved provider connections. The
 	@# script renders and applies from its own temporary directory, so concurrent
 	@# deploys never share files, and a failed render applies nothing.
-	IMAGE="$(IMAGE)" $(MODEL_GATEWAY_SH) apply-base $(KUBECTL)
-	@[ -z "$(BASE_URL)" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc --arg v "$(BASE_URL)" '{data:{BASE_URL:$$v}}')"
-	@[ -z "$(ALLOWED_GITHUB_LOGINS)" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc --arg v "$(ALLOWED_GITHUB_LOGINS)" '{data:{ALLOWED_GITHUB_LOGINS:$$v}}')"
-	@[ "$(PUBLIC_SERVICE)" != true ] || $(MAKE) --no-print-directory deploy-public
+	@# apply-base also writes the deploy settings into the gofer-config it applies
+	@# (hack/deploycheck/config.sh render): ALLOWED_GITHUB_LOGINS, GITHUB_CLIENT_KIND,
+	@# GITHUB_WRITE_TOKENS and AGENT_REQUIRE_ORIGIN, given or kept, and BASE_URL and
+	@# COOKIE_SECURE from the transport. The apply can never delete a key it sends, and
+	@# the first pod starts with the final values.
+	@# With TLS_HOST, the plain-HTTP gofer-public goes first, confirmed gone, so no pod
+	@# configured for HTTPS (or token entry) ever starts while it still routes to gofer.
+	@KUBE_NS="$(KUBE_NS)" bash hack/deploycheck/config.sh unpublish $(KUBECTL)
+	KUBE_NS="$(KUBE_NS)" IMAGE="$(IMAGE)" $(MODEL_GATEWAY_SH) apply-base $(KUBECTL)
+	@[ "$$GOFER_RAW_PUBLIC_SERVICE" != true ] || $(MAKE) --no-print-directory deploy-public
 	@[ -z "$(TLS_HOST)" ] || $(MAKE) --no-print-directory deploy-tls
 	@# With the model gateway installed, confirm gofer-config routes every connection
 	@# through it before gofer restarts (a deploy never writes a key).
@@ -544,7 +621,7 @@ public-down:
 # ALLOWED_SOURCE_RANGES per route. HTTP is redirected to HTTPS at the lowest priority,
 # which leaves cert-manager's challenge route answering on port 80.
 install-ingress: deploy-target
-	@[ "$(PUBLIC_SERVICE)" != true ] || { echo "ERROR: install-ingress replaces gofer-public; do not pass PUBLIC_SERVICE=true"; exit 1; }
+	@[ "$$GOFER_RAW_PUBLIC_SERVICE" != true ] || { echo "ERROR: install-ingress replaces gofer-public; do not pass PUBLIC_SERVICE=true"; exit 1; }
 	$(HELM) upgrade --install cert-manager cert-manager --repo https://charts.jetstack.io \
 		--version $(CERT_MANAGER_CHART_VERSION) --namespace cert-manager --create-namespace \
 		--set crds.enabled=true --wait --timeout 5m
@@ -564,11 +641,8 @@ install-ingress: deploy-target
 # then BASE_URL=https://TLS_HOST (unless BASE_URL is given) and COOKIE_SECURE=true so
 # the session cookie never travels over plain HTTP. Run by deploy-apply when TLS_HOST
 # is set; the rollout that follows picks up the configuration.
-deploy-tls:
-	@[ "$(PUBLIC_SERVICE)" != true ] || { echo "ERROR: TLS_HOST and PUBLIC_SERVICE=true are alternatives; drop PUBLIC_SERVICE"; exit 1; }
-	@[ -n "$(ACME_SERVER)" ] || { echo "ERROR: ACME_ENV must be production or staging (got '$(ACME_ENV)')"; exit 1; }
-	@$(KUBECTL) get crd certificates.cert-manager.io middlewares.traefik.io >/dev/null 2>&1 || { \
-		echo "ERROR: cert-manager and Traefik are not installed on this cluster. Run 'make install-ingress' first."; exit 1; }
+deploy-tls: params-check tls-check
+	@[ -n "$$GOFER_RAW_TLS_HOST" ] || { echo "ERROR: deploy-tls needs TLS_HOST, the DNS name to serve gofer at."; exit 1; }
 	@# gofer-public held the address before HTTPS; Traefik's Service holds it now.
 	$(KUBECTL) -n $(KUBE_NS) delete service gofer-public --ignore-not-found
 	sed 's|__ACME_SERVER__|$(ACME_SERVER)|' deploy/k8s/tls/issuer.yaml | $(KUBECTL) apply -f -
@@ -576,8 +650,8 @@ deploy-tls:
 		'{spec: {ipAllowList: {sourceRange: (if $$r == "" then ["0.0.0.0/0", "::/0"] else ($$r | split(",") | map(select(. != ""))) end)}}}')" | \
 		$(KUBECTL) apply -f -
 	sed 's|__TLS_HOST__|$(TLS_HOST)|g' deploy/k8s/tls/ingress.yaml | $(KUBECTL) apply -f -
-	$(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc \
-		--arg b "$(if $(BASE_URL),$(BASE_URL),https://$(TLS_HOST))" '{data: {BASE_URL: $$b, COOKIE_SECURE: "true"}}')"
+	@# BASE_URL=https://TLS_HOST and COOKIE_SECURE=true were written with the base
+	@# (apply-base), before gofer's pod could start without them.
 	@echo "HTTPS route applied for $(TLS_HOST) ($(ACME_ENV) certificate). Watch it with: make tls-status"
 
 # The certificate's progress: Ready once Let's Encrypt has issued it. Orders and
@@ -586,11 +660,13 @@ tls-status:
 	@$(KUBECTL) -n $(KUBE_NS) get certificate,certificaterequest,order,challenge 2>&1
 
 dev-up: DATA_RECLAIM_POLICY = Delete
-dev-up: cluster-up kind-load kind-load-runtime aei-check
+dev-up: cluster-up kind-load kind-load-runtime params-check tls-check aei-check
 	@# Sub-makes, one per line, as in deploy: nothing writes to the cluster (the Secret,
 	@# then the apply) until aei-check has passed, also under make -j. A target-specific
 	@# variable does not reach a sub-make, so pass the reclaim policy on.
 	@$(MAKE) --no-print-directory dev-secrets
+	@# The secrets exist only now: refuse what gofer would not start with before applying.
+	@KUBE_NS="$(KUBE_NS)" bash hack/deploycheck/config.sh prereqs $(KUBECTL)
 	@$(MAKE) --no-print-directory deploy-apply DATA_RECLAIM_POLICY=$(DATA_RECLAIM_POLICY)
 	@# Durable pulls actor images from a registry BY DIGEST (a tag invalidates ate's golden
 	@# snapshot; kind-loaded images are not registry-pullable). So for the durable class,
