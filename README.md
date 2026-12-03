@@ -90,7 +90,9 @@ app whose callback is `http://localhost:8080/auth/github/callback`.
 
    On an AEI with identity grants, the class also needs gofer's grant (see
    [AEI identity grant](#aei-identity-grant)); `dev-up` stops and prints the entry
-   when it is missing.
+   when it is missing. On kind you are the administrator, so add it with
+   `make aei-grant KUBE_CONTEXT=kind-gofer AGENT_PROVIDER_CLASS=isolated` (or the class
+   you pass below).
 
 2. Deploy gofer, from this checkout:
 
@@ -162,6 +164,21 @@ names another, and refuses to run without an explicit target. `dev-up` runs the
 same apply step after its kind-specific setup. The other kubectl targets
 (`dev-forward`, `dev-logs`, `dev-down`) accept `KUBECONFIG=` the same way.
 
+Some `gofer-config` settings are not in the base manifest, so `make deploy` writes
+them only when given, and keeps them across later deploys that omit them (a bad value
+stops the deploy before it applies anything, and is never printed):
+
+| Parameter | Values | What it sets |
+| --- | --- | --- |
+| `ALLOWED_GITHUB_LOGINS` | comma-separated logins | who may sign in (see [HTTPS](#https)) |
+| `GITHUB_CLIENT_KIND` | `oauth-app` (default), `github-app` | sign-in's GitHub client ([ADR 0007](docs/adr/0007-github-app-user-token-sign-in.md)) |
+| `GITHUB_WRITE_TOKENS` | `true`, `false` | commenting with a personal access token ([ADR 0011](docs/adr/0011-commenting-with-a-personal-access-token.md)) |
+| `AGENT_REQUIRE_ORIGIN` | `true`, `false` | refuse run credentials with no origin; only once AEI stamps origins (see [AEI identity grant](#aei-identity-grant)) |
+
+To rebuild an environment from scratch, pass the same parameters it was deployed
+with: the recipes hold everything but those values and the secrets, which this
+repository never records.
+
 #### AEI identity grant
 
 From agent-execution-interface PR #32 on, AEI mints a run credential with an
@@ -171,7 +188,8 @@ ask for all three (audience `gofer-agent`, scopes `signals:read` and
 `metadata:write`, subject `github:<user id>`), so without a grant AEI refuses every
 run: the web pod turns Ready, but refreshes say they were refused and nothing is
 ever ingested. An AEI administrator adds, on the class gofer dispatches to
-(`AGENT_PROVIDER_CLASS`):
+(`AGENT_PROVIDER_CLASS`), the entry below; `make aei-grant AGENT_PROVIDER_CLASS=<class>
+KUBECONFIG=<file>` writes exactly it, from gofer's own manifests:
 
 ```yaml
 spec:
@@ -195,6 +213,13 @@ AEI, install its CRDs, add the grant, and only then upgrade the controller: an
 upgraded controller refuses gofer's runs until the grant exists, and a grant applied
 before the CRD knows the field is silently dropped.
 
+`make aei-grant` is an administrator's action: it needs `patch` on the cluster-scoped
+class, which tenants must not have. It only adds a grant the class lacks for gofer's
+namespace and app, guarded by the class's `resourceVersion` (a class changed since it
+was read is not written; run it again), then checks the result. It never edits a grant
+that exists, which an administrator may have narrowed on purpose, and it acts only on
+a class named explicitly.
+
 `deploy` and `dev-up` check the grant before they apply anything (`make aei-check`,
 `hack/aeicheck/grant.sh`). Against an AEI from before grants there is nothing to
 check. Otherwise a missing grant, audience or scope, or subjects that cover no
@@ -214,8 +239,11 @@ minted for, and gofer's agent plane refuses a token naming another origin, since
 apps sharing AEI's signing key could be granted the same audience. The namespace is
 the pod's own (`AGENT_ORIGIN_NAMESPACE`, set by the StatefulSet) and the app is
 `AEI_APP`. A token naming no origin, from an AEI before grants, is still accepted;
-once the cluster's AEI stamps origins, set `AGENT_REQUIRE_ORIGIN: "true"` on the live
-`gofer-config` and restart `gofer-0` to refuse those too. Without
+once the cluster's AEI stamps origins, deploy with `AGENT_REQUIRE_ORIGIN=true` (or set
+it on the live `gofer-config` and restart `gofer-0`) to refuse those too. `aei-check`
+refuses `AGENT_REQUIRE_ORIGIN=true` against an AEI whose CRD has no grants, whose tokens
+carry no origin; it cannot tell an upgraded CRD from an upgraded controller, so during
+an AEI upgrade set it only after the controller. Without
 `AGENT_ORIGIN_NAMESPACE` (an image-only upgrade, `kubectl set image`, does not add it)
 gofer cannot name its own origin, so it refuses every token that names one and logs a
 warning at startup: against an AEI that stamps origins, apply the StatefulSet

@@ -45,6 +45,14 @@ case "$*" in
 		exit 1
 	fi
 	cat "$MOCK_DIR/list.json" 2>/dev/null || printf '{"items":[]}' ;;
+*"patch agentproviderclass "*)
+	# aei-grant's write: refused on request, else the class becomes its .after.json.
+	name=$(printf '%s\n' "$*" | sed 's/.*patch agentproviderclass \([^ ]*\).*/\1/')
+	if [ -f "$MOCK_DIR/patch.conflict" ]; then
+		echo 'The request is invalid: the server rejected our request due to an error in our request (test operation failed)' >&2
+		exit 1
+	fi
+	[ ! -f "$MOCK_DIR/class-$name.after.json" ] || cp "$MOCK_DIR/class-$name.after.json" "$MOCK_DIR/class-$name.json" ;;
 *"get agentproviderclass "*)
 	# A deployer with only 'list' (the default-class path) may not get a class.
 	if [ -f "$MOCK_DIR/get.forbidden" ]; then
@@ -286,7 +294,7 @@ var otherGrant = grant{
 // classJSON renders an AgentProviderClass as kubectl -o json would.
 func classJSON(t *testing.T, name string, isDefault bool, grants ...grant) map[string]any {
 	t.Helper()
-	meta := map[string]any{"name": name}
+	meta := map[string]any{"name": name, "resourceVersion": "7"}
 	if isDefault {
 		meta["annotations"] = map[string]string{"agents.x-k8s.io/is-default-class": "true"}
 	}
@@ -482,4 +490,164 @@ func TestAEICheckRefusesAnotherNamespace(t *testing.T) {
 			t.Errorf("grants=%q: asks for a grant to staging:\n%s", grants, r.output)
 		}
 	}
+}
+
+// patches reports the aei-grant writes the fake saw.
+func (r result) patches() []string {
+	var p []string
+	for _, c := range r.calls {
+		if strings.Contains(c, "patch agentproviderclass ") {
+			p = append(p, c)
+		}
+	}
+	return p
+}
+
+// make aei-grant writes exactly the entry aei-check asks for, and only when the class
+// holds no grant for gofer: guarded by the resourceVersion it read, added after any
+// other tenant's grants, then checked again. It never edits a grant that exists, acts
+// only on a named class, and has nothing to do on an AEI from before grants.
+func TestAEIGrantAddsOnlyTheMissingGrant(t *testing.T) {
+	entry := `{"namespace":"gofer","app":"gofer","audiences":["gofer-agent"],"maxScopes":["signals:read","metadata:write"],"subjectPrefixes":["github:"]}`
+	guard := `{"op":"test","path":"/metadata/resourceVersion","value":"7"}`
+	for _, tc := range []struct {
+		name   string
+		before []grant // nil: no identityGrants
+		after  []grant // the class once patched; nil: no .after.json
+		env    []string
+		args   []string
+		ok     bool
+		patch  []string // substrings of the one patch expected; nil: no patch
+		want   []string
+		not    []string
+	}{
+		{name: "no grants yet", after: []grant{goferGrant()}, ok: true,
+			patch: []string{guard, `{"op":"add","path":"/spec/identityGrants","value":[` + entry + `]}`},
+			want:  []string{"Added the identity grant for gofer/gofer to AgentProviderClass isolated"}, not: []string{"ERROR"}},
+		{name: "another tenant's grant", before: []grant{otherGrant}, after: []grant{otherGrant, goferGrant()}, ok: true,
+			patch: []string{guard, `{"op":"add","path":"/spec/identityGrants/-","value":` + entry + `}`},
+			want:  []string{"Added the identity grant"}, not: []string{"ERROR"}},
+		{name: "already granted", before: []grant{otherGrant, goferGrant()}, ok: true,
+			want: []string{"already grants gofer/gofer"}, not: []string{"ERROR", "Added"}},
+		{name: "a grant that falls short", before: []grant{goferGrant(set("maxScopes", []string{"signals:read"}))},
+			want: []string{"does not list scope metadata:write", "never edits one that exists"}, not: []string{"Added", "make aei-grant AGENT_PROVIDER_CLASS="}},
+		{name: "a duplicate", before: []grant{goferGrant(), goferGrant()},
+			want: []string{"more than one identity grant", "never edits one that exists"}, not: []string{"Added"}},
+		{name: "the class changed meanwhile", before: []grant{otherGrant}, env: []string{"MOCK_CONFLICT=1"},
+			want: []string{"could not add the identity grant", "test operation failed", "run make aei-grant again"}, not: []string{"Added"}},
+		{name: "no class named", args: []string{"AGENT_PROVIDER_CLASS="},
+			want: []string{"name the AgentProviderClass to grant on"}},
+		{name: "an AEI from before grants", env: []string{"MOCK_GRANTS="},
+			want: []string{"predates identity grants", "nothing to grant"}},
+		{name: "another namespace", args: []string{"KUBE_NS=staging"},
+			want: []string{"KUBE_NS=staging"}, not: []string{"Added"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"class-isolated.json": mustJSON(t, classJSON(t, "isolated", false, tc.before...))}
+			if tc.after != nil {
+				files["class-isolated.after.json"] = mustJSON(t, classJSON(t, "isolated", false, tc.after...))
+			}
+			env := append([]string{"MOCK_GRANTS=on"}, tc.env...)
+			for _, e := range tc.env {
+				if e == "MOCK_CONFLICT=1" {
+					files["patch.conflict"] = ""
+				}
+			}
+			r := runWith(t, "ok", files, env, append(append([]string{}, tc.args...), "aei-grant")...)
+			checkOutput(t, r, tc.ok, tc.want, tc.not)
+			p := r.patches()
+			switch {
+			case tc.patch == nil && tc.name != "the class changed meanwhile" && len(p) > 0:
+				t.Errorf("wrote the class although it should not have:\n%s", strings.Join(p, "\n"))
+			case tc.patch != nil && len(p) != 1:
+				t.Fatalf("want one patch, got %d:\n%s", len(p), strings.Join(p, "\n"))
+			case tc.patch != nil:
+				for _, w := range tc.patch {
+					if !strings.Contains(p[0], w) {
+						t.Errorf("patch lacks %s:\n%s", w, p[0])
+					}
+				}
+			}
+		})
+	}
+}
+
+// configPatch returns the deploy's patch of gofer-config naming key, or "".
+func (r result) configPatch(key string) string {
+	for _, c := range r.calls {
+		if strings.Contains(c, "patch configmap gofer-config") && strings.Contains(c, key) {
+			return c
+		}
+	}
+	return ""
+}
+
+// GITHUB_CLIENT_KIND, GITHUB_WRITE_TOKENS and AGENT_REQUIRE_ORIGIN are deploy
+// parameters: each given one is written into gofer-config, none is written when none
+// is given, a bad value stops the deploy before it writes anything and is never
+// echoed, and AGENT_REQUIRE_ORIGIN=true is refused against an AEI whose tokens carry
+// no origin.
+func TestDeployWritesTheConfigSettings(t *testing.T) {
+	t.Run("given", func(t *testing.T) {
+		r := run(t, "ok", nil, "GITHUB_CLIENT_KIND=github-app", "GITHUB_WRITE_TOKENS=true", "deploy")
+		if r.err != nil {
+			t.Fatalf("deploy: %v\n%s", r.err, r.output)
+		}
+		c := r.configPatch("GITHUB_CLIENT_KIND")
+		for _, w := range []string{`"GITHUB_CLIENT_KIND":"github-app"`, `"GITHUB_WRITE_TOKENS":"true"`} {
+			if !strings.Contains(c, w) {
+				t.Errorf("gofer-config patch lacks %s: %q", w, c)
+			}
+		}
+		if strings.Contains(c, "AGENT_REQUIRE_ORIGIN") {
+			t.Errorf("wrote AGENT_REQUIRE_ORIGIN, which was not given: %q", c)
+		}
+	})
+	t.Run("require origin on an AEI that stamps it", func(t *testing.T) {
+		files := map[string]string{"class-isolated.json": mustJSON(t, classJSON(t, "isolated", false, goferGrant()))}
+		r := runWith(t, "ok", files, []string{"MOCK_GRANTS=on"}, "AGENT_REQUIRE_ORIGIN=true", "deploy")
+		if r.err != nil {
+			t.Fatalf("deploy: %v\n%s", r.err, r.output)
+		}
+		if c := r.configPatch("AGENT_REQUIRE_ORIGIN"); !strings.Contains(c, `"AGENT_REQUIRE_ORIGIN":"true"`) {
+			t.Errorf("gofer-config patch lacks AGENT_REQUIRE_ORIGIN: %q", c)
+		}
+	})
+	t.Run("none given", func(t *testing.T) {
+		r := run(t, "ok", nil, "deploy")
+		if r.err != nil {
+			t.Fatalf("deploy: %v\n%s", r.err, r.output)
+		}
+		for _, k := range []string{"GITHUB_CLIENT_KIND", "GITHUB_WRITE_TOKENS", "AGENT_REQUIRE_ORIGIN"} {
+			if c := r.configPatch(k); c != "" {
+				t.Errorf("wrote %s, which was not given: %q", k, c)
+			}
+		}
+	})
+	for _, bad := range []string{"GITHUB_CLIENT_KIND=ghp_secretsecret", "GITHUB_WRITE_TOKENS=ghp_secretsecret", "AGENT_REQUIRE_ORIGIN=ghp_secretsecret"} {
+		t.Run("bad "+strings.SplitN(bad, "=", 2)[0], func(t *testing.T) {
+			r := run(t, "ok", nil, bad, "-j4", "deploy")
+			if r.err == nil {
+				t.Fatalf("deploy passed with %s:\n%s", bad, r.output)
+			}
+			if !strings.Contains(r.output, "Nothing was applied") || strings.Contains(r.output, "ghp_") {
+				t.Errorf("output does not refuse it, or echoes the value:\n%s", r.output)
+			}
+			if w := r.writes(); len(w) > 0 {
+				t.Errorf("deploy wrote to the cluster although params-check failed:\n%s", strings.Join(w, "\n"))
+			}
+		})
+	}
+	t.Run("require origin on an AEI from before grants", func(t *testing.T) {
+		r := run(t, "ok", nil, "AGENT_REQUIRE_ORIGIN=true", "-j4", "deploy")
+		if r.err == nil {
+			t.Fatalf("deploy passed:\n%s", r.output)
+		}
+		if !strings.Contains(r.output, "gofer would refuse every run") {
+			t.Errorf("output does not explain:\n%s", r.output)
+		}
+		if w := r.writes(); len(w) > 0 {
+			t.Errorf("deploy wrote to the cluster:\n%s", strings.Join(w, "\n"))
+		}
+	})
 }

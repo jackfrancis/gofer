@@ -11,7 +11,7 @@
         cluster-up cluster-down dev-up dev-down dev-forward dev-logs \
         deploy deploy-target deploy-apply deploy-public public-address public-down \
         install-ingress deploy-tls tls-status \
-        aei-check secrets-check dev-secrets \
+        aei-check aei-grant params-check secrets-check dev-secrets \
         backup-apply backup-down snapshot snapshots restore \
         model-gateway-apply model-gateway-check model-gateway-down model-gateway-test \
         monitoring-load dev-monitoring dev-monitoring-down dev-forward-grafana dev-forward-prometheus
@@ -149,6 +149,22 @@ BASE_URL ?=
 #   kubectl -n gofer patch configmap gofer-config --type=json -p '[{"op":"remove","path":"/data/ALLOWED_GITHUB_LOGINS"}]'
 # Unset on the cluster, sign-in is open to any account (the server logs a warning).
 ALLOWED_GITHUB_LOGINS ?=
+# More gofer-config settings the base manifest leaves out, each written into
+# gofer-config on every deploy when set and, like ALLOWED_GITHUB_LOGINS, kept across
+# later deploys that omit it (clear one with the same JSON patch as above):
+#   GITHUB_CLIENT_KIND    oauth-app or github-app: how sign-in's GitHub client works
+#                         (ADR 0007); unset means oauth-app
+#   GITHUB_WRITE_TOKENS   true or false: allow commenting with a personal access token
+#                         (ADR 0011); needs the write client in gofer-secrets and an
+#                         https BASE_URL
+#   AGENT_REQUIRE_ORIGIN  true or false: refuse run credentials that carry no origin
+#                         claims. Set true only once the cluster's AEI controller stamps
+#                         origins (agent-execution-interface PR #32 on): aei-check
+#                         refuses it against an AEI whose CRD predates grants, but it
+#                         cannot tell an upgraded CRD from an upgraded controller.
+GITHUB_CLIENT_KIND ?=
+GITHUB_WRITE_TOKENS ?=
+AGENT_REQUIRE_ORIGIN ?=
 # How long public-address waits for the cloud to assign the address, in seconds.
 PUBLIC_ADDRESS_TIMEOUT ?= 300
 # HTTPS (see README, "HTTPS"). `make install-ingress` installs Traefik and cert-manager
@@ -395,6 +411,30 @@ aei-check:
 	@GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(AGENTAPP_NS)" GRANT_POD_NAMESPACE="$(STATEFULSET_NS)" \
 		GRANT_DEPLOY_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
 		GRANT_AUDIENCE="$(AGENT_AUDIENCE_NAME)" GRANT_SCOPES="$(AGENT_SCOPES)" \
+		GRANT_REQUIRE_ORIGIN="$(AGENT_REQUIRE_ORIGIN)" \
+		bash hack/aeicheck/grant.sh $(KUBECTL)
+
+# The gofer-config settings a deploy writes (GITHUB_CLIENT_KIND, GITHUB_WRITE_TOKENS,
+# AGENT_REQUIRE_ORIGIN) must be values gofer accepts, or the pod would fail to start
+# after the apply. A bad value is never echoed: someone may have put a credential in
+# the wrong variable, and this output lands in CI logs.
+params-check:
+	@case "$(GITHUB_CLIENT_KIND)" in ""|oauth-app|github-app) ;; *) \
+		echo "ERROR: GITHUB_CLIENT_KIND must be oauth-app or github-app (ADR 0007). Nothing was applied."; exit 1;; esac
+	@case "$(GITHUB_WRITE_TOKENS)" in ""|true|false) ;; *) \
+		echo "ERROR: GITHUB_WRITE_TOKENS must be true or false (ADR 0011). Nothing was applied."; exit 1;; esac
+	@case "$(AGENT_REQUIRE_ORIGIN)" in ""|true|false) ;; *) \
+		echo "ERROR: AGENT_REQUIRE_ORIGIN must be true or false. Nothing was applied."; exit 1;; esac
+
+# An AEI administrator's action: add gofer's identity grant to the provider class
+# (AGENT_PROVIDER_CLASS, named explicitly), exactly the entry aei-check asks for, from
+# gofer's own manifests. It only adds a missing grant, never edits one, guards the
+# write with the class's resourceVersion, and checks the result. It needs 'patch' on
+# the cluster-scoped class, which tenants must not have (README, "AEI identity grant").
+aei-grant: deploy-target
+	@GRANT_APPLY=1 GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(AGENTAPP_NS)" \
+		GRANT_POD_NAMESPACE="$(STATEFULSET_NS)" GRANT_DEPLOY_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
+		GRANT_AUDIENCE="$(AGENT_AUDIENCE_NAME)" GRANT_SCOPES="$(AGENT_SCOPES)" \
 		bash hack/aeicheck/grant.sh $(KUBECTL)
 
 # `deploy` does not create secrets: a real cluster's keys come from your secret manager,
@@ -411,7 +451,7 @@ secrets-check:
 # The checks are prerequisites and the apply is a sub-make, so nothing is applied
 # until every check has passed, also under `make -j`, where sibling prerequisites run
 # at the same time.
-deploy: deploy-target aei-check secrets-check
+deploy: deploy-target params-check aei-check secrets-check
 	@$(MAKE) --no-print-directory deploy-apply
 
 # The kind dev loop. SESSION_SECRET and VAULT_ENCRYPTION_KEY are generated;
@@ -482,6 +522,11 @@ deploy-apply:
 	IMAGE="$(IMAGE)" $(MODEL_GATEWAY_SH) apply-base $(KUBECTL)
 	@[ -z "$(BASE_URL)" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc --arg v "$(BASE_URL)" '{data:{BASE_URL:$$v}}')"
 	@[ -z "$(ALLOWED_GITHUB_LOGINS)" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc --arg v "$(ALLOWED_GITHUB_LOGINS)" '{data:{ALLOWED_GITHUB_LOGINS:$$v}}')"
+	@# The settings params-check validated, only those given (an empty one keeps the
+	@# cluster's value).
+	@patch=$$(jq -nc --arg kind "$(GITHUB_CLIENT_KIND)" --arg tokens "$(GITHUB_WRITE_TOKENS)" --arg origin "$(AGENT_REQUIRE_ORIGIN)" \
+		'{data: ({GITHUB_CLIENT_KIND: $$kind, GITHUB_WRITE_TOKENS: $$tokens, AGENT_REQUIRE_ORIGIN: $$origin} | with_entries(select(.value != "")))} | select(.data != {})'); \
+		[ -z "$$patch" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$patch"
 	@[ "$(PUBLIC_SERVICE)" != true ] || $(MAKE) --no-print-directory deploy-public
 	@[ -z "$(TLS_HOST)" ] || $(MAKE) --no-print-directory deploy-tls
 	@# With the model gateway installed, confirm gofer-config routes every connection
@@ -586,7 +631,7 @@ tls-status:
 	@$(KUBECTL) -n $(KUBE_NS) get certificate,certificaterequest,order,challenge 2>&1
 
 dev-up: DATA_RECLAIM_POLICY = Delete
-dev-up: cluster-up kind-load kind-load-runtime aei-check
+dev-up: cluster-up kind-load kind-load-runtime params-check aei-check
 	@# Sub-makes, one per line, as in deploy: nothing writes to the cluster (the Secret,
 	@# then the apply) until aei-check has passed, also under make -j. A target-specific
 	@# variable does not reach a sub-make, so pass the reclaim policy on.
