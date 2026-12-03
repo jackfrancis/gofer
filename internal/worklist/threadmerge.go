@@ -103,21 +103,23 @@ func mergeConversations(copies []WorkItem) ([]Message, string, time.Time) {
 // infers one from a turn the merge put next to it. TurnKey never starts with it.
 const noTurn = "none:"
 
-// turnNamespace names the item a conversation belongs to, the same for every copy of
-// it (its type and GitHub creation time, which a copy stored before the issue ID was
-// recorded keeps too, else its issue ID, else its path), so a legacy turn's ID
+// turnNamespace names the item a conversation belongs to, so a legacy turn's ID
 // (legacyTurnID) never equals another item's: turns of different items can share a
 // role, time and text (Review all once stamped one prompt and time on every item of
-// a batch), and a reply is routed to a turn by its ID across rows.
+// a batch), and a reply is routed to a turn by its ID across rows. It is the item's
+// immutable GitHub issue ID whenever a copy, or the returning item a caller vouches
+// for (OwnerArchives), supplies it, since two items can be created in the same
+// second; else its type and creation time, which a copy stored before the ID was
+// recorded keeps; else its path.
 func turnNamespace(copies []WorkItem) string {
-	for _, c := range copies {
-		if !c.Signals.OpenedAt.IsZero() {
-			return string(c.Type) + "-" + c.Signals.OpenedAt.UTC().Format(time.RFC3339Nano)
-		}
-	}
 	for _, c := range copies {
 		if c.GitHub.IssueID != 0 {
 			return "gh-" + strconv.FormatInt(c.GitHub.IssueID, 10)
+		}
+	}
+	for _, c := range copies {
+		if !c.Signals.OpenedAt.IsZero() {
+			return string(c.Type) + "-" + c.Signals.OpenedAt.UTC().Format(time.RFC3339Nano)
 		}
 	}
 	for _, c := range copies {

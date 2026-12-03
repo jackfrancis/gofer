@@ -142,8 +142,9 @@ on it; where a direct read of the fetch settled that path to the same other item
 (closed, `github.Fetch.Closed`, after a search returned it), it is a later copy of
 that item, kept when newer (`agent.withOtherReads`: a merge confirmed after the
 close replaces it, so a stale open hit cannot resurface it; a reopen joins the hits
-with the relationships both copies prove, and relocation observes it there like any
-hit, so its owner state follows it from a former address; nothing of the added item
+with the relationships both copies prove, and the fetch's observations
+(`Fetch.Items`), so the review search's membership (`reviewHits`) and relocation
+read it like any hit; nothing of the added item
 moves to it),
 and one at a renamed repository's new path settles the search's observation
 there, a hit or another contributor's draft, by the same order
@@ -258,8 +259,9 @@ of owner state from the archives that hold it (`OwnerArchives`, `OwnerStateOf`:
 the conversation is every turn any archive holds, once (`mergeConversations`):
 each copy is first made self-describing (`selfKeyed`: a turn stored before IDs gets
 a stable ID, the same in every copy of its item and never another item's, since a
-reply is routed by turn ID across rows (`legacyTurnID` within `turnNamespace`, the
-item's type and creation time), and every position reference in its copy, a
+reply is routed by turn ID across rows (`legacyTurnID` within `turnNamespace`: the
+item's issue ID whenever a copy or the returning item supplies it, since two items
+can be created in the same second, else its type and creation time), and every position reference in its copy, a
 reply's `ReplyTo`, a synthesis request's `Reviews`, the read cursor, names it, as do
 the links positions implied, a legacy reply's question and a legacy synthesis
 request's reviews, stated as none (`noTurn`) where the source had none to name, so

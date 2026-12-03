@@ -88,6 +88,12 @@ func OwnerArchives(items []WorkItem, it WorkItem) (restored WorkItem, archives [
 		return WorkItem{}, nil, false
 	}
 	restored, _ = findArchive(archives, it)
+	if restored.GitHub.IssueID == 0 {
+		// An archive stored before GitHub's issue ID was recorded: the returning item,
+		// positively matched to it, supplies the ID, which names the conversation's
+		// item when its legacy turns are keyed (turnNamespace).
+		restored.GitHub.IssueID = it.GitHub.IssueID
+	}
 	return OwnerStateOf(restored, archives), archives, true
 }
 
