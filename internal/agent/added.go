@@ -102,6 +102,12 @@ type addedReads struct {
 	// stale close writes nothing): the evidence of which item holds the path, kept for
 	// oneWritePerItem apart from any state change.
 	seen []worklist.WorkItem
+	// others holds the reads that found another GitHub item at an added item's path
+	// (the number reused): nothing of them is recorded on the added item, but where
+	// the fetch independently settled that path to the same other item (a contested
+	// path's read, github.Fetch.Closed), the read is a later copy of it
+	// (withOtherReads).
+	others []worklist.WorkItem
 }
 
 // readAdded reads, one request each, every open item the owner added by hand
@@ -200,6 +206,7 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				// state, title or read is recorded on it. Identity is the issue ID, else
 				// the type and creation time a row stored before IDs were recorded keeps.
 				out.retired = append(out.retired, retire(stored, now))
+				out.others = append(out.others, got)
 			case !isClosed(got) && got.GitHub.State == "open":
 				out.open = append(out.open, got) // a merge is closed whatever state says
 			case !isClosed(got):
@@ -239,5 +246,34 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 	slices.SortFunc(out.retired, byID)
 	slices.SortFunc(out.moved, byID)
 	slices.SortFunc(out.seen, byID)
+	slices.SortFunc(out.others, byID)
+	return out
+}
+
+// withOtherReads returns closed, the paths a direct read of the fetch settled to a
+// closed item (github.Fetch.Closed), with each of others (readAdded's reads that found
+// another item at an added item's path) that names the same GitHub item there and is
+// newer by the one order (newerState): a later direct read of that item, such as a
+// merge confirmed after the close, which a stale open hit could otherwise undo. One
+// that names an item the fetch did not settle there is no evidence that item is the
+// owner's work, and changes nothing. Nothing of the added item is carried to it
+// (confirmedClosures reconciles it by its own issue ID). A read showing the item open
+// again leaves the settled close as it is: only a hit makes it the owner's work.
+// The input map is not changed.
+func withOtherReads(closed map[string]worklist.WorkItem, others []worklist.WorkItem) map[string]worklist.WorkItem {
+	var out map[string]worklist.WorkItem
+	for _, o := range others {
+		c, ok := closed[o.ID]
+		if !ok || !sameItem(o, c) || !isClosed(o) || !newerState(o, c) {
+			continue
+		}
+		if out == nil {
+			out = maps.Clone(closed)
+		}
+		out[o.ID] = o
+	}
+	if out == nil {
+		return closed
+	}
 	return out
 }

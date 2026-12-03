@@ -373,7 +373,9 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 		items = append(items, drafts...)
 	}
 	items = append(items, occupantRetired...)
-	items = append(items, confirmedClosures(fetch.Closed, existing, now)...)
+	// A later read of a settled path's item, made reading an added item there, is
+	// a copy of that item like the settling read (withOtherReads).
+	items = append(items, confirmedClosures(withOtherReads(fetch.Closed, added.others), existing, now)...)
 	items = append(items, added.retired...)
 	// Several stages can each produce a write for one item (a contested path's read
 	// and an added item's own read, say): one winner per item by the one order,

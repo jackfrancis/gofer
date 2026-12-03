@@ -2,6 +2,7 @@ package worklist
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 )
@@ -543,5 +544,46 @@ func TestReturnGathersOwnerStateFromEveryArchive(t *testing.T) {
 	again := archiveOver([]WorkItem{withID}, func() WorkItem { w := a; w.GitHub.IssueID = 101; return w }())
 	if again.ID != withID.ID || len(again.Thread) != 1 {
 		t.Errorf("archiveOver: id=%s turns=%d, want the kept conversation", again.ID, len(again.Thread))
+	}
+}
+
+// Two copies' conversations merge turn by turn: a turn either holds is kept once,
+// turns with IDs interleave by time with each thread's own order kept, turns stored
+// before IDs are appended as a block (base's positions unchanged), and the merged
+// thread reads as read only when a copy's cursor names its latest reply.
+func TestOwnerStateOfMergesConversations(t *testing.T) {
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	m := func(id, role string, min int, text string) Message {
+		return Message{ID: id, Role: role, At: at.Add(time.Duration(min) * time.Minute), Content: text}
+	}
+	keys := func(th []Message) []string {
+		var out []string
+		for _, x := range th {
+			out = append(out, x.Content)
+		}
+		return out
+	}
+	a := WorkItem{Thread: []Message{m("q1", RoleUser, 1, "q1"), m("r1", RoleAgent, 2, "r1"), m("q3", RoleUser, 5, "q3")}, ThreadReadThrough: "r1"}
+	b := WorkItem{Thread: []Message{m("q1", RoleUser, 1, "q1"), m("q2", RoleUser, 3, "q2"), m("r2", RoleAgent, 6, "r2")}, ThreadReadThrough: "r2"}
+	got := OwnerStateOf(a, []WorkItem{b})
+	if want := []string{"q1", "r1", "q2", "q3", "r2"}; !slices.Equal(keys(got.Thread), want) {
+		t.Errorf("merged thread %v, want %v", keys(got.Thread), want)
+	}
+	if got.ThreadReadThrough != "r2" {
+		t.Errorf("cursor %q, want r2 (b's cursor names the merged latest reply)", got.ThreadReadThrough)
+	}
+	b.ThreadReadThrough = ""
+	if got := OwnerStateOf(a, []WorkItem{b}); got.ThreadReadThrough != "r1" || !got.HasUnreadReply() {
+		t.Errorf("cursor %q unread=%v, want a's cursor and the unseen reply unread", got.ThreadReadThrough, got.HasUnreadReply())
+	}
+
+	legacy := WorkItem{Thread: []Message{m("", RoleUser, 0, "old q"), m("", RoleAgent, 0, "old r")}, ThreadReadThrough: "pos:1"}
+	withIDs := WorkItem{Thread: []Message{m("n1", RoleUser, 9, "new q")}}
+	got = OwnerStateOf(legacy, []WorkItem{withIDs, legacy})
+	if want := []string{"old q", "old r", "new q"}; !slices.Equal(keys(got.Thread), want) {
+		t.Errorf("legacy merge %v, want %v", keys(got.Thread), want)
+	}
+	if got.ThreadReadThrough != "pos:1" || got.HasUnreadReply() {
+		t.Errorf("legacy cursor %q unread=%v, want pos:1 still naming the read reply", got.ThreadReadThrough, got.HasUnreadReply())
 	}
 }

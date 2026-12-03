@@ -1,6 +1,7 @@
 package worklist
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -93,19 +94,42 @@ func OwnerArchives(items []WorkItem, it WorkItem) (restored WorkItem, archives [
 
 // OwnerStateOf returns base with the owner state of rows, all copies of one GitHub
 // item, gathered piece by piece, each from the row that holds it: the conversation
-// (thread with its read cursor) from the row with the longest thread, then the newest
-// read cursor; the hidden flag set when any row carries it, at its latest time (hiding
-// lasts until the owner unhides, and no row's lack of the flag unhides another's);
-// the owner's add, the latest; the creation time, the earliest. base's own owner state
-// counts as one of the rows.
+// is every turn any row holds, merged (mergeThreads, starting from the longest
+// thread), so a turn posted on either copy is never lost; the hidden flag set when
+// any row carries it, at its latest time (hiding lasts until the owner unhides, and no
+// row's lack of the flag unhides another's); the owner's add, the latest; the
+// creation time, the earliest. base's own owner state counts as one of the rows.
 func OwnerStateOf(base WorkItem, rows []WorkItem) WorkItem {
 	out := base
-	for _, r := range rows {
-		switch {
-		case len(r.Thread) > len(out.Thread),
-			len(r.Thread) == len(out.Thread) && r.ThreadReadAt.After(out.ThreadReadAt):
-			out.Thread, out.ThreadReadAt, out.ThreadReadThrough = r.Thread, r.ThreadReadAt, r.ThreadReadThrough
+	all := append([]WorkItem{base}, rows...)
+	longest := 0
+	for i, r := range all {
+		if len(r.Thread) > len(all[longest].Thread) {
+			longest = i
 		}
+	}
+	out.Thread, out.ThreadReadThrough, out.ThreadReadAt = all[longest].Thread, all[longest].ThreadReadThrough, all[longest].ThreadReadAt
+	cursors := []string{out.ThreadReadThrough}
+	for i, r := range all {
+		if i == longest || len(r.Thread) == 0 && r.ThreadReadThrough == "" && r.ThreadReadAt.IsZero() {
+			continue
+		}
+		var appended bool
+		out.Thread, appended = mergeThreads(out.Thread, r.Thread)
+		if r.ThreadReadThrough != "" && (!appended || !strings.HasPrefix(r.ThreadReadThrough, "pos:")) {
+			cursors = append(cursors, r.ThreadReadThrough) // a position key moved with an appended block names nothing
+		}
+		if out.ThreadReadThrough == "" && out.ThreadReadAt.IsZero() {
+			out.ThreadReadAt = r.ThreadReadAt
+		}
+	}
+	// The read cursor: the merged thread is read only if some copy's cursor names its
+	// latest reply; otherwise the base's cursor stands, and the reply shows unread
+	// (never marking unseen turns read).
+	if latest := out.LatestReplyKey(); latest != "" && slices.Contains(cursors, latest) {
+		out.ThreadReadThrough = latest
+	}
+	for _, r := range rows {
 		if r.Meta.HiddenAt.After(out.Meta.HiddenAt) {
 			out.Meta.HiddenAt = r.Meta.HiddenAt
 		}
@@ -118,6 +142,54 @@ func OwnerStateOf(base WorkItem, rows []WorkItem) WorkItem {
 	}
 	SyncAddedReason(&out)
 	return out
+}
+
+// mergeThreads returns base with every turn of other it lacks, and whether those were
+// appended as a block. A turn is matched by its ID, or, stored before turns had IDs,
+// by its role, content and time. When every turn involved has an ID, the missing
+// turns are interleaved by time, each thread keeping its own order (the order turns
+// landed in, which replies rely on); otherwise they are appended after base in their
+// own order, since a turn without an ID is keyed by its position (TurnKey) and
+// answered by the turn after it, so base's positions and the block's pairs stay as
+// they were.
+func mergeThreads(base, other []Message) ([]Message, bool) {
+	sig := func(m Message) string {
+		if m.ID != "" {
+			return "id:" + m.ID
+		}
+		return m.Role + "\x00" + m.At.UTC().Format(time.RFC3339Nano) + "\x00" + m.Content
+	}
+	have := make(map[string]bool, len(base))
+	allIDs := true
+	for _, m := range base {
+		have[sig(m)] = true
+		allIDs = allIDs && m.ID != ""
+	}
+	var missing []Message
+	for _, m := range other {
+		if !have[sig(m)] {
+			missing = append(missing, m)
+			allIDs = allIDs && m.ID != ""
+		}
+	}
+	if len(missing) == 0 {
+		return base, false
+	}
+	if !allIDs {
+		return append(slices.Clone(base), missing...), true
+	}
+	out := make([]Message, 0, len(base)+len(missing))
+	i, j := 0, 0
+	for i < len(base) || j < len(missing) {
+		if j == len(missing) || i < len(base) && !missing[j].At.Before(base[i].At) {
+			out = append(out, base[i])
+			i++
+		} else {
+			out = append(out, missing[j])
+			j++
+		}
+	}
+	return out, false
 }
 
 func findArchive(items []WorkItem, it WorkItem) (WorkItem, bool) {

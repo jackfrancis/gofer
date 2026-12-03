@@ -138,7 +138,10 @@ unknown identity stays and the hit is dropped), and an unconfirmed close is held
 stored. The draft exclusion applies only to items the owner did not add, matched by
 immutable issue ID (`agent.addedIssues`). A read of an added item that names
 another issue ID displaces the stored row without recording the other item's state
-on it, and one at a renamed repository's new path settles the search's observation
+on it; where a direct read of the fetch settled that path to the same other item
+(closed, `github.Fetch.Closed`), it is a later copy of that item, kept when newer
+(`agent.withOtherReads`: a merge confirmed after the close is recorded, so a stale
+open hit cannot resurface it), and one at a renamed repository's new path settles the search's observation
 there, a hit or another contributor's draft, by the same order
 (`agent.withMovedReads`); the read proves where the item is even when its state is
 older, and relocation weighs it against the stored row. Several stages can each
@@ -247,14 +250,18 @@ row with its conversation and stores the item as new, never writing one item's
 fields onto another, unless the item was itself archived from that path
 (`OwnerArchives`): then, as the merge brings a returning item back, its archives'
 owner state comes home and the archives keep none of it. Both restore every piece
-of owner state from the archive that holds it (`OwnerArchives`, `OwnerStateOf`:
-the conversation with its read cursor from the one holding the thread, the hidden
-flag from any that carries it, the add the latest, the creation time the
-earliest), never one archive whole: an item archived before GitHub's issue ID was
-recorded and again after it has two archive keys, often at one GitHub version, and
-the conversation may sit on one while the owner hid the other from its read-only
-page. Archiving onto a key that already keeps owner state gathers it in
-(`archiveOver`), so no archiving overwrites a conversation. The add records the GitHub version it read open (`WorkItem.AddedSeen`, which ingest compares states
+of owner state from the archives that hold it (`OwnerArchives`, `OwnerStateOf`:
+the conversation is every turn any archive holds, merged by turn ID, or role,
+content and time for a turn stored before IDs (`mergeThreads`: turns with IDs
+interleave by time, each thread keeping its order; otherwise the missing turns
+are appended as a block, so position keys and legacy reply pairs stand), read only
+if some copy's cursor names the merged latest reply; the hidden flag from any that
+carries it; the add the latest; the creation time the earliest), never one archive
+whole: an item archived before GitHub's issue ID was recorded and again after it
+has two archive keys, often at one GitHub version, and each may hold turns the
+other lacks, or a hidden flag the owner set on its read-only page. Archiving onto a
+key that already keeps owner state gathers it in (`archiveOver`), so no archiving
+overwrites a conversation. The add records the GitHub version it read open (`WorkItem.AddedSeen`, which ingest compares states
 with; its GitHub fields carry no update time, so the refresh always writes its own).
 `WorkItem.AddedAt` is the owner's state:
 `MergeRunItems` keeps the stored one and clears a run's claim, so no run adds or
