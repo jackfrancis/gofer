@@ -308,7 +308,7 @@ func TestLiveRunsFollowAMovedTurnByItsID(t *testing.T) {
 // RunUndecided names only the turns whose pending state a run can change: an
 // unanswered turn past the window, or a refused one. A younger turn is pending
 // whatever its run does, so a caller asks the backend nothing for it; an answered or
-// noticed turn is settled. AwaitsRun applies the same rules to one run, with
+// noticed turn is settled. RunAwaited applies the same rules to each run, with
 // LiveRuns' rule for whose run it is.
 func TestRunUndecidedSkipsTurnsAgeDecides(t *testing.T) {
 	now := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
@@ -324,16 +324,20 @@ func TestRunUndecidedSkipsTurnsAgeDecides(t *testing.T) {
 	if got := it.RunUndecided(now, after); len(got) != 1 || !got["stuck"] {
 		t.Fatalf("RunUndecided = %v, want only the unanswered turn past the window", got)
 	}
-	if !it.AwaitsRun(now, after, TurnRef{Item: "a", Turn: "stuck"}) || !it.AwaitsRun(now, after, TurnRef{Item: "moved-from", Turn: "stuck"}) {
+	awaited := it.RunAwaited(now, after)
+	if !awaited(TurnRef{Item: "a", Turn: "stuck"}) || !awaited(TurnRef{Item: "moved-from", Turn: "stuck"}) {
 		t.Error("a run answering the undecided turn, here or before a move, is not asked about")
 	}
-	if it.AwaitsRun(now, after, TurnRef{Item: "a", Turn: "fresh"}) {
+	if awaited(TurnRef{Item: "a", Turn: "fresh"}) {
 		t.Error("a run answering a turn age already decides is asked about")
 	}
 
 	young := WorkItem{ID: "b", Thread: []Message{{ID: "q", Role: RoleUser, Content: "q", At: now.Add(-time.Minute)}}}
 	if got := young.RunUndecided(now, after); got != nil {
 		t.Fatalf("a young turn needs a backend call: %v", got)
+	}
+	if young.RunAwaited(now, after)(TurnRef{Item: "b", Turn: "q"}) {
+		t.Fatal("a young turn's run is asked about")
 	}
 	young.Thread[0].Attempt, young.Thread[0].Refused, young.Thread[0].RefusedAttempt = "a1", true, "a1"
 	if got := young.RunUndecided(now, after); !got["q"] {

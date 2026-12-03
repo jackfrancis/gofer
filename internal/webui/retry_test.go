@@ -482,7 +482,8 @@ func TestThreadRetryRefusedAfterDisconnect(t *testing.T) {
 
 // turnPipeline is a recordPipeline that reports the owner's runs still answering a
 // turn (TurnProber), as ingest.Ingestor does: running is what the backend would
-// report; local, what gofer knows without asking (LocalRunningTurns).
+// report; local, what gofer knows without asking (LocalRunningTurns). RunningTurns
+// asks about the runs its probe filter accepts and reports the rest as local does.
 type turnPipeline struct {
 	*recordPipeline
 	running []worklist.TurnRef
@@ -493,12 +494,17 @@ type turnPipeline struct {
 
 func (p *turnPipeline) LocalRunningTurns(string) []worklist.TurnRef { return p.local }
 
-func (p *turnPipeline) RunningTurns(_ context.Context, _ string, want func(worklist.TurnRef) bool) []worklist.TurnRef {
+func (p *turnPipeline) RunningTurns(_ context.Context, _ string, probe func(worklist.TurnRef) bool) []worklist.TurnRef {
 	p.probes++
 	var out []worklist.TurnRef
 	for _, ref := range p.running {
-		if want(ref) {
+		if probe(ref) {
 			p.asked = append(p.asked, ref)
+			out = append(out, ref)
+		}
+	}
+	for _, ref := range p.local {
+		if !probe(ref) {
 			out = append(out, ref)
 		}
 	}
@@ -587,16 +593,16 @@ func TestThreadAsksTheBackendOnlyWhenAgeCannotDecide(t *testing.T) {
 			t.Fatalf("a fresh turn must show the working cue, got:\n%s", page)
 		}
 	}
-	if pipe.probes != 0 {
-		t.Fatalf("a fresh turn's renders asked the backend %d times", pipe.probes)
+	if len(pipe.asked) != 0 {
+		t.Fatalf("a fresh turn's renders asked the backend about %v", pipe.asked)
 	}
 
 	now = now.Add(10 * time.Minute)
 	if page := openThread(t, h, "pr1"); !strings.Contains(page, "zz-pending") {
 		t.Fatalf("a turn past the window whose run is going must still wait, got:\n%s", page)
 	}
-	if pipe.probes != 1 || len(pipe.asked) != 1 || pipe.asked[0] != (worklist.TurnRef{Item: "pr1", Turn: "so"}) {
-		t.Fatalf("past the window the page must ask about this turn's run only: %d calls, asked %v", pipe.probes, pipe.asked)
+	if len(pipe.asked) != 1 || pipe.asked[0] != (worklist.TurnRef{Item: "pr1", Turn: "so"}) {
+		t.Fatalf("past the window the page must ask about this turn's run only, asked %v", pipe.asked)
 	}
 }
 
@@ -654,4 +660,92 @@ func TestBulkActionsSkipAReviewStillRunning(t *testing.T) {
 			t.Fatalf("with no run going, Review all must ask again: %+v", pipe.turns)
 		}
 	})
+}
+
+// tickingClock returns base, then base plus step for each later call: a request whose
+// reads take time, so a turn just under reviewStaleAfter crosses it mid-request.
+func tickingClock(base time.Time, step time.Duration) func() time.Time {
+	n := 0
+	return func() time.Time {
+		t := base.Add(time.Duration(n) * step)
+		n++
+		return t
+	}
+}
+
+// One clock judges a request: a turn just under reviewStaleAfter when the request
+// decides which runs to ask about is judged at that same moment, however long the
+// reads after it take. The thread keeps waiting (no Retry, polling on), and a 2nd
+// opinion posted then dispatches nothing while the first is pending.
+func TestOneClockJudgesARequest(t *testing.T) {
+	base := retryNow
+	almost := base.Add(-(reviewStaleAfter - 5*time.Millisecond))
+
+	t.Run("thread", func(t *testing.T) {
+		store := worklist.NewMemoryStore()
+		it := reviewedWithSecondOpinion("pr1", base)
+		it.Thread[2].At = almost
+		store.Seed("u1", it)
+		pipe := &turnPipeline{recordPipeline: &recordPipeline{}}
+		h := New(fakeSessions{&session.User{ID: "u1"}}, store, pipe, nil, true, retryOptions)
+		h.now = tickingClock(base, 10*time.Millisecond)
+		if page := openThread(t, h, "pr1"); strings.Contains(page, retryForm) || !strings.Contains(page, "zz-pending") {
+			t.Fatalf("a turn young when the request began must still be pending, got:\n%s", page)
+		}
+	})
+
+	t.Run("second opinion", func(t *testing.T) {
+		store := worklist.NewMemoryStore()
+		it := reviewedWithSecondOpinion("pr1", base)
+		it.Thread[2].At = almost
+		store.Seed("u1", it)
+		pipe := &turnPipeline{recordPipeline: &recordPipeline{}}
+		h := New(fakeSessions{&session.User{ID: "u1"}}, store, pipe, nil, true, retryOptions)
+		h.now = tickingClock(base, 10*time.Millisecond)
+		req := httptest.NewRequest(http.MethodPost, "/items/second-opinion", strings.NewReader("id=pr1&choice=c1|alt"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		h.SecondOpinion(httptest.NewRecorder(), req)
+		if len(pipe.turns) != 0 || len(storedItem(t, store, "pr1").Thread) != 3 {
+			t.Fatalf("a 2nd opinion was dispatched while one young at the request's start was pending: %+v", pipe.turns)
+		}
+	})
+}
+
+// getFailStore fails its next fails Get calls, then reads as the store it wraps.
+type getFailStore struct {
+	worklist.Store
+	fails int
+}
+
+func (s *getFailStore) Get(ctx context.Context, ownerID, id string) (worklist.WorkItem, bool, error) {
+	if s.fails > 0 {
+		s.fails--
+		return worklist.WorkItem{}, false, errors.New("transient read failure")
+	}
+	return s.Store.Get(ctx, ownerID, id)
+}
+
+// When the item cannot be read before the backend would be asked, nothing is asked
+// and gofer's own records of the owner's runs decide: a 2nd opinion still running
+// past reviewStaleAfter holds off another, whose new turn no gate could share.
+func TestReadFailureKeepsLocalRuns(t *testing.T) {
+	now := retryNow
+	mem := worklist.NewMemoryStore()
+	mem.Seed("u1", reviewedWithSecondOpinion("pr1", now))
+	store := &getFailStore{Store: mem, fails: 1}
+	pipe := &turnPipeline{recordPipeline: &recordPipeline{}, local: []worklist.TurnRef{{Item: "pr1", Turn: "so"}}}
+	h := New(fakeSessions{&session.User{ID: "u1"}}, store, pipe, nil, true, retryOptions)
+	h.now = func() time.Time { return now }
+	req := httptest.NewRequest(http.MethodPost, "/items/second-opinion", strings.NewReader("id=pr1&choice=c1|alt"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.SecondOpinion(httptest.NewRecorder(), req)
+	if store.fails != 0 {
+		t.Fatal("the preliminary read was not attempted")
+	}
+	if len(pipe.turns) != 0 || len(storedItem(t, mem, "pr1").Thread) != 3 {
+		t.Fatalf("a failed read let a second 2nd opinion through: %+v", pipe.turns)
+	}
+	if len(pipe.asked) != 0 {
+		t.Fatalf("with the item unread, the backend was asked about %v", pipe.asked)
+	}
 }

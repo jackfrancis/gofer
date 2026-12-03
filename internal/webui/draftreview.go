@@ -367,8 +367,8 @@ func (h *Handler) DraftReview(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 		return
 	}
-	win := h.replyWindow(r.Context(), user.ID, id)
 	now := h.now().UTC()
+	runs := h.replyRuns(r.Context(), user.ID, id, now)
 	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleUser, Content: draftReviewPrompt, Kind: worklist.KindDraftReviewRequest, At: now}
 	appended := false
 	err := h.store.Update(r.Context(), user.ID, func(current []worklist.WorkItem) ([]worklist.WorkItem, error) {
@@ -377,7 +377,7 @@ func (h *Handler) DraftReview(w http.ResponseWriter, r *http.Request) {
 			if current[i].ID != id {
 				continue
 			}
-			if !draftable(current[i], now, win, redraft) {
+			if !draftable(current[i], now, runs.Window(current[i], reviewStaleAfter), redraft) {
 				return nil, nil // a stale page: no review yet, a reply in flight, a draft already last, or off the radar
 			}
 			req := msg
@@ -421,8 +421,8 @@ func (h *Handler) ReviewAgain(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, back+threadEnd, http.StatusSeeOther)
 		return
 	}
-	win := h.replyWindow(r.Context(), user.ID, id)
 	now := h.now().UTC()
+	runs := h.replyRuns(r.Context(), user.ID, id, now)
 	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleUser, Kind: worklist.KindReviewRequest, Content: reviewAgainPrompt, At: now}
 	if action != reviewAgain {
 		msg.Content = reviewPrompt
@@ -440,6 +440,7 @@ func (h *Handler) ReviewAgain(w http.ResponseWriter, r *http.Request) {
 			if it.ID != id {
 				continue
 			}
+			win := runs.Window(it, reviewStaleAfter)
 			again := againReviewable(it, now, win)
 			first := firstReviewable(it, now, win)
 			switch action {

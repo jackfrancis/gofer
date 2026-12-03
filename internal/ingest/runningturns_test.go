@@ -63,8 +63,8 @@ func turns(refs []worklist.TurnRef) map[string]string {
 // RunningTurns names the owner's runs still answering a turn, as the backend reports
 // them: a slow run past the thread's heuristic window is still waited for, while one
 // that ended (failed or succeeded) is not, and is not asked about again. Another
-// owner's runs never count, and a run want refuses is neither asked about nor
-// listed.
+// owner's runs never count, and a run the probe filter refuses is not asked about
+// but reported from what gofer already knows.
 func TestRunningTurnsFollowsTheBackend(t *testing.T) {
 	ctx := context.Background()
 	d := &statusDispatcher{phases: map[string]string{}}
@@ -89,10 +89,13 @@ func TestRunningTurnsFollowsTheBackend(t *testing.T) {
 	if len(got) != 3 || got["t1"] != "item-a" || got["t2"] != "item-a" || got["t3"] != "item-b" {
 		t.Fatalf("running turns of github:1 = %v, want t1, t2 (item-a) and t3 (item-b)", got)
 	}
+	// A run the probe filter leaves out is not asked about, and is reported from what
+	// gofer already knows: run-2 ended unobserved, so it still counts.
+	d.set("run-2", "Failed")
 	reads := d.reads
 	onlyB := func(r worklist.TurnRef) bool { return r.Item == "item-b" }
-	if got := turns(ig.RunningTurns(ctx, "github:1", onlyB)); len(got) != 1 || got["t3"] != "item-b" || d.reads != reads+1 {
-		t.Fatalf("want filtered to item-b = %v after %d status reads, want t3 after one", got, d.reads-reads)
+	if got := turns(ig.RunningTurns(ctx, "github:1", onlyB)); len(got) != 3 || d.reads != reads+1 {
+		t.Fatalf("probing item-b only = %v after %d status reads, want all three after one", got, d.reads-reads)
 	}
 
 	d.set("run-1", "Succeeded")

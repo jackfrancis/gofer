@@ -898,16 +898,17 @@ func (r LiveRuns) Window(w WorkItem, after time.Duration) Window {
 	return win
 }
 
-// AwaitsRun reports whether a run answering ref could change w's pending state at
-// now under after (RunUndecided), so a caller asks the backend about that run only:
-// ref names, by the rules LiveRuns.Window follows, a turn of w that age alone does
-// not decide.
-func (w WorkItem) AwaitsRun(now time.Time, after time.Duration, ref TurnRef) bool {
+// RunAwaited returns the filter a caller passes when asking the backend about the
+// owner's runs: true for a run whose answer can change w's pending state at now
+// under after, one naming (by the rules LiveRuns.Window follows) a turn age alone
+// does not decide (RunUndecided). The set is built once, here, so each candidate run
+// costs a lookup. With no such turn it accepts nothing, and the caller asks the
+// backend nothing.
+func (w WorkItem) RunAwaited(now time.Time, after time.Duration) func(TurnRef) bool {
 	undecided := w.RunUndecided(now, after)
-	if !undecided[ref.Turn] {
-		return false
+	return func(ref TurnRef) bool {
+		return undecided[ref.Turn] && (ref.Item == w.ID || movableTurn(ref.Turn))
 	}
-	return ref.Item == w.ID || movableTurn(ref.Turn)
 }
 
 // RunUndecided returns the keys of w's user turns whose pending state whether a run

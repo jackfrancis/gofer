@@ -970,17 +970,15 @@ func (i *Ingestor) LocalRunningTurns(ownerID string) []worklist.TurnRef {
 }
 
 // RunningTurns is LocalRunningTurns, asking the backend (Dispatcher.Status, once per
-// call) about each run want accepts and leaving out the others, so a thread asks
-// only about the runs that can change what it shows. A run seen ended is left out; a
-// failed status read counts it, as a refresh's does: the run may still answer, and
-// its deadline bounds the wait.
-func (i *Ingestor) RunningTurns(ctx context.Context, ownerID string, want func(worklist.TurnRef) bool) []worklist.TurnRef {
+// call) about each run probe accepts, so a thread asks only about the runs that can
+// change what it shows; every other run is reported from what gofer already knows,
+// as LocalRunningTurns reports it. A probed run seen ended is left out; a failed
+// status read counts it, as a refresh's does: the run may still answer, and its
+// deadline bounds the wait.
+func (i *Ingestor) RunningTurns(ctx context.Context, ownerID string, probe func(worklist.TurnRef) bool) []worklist.TurnRef {
 	var out []worklist.TurnRef
 	for _, c := range i.converseCandidates(ownerID) {
-		if !want(c.ref) {
-			continue
-		}
-		if !c.pending {
+		if probe(c.ref) && !c.pending {
 			if failed, succeeded, _, err := i.probeRun(ctx, c.key); err == nil && (failed || succeeded) {
 				continue
 			}

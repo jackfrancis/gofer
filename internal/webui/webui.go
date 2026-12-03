@@ -357,7 +357,7 @@ type pageData struct {
 	RefreshRefused           bool                      // the item refresh this page returned from was refused by the backend (refreshRefused)
 	RefreshingItem           string                    // the item an in-flight one-item refresh covers, if any (ItemRefresher.LocalItemRefresh)
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
-	ReplyStalled             bool                      // a pending reply has not arrived within its window (replyWindow) (thread view)
+	ReplyStalled             bool                      // a pending reply has not arrived within its window (replyRuns) (thread view)
 	StalledTurn              string                    // the stalled turn's key, which the Retry form names; "" offers no Retry (thread view)
 	RetryOptions             []ModelOption             // the models Retry may use (retryChoices); a picker when more than one
 	RetryRefused             bool                      // the last Retry was refused by the backend, so no run started
@@ -450,8 +450,10 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 	rr := h.readRefresh(r, user)
 	// Also before the item: a run seen answering a turn here that ends before the
 	// read has its answer in the item read, so the page never calls an answered turn
-	// stalled.
-	win := h.replyWindow(r.Context(), user.ID, id)
+	// stalled. One clock decides both which runs to ask about and what the item read
+	// shows, so no turn crosses reviewStaleAfter between them.
+	now := h.now().UTC()
+	runs := h.replyRuns(r.Context(), user.ID, id, now)
 	items, err := h.store.List(r.Context(), user.ID)
 	if err != nil {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -499,7 +501,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			data.RefreshRefused = r.URL.Query().Get(refreshRefused) != ""
 			data.SecondOpinionEnabled = h.secondOpinionEnabled() && len(data.SecondOpinionOptions) > 0
 			data.SignInRequired = h.signInRequired(r, user)
-			now := h.now().UTC()
+			win := runs.Window(it, reviewStaleAfter) // the item as read, at the probe's clock
 			if threadReadOnly(it) {
 				// A hidden item is read-only until the owner unhides it, and an archive
 				// always: no new turn, retry, review panel or turn hiding (appendTurn,
@@ -786,9 +788,10 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A turn a run is still answering is not offered for retry, however old (the
-	// page waits for it); read before the store, as the page reads it.
-	win := h.replyWindow(r.Context(), user.ID, id)
+	// page waits for it); read before the store, as the page reads it, at the clock
+	// the turn is judged by.
 	at := h.now().UTC()
+	runs := h.replyRuns(r.Context(), user.ID, id, at)
 	choice := strings.TrimSpace(r.FormValue("choice"))
 	var (
 		turn        string
@@ -802,6 +805,7 @@ func (h *Handler) ThreadRetry(w http.ResponseWriter, r *http.Request) {
 			if it.ID != id {
 				continue
 			}
+			win := runs.Window(it, reviewStaleAfter)
 			i, ok := it.RetryableTurn(at, win)
 			if !ok || it.TurnKey(i) != want {
 				// Not the last turn: it may be a consensus synthesis a later Discuss turn
@@ -1211,7 +1215,7 @@ const independentReviewPrompt = worklist.IndependentReviewPrompt
 // It is a heuristic for a run gofer knows nothing about: a turn a run is still
 // answering waits whatever its age, up to the run's deadline, since a slow model can
 // take longer than this. An item's own pages (the thread and its forms) ask the
-// backend about the runs that can change what they show (replyWindow); the radar's
+// backend about the runs that can change what they show (replyRuns); the radar's
 // counts and bulk actions judge every item by what gofer already knows of the
 // owner's runs (liveRuns), so a review still running is never dispatched again
 // under a new turn. A run gofer has no record of (after a restart) is left to this
@@ -1219,17 +1223,14 @@ const independentReviewPrompt = worklist.IndependentReviewPrompt
 // store keeps the first answer and drops any other (worklist.AppendReply).
 const reviewStaleAfter = 5 * time.Minute
 
-// staleWindow is reviewStaleAfter with no run's state, for an item gofer can tell
-// nothing more about.
-var staleWindow = worklist.StaleAfter(reviewStaleAfter)
-
 // TurnProber optionally reports the owner's github-converse runs still answering a
 // turn (ingest.Ingestor): LocalRunningTurns from what gofer already knows, and
-// RunningTurns asking the backend about each run want accepts. A Pipeline without it
-// leaves every pending turn to reviewStaleAfter.
+// RunningTurns asking the backend about each run probe accepts (the others as
+// LocalRunningTurns reports them). A Pipeline without it leaves every pending turn
+// to reviewStaleAfter.
 type TurnProber interface {
 	LocalRunningTurns(ownerID string) []worklist.TurnRef
-	RunningTurns(ctx context.Context, ownerID string, want func(worklist.TurnRef) bool) []worklist.TurnRef
+	RunningTurns(ctx context.Context, ownerID string, probe func(worklist.TurnRef) bool) []worklist.TurnRef
 }
 
 // liveRuns is the owner's runs still answering a turn as gofer already knows them,
@@ -1242,30 +1243,28 @@ func (h *Handler) liveRuns(ownerID string) worklist.LiveRuns {
 	return worklist.LiveRuns{}
 }
 
-// replyWindow is the window an item's own page or form judges its pending turns by:
-// reviewStaleAfter, and the turns of the item a run is still answering, including
-// one its conversation moved to from another item ID (worklist.LiveRuns.Window). It
-// reads the item first and asks the backend (within statusTimeout) only about runs
-// that can change the result: a run answering a turn age alone does not decide
-// (worklist.WorkItem.AwaitsRun). A younger turn is pending whatever its run does,
-// so most renders make no backend call. The caller reads the store again after this,
-// so a run seen running here that ends before that read has its answer in it.
-func (h *Handler) replyWindow(ctx context.Context, ownerID, itemID string) worklist.Window {
+// replyRuns is the owner's runs still answering a turn, as an item's own page or
+// form reads them: from what gofer already knows (liveRuns), except that it reads
+// the item first and asks the backend (within statusTimeout) about the runs whose
+// answer can change that item's pending state at now (WorkItem.RunAwaited: a run
+// answering a turn age alone does not decide). A younger turn is pending whatever
+// its run does, so most renders make no backend call; if the item cannot be read,
+// nothing is asked and gofer's own records stand, which count any run not seen to
+// end. The caller judges the item it reads from the store AFTER this, at the same
+// now (LiveRuns.Window): a run seen running here that ends before that read has its
+// answer in it, and no turn crosses reviewStaleAfter between the two.
+func (h *Handler) replyRuns(ctx context.Context, ownerID, itemID string, now time.Time) worklist.LiveRuns {
 	p, ok := h.pipeline.(TurnProber)
 	if !ok {
-		return staleWindow
+		return worklist.LiveRuns{}
 	}
-	it, found, err := h.store.Get(ctx, ownerID, itemID)
-	now := h.now().UTC()
-	if err != nil || !found || len(it.RunUndecided(now, reviewStaleAfter)) == 0 {
-		return staleWindow
+	probe := func(worklist.TurnRef) bool { return false }
+	if it, found, err := h.store.Get(ctx, ownerID, itemID); err == nil && found {
+		probe = it.RunAwaited(now, reviewStaleAfter)
 	}
 	ctx, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
-	runs := p.RunningTurns(ctx, ownerID, func(ref worklist.TurnRef) bool {
-		return it.AwaitsRun(now, reviewStaleAfter, ref)
-	})
-	return worklist.NewLiveRuns(runs).Window(it, reviewStaleAfter)
+	return worklist.NewLiveRuns(p.RunningTurns(ctx, ownerID, probe))
 }
 
 // undoRetryTimeout bounds putting back a refused retry's turn (ThreadRetry), which
@@ -1408,12 +1407,12 @@ func (h *Handler) SecondOpinion(w http.ResponseWriter, r *http.Request) {
 	// update, so it always differs from the first reviewer even if a review landed
 	// since the page rendered (panelChoices). The consensus synthesis is chained by the
 	// agent plane once there are reviews to compare.
-	win := h.replyWindow(r.Context(), user.ID, id)
 	at := h.now().UTC()
+	runs := h.replyRuns(r.Context(), user.ID, id, at)
 	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleUser, Content: independentReviewPrompt, Kind: worklist.KindReviewRequest, At: at}
 	var opt ModelOption
 	ready := func(it worklist.WorkItem) bool {
-		if it.ReplyPending(at, win) {
+		if it.ReplyPending(at, runs.Window(it, reviewStaleAfter)) {
 			return false
 		}
 		choices := h.panelChoices(it)

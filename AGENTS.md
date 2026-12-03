@@ -533,12 +533,17 @@ Wired on the web-tier side; they define what a runtime must respect:
   read before the store with no backend call (`webui.liveRuns`), so a review still
   running is never asked again under a new turn, which no dispatch gate could share,
   and the count and the action agree. An item's own page and forms (the thread,
-  Retry, 2nd opinion, review, draft) use `webui.replyWindow`, BEFORE their store read:
+  Retry, 2nd opinion, review, draft) use `webui.replyRuns`, BEFORE their store read:
   it reads the item and asks the backend (`RunningTurns`, `Dispatcher.Status`, a
   failed read counting the run) only about runs whose answer can change the result
-  (`WorkItem.RunUndecided`, `AwaitsRun`: an unanswered turn past the window or
-  refused), so a fresh turn's renders make no backend call. Converse records are in
-  memory, so after a restart the heuristic decides alone. Never judge a thread's
+  (`WorkItem.RunAwaited`, over `RunUndecided`: an unanswered turn past the window or
+  refused), reporting every other run from gofer's records, so a fresh turn's renders
+  make no backend call, and a failed item read asks nothing and leaves those records
+  to decide (never the age alone). It returns the runs, not a window: the caller
+  builds the window (`LiveRuns.Window`) against the item its own store read returns,
+  and judges it at the one `now` it passed in, captured before the probe, so no turn
+  crosses the window between choosing what to ask and deciding. Converse records are
+  in memory, so after a restart the heuristic decides alone. Never judge a thread's
   pending state by the turn's age alone.
 - The read cursor (`WorkItem.ThreadReadThrough`) is the key of the newest agent
   turn the owner has seen, never a time: reply times are stamped by the run and
