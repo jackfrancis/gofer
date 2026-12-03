@@ -139,9 +139,11 @@ stored. The draft exclusion applies only to items the owner did not add, matched
 immutable issue ID (`agent.addedIssues`). A read of an added item that names
 another issue ID displaces the stored row without recording the other item's state
 on it; where a direct read of the fetch settled that path to the same other item
-(closed, `github.Fetch.Closed`), it is a later copy of that item, kept when newer
-(`agent.withOtherReads`: a merge confirmed after the close is recorded, so a stale
-open hit cannot resurface it), and one at a renamed repository's new path settles the search's observation
+(closed, `github.Fetch.Closed`, after a search returned it), it is a later copy of
+that item, kept when newer (`agent.withOtherReads`: a merge confirmed after the
+close replaces it, so a stale open hit cannot resurface it; a reopen joins the hits
+with the relationships both copies prove; nothing of the added item moves to it),
+and one at a renamed repository's new path settles the search's observation
 there, a hit or another contributor's draft, by the same order
 (`agent.withMovedReads`); the read proves where the item is even when its state is
 older, and relocation weighs it against the stored row. Several stages can each
@@ -251,11 +253,18 @@ fields onto another, unless the item was itself archived from that path
 (`OwnerArchives`): then, as the merge brings a returning item back, its archives'
 owner state comes home and the archives keep none of it. Both restore every piece
 of owner state from the archives that hold it (`OwnerArchives`, `OwnerStateOf`:
-the conversation is every turn any archive holds, merged by turn ID, or role,
-content and time for a turn stored before IDs (`mergeThreads`: turns with IDs
-interleave by time, each thread keeping its order; otherwise the missing turns
-are appended as a block, so position keys and legacy reply pairs stand), read only
-if some copy's cursor names the merged latest reply; the hidden flag from any that
+the conversation is every turn any archive holds, once (`mergeConversations`):
+each copy is first made self-describing (`selfKeyed`: a turn stored before IDs gets
+a stable ID, the same in every copy, and every position reference in its copy, a
+reply's `ReplyTo`, a synthesis request's `Reviews`, the read cursor, names it, as do
+the links positions implied, a legacy reply's question and a legacy synthesis
+request's reviews); then each copy is spliced in its own order (`spliceThread`: a
+missing turn goes after the turn before it in its copy and past unrelated turns no
+later than it, so a reply follows its question whatever a retry did to a turn's
+time), a turn both hold keeps a hide either copy made (`reconcileTurn`), a
+merged-in copy's visibility revisions move past the thread's, and a draft-review
+request stops claiming to know what changed since it was saved (`ReadRevKnown`);
+read only if some copy's cursor names the merged latest reply; the hidden flag from any that
 carries it; the add the latest; the creation time the earliest), never one archive
 whole: an item archived before GitHub's issue ID was recorded and again after it
 has two archive keys, often at one GitHub version, and each may hold turns the

@@ -250,30 +250,42 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 	return out
 }
 
-// withOtherReads returns closed, the paths a direct read of the fetch settled to a
-// closed item (github.Fetch.Closed), with each of others (readAdded's reads that found
-// another item at an added item's path) that names the same GitHub item there and is
-// newer by the one order (newerState): a later direct read of that item, such as a
-// merge confirmed after the close, which a stale open hit could otherwise undo. One
-// that names an item the fetch did not settle there is no evidence that item is the
-// owner's work, and changes nothing. Nothing of the added item is carried to it
-// (confirmedClosures reconciles it by its own issue ID). A read showing the item open
-// again leaves the settled close as it is: only a hit makes it the owner's work.
-// The input map is not changed.
-func withOtherReads(closed map[string]worklist.WorkItem, others []worklist.WorkItem) map[string]worklist.WorkItem {
-	var out map[string]worklist.WorkItem
+// withOtherReads weighs others (readAdded's reads that found another item at an added
+// item's path) against closed, the paths a direct read of the fetch settled to a
+// closed item (github.Fetch.Closed) after a search returned it: a read naming the same
+// GitHub item there that is newer by the one order (newerState) is a later direct
+// read of it. Closed or merged, it replaces the settled close (a merge confirmed
+// after the close, which a stale open hit could otherwise undo); open, the item was
+// reopened since, and it leaves closed for the hits (reopened), carrying the
+// relationships both copies prove, as an open hit of that item, since the search
+// that matched it is the evidence it is the owner's work. A read naming an item the
+// fetch did not settle there is no such evidence, and changes nothing. Nothing of the
+// added item is carried to it (its reason is dropped; ingest reconciles the item by
+// its own issue ID). The input map is not changed.
+func withOtherReads(closed map[string]worklist.WorkItem, others []worklist.WorkItem) (map[string]worklist.WorkItem, []worklist.WorkItem) {
+	out, cloned := closed, false
+	var reopened []worklist.WorkItem
 	for _, o := range others {
 		c, ok := closed[o.ID]
-		if !ok || !sameItem(o, c) || !isClosed(o) || !newerState(o, c) {
+		if !ok || !sameItem(o, c) || !newerState(o, c) || !isClosed(o) && o.GitHub.State != "open" {
 			continue
 		}
-		if out == nil {
-			out = maps.Clone(closed)
+		if !cloned {
+			out, cloned = maps.Clone(closed), true
 		}
-		out[o.ID] = o
+		reasons := slices.DeleteFunc(slices.Clone(o.Signals.Reasons), func(r worklist.Reason) bool { return r == worklist.ReasonAdded })
+		for _, r := range c.Signals.Reasons {
+			if r != worklist.ReasonAdded && !slices.Contains(reasons, r) {
+				reasons = append(reasons, r)
+			}
+		}
+		o.Signals.Reasons = reasons
+		if isClosed(o) {
+			out[o.ID] = o
+			continue
+		}
+		delete(out, o.ID)
+		reopened = append(reopened, o)
 	}
-	if out == nil {
-		return closed
-	}
-	return out
+	return out, reopened
 }

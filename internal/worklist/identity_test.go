@@ -548,9 +548,9 @@ func TestReturnGathersOwnerStateFromEveryArchive(t *testing.T) {
 }
 
 // Two copies' conversations merge turn by turn: a turn either holds is kept once,
-// turns with IDs interleave by time with each thread's own order kept, turns stored
-// before IDs are appended as a block (base's positions unchanged), and the merged
-// thread reads as read only when a copy's cursor names its latest reply.
+// turns interleave by time with each thread's own order kept, turns stored before IDs
+// are given stable IDs with their links stated, and the merged thread reads as read
+// only when a copy's cursor names its latest reply.
 func TestOwnerStateOfMergesConversations(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	m := func(id, role string, min int, text string) Message {
@@ -583,7 +583,12 @@ func TestOwnerStateOfMergesConversations(t *testing.T) {
 	if want := []string{"old q", "old r", "new q"}; !slices.Equal(keys(got.Thread), want) {
 		t.Errorf("legacy merge %v, want %v", keys(got.Thread), want)
 	}
-	if got.ThreadReadThrough != "pos:1" || got.HasUnreadReply() {
-		t.Errorf("legacy cursor %q unread=%v, want pos:1 still naming the read reply", got.ThreadReadThrough, got.HasUnreadReply())
+	// Merging gives legacy turns stable IDs: the cursor follows the reply it named, and
+	// the legacy reply names its question rather than relying on position.
+	if got.ThreadReadThrough != got.Thread[1].ID || got.Thread[1].ID == "" || got.HasUnreadReply() {
+		t.Errorf("legacy cursor %q (reply %q) unread=%v, want the cursor still naming the read reply", got.ThreadReadThrough, got.Thread[1].ID, got.HasUnreadReply())
+	}
+	if got.Thread[0].ID == "" || got.Thread[1].ReplyTo != got.Thread[0].ID {
+		t.Errorf("legacy reply names %q, want its question %q", got.Thread[1].ReplyTo, got.Thread[0].ID)
 	}
 }
