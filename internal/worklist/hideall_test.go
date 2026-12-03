@@ -1,6 +1,7 @@
 package worklist
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -22,8 +23,8 @@ func TestHideAllHidesEveryVisibleTurn(t *testing.T) {
 	if !w.CanHideAll(now, window) {
 		t.Fatal("a thread with visible turns offers Hide all")
 	}
-	if n := w.HideAll(now, window); n != 4 {
-		t.Fatalf("HideAll hid %d turns, want 4 (every visible turn but the comment in flight)", n)
+	if !w.HideAll(now, window) {
+		t.Fatal("HideAll reports a change")
 	}
 	for _, m := range w.Thread {
 		switch m.ID {
@@ -41,12 +42,12 @@ func TestHideAllHidesEveryVisibleTurn(t *testing.T) {
 			}
 		}
 	}
-	if w.CanHideAll(now, window) || w.HideAll(now, window) != 0 {
-		t.Fatal("after Hide all, only the comment in flight is visible, and it cannot be hidden yet")
+	if w.CanHideAll(now, window) || w.HideAll(now, window) {
+		t.Fatal("after Hide all, only the comment in flight is visible, and it cannot be hidden yet: nothing changes")
 	}
 	// Once its post's window has passed, it can be.
 	later := now.Add(window)
-	if !w.CanHideAll(later, window) || w.HideAll(later, window) != 1 || !w.Thread[4].Hidden || w.Thread[4].HiddenRev != 4 {
+	if !w.CanHideAll(later, window) || !w.HideAll(later, window) || !w.Thread[4].Hidden || w.Thread[4].HiddenRev != 4 {
 		t.Fatalf("a comment past its window is hidden at the next revision, got %+v", w.Thread[4])
 	}
 	if (WorkItem{}).CanHideAll(now, window) {
@@ -117,13 +118,67 @@ func TestHideAllCoversQuestionAlreadyHidden(t *testing.T) {
 		{ID: "a2", Role: RoleAgent, ReplyTo: "q2", Content: "a2"},
 	}}
 	w.SetHidden(0, true)
-	if n := w.HideAll(now, time.Minute); n != 2 {
-		t.Fatalf("HideAll hid %d turns, want 2", n)
+	if !w.HideAll(now, time.Minute) || !w.Thread[1].Hidden || !w.Thread[2].Hidden {
+		t.Fatalf("HideAll hides the visible turns, got %+v", w.Thread)
 	}
 	if q := w.Thread[0]; !q.Hidden || q.HiddenRev != 1 || !q.HiddenByAll {
 		t.Fatalf("an already hidden question keeps its revision and is marked, got %+v", q)
 	}
 	if ok, _ := AppendReply(&w, "q1", Message{ID: "late", Content: "late"}); !ok || !w.Thread[3].Hidden {
 		t.Fatalf("a late answer to it lands hidden, got %+v", w.Thread[3])
+	}
+}
+
+// Marking a turn already hidden is a change to save: another tab may have hidden the
+// last visible turn just before Hide all ran.
+func TestHideAllReportsMarkOnlyChange(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	w := WorkItem{ID: "pr1", Thread: []Message{{ID: "q", Role: RoleUser, Content: "q", At: now.Add(-10 * time.Minute)}}}
+	w.SetHidden(0, true)
+	if !w.HideAll(now, time.Minute) || !w.Thread[0].HiddenByAll || w.Thread[0].HiddenRev != 1 {
+		t.Fatalf("a mark alone is a change, revision kept; got %+v", w.Thread[0])
+	}
+	if w.HideAll(now, time.Minute) {
+		t.Fatal("a second Hide all changes nothing")
+	}
+}
+
+// A run's read of a turn Hide all cleared holds no thread, so a runtime from before
+// the clear (or one that does not know the mark) finds nothing to answer, named or
+// as the latest user turn; a turn hidden on its own is still served, and so is
+// research's window.
+func TestReadItemWithholdsClearedTarget(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	mk := func(byAll bool) WorkItem {
+		return WorkItem{ID: "pr1", Type: TypePullRequest, Thread: []Message{
+			{ID: "q0", Role: RoleUser, Content: "q0", At: now.Add(-time.Hour)},
+			{ID: "a0", Role: RoleAgent, ReplyTo: "q0", Content: "a0", At: now.Add(-time.Hour)},
+			{ID: "q", Role: RoleUser, Content: "cleared question", At: now.Add(-10 * time.Minute), Hidden: true, HiddenRev: 1, HiddenByAll: byAll},
+		}}
+	}
+	ctx := context.Background()
+	for _, turn := range []string{"q", LatestUserTurn} {
+		store := NewMemoryStore()
+		store.Seed("u1", mk(true))
+		got, ok, err := ReadItem(ctx, store, "u1", "pr1", turn)
+		if err != nil || !ok {
+			t.Fatalf("%s: read failed (%v, %v)", turn, ok, err)
+		}
+		if len(got.Thread) != 0 {
+			t.Fatalf("%s: a cleared target is served with no thread, got %+v", turn, got.Thread)
+		}
+		if _, found := got.TurnIndex("q"); found {
+			t.Fatalf("%s: the cleared turn is not in the read", turn)
+		}
+		store = NewMemoryStore()
+		store.Seed("u1", mk(false))
+		if got, _, _ := ReadItem(ctx, store, "u1", "pr1", turn); len(got.Thread) == 0 || got.Thread[len(got.Thread)-1].ID != "q" {
+			t.Fatalf("%s: a turn hidden on its own is still served as the target, got %+v", turn, got.Thread)
+		}
+	}
+	store := NewMemoryStore()
+	store.Seed("u1", mk(true))
+	if got, _, _ := ReadItem(ctx, store, "u1", "pr1", ""); len(got.Thread) != 2 {
+		t.Fatalf("research's window holds the visible turns, got %+v", got.Thread)
 	}
 }

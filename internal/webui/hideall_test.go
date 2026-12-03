@@ -175,8 +175,8 @@ func TestHiddenMarkersOfferUnhide(t *testing.T) {
 		{ID: "n", Role: worklist.RoleAgent, ReplyTo: "c", Notice: worklist.NoticePanelInputs, Content: "a review is missing", At: old},
 		{ID: "r", Role: worklist.RoleAgent, Notice: worklist.NoticeReconnect, Content: "sign in", At: old},
 	}}
-	if n := it.HideAll(old.Add(time.Hour), time.Minute); n != len(it.Thread) {
-		t.Fatalf("HideAll hid %d of %d markers", n, len(it.Thread))
+	if !it.HideAll(old.Add(time.Hour), time.Minute) {
+		t.Fatal("HideAll hides the markers")
 	}
 	out := hideAllThread(t, it)
 	for _, key := range []string{"d", "s", "c", "n", "r"} {
@@ -187,5 +187,24 @@ func TestHiddenMarkersOfferUnhide(t *testing.T) {
 	}
 	if !strings.Contains(out, "Hidden consensus request") {
 		t.Error("a hidden consensus request is shown, so it can be unhidden")
+	}
+}
+
+// A Hide all that finds the last visible turn already hidden (another tab hid it
+// meanwhile) still saves its mark, so a late answer to it lands hidden.
+func TestHideAllSavesMarkOnly(t *testing.T) {
+	store := worklist.NewMemoryStore()
+	store.Seed("u1", worklist.WorkItem{ID: "pr1", Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{IssueID: 1},
+		Thread: []worklist.Message{{ID: "q", Role: worklist.RoleUser, Content: "q", At: time.Now().Add(-10 * time.Minute), Hidden: true, HiddenRev: 1}}})
+	h := &Handler{sessions: fakeSessions{&session.User{ID: "u1"}}, store: store, pipeline: &recordPipeline{}, convEnabled: true, now: time.Now}
+	if rec := postHideAll(h, "id=pr1&key=gh-1"); rec.Code != http.StatusSeeOther {
+		t.Fatalf("status %d, want 303", rec.Code)
+	}
+	it, _, _ := store.Get(context.Background(), "u1", "pr1")
+	if q := it.Thread[0]; !q.HiddenByAll || q.HiddenRev != 1 {
+		t.Fatalf("the mark is saved, revision kept; got %+v", q)
+	}
+	if ok, _ := worklist.AppendReply(&it, "q", worklist.Message{ID: "late", Content: "late"}); !ok || !it.Thread[1].Hidden {
+		t.Fatalf("a late answer lands hidden, got %+v", it.Thread)
 	}
 }

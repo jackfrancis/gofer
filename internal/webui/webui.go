@@ -1172,8 +1172,8 @@ func (h *Handler) HideAllMessages(w http.ResponseWriter, r *http.Request) {
 			if threadReadOnly(current[i]) || current[i].ReplyPending(at, runs.Window(current[i], reviewStaleAfter)) {
 				return nil, nil
 			}
-			if current[i].HideAll(at, commentFlightWindow) == 0 {
-				return nil, nil
+			if !current[i].HideAll(at, commentFlightWindow) {
+				return nil, nil // nothing to hide or mark
 			}
 			return current[i : i+1], nil
 		}
