@@ -555,8 +555,11 @@ deploy-apply:
 	@# GITHUB_WRITE_TOKENS and AGENT_REQUIRE_ORIGIN, given or kept, and BASE_URL and
 	@# COOKIE_SECURE from the transport. The apply can never delete a key it sends, and
 	@# the first pod starts with the final values.
+	@# With TLS_HOST, the plain-HTTP gofer-public goes first, confirmed gone, so no pod
+	@# configured for HTTPS (or token entry) ever starts while it still routes to gofer.
+	@KUBE_NS="$(KUBE_NS)" bash hack/deploycheck/config.sh unpublish $(KUBECTL)
 	KUBE_NS="$(KUBE_NS)" IMAGE="$(IMAGE)" $(MODEL_GATEWAY_SH) apply-base $(KUBECTL)
-	@[ "$(PUBLIC_SERVICE)" != true ] || $(MAKE) --no-print-directory deploy-public
+	@[ "$$GOFER_RAW_PUBLIC_SERVICE" != true ] || $(MAKE) --no-print-directory deploy-public
 	@[ -z "$(TLS_HOST)" ] || $(MAKE) --no-print-directory deploy-tls
 	@# With the model gateway installed, confirm gofer-config routes every connection
 	@# through it before gofer restarts (a deploy never writes a key).
@@ -618,7 +621,7 @@ public-down:
 # ALLOWED_SOURCE_RANGES per route. HTTP is redirected to HTTPS at the lowest priority,
 # which leaves cert-manager's challenge route answering on port 80.
 install-ingress: deploy-target
-	@[ "$(PUBLIC_SERVICE)" != true ] || { echo "ERROR: install-ingress replaces gofer-public; do not pass PUBLIC_SERVICE=true"; exit 1; }
+	@[ "$$GOFER_RAW_PUBLIC_SERVICE" != true ] || { echo "ERROR: install-ingress replaces gofer-public; do not pass PUBLIC_SERVICE=true"; exit 1; }
 	$(HELM) upgrade --install cert-manager cert-manager --repo https://charts.jetstack.io \
 		--version $(CERT_MANAGER_CHART_VERSION) --namespace cert-manager --create-namespace \
 		--set crds.enabled=true --wait --timeout 5m
@@ -638,7 +641,8 @@ install-ingress: deploy-target
 # then BASE_URL=https://TLS_HOST (unless BASE_URL is given) and COOKIE_SECURE=true so
 # the session cookie never travels over plain HTTP. Run by deploy-apply when TLS_HOST
 # is set; the rollout that follows picks up the configuration.
-deploy-tls: tls-check
+deploy-tls: params-check tls-check
+	@[ -n "$$GOFER_RAW_TLS_HOST" ] || { echo "ERROR: deploy-tls needs TLS_HOST, the DNS name to serve gofer at."; exit 1; }
 	@# gofer-public held the address before HTTPS; Traefik's Service holds it now.
 	$(KUBECTL) -n $(KUBE_NS) delete service gofer-public --ignore-not-found
 	sed 's|__ACME_SERVER__|$(ACME_SERVER)|' deploy/k8s/tls/issuer.yaml | $(KUBECTL) apply -f -
@@ -656,7 +660,7 @@ tls-status:
 	@$(KUBECTL) -n $(KUBE_NS) get certificate,certificaterequest,order,challenge 2>&1
 
 dev-up: DATA_RECLAIM_POLICY = Delete
-dev-up: cluster-up kind-load kind-load-runtime params-check aei-check
+dev-up: cluster-up kind-load kind-load-runtime params-check tls-check aei-check
 	@# Sub-makes, one per line, as in deploy: nothing writes to the cluster (the Secret,
 	@# then the apply) until aei-check has passed, also under make -j. A target-specific
 	@# variable does not reach a sub-make, so pass the reclaim policy on.

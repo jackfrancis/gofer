@@ -84,26 +84,49 @@ case "$*" in
 	# The base renders as on a real deploy: kustomize needs no cluster.
 	for a; do last=$a; done
 	exec "$REAL_KUBECTL" kustomize "$last" ;;
-*"apply -f "*base.final.yaml*)
-	# The base apply: keep what it sent, to test the ConfigMap rather than the calls;
-	# MOCK_APPLY_CONFLICT answers as the API server does when gofer-config changed since
-	# the resourceVersion the manifest names.
+*"apply -f "*gofer-config.yaml*)
+	# gofer-config, committed first and alone: keep what was sent, to test the ConfigMap
+	# rather than the calls; MOCK_APPLY_CONFLICT answers as the API server does when it
+	# changed since the resourceVersion the manifest names.
 	if [ -n "$MOCK_APPLY_CONFLICT" ]; then
 		echo 'Error from server (Conflict): error when applying patch: Operation cannot be fulfilled on configmaps "gofer-config": the object has been modified; please apply your changes to the latest version and try again' >&2
 		exit 1
 	fi
 	for a; do last=$a; done
 	cp "$last" "$MOCK_DIR/applied.yaml" ;;
+*"create --save-config -f "*gofer-config.yaml*)
+	# A first deploy creates gofer-config; MOCK_CREATE_EXISTS: someone created it since.
+	if [ -n "$MOCK_CREATE_EXISTS" ]; then
+		echo 'Error from server (AlreadyExists): error when creating "gofer-config.yaml": configmaps "gofer-config" already exists' >&2
+		exit 1
+	fi
+	for a; do last=$a; done
+	cp "$last" "$MOCK_DIR/applied.yaml" ;;
+*"apply -f "*base.rest.yaml*)
+	for a; do last=$a; done
+	cp "$last" "$MOCK_DIR/applied-rest.yaml" ;;
 *"get configmap gofer-config -o json")
-	# One revision of gofer-config: MOCK_LIVE_<KEY> values at resourceVersion 42.
+	# One revision of gofer-config: MOCK_LIVE_<KEY> values at resourceVersion 42; from the
+	# second read on, MOCK_LATER_<KEY> values at resourceVersion 43 (a change between
+	# prereqs and render).
 	if [ -n "$MOCK_NO_CONFIGMAP" ]; then
 		echo 'Error from server (NotFound): configmaps "gofer-config" not found' >&2
 		exit 1
 	fi
-	env | sed -n 's/^MOCK_LIVE_//p' | "$REAL_JQ" -Rn \
-		'[inputs | capture("^(?<k>[A-Z_]+)=(?<v>.*)$") | {(.k): .v}] | add // {} | {metadata: {name: "gofer-config", resourceVersion: "42"}, data: .}' ;;
+	echo read >>"$MOCK_DIR/cmreads"
+	reads=$(wc -l <"$MOCK_DIR/cmreads")
+	rv=42 later=
+	if [ "$reads" -ge 2 ] && env | grep -q '^MOCK_LATER_'; then rv=43 later=1; fi
+	{ env | sed -n 's/^MOCK_LIVE_//p'; [ -z "$later" ] || env | sed -n 's/^MOCK_LATER_//p'; } | "$REAL_JQ" -Rn --arg rv "$rv" \
+		'[inputs | capture("^(?<k>[A-Z_]+)=(?<v>.*)$") | {(.k): .v}] | add // {} | {metadata: {name: "gofer-config", resourceVersion: $rv}, data: .}' ;;
+*"delete service gofer-public"*)
+	if [ -n "$MOCK_PUBLIC_DELETE_FAIL" ]; then
+		echo 'Error from server (Forbidden): services "gofer-public" is forbidden' >&2
+		exit 1
+	fi
+	: >"$MOCK_DIR/public-deleted" ;;
 *"get service gofer-public"*)
-	if [ -n "$MOCK_PUBLIC_SERVICE_EXISTS" ]; then
+	if [ -n "$MOCK_PUBLIC_SERVICE_EXISTS" ] && [ ! -f "$MOCK_DIR/public-deleted" ]; then
 		echo service/gofer-public
 	else
 		echo 'Error from server (NotFound): services "gofer-public" not found' >&2
@@ -975,7 +998,7 @@ func TestDevUpChecksPrerequisites(t *testing.T) {
 		t.Fatalf("dev-up passed without the write client, or did not say why:\n%s", r.output)
 	}
 	for _, c := range r.calls {
-		if strings.Contains(c, "base.final.yaml") || strings.Contains(c, "rollout") {
+		if strings.Contains(c, "gofer-config.yaml") || strings.Contains(c, "base.rest.yaml") || strings.Contains(c, "rollout") {
 			t.Errorf("dev-up went on to %q", c)
 		}
 	}
@@ -1036,7 +1059,7 @@ func TestDeployStopsWhenTheSettingsCannotBeRendered(t *testing.T) {
 		t.Errorf("output does not say the settings failed:\n%s", r.output)
 	}
 	for _, c := range r.calls {
-		if strings.Contains(c, "base.final.yaml") || strings.Contains(c, "rollout") {
+		if strings.Contains(c, "gofer-config.yaml") || strings.Contains(c, "base.rest.yaml") || strings.Contains(c, "rollout") {
 			t.Errorf("deploy went on to %q", c)
 		}
 	}
@@ -1101,5 +1124,134 @@ func TestDeployNeverOverwritesAConcurrentChange(t *testing.T) {
 		if strings.Contains(c, "rollout") {
 			t.Errorf("deploy went on to %q after the conflict", c)
 		}
+	}
+}
+
+// gofer-config is committed alone, before the rest of the base: a multi-object apply
+// goes on past a failed object, so a refused ConfigMap must stop the StatefulSet from
+// ever being applied. A first deploy creates it, never applying over one someone
+// created since.
+func TestDeployCommitsTheConfigMapFirst(t *testing.T) {
+	r := run(t, "ok", nil, "deploy")
+	if r.err != nil {
+		t.Fatalf("deploy: %v\n%s", r.err, r.output)
+	}
+	cfg, rest := r.index("gofer-config.yaml"), r.index("base.rest.yaml")
+	if cfg < 0 || rest < 0 || cfg > rest {
+		t.Errorf("gofer-config (call %d) was not applied before the rest (call %d):\n%s", cfg, rest, strings.Join(r.calls, "\n"))
+	}
+	b, err := os.ReadFile(filepath.Join(r.dir, "applied-rest.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "kind: ConfigMap") || !strings.Contains(string(b), "kind: StatefulSet") {
+		t.Errorf("the rest of the base is not the base without gofer-config:\n%s", b)
+	}
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{name: "a conflicting change", env: []string{"MOCK_APPLY_CONFLICT=1"}},
+		{name: "created meanwhile", env: []string{"MOCK_NO_CONFIGMAP=1", "MOCK_CREATE_EXISTS=1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run(t, "ok", tc.env, "deploy")
+			if r.err == nil || !strings.Contains(r.output, "run the deploy again") {
+				t.Fatalf("deploy passed, or did not say to run again:\n%s", r.output)
+			}
+			for _, c := range r.calls {
+				if strings.Contains(c, "base.rest.yaml") || strings.Contains(c, "rollout") {
+					t.Errorf("deploy went on to %q", c)
+				}
+			}
+		})
+	}
+	r = run(t, "ok", []string{"MOCK_NO_CONFIGMAP=1"}, "deploy")
+	if r.err != nil {
+		t.Fatalf("first deploy: %v\n%s", r.err, r.output)
+	}
+	if r.index("create --save-config -f") < 0 {
+		t.Errorf("a first deploy did not create gofer-config:\n%s", strings.Join(r.calls, "\n"))
+	}
+}
+
+// The revision applied is the revision checked: render checks the gofer-config it
+// reads, so a value changed after prereqs ran is judged before anything is applied.
+func TestDeployChecksTheRevisionItApplies(t *testing.T) {
+	r := run(t, "ok", []string{"MOCK_LIVE_GITHUB_CLIENT_KIND=github-app", "MOCK_LATER_GITHUB_CLIENT_KIND=github-application"}, "deploy")
+	if r.err == nil || !strings.Contains(r.output, "GITHUB_CLIENT_KIND gofer refuses") {
+		t.Fatalf("deploy passed with a value changed after prereqs, or did not say why:\n%s", r.output)
+	}
+	for _, c := range r.calls {
+		if strings.Contains(c, "gofer-config.yaml") || strings.Contains(c, "base.rest.yaml") || strings.Contains(c, "rollout") {
+			t.Errorf("deploy went on to %q", c)
+		}
+	}
+	r = run(t, "ok", []string{"MOCK_LIVE_GITHUB_CLIENT_KIND=github-app", "MOCK_LATER_ALLOWED_GITHUB_LOGINS=hubot"}, "deploy")
+	if r.err != nil {
+		t.Fatalf("deploy: %v\n%s", r.err, r.output)
+	}
+	if d := r.applied(t); d["ALLOWED_GITHUB_LOGINS"] != `"hubot"` {
+		t.Errorf("the applied gofer-config is not the revision render read: %v", d)
+	}
+	if b, _ := os.ReadFile(filepath.Join(r.dir, "applied.yaml")); !strings.Contains(string(b), `resourceVersion: "43"`) {
+		t.Errorf("the applied gofer-config does not name the revision render read:\n%s", b)
+	}
+}
+
+// With TLS_HOST, the plain-HTTP gofer-public is removed, and confirmed gone, before
+// anything else is applied, so a pod configured for HTTPS and token entry never starts
+// while plain HTTP still routes to it; if it cannot be removed, nothing else is.
+func TestDeployRemovesPublicHTTPBeforeTheBase(t *testing.T) {
+	env := []string{"MOCK_PUBLIC_SERVICE_EXISTS=1"}
+	args := []string{"TLS_HOST=gofer.example.test", "GITHUB_WRITE_TOKENS=true", "deploy"}
+	r := run(t, "ok", env, args...)
+	if r.err != nil {
+		t.Fatalf("deploy: %v\n%s", r.err, r.output)
+	}
+	del, cfg := r.index("delete service gofer-public"), r.index("gofer-config.yaml")
+	if del < 0 || cfg < 0 || del > cfg {
+		t.Errorf("gofer-public (delete call %d) was not removed before gofer-config (call %d):\n%s", del, cfg, strings.Join(r.calls, "\n"))
+	}
+	r = run(t, "ok", append(env, "MOCK_PUBLIC_DELETE_FAIL=1"), args...)
+	if r.err == nil || !strings.Contains(r.output, "nothing") {
+		t.Fatalf("deploy passed although gofer-public could not be removed:\n%s", r.output)
+	}
+	for _, c := range r.calls {
+		if strings.Contains(c, "gofer-config.yaml") || strings.Contains(c, "base.rest.yaml") {
+			t.Errorf("deploy went on to %q", c)
+		}
+	}
+}
+
+// PUBLIC_SERVICE is one literal boolean, read raw by the checks and the deploy alike;
+// TLS_HOST is a host Kubernetes accepts for an Ingress; both are refused before
+// anything is written, as is deploy-tls without a host. dev-up checks TLS first too.
+func TestDeployTransportValues(t *testing.T) {
+	for _, arg := range []string{
+		"PUBLIC_SERVICE=$(ON)", "PUBLIC_SERVICE=yes",
+		"TLS_HOST=Gofer.Example.test", "TLS_HOST=203.0.113.7",
+	} {
+		t.Run(arg, func(t *testing.T) {
+			r := run(t, "ok", nil, arg, "ON=true", "-j4", "deploy")
+			if r.err == nil || !strings.Contains(r.output, "Nothing was applied") {
+				t.Errorf("deploy did not refuse %s:\n%s", arg, r.output)
+			}
+			if w := r.writes(); len(w) > 0 {
+				t.Errorf("deploy wrote to the cluster:\n%s", strings.Join(w, "\n"))
+			}
+		})
+	}
+	r := run(t, "ok", nil, "deploy-tls")
+	if r.err == nil || !strings.Contains(r.output, "needs TLS_HOST") {
+		t.Errorf("deploy-tls ran without a host:\n%s", r.output)
+	}
+	env := []string{"MINT_PUBLIC_KEY=test-key", "GITHUB_CLIENT_ID=test-client"}
+	r = run(t, "ok", env, "-o", "cluster-up", "-o", "kind-load", "-o", "kind-load-runtime", "TLS_HOST=gofer.example.test", "ACME_ENV=testing", "dev-up")
+	if r.err == nil || !strings.Contains(r.output, "ACME_ENV must be") {
+		t.Fatalf("dev-up passed with a bad ACME_ENV:\n%s", r.output)
+	}
+	if w := r.writes(); len(w) > 0 {
+		t.Errorf("dev-up wrote to the cluster before refusing:\n%s", strings.Join(w, "\n"))
 	}
 }

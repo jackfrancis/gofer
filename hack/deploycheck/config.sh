@@ -25,6 +25,8 @@
 #                                    reads gofer-config once and sends that revision's
 #                                    resourceVersion, so a change made meanwhile makes
 #                                    the apply fail rather than be overwritten
+#   config.sh unpublish <kubectl>    with TLS_HOST, remove the plain-HTTP gofer-public
+#                                    Service and confirm it is gone, before the base
 #   config.sh url URL                exit 0 when URL passes config.SecureOrLoopback
 #                                    (for internal/config's cross-check)
 #
@@ -129,38 +131,11 @@ secret() {
     printf '%s' "$v"
 }
 
-case $mode in
-values)
-    case $kind in "" | oauth-app | github-app) ;; *)
-        echo "ERROR: GITHUB_CLIENT_KIND must be oauth-app or github-app (ADR 0007). Nothing was applied." >&2
-        exit 1 ;;
-    esac
-    case $tokens in "" | true | false) ;; *)
-        echo "ERROR: GITHUB_WRITE_TOKENS must be true or false (ADR 0011). Nothing was applied." >&2
-        exit 1 ;;
-    esac
-    case $origin in "" | true | false) ;; *)
-        echo "ERROR: AGENT_REQUIRE_ORIGIN must be true or false. Nothing was applied." >&2
-        exit 1 ;;
-    esac
-    # TLS_HOST names the Ingress's host and the callback's: a DNS name, nothing else (make
-    # and the shell see it too, so it must read the same to both).
-    if [[ -n $tls_host ]] && ! [[ ${#tls_host} -le 253 && $tls_host =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]; then
-        echo "ERROR: TLS_HOST must be a DNS name (letters, digits, hyphens and dots). Nothing was applied." >&2
-        exit 1
-    fi
-    case $base_url in *'$('* | *'${'*)
-        echo "ERROR: BASE_URL holds a make variable reference, not a URL. Nothing was applied." >&2
-        exit 1 ;;
-    esac
-    case $logins in *'$('* | *'${'*) # an unexpanded make reference: never a login list
-        echo "ERROR: ALLOWED_GITHUB_LOGINS holds a make variable reference, not a login list. Nothing was applied." >&2
-        exit 1 ;;
-    esac
-    ;;
-
-prereqs)
-    need_kubectl "$@"
+# check_settings refuses what gofer would not start with on the settings it will run
+# with, given or kept: it reads gofer-config (one revision, kept in config_json, which
+# render then writes and guards with that revision's resourceVersion, so the revision
+# checked is the revision applied) and gofer-secrets.
+check_settings() {
     command -v jq >/dev/null 2>&1 || { echo "ERROR: deploying gofer needs jq." >&2; exit 1; }
     # Kept values gofer will read on its next start, from one read of gofer-config:
     # refuse one it cannot parse, with the way out (give the setting, which replaces it).
@@ -261,14 +236,56 @@ prereqs)
             exit 1
         fi
     fi
+}
+
+case $mode in
+values)
+    case $kind in "" | oauth-app | github-app) ;; *)
+        echo "ERROR: GITHUB_CLIENT_KIND must be oauth-app or github-app (ADR 0007). Nothing was applied." >&2
+        exit 1 ;;
+    esac
+    case $tokens in "" | true | false) ;; *)
+        echo "ERROR: GITHUB_WRITE_TOKENS must be true or false (ADR 0011). Nothing was applied." >&2
+        exit 1 ;;
+    esac
+    case $origin in "" | true | false) ;; *)
+        echo "ERROR: AGENT_REQUIRE_ORIGIN must be true or false. Nothing was applied." >&2
+        exit 1 ;;
+    esac
+    # TLS_HOST names the Ingress's host and the callback's: a host Kubernetes accepts for
+    # an Ingress rule (a lowercase DNS-1123 subdomain, not an IP address), checked before
+    # anything is written (make and the shell see it too, so it must read the same to both).
+    if [[ -n $tls_host ]] && ! [[ ${#tls_host} -le 253 && $tls_host =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$ && ! $tls_host =~ ^[0-9.]+$ ]]; then
+        echo "ERROR: TLS_HOST must be a lowercase DNS name (letters, digits, hyphens and dots), not an IP" >&2
+        echo "       address: Kubernetes accepts nothing else as an Ingress host. Nothing was applied." >&2
+        exit 1
+    fi
+    case $public in "" | true | false) ;; *)
+        echo "ERROR: PUBLIC_SERVICE must be true or false. Nothing was applied." >&2
+        exit 1 ;;
+    esac
+    case $base_url in *'$('* | *'${'*)
+        echo "ERROR: BASE_URL holds a make variable reference, not a URL. Nothing was applied." >&2
+        exit 1 ;;
+    esac
+    case $logins in *'$('* | *'${'*) # an unexpanded make reference: never a login list
+        echo "ERROR: ALLOWED_GITHUB_LOGINS holds a make variable reference, not a login list. Nothing was applied." >&2
+        exit 1 ;;
+    esac
+    ;;
+
+prereqs)
+    need_kubectl "$@"
+    check_settings
     ;;
 
 render)
     need_kubectl "$@"
-    command -v jq >/dev/null 2>&1 || { echo "ERROR: deploying gofer needs jq." >&2; exit 1; }
-    # One revision of gofer-config: the kept values come from it, and its resourceVersion
-    # goes into the ConfigMap applied, so the apply fails if anyone changed it meanwhile.
-    read_config
+    # One revision of gofer-config, checked here just as prereqs checks it (a value
+    # changed since prereqs ran is judged too), supplies the kept values, and its
+    # resourceVersion goes into the ConfigMap applied, so the apply fails if anyone
+    # changes it after this check.
+    check_settings
     url=
     [[ -z $base_url && -z $tls_host ]] || url=$(effective_url)
     # KEY<TAB>JSON-string, one per setting to write, built in jq so a value is never
@@ -344,12 +361,38 @@ render)
     }
     ;;
 
+unpublish)
+    # With TLS_HOST, gofer-public (plain HTTP) is removed, and confirmed gone, before a
+    # pod configured for HTTPS (and perhaps token entry) can start; the HTTPS route
+    # follows in deploy-tls. If it cannot be removed, nothing else is applied.
+    need_kubectl "$@"
+    [[ -n $tls_host ]] || exit 0
+    if ! "${kubectl[@]}" -n "$ns" delete service gofer-public --ignore-not-found --wait=true >/dev/null; then
+        echo "ERROR: could not remove the plain-HTTP gofer-public Service, which TLS_HOST replaces; nothing" >&2
+        echo "       else was applied." >&2
+        exit 1
+    fi
+    err=$(mktemp)
+    if "${kubectl[@]}" -n "$ns" get service gofer-public -o name >/dev/null 2>"$err"; then
+        rm -f "$err"
+        echo "ERROR: the gofer-public Service is still there after deleting it; nothing else was applied." >&2
+        exit 1
+    fi
+    if ! grep -q NotFound "$err"; then
+        echo "ERROR: could not confirm the gofer-public Service is gone; nothing else was applied:" >&2
+        sed 's/^/         /' "$err" >&2
+        rm -f "$err"
+        exit 1
+    fi
+    rm -f "$err"
+    ;;
+
 url)
     secure_or_loopback "${1-}"
     ;;
 
 *)
-    echo "usage: config.sh values | prereqs <kubectl...> | render <kubectl...> | url URL" >&2
+    echo "usage: config.sh values | prereqs <kubectl...> | render <kubectl...> | unpublish <kubectl...> | url URL" >&2
     exit 2
     ;;
 esac

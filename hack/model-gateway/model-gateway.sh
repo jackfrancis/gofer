@@ -487,12 +487,31 @@ do_apply_base() {
     # the ConfigMap this apply sends, so it can never delete them.
     KUBE_NS=$ns bash "${BASH_SOURCE[0]%/*}/../deploycheck/config.sh" render "${kubectl[@]}" \
         <"$tmp/base.rendered.yaml" >"$tmp/base.final.yaml" || fail "could not write gofer-config's deploy settings into the rendered base."
-    if ! kube apply -f "$tmp/base.final.yaml" 2>"$tmp/apply.err"; then
+    # gofer-config is committed on its own, first: a multi-object apply goes on past a
+    # failed object, so in one apply a refused ConfigMap would still roll out the
+    # StatefulSet. It names the revision it was rendered from (a change since fails the
+    # apply), or, when there was none, is created, never applied over one created since.
+    awk -v cm="$tmp/gofer-config.yaml" -v rest="$tmp/base.rest.yaml" '
+        function flush() {
+            if (doc == "") return
+            if (doc ~ /\nkind: ConfigMap\n/ && doc ~ /\n  name: gofer-config\n/) printf "%s", doc > cm
+            else { if (n++) print "---" > rest; printf "%s", doc > rest }
+            doc = ""
+        }
+        /^---$/ { flush(); next }
+        { doc = doc (doc == "" ? "\n" : "") $0 "\n" }
+        END { flush() }
+    ' "$tmp/base.final.yaml"
+    [[ -s $tmp/gofer-config.yaml ]] || fail "could not split gofer-config out of the rendered base."
+    local verb=(apply -f)
+    grep -q '^  resourceVersion: ' "$tmp/gofer-config.yaml" || verb=(create --save-config -f)
+    if ! kube "${verb[@]}" "$tmp/gofer-config.yaml" 2>"$tmp/apply.err"; then
         cat "$tmp/apply.err" >&2
-        grep -q 'the object has been modified' "$tmp/apply.err" &&
-            fail "gofer-config changed while this deploy read it, so it was not overwritten: run the deploy again, which reads and checks it afresh."
-        fail "could not apply the base."
+        grep -q 'the object has been modified\|AlreadyExists\|already exists' "$tmp/apply.err" &&
+            fail "gofer-config changed (or was created) while this deploy read it, so it was not overwritten and nothing else was applied: run the deploy again, which reads and checks it afresh."
+        fail "could not apply gofer-config; nothing else was applied."
     fi
+    [[ ! -s $tmp/base.rest.yaml ]] || kube apply -f "$tmp/base.rest.yaml"
 }
 
 do_sync() {

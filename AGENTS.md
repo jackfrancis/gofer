@@ -407,10 +407,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   setting, given or kept, plus `BASE_URL`/`COOKIE_SECURE` from the transport, into the
   `gofer-config` the base apply sends (`render`, called by `model-gateway.sh
   apply-base`), since a client-side apply deletes a key its last manifest had and this
-  one lacks; it sends the revision it read (`resourceVersion`), so a concurrent change
-  fails the apply instead of being overwritten (`apply-base` says to run again). With
-  `TLS_HOST` (a DNS name, `params-check`), `tls-check` verifies the HTTPS route's
-  prerequisites before anything is applied. Values are read with the shared
+  one lacks. `render` checks the revision it reads (`check_settings`, shared with
+  `prereqs`) and sends its `resourceVersion`; `apply-base` commits `gofer-config` alone,
+  first (`create` when there was none), and the rest of the base only after it succeeds,
+  since a multi-object apply goes on past a failed object: a concurrent change or create
+  stops the deploy before the StatefulSet (it says to run again). With `TLS_HOST` (a
+  lowercase DNS-1123 name, not an IP, `params-check`), `tls-check` verifies the HTTPS
+  route's prerequisites before anything is applied (`deploy` and `dev-up`), and
+  `config.sh unpublish` removes `gofer-public`, confirmed gone, before the base.
+  `PUBLIC_SERVICE` is a literal boolean, read raw by the checks and `deploy-apply` alike. Values are read with the shared
   `hack/deploycheck/lib.sh`, whose URL
   check `internal/config`'s `TestDeployCheckMatchesSecureOrLoopback` holds to
   `SecureOrLoopback` over a shared corpus: extend it when either changes. `aei-check`
