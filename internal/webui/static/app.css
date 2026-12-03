@@ -458,6 +458,8 @@ body {
 .zz-draft-form .zz-meta { margin: 6px 0 0; font-size: 12px; }
 .zz-draft-pick { display: flex; flex-direction: column; gap: 2px; margin-bottom: 6px; }
 .zz-draft-text { margin: 0 0 0 22px; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; background: var(--bg-subtle); border-radius: 6px; }
+.zz-draft-edit { margin: 0 0 0 22px; padding: 6px 8px; width: calc(100% - 22px); resize: vertical; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid var(--border); border-radius: 6px; }
+.zz-draft-pick > span { font-size: 13px; }
 .zz-draft-receipt { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 13px; }
 .zz-draft-receipt a { color: var(--accent); }
 /* A button in the receipt keeps its own label color: ".zz-draft-receipt a" and

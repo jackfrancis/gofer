@@ -1359,6 +1359,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   read). The thread offers only the newest draft request's reply
   (`WorkItem.LatestDraft`; an empty redraft retires the previous draft), only while
   its pin matches the item, and shows the exact stored text beside each checkbox.
+  Until it is confirmed the owner may edit that text ("Edit text", `edit_draft=1`):
+  "Save edits" (`webui.EditDraftReview`, same-origin only) saves it as the draft
+  (`worklist.EditDraft`: comment bodies and the summary only, never an anchor, the pin
+  or the approval; an emptied comment goes; bounded by `BoundDraft`, so a typed
+  command line is made inert; `DraftReview.Edited` counts edits and is in the digest,
+  so an older page confirms nothing; `AppendReply` clears it from a run; a confirmed
+  draft is not editable) and sends nothing, so confirmation still reads only the
+  store, and the thread says when gofer stored other text than typed
+  (`draft_edit=adjusted`). The agent reply's text keeps what was drafted.
   `webui.CreateDraftReview` (same-origin only) reads the draft from the store, never
   the form (which names the turn, the draft's `Digest`, covering the pin, and the
   positions to keep), claims a durable `DraftReceipt` on the turn

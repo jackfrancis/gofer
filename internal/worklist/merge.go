@@ -606,6 +606,9 @@ func AppendReply(item *WorkItem, replyTo string, reply Message) (bool, error) {
 		if reply.Draft = BoundDraft(reply.Draft); !reply.Draft.For(*item) {
 			reply.Draft = nil
 		}
+		if reply.Draft != nil {
+			reply.Draft.Edited = 0 // the owner's edits are the web tier's (EditDraft), never a run's
+		}
 		// An approval approves the revision the latest review before the request read
 		// (the one the draft's run judged by; a review landing after the request is
 		// not), so it stands only on a draft pinned to that head, base and diff; only

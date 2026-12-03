@@ -569,6 +569,12 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 					// The flag describes the attempt the redirect came from: once a later one
 					// is running (a retry in another tab, say), it is not shown.
 					data.Draft.ReviewRefused = r.URL.Query().Get("review_refused") == "1" && !it.ReplyPending(now, win)
+					// Editing and its outcome concern only a draft the thread offers and nobody
+					// confirmed yet: a receipt shows what was sent instead.
+					if v := data.Draft; v.Index >= 0 && v.Receipt == nil {
+						v.Editing = r.URL.Query().Get("edit_draft") == "1"
+						v.EditNote = draftEditNote(r.URL.Query().Get("draft_edit"))
+					}
 				}
 				if data.Draft != nil && data.Draft.Index >= 0 {
 					// The draft's Create button posts same-origin only; this lets it send
@@ -1865,6 +1871,8 @@ var funcs = template.FuncMap{
 	"postedTurn":             postedTurn,
 	"commentInterrupted":     commentInterrupted,
 	"approvalCommands":       func() string { return worklist.ApprovalCommands },
+	"draftCommentMax":        func() int { return worklist.MaxDraftCommentBytes },
+	"draftBodyMax":           func() int { return worklist.MaxDraftBodyBytes },
 	"approvalIn":             func(body string) bool { return strings.HasSuffix(body, worklist.ApprovalCommands) },
 	"submittedView": func(submitted, link, body, prURL string) submittedView {
 		return submittedView{submitted, link, body, prURL}

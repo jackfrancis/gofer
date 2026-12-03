@@ -24,10 +24,12 @@ import (
 // run, which answers with the comments the conversation agrees on (a DraftReview on
 // its reply). Under the newest draft the thread offers a selection and "Create
 // pending review": the web tier then creates a PENDING review on GitHub with the
-// write grant, from the stored draft, never from the form. Nothing is submitted then:
-// the review stays a draft only the user sees until they submit it, on GitHub or with
-// the receipt's "Submit review" (SubmitDraftReview), which sends the body
-// GitHub's own submit dialog can drop.
+// write grant, from the stored draft, never from the form. Before that, the owner may
+// edit the draft's text ("Edit text", EditDraftReview), which saves it as the stored
+// draft and sends nothing, so the selection still shows exactly what is sent. Nothing
+// is submitted on creation: the review stays a draft only the user sees until they
+// submit it, on GitHub or with the receipt's "Submit review" (SubmitDraftReview),
+// which sends the body GitHub's own submit dialog can drop.
 
 // draftReviewPrompt is the request turn the button posts.
 const draftReviewPrompt = "Draft review comments for the points this conversation agrees on."
@@ -111,6 +113,11 @@ type draftThread struct {
 	// ReviewRefused reports that the backend certainly refused the last review this
 	// thread's buttons dispatched, so nothing is running (query review_refused).
 	ReviewRefused bool
+	// Editing shows the offered, unconfirmed draft's text in boxes to edit (query
+	// edit_draft=1), in place of the selection; EditNote says what the last saved edit
+	// did (query draft_edit, EditDraftReview's landing).
+	Editing  bool
+	EditNote string
 }
 
 // Review actions a ReviewAgain form names (form "review"), each checked against its
@@ -734,6 +741,114 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusConflict
 	}
 	h.render(w, status, pageData{View: "draft-review-result", User: user, Item: it, DraftResult: &view})
+}
+
+// draftAnchor is the thread page's element holding the offered draft's selection, or
+// its edit boxes.
+const draftAnchor = "draft-review"
+
+// maxDraftEditForm bounds an edit form: every comment and the summary at the most a
+// box admits (its maxlength counts characters, up to four UTF-8 bytes each, and a form
+// encodes a byte as up to three), plus the rest of the form. What is stored is cut to
+// the draft's own bounds (BoundDraft).
+const maxDraftEditForm = 12*(worklist.MaxDraftComments*worklist.MaxDraftCommentBytes+worklist.MaxDraftBodyBytes) + 16<<10
+
+// Values of the thread's draft_edit query: what the last saved edit did.
+const (
+	draftEditSaved     = "saved"
+	draftEditAdjusted  = "adjusted"
+	draftEditUnchanged = "unchanged"
+)
+
+// draftEditNote is the thread's note for a draft_edit value, or "".
+func draftEditNote(v string) string {
+	switch v {
+	case draftEditSaved:
+		return "Your edits are saved. Check the text below, then create the pending review."
+	case draftEditAdjusted:
+		return "Your edits are saved, with the changes gofer makes to any drafted text: a line that would act as a bot command is kept as code, and text past gofer's limit is cut. Check the text below before you create the pending review."
+	case draftEditUnchanged:
+		return "Nothing changed: the text below is as it was."
+	}
+	return ""
+}
+
+// draftThreadURL is the thread, scrolled to the offered draft, with extra query
+// values (the edit mode, or the outcome of an edit).
+func draftThreadURL(id string, extra url.Values) string {
+	q := url.Values{"id": {id}}
+	for k, v := range extra {
+		q[k] = v
+	}
+	return "/items/thread?" + q.Encode() + "#" + draftAnchor
+}
+
+// EditDraftReview handles POST /items/draft-review/edit (same-origin only), the
+// draft's "Save edits": the owner's edit of the offered draft's text before it is
+// confirmed. Form "body-<n>" is comment n's new text (empty removes it) and
+// "summary-text" the summary's; the form names the draft as the selection does (msg,
+// digest). The edit is saved to the stored draft (worklist.EditDraft), bounded as any
+// draft is, and nothing reaches GitHub: confirming still reads the draft from the
+// store, so what the thread shows after saving is exactly what Create sends. It
+// redirects back to the thread's selection, saying what the save did.
+func (h *Handler) EditDraftReview(w http.ResponseWriter, r *http.Request) {
+	user := h.sessions.CurrentUser(r)
+	_, creates := h.reviewCreator()
+	enabled, _ := h.commentState(r.Context(), user)
+	if user == nil || !creates || !enabled {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxDraftEditForm)
+	if !parseURLEncoded(r) {
+		h.commentFailure(w, user, http.StatusBadRequest, "gofer could not read that form. Go back and try again.")
+		return
+	}
+	if !sameOrigin(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
+	id, key, digest := r.PostForm.Get("id"), r.PostForm.Get("msg"), r.PostForm.Get("digest")
+	back := "/items/thread?id=" + url.QueryEscape(id)
+	fail := func(status int, msg string) {
+		h.render(w, status, pageData{View: "error", User: user, Failure: msg, RetryURL: back})
+	}
+	edit := worklist.DraftEdit{Comments: map[int]string{}}
+	for k, v := range r.PostForm {
+		n, ok := strings.CutPrefix(k, "body-")
+		if !ok || len(v) != 1 {
+			continue
+		}
+		if j, err := strconv.Atoi(n); err == nil && j >= 0 && j < worklist.MaxDraftComments && strconv.Itoa(j) == n {
+			edit.Comments[j] = v[0]
+		}
+	}
+	if v, ok := r.PostForm["summary-text"]; ok && len(v) == 1 {
+		edit.Summary = &v[0]
+	}
+	res, err := worklist.EditDraft(r.Context(), h.store, user.ID, id, key, digest, edit)
+	switch {
+	case errors.Is(err, worklist.ErrDraftNotOffered):
+		fail(http.StatusConflict, "This draft is no longer the one the thread offers: it was cleared, hidden, replaced or edited in another tab, or the item now points at another pull request. Your edits were not saved; look at the thread again.")
+		return
+	case errors.Is(err, worklist.ErrDraftConfirmed):
+		fail(http.StatusConflict, "This draft was already confirmed, so it can no longer be edited here. Your edits were not saved; edit the pending review on GitHub, or draft the comments again to start over.")
+		return
+	case errors.Is(err, worklist.ErrDraftEditEmpty):
+		fail(http.StatusBadRequest, "That edit would leave nothing to send, so it was not saved. To leave a comment or the summary out, uncheck it instead.")
+		return
+	case err != nil:
+		fail(http.StatusBadGateway, "gofer could not save your edits right now. Nothing was saved; try again in a moment.")
+		return
+	}
+	outcome := draftEditSaved
+	switch {
+	case res.Adjusted:
+		outcome = draftEditAdjusted
+	case !res.Changed:
+		outcome = draftEditUnchanged
+	}
+	http.Redirect(w, r, draftThreadURL(id, url.Values{"draft_edit": {outcome}}), http.StatusSeeOther)
 }
 
 // SubmitDraftReview handles POST /items/draft-review/submit (same-origin only), the
