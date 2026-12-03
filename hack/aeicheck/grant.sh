@@ -128,15 +128,17 @@ fi
 
 # One "<class><TAB><problem>" line per problem: missing, duplicate, audience,
 # scope <s>, nousers, someusers; nothing for a class that covers every gofer run.
-# Strings are compared whole, as AEI compares them. A subject prefix that is a prefix
-# of "github:" covers every gofer user; a longer prefix of digits under it, or an exact
-# "github:<digits>" subject, covers some; anything else (no subjects, only the
-# workload-only "", a login such as "github:octocat", other providers' principals)
-# covers no subject gofer dispatches, and AEI refuses every run.
+# Strings are compared whole, as AEI compares them, and never normalized. A subject
+# prefix that is a prefix of "github:" covers every gofer user; a longer prefix of
+# digits under it, or an exact "github:<digits>" subject, covers some, provided its
+# digits do not start with 0 (sign-in writes the ID in decimal, "github:42", so
+# "github:00042" matches no one); anything else (no subjects, only the workload-only
+# "", a login such as "github:octocat", other providers' principals) covers no
+# subject gofer dispatches, and AEI refuses every run.
 problems=$(jq -r --arg ns "$namespace" --arg app "$app" --arg aud "$audience" \
     --arg scopes "$scopes" --arg root "$subject_root" '
     def strs: if type == "array" then map(select(type == "string")) else [] end;
-    def gofer_id: type == "string" and test("\\Agithub:[0-9]+\\z");
+    def gofer_id: type == "string" and test("\\Agithub:[1-9][0-9]*\\z");
     .[] | .metadata.name as $c
     | [(.spec.identityGrants? // [])[]? | select(.namespace == $ns and ((.app // "") == $app))] as $g
     | if ($g | length) == 0 then "\($c)\tmissing"
@@ -170,7 +172,7 @@ while IFS=$'\t' read -r c p; do
     nousers)
         echo "ERROR: the identity grant for $namespace/$app on $c authorizes no subject gofer dispatches:" >&2
         echo "       every run acts for \"$subject_root<numeric id>\", and it lists none (a login such as" >&2
-        echo "       $subject_root""octocat never matches; an empty subject is a workload-only token, which" >&2
+        echo "       $subject_root""octocat or a zero-padded ID never matches; an empty subject is a workload-only token, which" >&2
         echo "       gofer refuses)." >&2 ;;
     someusers)
         # Exact subjects are a legitimate, narrower grant: only the users listed can

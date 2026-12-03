@@ -62,14 +62,15 @@ type Dispatcher interface {
 var ErrNotAccepted = errors.New("the backend did not accept the run")
 
 // GitHubSubject reports whether subject is a GitHub account as gofer names one at
-// sign-in: "github:" followed by the account's numeric ID (internal/auth). gofer's
+// sign-in: "github:" followed by the account's numeric ID in decimal, with no leading
+// zero (internal/auth formats it with strconv). gofer's
 // runs work a GitHub worklist with that account's delegated GitHub credential, so a
 // run acts only for such a subject: another provider's session (google:, microsoft:)
 // has no GitHub credential for a run to vend, and AEI's identity grant for gofer
 // covers only GitHub subjects (README, "AEI identity grant").
 func GitHubSubject(subject string) bool {
 	id, ok := strings.CutPrefix(subject, "github:")
-	if !ok || id == "" {
+	if !ok || id == "" || id[0] == '0' {
 		return false
 	}
 	for _, r := range id {

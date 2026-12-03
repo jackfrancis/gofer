@@ -340,8 +340,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   (whole strings, as AEI compares them; the default class from the list alone),
   failing on subjects that cover no subject gofer dispatches. gofer dispatches runs
   only for GitHub accounts: every run goes through `Ingestor.submit`, which refuses
-  a subject that is not `ingest.GitHubSubject` (`github:<numeric id>`), and a
-  non-GitHub account's empty radar says so (`ingest.NotGitHubAccount`). Without a complete origin (an image-only upgrade leaves
+  a subject that is not `ingest.GitHubSubject` (`github:<numeric id>`, no leading
+  zero; the grant check likewise counts no zero-padded ID), and a non-GitHub
+  account's empty radar says so and offers GitHub sign-in when it is enabled
+  (`pageData.NotGitHubAccount`, `GitHubSignIn`), never a retry. Without a complete origin (an image-only upgrade leaves
   `AGENT_ORIGIN_NAMESPACE` unset) gofer refuses every token that names an origin.
   `principal.ScopeAll` counts only for a `KindUser` principal: a run credential
   naming `*` holds no route's scope.

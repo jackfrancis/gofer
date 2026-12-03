@@ -366,6 +366,8 @@ type pageData struct {
 	SynthesisTooLarge        bool                      // a stalled synthesis's reviews are too large to read together: no Retry (thread view)
 	Message                  string                    // failure detail rendered on the error view
 	Failure                  string                    // a failed user action, rendered on the error view in place of the discovery wording
+	NotGitHubAccount         bool                      // the error view's user signed in with another provider: gofer has no GitHub work to fetch for them
+	GitHubSignIn             string                    // with NotGitHubAccount: GitHub's sign-in link when that provider is enabled, else empty
 	RetryURL                 string                    // where the error view's "Try again" goes; empty = the radar
 	SignInRequired           bool                      // gofer holds no usable credential: prompt the user to sign in again
 	Projects                 []ProjectOption           // the project filter's checklist, by name (worklist view)
@@ -1596,6 +1598,12 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 	case worklist.StatusProcessing:
 		return pageData{View: "processing", User: user, RefreshSecs: 3}, http.StatusOK
 	case worklist.StatusFailed:
+		// A session of another provider has no GitHub work, so no run is dispatched for
+		// it (ingest.GitHubSubject) and retrying changes nothing: offer GitHub sign-in,
+		// which replaces this session, or say an operator must enable it.
+		if user.Provider != "github" {
+			return pageData{View: "error", User: user, NotGitHubAccount: true, GitHubSignIn: h.githubSignIn()}, http.StatusOK
+		}
 		// A failed backfill is a stable, explained state: show the reason and do not
 		// auto-refresh — the user retries (or an operator fixes the substrate) and reloads.
 		return pageData{View: "error", User: user, Message: res.Message}, http.StatusOK
@@ -2148,4 +2156,17 @@ func waitedFor(since, now time.Time) string {
 		return "today"
 	}
 	return strconv.Itoa(d) + "d"
+}
+
+// githubSignIn is GitHub's sign-in link when GitHub sign-in is enabled, else empty.
+func (h *Handler) githubSignIn() string {
+	if h.providers == nil {
+		return ""
+	}
+	for _, p := range h.providers.Providers() {
+		if p == "github" {
+			return "/auth/github/login"
+		}
+	}
+	return ""
 }

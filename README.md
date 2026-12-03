@@ -187,7 +187,8 @@ The prefix delegates to gofer the check that a run acts for a signed-in user, wh
 gofer makes at sign-in (`ALLOWED_GITHUB_LOGINS` narrows who that is). gofer dispatches
 runs only for GitHub accounts (`ingest.GitHubSubject`: `github:` and the numeric
 account ID): a Google or Microsoft session has no GitHub work to fetch, so it starts no
-run and its radar says to sign in with GitHub. An
+run and its radar offers GitHub sign-in (or, with GitHub sign-in disabled, says an
+operator must enable it). An
 administrator who wants AEI itself to bound the users can list exact `subjects`
 (`github:<numeric id>`) instead; then only those users can start runs. When upgrading
 AEI, install its CRDs, add the grant, and only then upgrade the controller: an
@@ -200,7 +201,7 @@ check. Otherwise a missing grant, audience or scope, or subjects that cover no
 subject gofer dispatches (none at all, only the workload-only `""`, a login such as
 `github:octocat`, or other providers' principals), stops the deploy and prints the
 entry to add; subjects that cover only some users (exact `github:<numeric id>`
-entries, or a longer prefix of digits) are a warning. Values are compared whole, as
+entries, or a longer prefix of digits, never zero-padded) are a warning. Values are compared whole, as
 AEI compares them, so an audience with a trailing newline (a YAML block scalar) does
 not pass. With `AGENT_PROVIDER_CLASS` empty, the check finds the cluster default as
 AEI does (the class annotated `agents.x-k8s.io/is-default-class: "true"`), judges

@@ -183,6 +183,9 @@ func TestGitHubSubject(t *testing.T) {
 		"GitHub:1":        false,
 		"github:１２":       false, // full-width digits are not ASCII digits
 		"github:12345678": true,
+		"github:0":        false, // sign-in never writes a leading zero
+		"github:00042":    false,
+		"github:10":       true,
 	} {
 		if got := GitHubSubject(s); got != want {
 			t.Errorf("GitHubSubject(%q) = %v, want %v", s, got, want)
