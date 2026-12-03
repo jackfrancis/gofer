@@ -95,8 +95,8 @@ RUNTIME_IMAGE ?= localhost/gofer-runtime:dev
 # The aei-controller also reads the image's entrypoint before creating the actor, and
 # reads an internal registry only through an AEI_REGISTRY_REWRITE entry
 # `<this registry>=<where the controller reaches it>`. AEI's
-# `make agent-substrate-enable` writes `$$SUBSTRATE_REGISTRY=http://$$SUBSTRATE_REGISTRY_SERVICE`,
-# whose defaults (localhost:5001 and the kind registry's Service) match this one. For
+# `make agent-substrate-enable` writes
+# `<SUBSTRATE_REGISTRY>=http://<SUBSTRATE_REGISTRY_SERVICE>`, whose defaults (localhost:5001 and the kind registry's Service) match this one. For
 # another internal registry, pass agent-substrate-enable both the same
 # SUBSTRATE_REGISTRY and a SUBSTRATE_REGISTRY_SERVICE the controller can reach, or set
 # that rewrite on the controller yourself: matching names alone send its reads to the
