@@ -214,6 +214,12 @@
         {{if .ReplyPending}}
         <div class="zz-msg zz-msg--agent zz-pending" role="status"><span class="zz-pending-dot" aria-hidden="true"></span>Working on a reply &mdash; this page updates when it lands.</div>
         {{end}}
+        {{if .HideAllOffered}}
+        <form class="zz-hide-all" method="post" action="/items/thread/hide-all">
+          <input type="hidden" name="id" value="{{.Item.ID}}">
+          <button class="zz-linkbtn" type="submit" title="Hide every message in this conversation from the thread and from future model context, so the next conversation starts clean. Each one can be unhidden on its own.">Hide all</button>
+        </form>
+        {{end}}
       </div>
       {{if .ReplyStalled}}
       <div class="zz-stalled">

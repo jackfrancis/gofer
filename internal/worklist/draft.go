@@ -575,6 +575,38 @@ func (w *WorkItem) SetHidden(i int, hidden bool) bool {
 	return true
 }
 
+// HideAll hides every visible turn of the thread ("Hide all" on the Discuss page),
+// so the conversation that follows starts with a clean context: a hidden turn is
+// withheld from every model read (Message.WithheldFromModel). It skips a comment whose
+// post may still be running (CommentInFlight, with now and window), as the owner
+// cannot hide one turn by turn either. Every turn it hides takes one new visibility
+// revision, the thread's next (SetHidden): one change, saved by one store update. It
+// reports how many turns it hid. Call it inside the store update that saves it.
+func (w *WorkItem) HideAll(now time.Time, window time.Duration) int {
+	rev := w.VisibilityRev() + 1
+	n := 0
+	for i := range w.Thread {
+		if w.Thread[i].Hidden || w.CommentInFlight(i, now, window) {
+			continue
+		}
+		w.Thread[i].Hidden = true
+		w.Thread[i].HiddenRev = rev
+		n++
+	}
+	return n
+}
+
+// CanHideAll reports whether HideAll would hide anything: some turn is visible and
+// not a comment still being posted.
+func (w WorkItem) CanHideAll(now time.Time, window time.Duration) bool {
+	for i := range w.Thread {
+		if !w.Thread[i].Hidden && !w.CommentInFlight(i, now, window) {
+			return true
+		}
+	}
+	return false
+}
+
 // OfferedDraft returns the position of the draft turn key names if it is the draft
 // the thread offers now (LatestDraft), its digest is digest, and it is pinned to the
 // item's pull request as it stands (DraftReview.For), and it is what today's rules

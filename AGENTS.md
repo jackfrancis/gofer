@@ -675,6 +675,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   address shown, fragment included, is an in-page navigation that fetches nothing.
   A redirect naming any other anchor (`draftReceiptURL`'s `#pending-review`) lands
   on it: the saved offset gives way to every fragment but `#end`.
+- Hide all (`POST /items/thread/hide-all`, `webui.HideAllMessages`) hides every
+  visible turn of one item's thread in one store update (`WorkItem.HideAll`, all at
+  the thread's next visibility revision), so the next conversation starts with a
+  clean context; each turn can still be unhidden on its own. It skips a comment
+  still being posted (`CommentInFlight`), and is neither offered nor applied on a
+  read-only thread or while a reply is pending (`ReplyPending`, against `replyRuns`):
+  that reply would land visible after its question was hidden.
 - Hiding an item (`internal/worklist/hide.go`) is permanent until the owner unhides
   it: no run clears `Meta.HiddenAt`, whatever changes on GitHub. A hidden item
   carries no gofer judgment: `worklist.HideItem` deletes its signals (all but the

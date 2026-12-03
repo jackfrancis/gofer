@@ -299,6 +299,7 @@ body {
 .zz-thread-head .zz-item { margin-bottom: 0; }
 
 .zz-chat { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+.zz-hide-all { align-self: flex-end; margin: 0; }
 .zz-msg { padding: 10px 14px; border-radius: 10px; max-width: 85%; font-size: 14px; }
 .zz-msg :first-child { margin-top: 0; }
 .zz-msg :last-child { margin-bottom: 0; }
