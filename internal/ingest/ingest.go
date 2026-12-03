@@ -952,42 +952,64 @@ func (i *Ingestor) ScheduledResearch(ctx context.Context, ownerID, itemID string
 	return err == nil, err
 }
 
-// RunningTurns reports the turns of ownerID's item itemID (by turn key) that a
-// github-converse run is still answering, so the thread waits for a slow run instead
-// of calling its turn stalled (worklist.Window). A run counts while it is within its
-// deadline (converseDeadline from acceptance) and not seen to end: being submitted,
-// or accepted and, asked once per call (Dispatcher.Status), not reported terminal. A
-// failed status read counts it, as a refresh's does: the run may still answer, and
-// the deadline bounds the wait. A run the backend gave no id to probe
+// LocalRunningTurns returns ownerID's github-converse runs still answering a turn,
+// from what gofer already knows, without asking the backend: each run's item and
+// turn (worklist.TurnRef, no attempt). A run counts while it is within its deadline
+// (converseDeadline from acceptance) and not seen to end: being submitted, or
+// accepted and not yet observed terminal. A run the backend gave no id to probe
 // (NoopDispatcher) does not count, nor does one gofer has no record of (a restart
-// loses converse records): the caller's heuristic window covers those.
-func (i *Ingestor) RunningTurns(ctx context.Context, ownerID, itemID string) map[string]bool {
-	now := time.Now()
-	type candidate struct {
-		key     runKey
-		pending bool
+// loses converse records). The radar's counts and bulk actions judge every item by
+// it (worklist.LiveRuns), so a review still running past the thread's heuristic
+// window is not dispatched again under a new turn.
+func (i *Ingestor) LocalRunningTurns(ownerID string) []worklist.TurnRef {
+	var out []worklist.TurnRef
+	for _, c := range i.converseCandidates(ownerID) {
+		out = append(out, c.ref)
 	}
-	var cands []candidate
-	i.mu.Lock()
-	for k, r := range i.runs {
-		if k.task == taskConverse && k.owner == ownerID && k.item == itemID && !r.expired(now) && r.liveLocally() {
-			cands = append(cands, candidate{key: k, pending: r.pending})
+	return out
+}
+
+// RunningTurns is LocalRunningTurns, asking the backend (Dispatcher.Status, once per
+// call) about each run want accepts and leaving out the others, so a thread asks
+// only about the runs that can change what it shows. A run seen ended is left out; a
+// failed status read counts it, as a refresh's does: the run may still answer, and
+// its deadline bounds the wait.
+func (i *Ingestor) RunningTurns(ctx context.Context, ownerID string, want func(worklist.TurnRef) bool) []worklist.TurnRef {
+	var out []worklist.TurnRef
+	for _, c := range i.converseCandidates(ownerID) {
+		if !want(c.ref) {
+			continue
 		}
-	}
-	i.mu.Unlock()
-	var running map[string]bool
-	for _, c := range cands {
 		if !c.pending {
 			if failed, succeeded, _, err := i.probeRun(ctx, c.key); err == nil && (failed || succeeded) {
 				continue
 			}
 		}
-		if running == nil {
-			running = make(map[string]bool)
-		}
-		running[c.key.turn] = true
+		out = append(out, c.ref)
 	}
-	return running
+	return out
+}
+
+// converseCandidate is a github-converse run that still counts as running locally.
+type converseCandidate struct {
+	key     runKey
+	ref     worklist.TurnRef
+	pending bool // Submit has not returned: nothing to probe yet
+}
+
+// converseCandidates lists ownerID's github-converse runs within their deadline and
+// not seen to end (see LocalRunningTurns).
+func (i *Ingestor) converseCandidates(ownerID string) []converseCandidate {
+	now := time.Now()
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	var out []converseCandidate
+	for k, r := range i.runs {
+		if k.task == taskConverse && k.owner == ownerID && !r.expired(now) && r.liveLocally() {
+			out = append(out, converseCandidate{key: k, ref: worklist.TurnRef{Item: k.item, Turn: k.turn}, pending: r.pending})
+		}
+	}
+	return out
 }
 
 // converseInFlight reports whether a github-converse run for ownerID's item itemID

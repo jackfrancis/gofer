@@ -280,3 +280,63 @@ func TestWindowRunningKeepsASlowTurnPending(t *testing.T) {
 		t.Error("a noticed turn reads as pending while the window names its run")
 	}
 }
+
+// LiveRuns.Window follows a turn by its own ID wherever its run was dispatched (a
+// rename moves the conversation to a new item ID while the run works), but a legacy
+// position key, which every thread repeats, only at the run's own item.
+func TestLiveRunsFollowAMovedTurnByItsID(t *testing.T) {
+	moved := WorkItem{ID: "github:o/new#1", Thread: []Message{
+		{ID: "t1", Role: RoleUser, Content: "review"},
+	}}
+	runs := NewLiveRuns([]TurnRef{{Item: "github:o/old#1", Turn: "t1"}})
+	if win := runs.Window(moved, time.Minute); !win.Running["t1"] || win.After != time.Minute {
+		t.Fatalf("a run dispatched before the move does not count for its turn: %+v", win)
+	}
+
+	legacy := WorkItem{ID: "github:o/new#1", Thread: []Message{{Role: RoleUser, Content: "review"}}}
+	if win := NewLiveRuns([]TurnRef{{Item: "github:o/old#1", Turn: "pos:0"}}).Window(legacy, time.Minute); win.Running["pos:0"] {
+		t.Fatal("another item's run answering a position key counts for this thread")
+	}
+	if win := NewLiveRuns([]TurnRef{{Item: "github:o/new#1", Turn: "pos:0"}}).Window(legacy, time.Minute); !win.Running["pos:0"] {
+		t.Fatal("this item's run answering a position key does not count")
+	}
+	if win := NewLiveRuns([]TurnRef{{Item: "github:o/new#1", Turn: "other"}}).Window(moved, time.Minute); len(win.Running) != 0 {
+		t.Fatalf("a run answering no turn of this thread counts: %+v", win.Running)
+	}
+}
+
+// RunUndecided names only the turns whose pending state a run can change: an
+// unanswered turn past the window, or a refused one. A younger turn is pending
+// whatever its run does, so a caller asks the backend nothing for it; an answered or
+// noticed turn is settled. AwaitsRun applies the same rules to one run, with
+// LiveRuns' rule for whose run it is.
+func TestRunUndecidedSkipsTurnsAgeDecides(t *testing.T) {
+	now := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+	after := 5 * time.Minute
+	it := WorkItem{ID: "a", Thread: []Message{
+		{ID: "old", Role: RoleUser, Content: "q", At: now.Add(-time.Hour)},
+		{ID: "ans", Role: RoleAgent, ReplyTo: "old", Content: "a", At: now.Add(-time.Hour)},
+		{ID: "stuck", Role: RoleUser, Content: "q", Attempt: "a1", At: now.Add(-10 * time.Minute)},
+		{ID: "n", Role: RoleUser, Content: "q", Attempt: "a2", At: now.Add(-10 * time.Minute)},
+		{ID: "nn", Role: RoleAgent, ReplyTo: "n", Attempt: "a2", Notice: NoticePanelInputs, Content: PanelInputsNotice, At: now},
+		{ID: "fresh", Role: RoleUser, Content: "q", At: now.Add(-time.Minute)},
+	}}
+	if got := it.RunUndecided(now, after); len(got) != 1 || !got["stuck"] {
+		t.Fatalf("RunUndecided = %v, want only the unanswered turn past the window", got)
+	}
+	if !it.AwaitsRun(now, after, TurnRef{Item: "a", Turn: "stuck"}) || !it.AwaitsRun(now, after, TurnRef{Item: "moved-from", Turn: "stuck"}) {
+		t.Error("a run answering the undecided turn, here or before a move, is not asked about")
+	}
+	if it.AwaitsRun(now, after, TurnRef{Item: "a", Turn: "fresh"}) {
+		t.Error("a run answering a turn age already decides is asked about")
+	}
+
+	young := WorkItem{ID: "b", Thread: []Message{{ID: "q", Role: RoleUser, Content: "q", At: now.Add(-time.Minute)}}}
+	if got := young.RunUndecided(now, after); got != nil {
+		t.Fatalf("a young turn needs a backend call: %v", got)
+	}
+	young.Thread[0].Attempt, young.Thread[0].Refused, young.Thread[0].RefusedAttempt = "a1", true, "a1"
+	if got := young.RunUndecided(now, after); !got["q"] {
+		t.Fatalf("a refused turn's run can still change its state, got %v", got)
+	}
+}

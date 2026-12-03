@@ -48,10 +48,23 @@ func (d *statusDispatcher) set(id, phase string) {
 	d.phases[id] = phase
 }
 
-// RunningTurns names the turns of one item a converse run is still answering, as
-// the backend reports them: a slow run past the thread's heuristic window is still
-// waited for, while one that ended (failed or succeeded) is not. Another item's runs
-// and another owner's never count.
+// all accepts every run, as a caller asking about all of them would.
+func all(worklist.TurnRef) bool { return true }
+
+// turns lists the turn of each ref, for comparing results.
+func turns(refs []worklist.TurnRef) map[string]string {
+	out := map[string]string{}
+	for _, r := range refs {
+		out[r.Turn] = r.Item
+	}
+	return out
+}
+
+// RunningTurns names the owner's runs still answering a turn, as the backend reports
+// them: a slow run past the thread's heuristic window is still waited for, while one
+// that ended (failed or succeeded) is not, and is not asked about again. Another
+// owner's runs never count, and a run want refuses is neither asked about nor
+// listed.
 func TestRunningTurnsFollowsTheBackend(t *testing.T) {
 	ctx := context.Background()
 	d := &statusDispatcher{phases: map[string]string{}}
@@ -69,21 +82,48 @@ func TestRunningTurnsFollowsTheBackend(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	d.set("run-1", "Running")
-	d.set("run-2", "Running")
-	got := ig.RunningTurns(ctx, "github:1", "item-a")
-	if len(got) != 2 || !got["t1"] || !got["t2"] {
-		t.Fatalf("running turns of item-a = %v, want t1 and t2 only", got)
+	for _, id := range []string{"run-1", "run-2", "run-3"} {
+		d.set(id, "Running")
+	}
+	got := turns(ig.RunningTurns(ctx, "github:1", all))
+	if len(got) != 3 || got["t1"] != "item-a" || got["t2"] != "item-a" || got["t3"] != "item-b" {
+		t.Fatalf("running turns of github:1 = %v, want t1, t2 (item-a) and t3 (item-b)", got)
+	}
+	reads := d.reads
+	onlyB := func(r worklist.TurnRef) bool { return r.Item == "item-b" }
+	if got := turns(ig.RunningTurns(ctx, "github:1", onlyB)); len(got) != 1 || got["t3"] != "item-b" || d.reads != reads+1 {
+		t.Fatalf("want filtered to item-b = %v after %d status reads, want t3 after one", got, d.reads-reads)
 	}
 
 	d.set("run-1", "Succeeded")
 	d.set("run-2", "Failed")
-	if got := ig.RunningTurns(ctx, "github:1", "item-a"); len(got) != 0 {
+	if got := turns(ig.RunningTurns(ctx, "github:1", all)); len(got) != 1 || got["t3"] != "item-b" {
 		t.Fatalf("runs the backend reports ended still count as running: %v", got)
 	}
-	reads := d.reads
-	if got := ig.RunningTurns(ctx, "github:1", "item-a"); len(got) != 0 || d.reads != reads {
-		t.Fatalf("an ended run was probed again (%d reads, then %d) or counted: %v", reads, d.reads, got)
+	reads = d.reads
+	if got := turns(ig.RunningTurns(ctx, "github:1", all)); len(got) != 1 || d.reads != reads+1 {
+		t.Fatalf("ended runs were probed again (%d reads for one live run) or counted: %v", d.reads-reads, got)
+	}
+}
+
+// LocalRunningTurns answers from what gofer already knows, with no backend call: a
+// run not yet seen to end counts, one a probe saw end does not.
+func TestLocalRunningTurnsAsksNothing(t *testing.T) {
+	ctx := context.Background()
+	d := &statusDispatcher{phases: map[string]string{}}
+	ig := New(d, "", "", nil, "", "")
+	for _, turn := range []string{"t1", "t2"} {
+		if err := ig.Converse(ctx, "github:1", worklist.TurnRef{Item: "item-a", Turn: turn}, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.set("run-1", "Failed") // not yet observed
+	if got := turns(ig.LocalRunningTurns("github:1")); len(got) != 2 || d.reads != 0 {
+		t.Fatalf("local running turns = %v after %d status reads, want t1 and t2 and none", got, d.reads)
+	}
+	ig.RunningTurns(ctx, "github:1", all) // observes run-1's failure
+	if got := turns(ig.LocalRunningTurns("github:1")); len(got) != 1 || got["t2"] != "item-a" {
+		t.Fatalf("a run seen failed still counts locally: %v", got)
 	}
 }
 
@@ -98,7 +138,7 @@ func TestRunningTurnsUnknownStatusUntilTheDeadline(t *testing.T) {
 	if err := ig.Converse(ctx, "github:1", ref, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if got := ig.RunningTurns(ctx, "github:1", "item-a"); !got["t1"] {
+	if got := turns(ig.RunningTurns(ctx, "github:1", all)); got["t1"] != "item-a" {
 		t.Fatalf("a run whose status could not be read is not counted: %v", got)
 	}
 
@@ -107,28 +147,34 @@ func TestRunningTurnsUnknownStatusUntilTheDeadline(t *testing.T) {
 	ig.runs[key].at = time.Now().Add(-converseDeadline - time.Second)
 	ig.mu.Unlock()
 	reads := d.reads
-	if got := ig.RunningTurns(ctx, "github:1", "item-a"); len(got) != 0 {
+	if got := ig.RunningTurns(ctx, "github:1", all); len(got) != 0 {
 		t.Fatalf("a run past its deadline still counts: %v", got)
+	}
+	if got := ig.LocalRunningTurns("github:1"); len(got) != 0 {
+		t.Fatalf("a run past its deadline still counts locally: %v", got)
 	}
 	if d.reads != reads {
 		t.Fatalf("a run past its deadline was probed")
 	}
 }
 
-// A backend that gives no run id (NoopDispatcher) has nothing to wait for, and a
-// turn gofer dispatched nothing for is not running: the caller's heuristic covers
-// both.
+// A backend that gives no run id (NoopDispatcher) has nothing to wait for, and an
+// owner gofer dispatched nothing for has no running turn: the caller's heuristic
+// covers both.
 func TestRunningTurnsNothingToProbe(t *testing.T) {
 	ctx := context.Background()
 	d := &statusDispatcher{phases: map[string]string{}, noID: true}
 	ig := New(d, "", "", nil, "", "")
-	if got := ig.RunningTurns(ctx, "github:1", "item-a"); got != nil {
+	if got := ig.RunningTurns(ctx, "github:1", all); got != nil {
 		t.Fatalf("no run dispatched, yet running turns %v", got)
 	}
 	if err := ig.Converse(ctx, "github:1", worklist.TurnRef{Item: "item-a", Turn: "t1"}, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if got := ig.RunningTurns(ctx, "github:1", "item-a"); len(got) != 0 {
+	if got := ig.RunningTurns(ctx, "github:1", all); len(got) != 0 {
 		t.Fatalf("a run with no id to probe counts as running: %v", got)
+	}
+	if got := ig.LocalRunningTurns("github:1"); len(got) != 0 {
+		t.Fatalf("a run with no id to probe counts as running locally: %v", got)
 	}
 }

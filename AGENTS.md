@@ -522,15 +522,24 @@ Wired on the web-tier side; they define what a runtime must respect:
   offered) by a `worklist.Window`: a turn a run is known to be answering still
   (`Window.Running`) is pending however old, and any other for `After` from its stamp
   (`webui.reviewStaleAfter`, 5m), a heuristic for a run gofer knows nothing about. A
-  converse run may take `converseDeadline` (15m), longer than that, so an item's own
-  page and forms (the thread, Retry, 2nd opinion, review, draft) read
-  `webui.replyWindow` BEFORE the store: `ingest.Ingestor.RunningTurns` (the
-  `webui.TurnProber` interface, asserted in `internal/server`) names the item's turns
-  whose converse run is within its deadline and not reported ended, asking the backend
-  once per call (a failed status read counts it, as a refresh's does). Converse
-  records are in memory, so after a restart the heuristic decides alone. The radar's
-  bulk actions and counts ask nothing (`webui.staleWindow`): a retry there shares the
-  run in flight. Never judge a thread's pending state by the turn's age alone.
+  converse run may take `converseDeadline` (15m), longer than that. The owner's runs
+  still answering a turn come from `ingest.Ingestor` (the `webui.TurnProber`
+  interface, asserted in `internal/server`): runs within their deadline and not seen
+  to end, each an item and turn (`worklist.TurnRef`), indexed by `worklist.LiveRuns`,
+  whose `Window(item, after)` follows a turn by its own ID wherever its run was
+  dispatched (a rename moves the conversation to a new item ID mid-run, as
+  `replyTarget` does) and a legacy `pos:N` key only at its own item. The radar's
+  counts and bulk actions (Review all PRs, Get 2nd Opinion) use `LocalRunningTurns`,
+  read before the store with no backend call (`webui.liveRuns`), so a review still
+  running is never asked again under a new turn, which no dispatch gate could share,
+  and the count and the action agree. An item's own page and forms (the thread,
+  Retry, 2nd opinion, review, draft) use `webui.replyWindow`, BEFORE their store read:
+  it reads the item and asks the backend (`RunningTurns`, `Dispatcher.Status`, a
+  failed read counting the run) only about runs whose answer can change the result
+  (`WorkItem.RunUndecided`, `AwaitsRun`: an unanswered turn past the window or
+  refused), so a fresh turn's renders make no backend call. Converse records are in
+  memory, so after a restart the heuristic decides alone. Never judge a thread's
+  pending state by the turn's age alone.
 - The read cursor (`WorkItem.ThreadReadThrough`) is the key of the newest agent
   turn the owner has seen, never a time: reply times are stamped by the run and
   replies land out of order. Delivering the thread page is the read receipt (the UI

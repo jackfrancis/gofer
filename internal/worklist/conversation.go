@@ -856,6 +856,84 @@ func (w WorkItem) young(i int, now time.Time, win Window) bool {
 	return now.Sub(w.Thread[i].At) < win.After
 }
 
+// LiveRuns indexes the runs known to be answering a turn still (each a TurnRef: the
+// item it was dispatched for and the turn it answers), so a Window can be built for
+// any item from one snapshot of the owner's runs.
+type LiveRuns struct {
+	at     map[TurnRef]bool // by item and turn
+	byTurn map[string]bool  // by a turn's own ID (movableTurn), wherever dispatched
+}
+
+// NewLiveRuns indexes runs. Only the item and turn of each count.
+func NewLiveRuns(runs []TurnRef) LiveRuns {
+	r := LiveRuns{at: make(map[TurnRef]bool, len(runs)), byTurn: make(map[string]bool, len(runs))}
+	for _, ref := range runs {
+		r.at[TurnRef{Item: ref.Item, Turn: ref.Turn}] = true
+		if movableTurn(ref.Turn) {
+			r.byTurn[ref.Turn] = true
+		}
+	}
+	return r
+}
+
+// Window is the Window for w: after, and every user turn of w a run is answering.
+// A run answers a turn of w it names by the turn's own ID wherever it was dispatched,
+// since a rename moves the conversation to a new item ID while the run works (as
+// replyTarget follows it, and a turn's ID is in one thread only); by a legacy
+// position key, which every thread repeats, only at w's own ID.
+func (r LiveRuns) Window(w WorkItem, after time.Duration) Window {
+	win := Window{After: after}
+	for i, m := range w.Thread {
+		if m.Role != RoleUser {
+			continue
+		}
+		key := w.TurnKey(i)
+		if r.at[TurnRef{Item: w.ID, Turn: key}] || movableTurn(key) && r.byTurn[key] {
+			if win.Running == nil {
+				win.Running = make(map[string]bool)
+			}
+			win.Running[key] = true
+		}
+	}
+	return win
+}
+
+// AwaitsRun reports whether a run answering ref could change w's pending state at
+// now under after (RunUndecided), so a caller asks the backend about that run only:
+// ref names, by the rules LiveRuns.Window follows, a turn of w that age alone does
+// not decide.
+func (w WorkItem) AwaitsRun(now time.Time, after time.Duration, ref TurnRef) bool {
+	undecided := w.RunUndecided(now, after)
+	if !undecided[ref.Turn] {
+		return false
+	}
+	return ref.Item == w.ID || movableTurn(ref.Turn)
+}
+
+// RunUndecided returns the keys of w's user turns whose pending state whether a run
+// is answering them can change at now under after: unanswered, not ended by a
+// notice, and past after or certainly refused. A younger turn is pending whatever
+// any run is doing, so nil means a caller need not ask the backend at all.
+func (w WorkItem) RunUndecided(now time.Time, after time.Duration) map[string]bool {
+	var out map[string]bool
+	answered, noticed := w.replies(), w.noticed()
+	win := StaleAfter(after)
+	for i, m := range w.Thread {
+		if m.Role != RoleUser || w.young(i, now, win) && !w.refused(i) {
+			continue
+		}
+		key := w.TurnKey(i)
+		if _, ok := answered[key]; ok || noticed[key] {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[key] = true
+	}
+	return out
+}
+
 // ReplyPending reports whether some user turn has no reply yet and is still
 // plausibly in flight: a run is known to be answering it (Window.Running), or it is
 // younger than the window's After. Past that the run has almost certainly finished

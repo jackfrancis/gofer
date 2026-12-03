@@ -1208,38 +1208,64 @@ const independentReviewPrompt = worklist.IndependentReviewPrompt
 // finished or failed (a rate-limited converse dies fast), so the thread stops
 // spinning and offers Retry (ThreadRetry), and "Review all PRs" re-dispatches the
 // item — making the button self-healing. Both retry the turn under its existing key.
-// It is a heuristic for a run gofer knows nothing about: an item's own pages (the
-// thread and its forms) first ask the pipeline which of its turns a run is still
-// answering (replyWindow, TurnProber), and wait for those whatever their age, up to
-// the run's deadline, since a slow model can take longer than this. The radar's bulk
-// actions use it alone (staleWindow): a genuinely slow run re-dispatched there
-// shares the run in flight (ingest.ErrRunShared), and the store keeps the first
-// answer and drops any other (worklist.AppendReply).
+// It is a heuristic for a run gofer knows nothing about: a turn a run is still
+// answering waits whatever its age, up to the run's deadline, since a slow model can
+// take longer than this. An item's own pages (the thread and its forms) ask the
+// backend about the runs that can change what they show (replyWindow); the radar's
+// counts and bulk actions judge every item by what gofer already knows of the
+// owner's runs (liveRuns), so a review still running is never dispatched again
+// under a new turn. A run gofer has no record of (after a restart) is left to this
+// window, and a retry then shares the run in flight (ingest.ErrRunShared) or the
+// store keeps the first answer and drops any other (worklist.AppendReply).
 const reviewStaleAfter = 5 * time.Minute
 
-// staleWindow is reviewStaleAfter with no run's state: the radar's bulk actions,
-// which judge many items and ask the backend about none.
+// staleWindow is reviewStaleAfter with no run's state, for an item gofer can tell
+// nothing more about.
 var staleWindow = worklist.StaleAfter(reviewStaleAfter)
 
-// TurnProber optionally reports which of an item's turns a run is still answering
-// (ingest.Ingestor.RunningTurns), asking the backend. A Pipeline without it leaves
-// every pending turn to reviewStaleAfter.
+// TurnProber optionally reports the owner's github-converse runs still answering a
+// turn (ingest.Ingestor): LocalRunningTurns from what gofer already knows, and
+// RunningTurns asking the backend about each run want accepts. A Pipeline without it
+// leaves every pending turn to reviewStaleAfter.
 type TurnProber interface {
-	RunningTurns(ctx context.Context, ownerID, itemID string) map[string]bool
+	LocalRunningTurns(ownerID string) []worklist.TurnRef
+	RunningTurns(ctx context.Context, ownerID string, want func(worklist.TurnRef) bool) []worklist.TurnRef
+}
+
+// liveRuns is the owner's runs still answering a turn as gofer already knows them,
+// with no backend call: the radar renders its counts and the bulk actions choose
+// their items from it, so the two agree. Read it before the store.
+func (h *Handler) liveRuns(ownerID string) worklist.LiveRuns {
+	if p, ok := h.pipeline.(TurnProber); ok {
+		return worklist.NewLiveRuns(p.LocalRunningTurns(ownerID))
+	}
+	return worklist.LiveRuns{}
 }
 
 // replyWindow is the window an item's own page or form judges its pending turns by:
-// reviewStaleAfter, and the turns a run is still answering (TurnProber), asked
-// within statusTimeout. Read it before the store, so a run seen running here that
-// ends before the read has its answer in the item read.
+// reviewStaleAfter, and the turns of the item a run is still answering, including
+// one its conversation moved to from another item ID (worklist.LiveRuns.Window). It
+// reads the item first and asks the backend (within statusTimeout) only about runs
+// that can change the result: a run answering a turn age alone does not decide
+// (worklist.WorkItem.AwaitsRun). A younger turn is pending whatever its run does,
+// so most renders make no backend call. The caller reads the store again after this,
+// so a run seen running here that ends before that read has its answer in it.
 func (h *Handler) replyWindow(ctx context.Context, ownerID, itemID string) worklist.Window {
-	win := staleWindow
-	if p, ok := h.pipeline.(TurnProber); ok {
-		ctx, cancel := context.WithTimeout(ctx, statusTimeout)
-		win.Running = p.RunningTurns(ctx, ownerID, itemID)
-		cancel()
+	p, ok := h.pipeline.(TurnProber)
+	if !ok {
+		return staleWindow
 	}
-	return win
+	it, found, err := h.store.Get(ctx, ownerID, itemID)
+	now := h.now().UTC()
+	if err != nil || !found || len(it.RunUndecided(now, reviewStaleAfter)) == 0 {
+		return staleWindow
+	}
+	ctx, cancel := context.WithTimeout(ctx, statusTimeout)
+	defer cancel()
+	runs := p.RunningTurns(ctx, ownerID, func(ref worklist.TurnRef) bool {
+		return it.AwaitsRun(now, reviewStaleAfter, ref)
+	})
+	return worklist.NewLiveRuns(runs).Window(it, reviewStaleAfter)
 }
 
 // undoRetryTimeout bounds putting back a refused retry's turn (ThreadRetry), which
@@ -1275,12 +1301,16 @@ func (h *Handler) ReviewAllPRs(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
+	// Before the store: a review still running past reviewStaleAfter is neither
+	// retried nor asked again under a new turn (liveRuns), as the radar counted it.
+	runs := h.liveRuns(user.ID)
 	// Choose and stamp the PRs in one atomic update, against the threads as stored.
 	err := h.store.Update(r.Context(), user.ID, func(current []worklist.WorkItem) ([]worklist.WorkItem, error) {
 		var changed []worklist.WorkItem
 		refs, retries = refs[:0], retries[:0]
 		for _, it := range current {
-			if !scope.includes(it) || !it.NeedsReview(at, staleWindow) {
+			win := runs.Window(it, reviewStaleAfter)
+			if !scope.includes(it) || !it.NeedsReview(at, win) {
 				// Outside the page's projects, labels and authors, or not a first review this batch
 				// may dispatch (WorkItem.NeedsReview, the same check the radar's count
 				// uses): off the radar or waiting on someone else, already reviewed, a
@@ -1291,7 +1321,7 @@ func (h *Handler) ReviewAllPRs(w http.ResponseWriter, r *http.Request) {
 			// prompt (refresh its timestamp) rather than stacking a second one. This is
 			// what makes the button self-healing after a rate-limited batch.
 			ref := worklist.TurnRef{Item: it.ID}
-			if stamp, retry := it.RetryStalled(at, staleWindow); retry {
+			if stamp, retry := it.RetryStalled(at, win); retry {
 				ref.Turn, ref.Attempt = stamp.Key, stamp.Attempt
 				retries = append(retries, stamp)
 			} else {
@@ -1430,6 +1460,9 @@ func (h *Handler) SecondOpinionAllPRs(w http.ResponseWriter, r *http.Request) {
 		plan  []dispatch
 		batch bool // every PR gets the same model: dispatch them as one batch
 	)
+	// Before the store: a 2nd opinion still running past reviewStaleAfter is not asked
+	// again under a new turn (liveRuns), which no gate could share with it.
+	runs := h.liveRuns(user.ID)
 	// Decide which PRs are eligible AND which model reviews each one against the same
 	// snapshot, in one atomic update, so a PR whose first review lands meanwhile
 	// cannot be swept into a batch whose model was chosen without it.
@@ -1438,7 +1471,7 @@ func (h *Handler) SecondOpinionAllPRs(w http.ResponseWriter, r *http.Request) {
 		var eligible []worklist.WorkItem
 		firstModels := map[string]struct{}{}
 		for _, it := range current {
-			if scope.includes(it) && it.NeedsSecondOpinion(now, staleWindow) {
+			if scope.includes(it) && it.NeedsSecondOpinion(now, runs.Window(it, reviewStaleAfter)) {
 				eligible = append(eligible, it)
 				firstModels[it.FirstReviewModel()] = struct{}{}
 			}
@@ -1551,6 +1584,9 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 	// ends (RefreshStatus).
 	rr := h.readRefresh(r, user)
 	done, refreshing, watch := rr.done, rr.active, rr.watch
+	// So are the owner's running reviews, likewise from local state: the bulk
+	// actions' counts leave out an item a run is still reviewing, as the actions do.
+	runs := h.liveRuns(user.ID)
 	res, err := worklist.Resolve(r.Context(), h.store, h.pipeline, h.now(), user.ID, worklist.DefaultSort, true)
 	if err != nil {
 		// Try again keeps a bulk comment's results, and its comment and selection to
@@ -1612,10 +1648,11 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		var reviewCount, secondCount, resetCount int
 		firstModels := map[string]struct{}{}
 		for _, it := range shown {
-			if it.NeedsReview(now, staleWindow) {
+			win := runs.Window(it, reviewStaleAfter)
+			if it.NeedsReview(now, win) {
 				reviewCount++
 			}
-			if it.NeedsSecondOpinion(now, staleWindow) {
+			if it.NeedsSecondOpinion(now, win) {
 				secondCount++
 				firstModels[it.FirstReviewModel()] = struct{}{}
 			}
