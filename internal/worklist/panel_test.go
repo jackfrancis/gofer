@@ -33,6 +33,9 @@ func TestChainSynthesis(t *testing.T) {
 			w.Thread = append(w.Thread, Message{ID: "d1", Role: RoleUser, Content: "thoughts?", At: t2}, Message{ID: "d2", Role: RoleAgent, ReplyTo: "d1", Content: "some", At: t2})
 		}, "d1", false},
 		"panel text sent as a Discuss turn": {func(w *WorkItem) { w.Thread[2].Kind = "" }, "p1", false},
+		// A panel review stored before the panel's text changed is still one.
+		"panel review stored with an earlier text": {func(w *WorkItem) { w.Thread[2].Content = earlierPanelPrompts[0] }, "p1", true},
+		"two ordinary reviews, no panel review":    {func(w *WorkItem) { w.Thread[2].Content = "Can you review this PR?" }, "p1", false},
 		"already covered by a synthesis": {func(w *WorkItem) {
 			w.Thread = append(w.Thread, Message{ID: "s1", Role: RoleUser, Content: SynthesisPrompt, Kind: KindSynthesisRequest, Reviews: []string{"q1", "p1"}, At: t2})
 		}, "q1", false},
