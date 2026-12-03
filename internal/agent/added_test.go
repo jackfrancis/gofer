@@ -55,6 +55,7 @@ func addedPR(n int, at time.Time) worklist.WorkItem {
 	it := prItem(n)
 	it.AddedAt = at
 	it.Signals.Reasons = []worklist.Reason{worklist.ReasonAdded}
+	it.GitHub.IssueID = issueID(n) // recorded by Add Work
 	return it
 }
 
@@ -62,8 +63,11 @@ func addedPR(n int, at time.Time) worklist.WorkItem {
 // Work's must be for a close it reads to retire the item.
 var addedBeforeClose = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 
+// issueID is the GitHub issue ID the fixtures give number n.
+func issueID(n int) int64 { return int64(1000 + n) }
+
 func issueJSON(n int, state, extra string) string {
-	return fmt.Sprintf(`{"number":%d,"title":"Added %d","html_url":"https://github.com/o/r/pull/%d","state":%q,"repository_url":"https://api.github.com/repos/o/r","user":{"login":"someone"},"pull_request":{"url":"x"%s},"updated_at":"2026-11-30T10:00:00Z"}`, n, n, n, state, extra)
+	return fmt.Sprintf(`{"id":%d,"number":%d,"title":"Added %d","html_url":"https://github.com/o/r/pull/%d","state":%q,"repository_url":"https://api.github.com/repos/o/r","user":{"login":"someone"},"pull_request":{"url":"x"%s},"updated_at":"2026-11-30T10:00:00Z"}`, issueID(n), n, n, n, state, extra)
 }
 
 // An added item the searches do not return is read directly: an open one stays on
@@ -328,6 +332,68 @@ func TestReadAddedNeedsExplicitState(t *testing.T) {
 		got := readAdded(context.Background(), stateReader(state), "tok", "me", nil, nil, []worklist.WorkItem{addedPR(21, now)}, now)
 		if have := [3]int{len(got.open), len(got.retired), got.unread}; have != want {
 			t.Errorf("state %q: open/retired/unread %v, want %v", state, have, want)
+		}
+	}
+}
+
+// funcReader answers a direct read with what read returns.
+type funcReader func(repo string, number int) worklist.WorkItem
+
+func (f funcReader) Item(_ context.Context, _, repo string, number int, _ string) (worklist.WorkItem, error) {
+	return f(repo, number), nil
+}
+
+// A closed added item retires with the body references its read parsed, but only
+// when the answer is the same GitHub issue: a replacement at a reused path gives the
+// stored item nothing, its references included.
+func TestReadAddedClosedBodyRefs(t *testing.T) {
+	now := time.Now()
+	stored := addedPR(21, now)
+	stored.GitHub.IssueID = 100
+	stored.GitHub.BodyRefs = &worklist.RefList{Refs: []worklist.RefKey{{Repo: "o/r", Number: 2}}}
+	read := func(id int64) funcReader {
+		return func(repo string, number int) worklist.WorkItem {
+			it := prItem(number)
+			it.GitHub.IssueID, it.GitHub.State, it.GitHub.Title = id, "closed", "Replacement"
+			it.GitHub.BodyRefs = &worklist.RefList{Refs: []worklist.RefKey{{Repo: "o/r", Number: 3}}}
+			return it
+		}
+	}
+	got := readAdded(context.Background(), read(100), "tok", "me", nil, nil, []worklist.WorkItem{stored}, now)
+	if len(got.retired) != 1 || got.retired[0].GitHub.BodyRefs == nil || got.retired[0].GitHub.BodyRefs.Refs[0].Number != 3 {
+		t.Fatalf("same issue: retired = %+v, want it with the read's body references", got.retired)
+	}
+	got = readAdded(context.Background(), read(200), "tok", "me", nil, nil, []worklist.WorkItem{stored}, now)
+	if len(got.retired) != 1 {
+		t.Fatalf("replacement: retired = %+v, want the stored item retired", got.retired)
+	}
+	if r := got.retired[0]; r.GitHub.BodyRefs != nil || r.GitHub.Title == "Replacement" || r.GitHub.IssueID != 100 {
+		t.Fatalf("replacement: retired = %+v, want nothing of the replacement on it", r.GitHub)
+	}
+	// A row stored with no identity (before Add Work recorded one): no answer can be
+	// shown to be the same issue, so none is copied onto it.
+	legacy := stored
+	legacy.GitHub.IssueID, legacy.Signals.OpenedAt = 0, time.Time{}
+	got = readAdded(context.Background(), read(100), "tok", "me", nil, nil, []worklist.WorkItem{legacy}, now)
+	if len(got.retired) != 1 || got.retired[0].GitHub.Title == "Replacement" || got.retired[0].GitHub.BodyRefs != nil {
+		t.Fatalf("no identity: retired = %+v, want it retired with nothing copied", got.retired)
+	}
+}
+
+// An existing pull request found to be another contributor's draft retires with the
+// body references that draft result parsed, an empty list included.
+func TestRetireDraftsKeepsReadBodyRefs(t *testing.T) {
+	now := time.Now().UTC()
+	stored := worklist.WorkItem{ID: "github:o/r#5", Source: "github", Type: worklist.TypePullRequest,
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 5, State: "open", UpdatedAt: now.Add(-time.Hour),
+			BodyRefs: &worklist.RefList{Refs: []worklist.RefKey{{Repo: "o/r", Number: 2}}}}}
+	for _, refs := range [][]worklist.RefKey{{{Repo: "o/r", Number: 3}}, {}} {
+		d := stored
+		d.GitHub.Draft, d.GitHub.UpdatedAt = true, now
+		d.GitHub.BodyRefs = &worklist.RefList{Refs: refs}
+		out := retireDrafts(map[string]worklist.WorkItem{d.ID: d}, []worklist.WorkItem{stored}, now)
+		if len(out) != 1 || out[0].Meta.CompletedAt.IsZero() || out[0].GitHub.BodyRefs == nil || !slices.Equal(out[0].GitHub.BodyRefs.Refs, refs) {
+			t.Fatalf("draft naming %v: out = %+v, want it retired with those body references", refs, out)
 		}
 	}
 }

@@ -36,8 +36,12 @@ func TestRadarSearchTagsEveryRow(t *testing.T) {
 		`<span data-search-total>1 item on your radar</span><span data-search-count hidden></span>`,
 		`data-search-empty hidden`,
 		// The title is attribute-escaped, never raw markup.
-		`<div class="zz-item" data-search-title="Fix &#34;quotes&#34; &amp; &lt;tags&gt;" id="` + itemAnchor("mine") + `">`,
-		`<div class="zz-item zz-item--waiting" data-search-title="Waiting PR" id="` + itemAnchor("waiting") + `">`,
+		// A row on the radar is matched as a group: the item with its references.
+		`<div class="zz-group" data-search-title="Fix &#34;quotes&#34; &amp; &lt;tags&gt;">`,
+		`<div class="zz-group" data-search-title="Waiting PR">`,
+		// The item's own row carries its anchor.
+		`<div class="zz-item" id="` + itemAnchor("mine") + `">`,
+		`<div class="zz-item zz-item--waiting" id="` + itemAnchor("waiting") + `">`,
 		`<div class="zz-item zz-item--hidden" data-search-title="Hidden PR">`,
 		`<span class="zz-section-count" data-search-section-count>1</span>`,
 		`<h2 class="zz-hidden-head" id="zz-hidden-head" data-search-section-count>Hidden (1)</h2>`,
@@ -108,7 +112,7 @@ func TestSearchScriptServed(t *testing.T) {
 	}
 	body := rec.Body.String()
 	for _, want := range []string{
-		"data-search-title", "[data-comment-item]", "r.box && r.box.checked", "form.hidden = false",
+		"data-search-title", "[data-comment-item]", "anyChecked(r.boxes)", "form.hidden = false",
 		// The saved query is bound to the account; a checkbox change re-applies the search.
 		`v.u === account`, `document.addEventListener("change"`,
 	} {

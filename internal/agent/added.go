@@ -223,6 +223,11 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				// this close, or the open version the owner saw at the add,
 				// withAddedViews): the answer lagged it, and the item stays as stored.
 				out.unread++
+			case !worklist.KnownSameGitHubItem(stored, got):
+				// A newer close of an item gofer cannot tell is the stored one (a row
+				// stored with no identity): nothing it says, its body references
+				// included, is copied onto the stored item, which is retired as if gone.
+				out.retired = append(out.retired, retire(stored, now))
 			default:
 				it := stored
 				it.GitHub.State = got.GitHub.State
@@ -232,10 +237,15 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				if got.GitHub.UpdatedAt.After(it.GitHub.UpdatedAt) {
 					it.GitHub.UpdatedAt = got.GitHub.UpdatedAt
 				}
+				if !got.GitHub.UpdatedAt.Before(stored.GitHub.UpdatedAt) {
+					it.GitHub.BodyRefs = got.GitHub.BodyRefs // the body as read now
+				} else {
+					it.GitHub.BodyRefs = nil // an older answer: the stored list stands
+				}
 				// The read saw the item at its path, whichever fields the write keeps
 				// from the stored row (oneWritePerItem decides the path's occupant by it).
 				it.GitHub.SeenAt = got.GitHub.SeenAt
-				out.retired = append(out.retired, retire(it, now))
+				out.retired = append(out.retired, retireRead(it, now))
 			}
 		}()
 	}

@@ -77,6 +77,11 @@ type Target struct {
 	// GitHub still has both.
 	Head string
 	Base string
+	// Via is which copy of the item's row was checked, for the radar to check that
+	// copy again when it offers a comment back: "" for the item's own row, else the ID
+	// of the item whose references it was shown with. Display only: it never decides
+	// a target, and the same item checked twice is one target.
+	Via string
 	// node is the pull request node Approve PR's first check verified for this
 	// target, which every later check, the comment and the approval are held to
 	// (expect): never stored, never taken from a form.

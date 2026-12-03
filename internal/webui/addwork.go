@@ -143,7 +143,7 @@ func addedItem(is ghcomment.Issue, login string) worklist.WorkItem {
 		Source: "github",
 		Type:   typ,
 		GitHub: worklist.GitHubRef{
-			IssueID:      is.ID,
+			IssueID:      is.ID, // its identity from the start, before any refresh
 			Number:       is.Number,
 			Repo:         is.Repo,
 			Title:        is.Title,
@@ -158,7 +158,7 @@ func addedItem(is ghcomment.Issue, login string) worklist.WorkItem {
 		},
 		// The issue ID and creation time are the item's identity (worklist.Identity):
 		// AddItem compares them with the row stored at the path.
-		Signals:   worklist.Signals{Reasons: reasons, Labels: labels, OpenedAt: is.CreatedAt},
+		Signals:   worklist.Signals{Reasons: reasons, Labels: labels, OpenedAt: is.CreatedAt.UTC()},
 		AddedSeen: is.UpdatedAt,
 	}
 }

@@ -17,8 +17,10 @@ var ErrIssueNotFound = errors.New("no such issue or pull request")
 
 // Issue is what Add Work reads of one issue or pull request (Client.Issue).
 type Issue struct {
-	// ID is GitHub's immutable issue ID (a pull request's issue's): which item the
-	// path holds now, which its repository and number alone do not say.
+	// ID is GitHub's immutable issue ID (the issue JSON's "id", a pull request's
+	// issue's), which identifies the item whatever path it is read at
+	// (worklist.GitHubRef.IssueID): which item the path holds now, which its
+	// repository and number alone do not say.
 	ID          int64
 	Repo        string // canonical owner/name, as GitHub answered
 	Number      int

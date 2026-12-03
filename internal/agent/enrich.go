@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -110,6 +111,10 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	ciRead := make([]string, len(items))
 	ciReadRev := make([]uint64, len(items))
 	ciReadBase := make([]string, len(items))
+	// commentRefs holds the references each item's comments make, as its timeline
+	// read found them (nil when it was not read): only those are written back, and
+	// a timeline read in part is marked so the merge keeps the stored ones too.
+	commentRefs := make([]*worklist.RefList, len(items))
 	for i := range items {
 		if c := items[i].GitHub.CI; c != nil {
 			ciRead[i], ciReadRev[i], ciReadBase[i] = c.SHA, c.ContestRev, c.Base
@@ -147,6 +152,7 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 		// best-effort: an unreadable timeline leaves the item's signals unchanged
 		if err == nil {
 			evidence[i] = act.MyReview
+			commentRefs[i] = &worklist.RefList{Refs: act.References, Partial: !act.TimelineComplete}
 			if applyActivity(&items[i].Signals, act, carried[items[i].ID]) {
 				changed[i] = true
 			}
@@ -183,11 +189,69 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 			changed[i], reviewChanged[i] = true, true
 		}
 	}
+	refsChanged := make([]bool, len(items))
+	for i := range items {
+		if l := commentRefs[i]; l != nil && !sameRefs(l, items[i].GitHub.CommentRefs) {
+			changed[i], refsChanged[i] = true, true
+		}
+	}
+	// The referenced items not on the radar are read last, display-only like CI, with
+	// whatever time the passes above left.
+	// References are judged owner-wide even when this pass enriches one item (a
+	// one-item refresh): which referenced items are on the radar, and every other
+	// item's copy of what this pass reads, which it settles too (others), though
+	// only the targets' references are looked up.
+	// If that radar cannot be read, within the time kept for writing back, the stage
+	// is left to a later pass: a result recorded on this item alone would leave every
+	// other parent's copy unsettled.
+	all, allRefs, judge := items, commentRefs, true
+	if p.ItemID != "" {
+		rctx, cancel := reserveContext(ctx, enrichReserve)
+		radar, err := readAll(rctx, p, sink, worklist.Selection{Open: true})
+		cancel()
+		if err != nil {
+			p.logger().Warn("enrich: could not read the radar for references; leaving them to a later pass", "err", err)
+			judge = false
+		}
+		all, allRefs = withRadar(items, commentRefs, radar)
+	}
+	var (
+		fresh      map[string]refRead
+		refSkipped int
+		resolver   *worklist.RefResolver
+	)
+	upd := make([][]worklist.RefSummary, len(all))
+	if judge {
+		fresh, refSkipped = readRefInfo(ctx, gh, token, all, allRefs, len(items))
+		for i := range all {
+			upd[i] = refInfoUpdate(all[i], allRefs[i], fresh)
+		}
+		// Details another item's later check contradicts are superseded.
+		resolver = settleRefInfo(all, allRefs, upd)
+	}
+	// The referenced items' details go in writes of their own, after the rest
+	// (refBatches, below), each issue's whole in one, so a partial write can never
+	// leave one item holding a result while another still shows the details it
+	// contradicts.
+	refWrites := refBatches(all, upd, resolver)
+	if rerr := holder.Reconnect(); rerr != nil {
+		return fmt.Errorf("enrich: %w", rerr)
+	}
 	var out []worklist.WorkItem
 	for i := range items {
 		if changed[i] {
 			// Enrich derives no model signals; leave them to the store.
 			clearModelSignals(&items[i].Signals)
+			// Nor the body's references (the refresh's), and it sends the comments'
+			// references and the referenced items' details only as it read them: the
+			// copies it read may have been replaced since (worklist.KeepReferences).
+			items[i].GitHub.BodyRefs = nil
+			if refsChanged[i] {
+				items[i].GitHub.CommentRefs = commentRefs[i]
+			} else {
+				items[i].GitHub.CommentRefs = nil
+			}
+			items[i].GitHub.RefInfo = nil // written alone, below
 			if !ciChanged[i] {
 				items[i].GitHub.CI = nil
 			}
@@ -201,12 +265,21 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 		}
 	}
 	p.logger().Info("enrich: updated work items", "changed", len(out),
-		"skipped_out_of_time", skipped, "ci_skipped_out_of_time", ciSkipped)
-	if len(out) == 0 {
-		return nil
+		"skipped_out_of_time", skipped, "ci_skipped_out_of_time", ciSkipped, "refs_skipped", refSkipped)
+	if len(out) > 0 {
+		if err := writeBack(ctx, sink, out); err != nil {
+			return fmt.Errorf("ingest: %w", err)
+		}
 	}
-	if err := writeBack(ctx, sink, out); err != nil {
-		return fmt.Errorf("ingest: %w", err)
+	// After the items' own write, which may carry new comment references the details
+	// must not be pruned against. An issue whose details do not fit one write alone
+	// is left to a later pass; every other write still lands.
+	for _, w := range refWrites {
+		if err := sink.Refs(ctx, w); errors.Is(err, ErrRefsTooLarge) {
+			p.logger().Warn("enrich: one issue's referenced-item details do not fit one write; leaving them to a later pass", "items", len(w))
+		} else if err != nil {
+			return fmt.Errorf("enrich: write referenced-item details: %w", err)
+		}
 	}
 	return nil
 }

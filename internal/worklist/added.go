@@ -76,8 +76,9 @@ func (o AddOutcome) Changed() bool {
 //
 // A path names where an item is, not which item: when the stored row at fresh's ID is
 // another GitHub item (SameGitHubItem: the issue ID, else type and creation time),
-// the path was reused. Nothing of fresh is written onto it: the stored item is
-// archived (archive: retired under ArchivedID, its conversation with it). Fresh is
+// or a retired row not positively the same item (otherItem), the path was reused.
+// Nothing of fresh is written onto it: the stored item is archived (archiveOver:
+// retired under ArchivedID, its conversation with it, never over another's). Fresh is
 // stored as a new item, unless it was archived from this path itself
 // (OwnerArchives: a positive identity match), as MergeRunItems brings a returning
 // item back: its owner state (thread, read cursor, hidden flag, creation time) comes
@@ -95,84 +96,43 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 			open++
 		}
 	}
-	var displaced []WorkItem
-	var stored WorkItem
-	have := idx >= 0
-	if have {
-		stored = current[idx]
-	}
-	if have && !SameGitHubItem(stored, fresh) {
-		if stored.IsAdded() && stored.Meta.CompletedAt.IsZero() {
-			open-- // archived below: its add slot is free
+	// pre is what must be written first: a stored row that is another GitHub item (a
+	// path reused) is archived with its conversation (archiveOver), never handed to the
+	// item added now; and if that item has its own archives at this path, it comes back
+	// from them, its owner state gathered from every one (OwnerArchives), which keep
+	// none of it, as a write-back read at its path brings it (MergeRunItems). A retired
+	// row hands its conversation over only on positive evidence that it is the same
+	// item (KnownSameGitHubItem): one stored before its identity was recorded is
+	// archived too, its thread kept apart. A live row, which refreshes keep reading at
+	// its path, is the item unless shown otherwise.
+	var pre []WorkItem
+	if idx >= 0 && otherItem(current[idx], fresh) {
+		old := current[idx]
+		if old.IsAdded() && old.Meta.CompletedAt.IsZero() {
+			open-- // the archive is retired: its slot is free
 		}
-		displaced, have = []WorkItem{archiveOver(current, stored)}, false
-		if a, archives, ok := OwnerArchives(current, fresh); ok {
-			displaced = append(displaced, emptied(archives)...)
+		pre = append(pre, archiveOver(current, old))
+		idx = -1
+		if a, archives, was := OwnerArchives(current, fresh); was {
+			pre = append(pre, emptied(archives)...)
 			a.ID = fresh.ID
-			stored, have = a, true
+			out, outcome := addExisting(a, fresh, at, open)
+			switch {
+			case outcome == AddFull:
+				return nil, AddFull // nothing written: the stored rows stay as they are
+			case out == nil:
+				// Hidden: it takes its path back as stored, still hidden, so the row
+				// archived above is not overwritten.
+				out = []WorkItem{a}
+			}
+			return append(pre, out...), outcome
 		}
 	}
-	if have {
-		it := stored
-		switch {
-		case it.InHiddenList():
-			return nil, AddHidden
-		case it.OnRadar() && it.IsAdded():
-			return nil, AddAlready
-		}
-		if !(it.IsAdded() && it.Meta.CompletedAt.IsZero()) && open >= MaxAddedItems {
-			return nil, AddFull
-		}
-		it.AddedAt, it.AddedSeen = at, fresh.AddedSeen
-		if it.IsHidden() {
-			// Hidden and retired, now confirmed open: back in the hidden section, so
-			// the Unhide the notice points to is there. Hiding stays the owner's.
-			it.Type = fresh.Type
-			ci := it.GitHub.CI
-			it.GitHub = fresh.GitHub
-			if it.Type == TypePullRequest {
-				// The hidden row shows the last known result, and enrich reads no hidden
-				// item; Unhide marks it Stale. The review mark may name an old head.
-				it.GitHub.CI = cloneCI(ci)
-			}
-			it.GitHub.MyReview = nil
-			it.Signals = Signals{Labels: slices.Clone(fresh.Signals.Labels)}
-			it.Meta = Metadata{HiddenAt: it.Meta.HiddenAt}
-			it.UpdatedAt = at
-			return append(displaced, it), AddHiddenReopened
-		}
-		if it.OnRadar() {
-			if !slices.Contains(it.Signals.Reasons, ReasonAdded) {
-				it.Signals.Reasons = append(slices.Clone(it.Signals.Reasons), ReasonAdded)
-			}
-			if fresh.AddedSeen.After(it.GitHub.UpdatedAt) && !it.GitHub.Merged {
-				// The add read a newer version than the one stored: its state, title and
-				// version are recorded together, so no stored field is ever dated by a
-				// version that did not supply it. An older read changes nothing.
-				it.GitHub.State, it.GitHub.StateReason = fresh.GitHub.State, fresh.GitHub.StateReason
-				it.GitHub.Draft, it.GitHub.Title = fresh.GitHub.Draft, fresh.GitHub.Title
-				it.GitHub.UpdatedAt = fresh.AddedSeen
-			}
-			return append(displaced, it), AddKept
-		}
-		// Retired: back on the radar with GitHub's current fields and no judgment
-		// until the refresh writes it back.
-		ci := it.GitHub.CI
-		it.Type = fresh.Type
-		it.GitHub = fresh.GitHub
-		if ci != nil && it.Type == TypePullRequest {
-			c := cloneCI(ci)
-			c.Stale = true
-			it.GitHub.CI = c
-		}
-		it.GitHub.MyReview = nil // enrich reads it again; the old one may name an old head
-		it.Signals = addedSignals(fresh.Signals)
-		it.Meta = Metadata{AwaitingRefresh: true}
-		it.UpdatedAt = at
-		return append(displaced, it), AddReturned
+	if idx >= 0 {
+		return addExisting(current[idx], fresh, at, open)
 	}
 	if open >= MaxAddedItems {
-		return nil, AddFull
+		return nil, AddFull // nothing written: a stored row stays as it is
 	}
 	it := fresh
 	it.Thread, it.ThreadReadAt, it.ThreadReadThrough, it.Projected = nil, time.Time{}, "", nil
@@ -181,17 +141,87 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 	it.Meta = Metadata{AwaitingRefresh: true}
 	it.AddedAt = at
 	it.CreatedAt, it.UpdatedAt = at, at
-	return append(displaced, it), AddNew
+	return append(pre, it), AddNew
+}
+
+// otherItem reports whether the stored row old at fresh's path must not be taken for
+// it: shown to be another GitHub item, or retired with no positive match.
+func otherItem(old, fresh WorkItem) bool {
+	if !SameGitHubItem(old, fresh) {
+		return true
+	}
+	return !old.Meta.CompletedAt.IsZero() && !KnownSameGitHubItem(old, fresh)
+}
+
+// addExisting is AddItem for it, the stored row of the item added (the same GitHub
+// item), given open, the owner's open added items.
+func addExisting(it, fresh WorkItem, at time.Time, open int) ([]WorkItem, AddOutcome) {
+	switch {
+	case it.InHiddenList():
+		return nil, AddHidden
+	case it.OnRadar() && it.IsAdded():
+		return nil, AddAlready
+	}
+	if !(it.IsAdded() && it.Meta.CompletedAt.IsZero()) && open >= MaxAddedItems {
+		return nil, AddFull
+	}
+	it.AddedAt, it.AddedSeen = at, fresh.AddedSeen
+	if it.IsHidden() {
+		// Hidden and retired, now confirmed open: back in the hidden section, so
+		// the Unhide the notice points to is there. Hiding stays the owner's.
+		it.Type = fresh.Type
+		ci := it.GitHub.CI
+		it.GitHub = fresh.GitHub
+		if it.Type == TypePullRequest {
+			// The hidden row shows the last known result, and enrich reads no hidden
+			// item; Unhide marks it Stale. The review mark may name an old head.
+			it.GitHub.CI = cloneCI(ci)
+		}
+		it.GitHub.MyReview = nil
+		it.Signals = Signals{Labels: slices.Clone(fresh.Signals.Labels)}
+		it.Meta = Metadata{HiddenAt: it.Meta.HiddenAt}
+		it.UpdatedAt = at
+		return []WorkItem{it}, AddHiddenReopened
+	}
+	if it.OnRadar() {
+		if !slices.Contains(it.Signals.Reasons, ReasonAdded) {
+			it.Signals.Reasons = append(slices.Clone(it.Signals.Reasons), ReasonAdded)
+		}
+		if fresh.AddedSeen.After(it.GitHub.UpdatedAt) && !it.GitHub.Merged {
+			// The add read a newer version than the one stored: its state, title and
+			// version are recorded together, so no stored field is ever dated by a
+			// version that did not supply it. An older read changes nothing.
+			it.GitHub.State, it.GitHub.StateReason = fresh.GitHub.State, fresh.GitHub.StateReason
+			it.GitHub.Draft, it.GitHub.Title = fresh.GitHub.Draft, fresh.GitHub.Title
+			it.GitHub.UpdatedAt = fresh.AddedSeen
+		}
+		return []WorkItem{it}, AddKept
+	}
+	// Retired: back on the radar with GitHub's current fields and no judgment
+	// until the refresh writes it back.
+	ci := it.GitHub.CI
+	it.Type = fresh.Type
+	it.GitHub = fresh.GitHub
+	if ci != nil && it.Type == TypePullRequest {
+		c := cloneCI(ci)
+		c.Stale = true
+		it.GitHub.CI = c
+	}
+	it.GitHub.MyReview = nil // enrich reads it again; the old one may name an old head
+	it.Signals = addedSignals(fresh.Signals)
+	it.Meta = Metadata{AwaitingRefresh: true}
+	it.UpdatedAt = at
+	return []WorkItem{it}, AddReturned
 }
 
 // addedSignals keeps of s what an item awaiting its refresh carries: the reasons,
-// with ReasonAdded among them, and the labels (display data).
+// with ReasonAdded among them, the labels (display data), and its creation time,
+// part of its identity (SameGitHubItem).
 func addedSignals(s Signals) Signals {
 	reasons := slices.Clone(s.Reasons)
 	if !slices.Contains(reasons, ReasonAdded) {
 		reasons = append(reasons, ReasonAdded)
 	}
-	// The creation time is part of the item's identity (Identity), kept like the labels.
 	return Signals{Reasons: reasons, Labels: slices.Clone(s.Labels), OpenedAt: s.OpenedAt}
 }
 

@@ -260,6 +260,43 @@ func (h *IngestHandler) Turns(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// maxRefsBody bounds a referenced-item details request (agent.MaxRefsBody).
+const maxRefsBody = 8 << 20
+
+// Refs handles POST /agent/worklist/refs. An enrich pass writes the referenced-item
+// details it settled here (worklist.RefUpdates: each shared observation once), for
+// every item they touch, in one update
+// (worklist.ApplyRefInfo), and only those: the rest of each item stays as stored
+// now. An update for an item that is gone, or that is now another GitHub item, is
+// accepted and dropped.
+func (h *IngestHandler) Refs(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal.FromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	// Read with every collection held to its bound as it arrives
+	// (worklist.DecodeRefUpdates), so the read's memory is bounded by those limits,
+	// not by what the request carries within its byte limit.
+	body, err := worklist.DecodeRefUpdates(http.MaxBytesReader(w, r.Body, maxRefsBody))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := body.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := worklist.ApplyRefUpdates(r.Context(), h.store, p.ActingUserID, body); err != nil {
+		writeError(w, http.StatusBadGateway, "could not persist referenced-item details")
+		return
+	}
+	if h.noter != nil && p.JobID != "" {
+		h.noter.NoteWriteback(p.JobID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 // List handles GET /agent/worklist: the acting user's whole worklist, threads
 // included. No current run reads it (it outgrows the agent plane's response limit);
 // a run reads one item (Item) or a bounded selection (Select). It stays for a

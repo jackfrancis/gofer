@@ -32,8 +32,13 @@ type memSink struct {
 	researches int                  // Research calls
 	selects    []worklist.Selection // Select calls, so paging is observable
 
-	// beforeIngest, if set, runs once just before the first write-back is merged.
+	// beforeIngest, if set, runs once just before the first write (a write-back, or
+	// referenced-item details) lands.
 	beforeIngest func()
+	// refsErr, if set, fails every Refs write, writing nothing.
+	refsErr error
+	// refWrites counts Refs calls that wrote.
+	refWrites int
 }
 
 func (m *memSink) Item(_ context.Context, id, turn string) (worklist.WorkItem, bool, error) {
@@ -90,6 +95,30 @@ func (m *memSink) Turns(_ context.Context, turns []worklist.ItemTurn) error {
 			}
 		}
 	}
+	return nil
+}
+
+func (m *memSink) Refs(ctx context.Context, updates []worklist.ItemRefInfo) error {
+	if m.refsErr != nil {
+		return m.refsErr
+	}
+	if f := m.beforeIngest; f != nil && len(updates) > 0 {
+		m.beforeIngest = nil
+		f() // what lands in the store between the run's read and its first write
+	}
+	store := worklist.NewMemoryStore()
+	_ = store.Upsert(ctx, "o", m.items...)
+	if err := worklist.ApplyRefInfo(ctx, store, "o", updates); err != nil {
+		return err
+	}
+	if len(updates) > 0 {
+		m.refWrites++
+	}
+	all, err := store.List(ctx, "o")
+	if err != nil {
+		return err
+	}
+	m.put(all)
 	return nil
 }
 

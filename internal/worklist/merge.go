@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -36,6 +37,10 @@ import (
 // replaced with one for another head keeps the stored one, contested (SettleCI),
 // and no badge shows beside a contested summary; only a write whose run read the
 // contest clears it.
+//
+// An item's references (GitHubRef.BodyRefs, CommentRefs, RefInfo) are kept the same
+// way (KeepReferences): only the refresh sends BodyRefs, only enrich the other two,
+// and the details enrich sends are folded into the stored ones per reference.
 //
 // The model-derived signals are the exception to "the run owns its signals": a
 // GitHub fetch cannot produce them, so a refresh sends none, and a scoring pass that
@@ -205,6 +210,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			read, readBase, readRev := carriedCIRead(&it)
 			SettleCI(&it, WorkItem{}, read, readBase, readRev)
 			KeepReviewMark(&it, WorkItem{}) // a mark made over one never stored is dropped
+			KeepReferences(&it, WorkItem{})
 			out = append(out, it)
 			continue
 		}
@@ -241,6 +247,12 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		SettleCI(&it, old, read, readBase, readRev)
 		KeepCI(&it, old)
 		KeepReviewMark(&it, old)
+		KeepReferences(&it, old)
+		if !old.Meta.CompletedAt.IsZero() && it.OnRadar() {
+			// Reopened: enrich did not settle its references' details while it was
+			// retired, so none shows until enrich checks them again.
+			SupersedeRefInfo(&it.GitHub)
+		}
 		if it.IsHidden() {
 			StripScoring(&it) // GitHub fields, the CI summary among them, stay
 		}
@@ -297,18 +309,37 @@ func emptied(archives []WorkItem) []WorkItem {
 	return out
 }
 
-// archiveOver returns the stored item it archived (archive), over whatever current
-// already keeps under that ArchivedID: a row of the same item (the key is its
-// identity), whose owner state is gathered in (OwnerStateOf), so archiving never
-// overwrites a conversation an earlier archiving kept there.
+// archiveOver returns the stored item it archived (archive) under a key no other
+// item's conversation holds, over whatever current already keeps there: its usual key
+// (ArchivedID), or, when a row of current there is not positively the same item
+// (KnownSameGitHubItem), that key with the first "~n" suffix that is free or holds
+// that item. Rows stored before identities were recorded share a type-only key, and
+// the archive found there may hold another item's conversation, which is never
+// overwritten. A row of the same item at the key (an earlier archiving of it) has its
+// owner state gathered in (OwnerStateOf), so archiving never overwrites a
+// conversation kept there either; OwnerArchives finds every key.
 func archiveOver(current []WorkItem, it WorkItem) WorkItem {
 	a := archive(it)
+	rows := make(map[string]WorkItem)
 	for _, r := range current {
-		if r.ID == a.ID && HoldsOwnerState(r) {
-			return OwnerStateOf(a, []WorkItem{r})
+		if r.ID != it.ID {
+			rows[r.ID] = r
 		}
 	}
-	return a
+	base := a.ID
+	for n := 2; ; n++ {
+		r, ok := rows[a.ID]
+		switch {
+		case !ok:
+			return a
+		case KnownSameGitHubItem(r, it):
+			if HoldsOwnerState(r) {
+				return OwnerStateOf(a, []WorkItem{r})
+			}
+			return a
+		}
+		a.ID = base + "~" + strconv.Itoa(n)
+	}
 }
 
 // archive returns the stored item it, replaced at its ID by a later GitHub item, as it

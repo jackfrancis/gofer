@@ -20,6 +20,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -334,6 +335,7 @@ type pageData struct {
 	Assistant                bool                      // thread: the assistant is configured (ConvEnabled is off on a hidden item's page)
 	LabelCSS                 string                    // the stylesheet coloring the shown items' GitHub labels, if any
 	Item                     worklist.WorkItem         // the single item, for the thread view
+	RefIndex                 *refView                  // the owner's references as the page knows them, for the rows references attach (itemRow.Attachments)
 	ConvEnabled              bool                      // whether the assistive conversation is available
 	ModelOptions             []ModelOption             // conversation picker options (default first)
 	SecondOpinionEnabled     bool                      // whether a second-opinion model is configured
@@ -458,7 +460,11 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			// time (worklist.Resolve), with its labels in their colors.
 			data.Item.Meta = worklist.Rescore(it, h.now())
 			if !it.IsHidden() { // a hidden item's labels are drawn without color
-				data.LabelCSS = labelStylesheet([]worklist.WorkItem{it})
+				// Its references are attached below the header row, as on the radar:
+				// those on the radar scored as the radar scores them.
+				data.RefIndex = threadRefs(it, items, h.now())
+				data.LabelCSS = labelStylesheet(slices.Concat([]worklist.WorkItem{it},
+					data.RefIndex.Items(), refContext(data.RefIndex, []worklist.WorkItem{data.Item})))
 			}
 			// A review gofer just submitted asked for a refresh (refreshAfterPost),
 			// recorded before the redirect here, so it watches while one is in flight
@@ -967,9 +973,16 @@ func (h *Handler) RefreshItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.FormValue("id")
+	// The row clicked: the item's own, or a copy of it attached to another item's
+	// references (form "via"), which may be the only row of it the page shows (a
+	// filter can leave out its own). Only the return anchor depends on it.
+	anchor := itemAnchor(id)
+	if via := r.FormValue("via"); via != "" && len(via) <= maxPinIDBytes {
+		anchor = copyAnchor(id, via)
+	}
 	back := "/"
 	if id != "" {
-		back = "/#" + itemAnchor(id)
+		back = "/#" + anchor
 		if r.FormValue("back") == "thread" {
 			back = "/items/thread?id=" + url.QueryEscape(id) + threadEnd
 		}
@@ -981,7 +994,7 @@ func (h *Handler) RefreshItem(w http.ResponseWriter, r *http.Request) {
 				// move, so the page says so and offers the button again. Another
 				// refresh already running, or an unknown acceptance, starts nothing to
 				// report: the page's own refresh state shows those.
-				back = "/?" + refreshRefused + "=1#" + itemAnchor(id)
+				back = "/?" + refreshRefused + "=1#" + anchor
 				if r.FormValue("back") == "thread" {
 					back = "/items/thread?id=" + url.QueryEscape(id) + "&" + refreshRefused + "=1" + threadEnd
 				}
@@ -1004,11 +1017,18 @@ func itemAnchor(id string) string {
 	return "item-" + hex.EncodeToString([]byte(id))
 }
 
+// copyAnchor is the HTML id of the copy of the item's row attached to the references
+// of item via: an item is attached at most once to each parent, so it is unique.
+func copyAnchor(id, via string) string {
+	return itemAnchor(id) + "-in-" + hex.EncodeToString([]byte(via))
+}
+
 // refreshControl is an item's refresh button (the "refreshItem" template): the item,
 // where its form returns, and whether a refresh is in flight, of this item or any.
 type refreshControl struct {
 	ID      string
 	Back    string // "thread" returns to the item's thread; "" to the radar
+	Via     string // the parent of the attached copy clicked, "" for the item's own row
 	Busy    bool   // a refresh of the owner's is in flight: the button is disabled
 	Running bool   // that refresh is this item's own (it spins)
 }
@@ -1596,7 +1616,8 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		}
 		// The checklist draws every label on the radar in its color, so the stylesheet
 		// covers every listed item, not only the shown ones.
-		data.LabelCSS = labelStylesheet(listedAll)
+		data.RefIndex = refIndex(res.Items, res.Waiting, res.Hidden, res.OffRadar)
+		data.LabelCSS = labelStylesheet(slices.Concat(listedAll, refContext(data.RefIndex, slices.Concat(shown, shownWaiting))))
 		data.CommentEnabled, data.CommentConnected = h.commentState(r.Context(), user)
 		if data.CommentEnabled {
 			data.CommentNotice = commentNotices[r.URL.Query().Get("commenting")]
@@ -1747,10 +1768,12 @@ var funcs = template.FuncMap{
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,
 	"itemAnchor":             itemAnchor,
+	"copyAnchor":             copyAnchor,
 	"syncIcon":               syncIcon,
 	"threadRow":              threadRow,
 	"hiddenRow":              hiddenRow,
 	"selection":              selectionValue,
+	"selectionOn":            selectionOn,
 	"revision":               revision,
 	"approvalWords":          comment.ApprovalWords,
 	"waitingBadge":           waitingBadge,
@@ -1939,6 +1962,22 @@ type itemRow struct {
 	Checked          bool            // selected for a bulk comment (one that posted nothing, offered again)
 	Refresh          *refreshControl // nil: no refresh button
 	Thread           bool
+	// Attached is the ID of the item whose references this row is shown with, ""
+	// for an item's own row. ReadOnly marks an attached reference that is not on the
+	// radar, shown from what enrich last read of it (refItem), with no controls.
+	// NoHide leaves out Hide, on an attached row atop another item's thread.
+	Attached string
+	ReadOnly bool
+	NoHide   bool
+	// refs is what the page knows of the owner's references (refView): the radar's
+	// items, scored as the radar shows them, and the latest check of every address;
+	// checked is the selection offered back.
+	refs    *refView
+	checked map[string]comment.Target
+	refConv bool // Discuss is offered on the attachments of a thread's header row, which has none itself
+	// refresh is the refresh button the radar gives a row of an item, for its
+	// attached copies; nil atop a thread or with per-item refresh off.
+	refresh func(worklist.WorkItem) *refreshControl
 }
 
 // Ranked reports whether the row shows gofer's judgment (priority, waiting badge,
@@ -1954,20 +1993,30 @@ func (r itemRow) Waiting() bool {
 }
 
 // threadRow is the item's row as its Discuss page shows it, with the page's refresh
-// button for it (ThreadRefresh).
+// button for it (ThreadRefresh). Its attachments are offered Discuss but no
+// checkbox, which the thread's own comment form would not read, no Hide, and no
+// refresh button.
 func threadRow(page pageData) itemRow {
-	return itemRow{Item: page.Item, Thread: true, Refresh: page.ThreadRefresh()}
+	return itemRow{Item: page.Item, Thread: true, Refresh: page.ThreadRefresh(), refs: page.RefIndex, refConv: page.ConvEnabled}
 }
 
 // hiddenRow is a row of the radar's hidden section.
 func hiddenRow(it worklist.WorkItem) itemRow { return itemRow{Item: it} }
 
-// newItemRow builds the row of it on the worklist page.
+// newItemRow builds the row of it on the worklist page; its attached copies of items
+// on the radar get the same controls (refresh).
 func newItemRow(it worklist.WorkItem, page pageData) itemRow {
 	pin, ok := page.CommentChecked[it.ID]
-	row := itemRow{Item: it, ConvEnabled: page.ConvEnabled, CommentConnected: page.CommentConnected, Checked: ok && pinMatches(pin, it)}
-	if page.ItemRefresh && refreshable(it) {
-		row.Refresh = &refreshControl{ID: it.ID, Busy: page.Refreshing, Running: page.Refreshing && page.RefreshingItem == it.ID}
+	row := itemRow{Item: it, ConvEnabled: page.ConvEnabled, CommentConnected: page.CommentConnected,
+		Checked: ok && pin.Via == "" && pinMatches(pin, it), refs: page.RefIndex, checked: page.CommentChecked}
+	if page.ItemRefresh {
+		row.refresh = func(o worklist.WorkItem) *refreshControl {
+			if !refreshable(o) {
+				return nil
+			}
+			return &refreshControl{ID: o.ID, Busy: page.Refreshing, Running: page.Refreshing && page.RefreshingItem == o.ID}
+		}
+		row.Refresh = row.refresh(it)
 	}
 	return row
 }
