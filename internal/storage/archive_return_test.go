@@ -68,7 +68,7 @@ func TestAddWorkReturnKeepsArchivedDiscussion(t *testing.T) {
 // A row stored before GitHub's issue ID was recorded is archived under a type and
 // creation-time key; once Add Work identifies it by ID, a later displacement archives
 // it again under the ID key, at the same GitHub version. Two returns must restore the
-// archive that holds the conversation (FindOwnerArchive), never the empty one, so
+// archive that holds the conversation (OwnerArchives), never the empty one, so
 // the one saved turn survives every rearchiving, on both stores. (Reproduced in the
 // PR #82 review.)
 func TestAddWorkReturnRestoresTheArchiveHoldingTheThread(t *testing.T) {

@@ -502,3 +502,46 @@ func TestAddItemRestoresAReturningItemsArchive(t *testing.T) {
 		t.Errorf("after B returned, A's message exists on %d rows; its archive now has %d turns (want exactly one copy)", n, len(mustGet(t, s, ArchivedID(a)).Thread))
 	}
 }
+
+// An item archived under two keys (before and after GitHub's issue ID was recorded)
+// can keep its conversation on one and a hidden flag on the other: a return gathers
+// each piece from the row holding it and empties both, and archiving onto a key that
+// already keeps a conversation never overwrites it.
+func TestReturnGathersOwnerStateFromEveryArchive(t *testing.T) {
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const key = "github:o/r#7"
+	a := WorkItem{ID: key, Source: "github", Type: TypePullRequest, GitHub: GitHubRef{Repo: "o/r", Number: 7, State: "open", UpdatedAt: at}, Signals: Signals{OpenedAt: at}}
+	legacy := a // keyed by type and creation time, hidden on its read-only page
+	legacy.ID = ArchivedID(a)
+	legacy.Meta = Metadata{CompletedAt: at, HiddenAt: at.Add(time.Minute)}
+	withID := a // keyed by the issue ID, holding the conversation
+	withID.GitHub.IssueID = 101
+	withID.ID = ArchivedID(withID)
+	withID.Meta = Metadata{CompletedAt: at}
+	withID.Thread = []Message{{ID: "saved", Role: RoleUser, Content: "Original A"}}
+	withID.ThreadReadThrough = "saved"
+	b := WorkItem{ID: key, Source: "github", Type: TypePullRequest, GitHub: GitHubRef{Repo: "o/r", Number: 7, IssueID: 202, State: "open", UpdatedAt: at}, Signals: Signals{OpenedAt: at.Add(time.Hour)}}
+
+	ret := a
+	ret.GitHub.IssueID, ret.GitHub.AtPath = 101, true
+	out := MergeRunItems([]WorkItem{b, legacy, withID}, []WorkItem{ret})
+	got := map[string]WorkItem{}
+	for _, it := range out {
+		got[it.ID] = it
+	}
+	live := got[key]
+	if len(live.Thread) != 1 || live.ThreadReadThrough != "saved" || !live.IsHidden() {
+		t.Errorf("returned item: turns=%d cursor=%q hidden=%v, want the conversation and the hidden flag", len(live.Thread), live.ThreadReadThrough, live.IsHidden())
+	}
+	for _, id := range []string{legacy.ID, withID.ID} {
+		if r, ok := got[id]; !ok || HoldsOwnerState(r) {
+			t.Errorf("archive %s: written=%v, still holds owner state=%v", id, ok, HoldsOwnerState(r))
+		}
+	}
+
+	// Archiving a row onto a key whose archive already keeps the conversation keeps it.
+	again := archiveOver([]WorkItem{withID}, func() WorkItem { w := a; w.GitHub.IssueID = 101; return w }())
+	if again.ID != withID.ID || len(again.Thread) != 1 {
+		t.Errorf("archiveOver: id=%s turns=%d, want the kept conversation", again.ID, len(again.Thread))
+	}
+}

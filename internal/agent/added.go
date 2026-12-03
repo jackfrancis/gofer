@@ -97,9 +97,10 @@ type addedReads struct {
 	// ingest to weigh against a search hit or draft observation there
 	// (withMovedReads).
 	moved []worklist.WorkItem
-	// seen holds the reads that named the stored item at its path but write nothing
-	// (their state is older than the store's): the evidence of which item holds the
-	// path, kept for oneWritePerItem though no state changes.
+	// seen holds every read that named the stored item at its path, whatever it
+	// writes (an open answer may be dropped later as older than the store's state, a
+	// stale close writes nothing): the evidence of which item holds the path, kept for
+	// oneWritePerItem apart from any state change.
 	seen []worklist.WorkItem
 }
 
@@ -166,6 +167,13 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 			}
 			mu.Lock()
 			defer mu.Unlock()
+			if err == nil && got.ID == stored.ID && sameItem(got, stored) {
+				// The read saw this item at its path, whatever its state: evidence of the
+				// path's occupant for oneWritePerItem, recorded before deciding whether
+				// the read writes anything, since a later stage may drop the write (an
+				// open answer older than the store's state, held by keepNewerState).
+				out.seen = append(out.seen, got)
+			}
 			switch {
 			case errors.Is(err, github.ErrItemGone):
 				out.retired = append(out.retired, retire(stored, now))
@@ -207,9 +215,7 @@ func readAdded(ctx context.Context, gh itemReader, token, viewer string, fetched
 				// The store records a newer state (a reopen GitHub updated later than
 				// this close, or the open version the owner saw at the add,
 				// withAddedViews): the answer lagged it, and the item stays as stored.
-				// It still saw this item at the path (seen).
 				out.unread++
-				out.seen = append(out.seen, got)
 			default:
 				it := stored
 				it.GitHub.State = got.GitHub.State

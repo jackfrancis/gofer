@@ -79,10 +79,11 @@ func (o AddOutcome) Changed() bool {
 // the path was reused. Nothing of fresh is written onto it: the stored item is
 // archived (archive: retired under ArchivedID, its conversation with it). Fresh is
 // stored as a new item, unless it was archived from this path itself
-// (FindOwnerArchive: a positive identity match, the archive holding its owner state), as MergeRunItems brings a returning item back: its
-// owner state (thread, read cursor, hidden flag, creation time) comes home from the
-// archive, which keeps none of it, so one conversation is never in two places nor
-// lost to a later archiving; it is then added as a retired item coming back.
+// (OwnerArchives: a positive identity match), as MergeRunItems brings a returning
+// item back: its owner state (thread, read cursor, hidden flag, creation time) comes
+// home, gathered piece by piece from every archive of it, which keep none of it, so
+// one conversation is never in two places nor lost to a later archiving; it is then
+// added as a retired item coming back.
 func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddOutcome) {
 	open := 0
 	idx := -1
@@ -104,9 +105,9 @@ func AddItem(current []WorkItem, fresh WorkItem, at time.Time) ([]WorkItem, AddO
 		if stored.IsAdded() && stored.Meta.CompletedAt.IsZero() {
 			open-- // archived below: its add slot is free
 		}
-		displaced, have = []WorkItem{archive(stored)}, false
-		if a, ok := FindOwnerArchive(current, fresh); ok {
-			displaced = append(displaced, emptyArchive(a))
+		displaced, have = []WorkItem{archiveOver(current, stored)}, false
+		if a, archives, ok := OwnerArchives(current, fresh); ok {
+			displaced = append(displaced, emptied(archives)...)
 			a.ID = fresh.ID
 			stored, have = a, true
 		}

@@ -120,7 +120,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			if SameGitHubItem(it, dest) && HoldsOwnerState(dest) {
 				continue // one conversation is never overwritten by another
 			}
-			if a, was := FindOwnerArchive(current, it); was && !SameGitHubItem(it, dest) && (!it.GitHub.AtPath || HoldsOwnerState(a)) {
+			if a, _, was := OwnerArchives(current, it); was && !SameGitHubItem(it, dest) && (!it.GitHub.AtPath || HoldsOwnerState(a)) {
 				// A write about the item archived from this ID: dropped unless read at
 				// its path (below), and then its archive gives the owner state back,
 				// unless the archive is empty (its state moved on): the archive
@@ -170,16 +170,16 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			old = emptyArchive(old) // its owner state moved to another ID in this batch
 		}
 		if ok && !SameGitHubItem(it, old) {
-			a, was := FindOwnerArchive(current, it)
+			a, archives, was := OwnerArchives(current, it)
 			if was && !atPath {
 				continue // about the item archived from this ID, not read at its path now
 			}
-			out = append(out, archive(old))
+			out = append(out, archiveOver(current, old))
 			ok = false
 			if was {
-				// That item, back at its path: its owner state comes home, and the
-				// archive keeps none of it.
-				out = append(out, emptyArchive(a))
+				// That item, back at its path: its owner state comes home, gathered from
+				// every archive of it, and the archives keep none of it.
+				out = append(out, emptied(archives)...)
 				a.ID = it.ID
 				old, ok = a, true
 			}
@@ -282,6 +282,32 @@ func emptyArchive(a WorkItem) WorkItem {
 	a.Meta.HiddenAt = time.Time{}
 	a.AddedAt, a.AddedSeen = time.Time{}, time.Time{}
 	SyncAddedReason(&a)
+	return a
+}
+
+// emptied returns the archives that hold owner state, emptied (emptyArchive): their
+// item took it home.
+func emptied(archives []WorkItem) []WorkItem {
+	var out []WorkItem
+	for _, a := range archives {
+		if HoldsOwnerState(a) {
+			out = append(out, emptyArchive(a))
+		}
+	}
+	return out
+}
+
+// archiveOver returns the stored item it archived (archive), over whatever current
+// already keeps under that ArchivedID: a row of the same item (the key is its
+// identity), whose owner state is gathered in (OwnerStateOf), so archiving never
+// overwrites a conversation an earlier archiving kept there.
+func archiveOver(current []WorkItem, it WorkItem) WorkItem {
+	a := archive(it)
+	for _, r := range current {
+		if r.ID == a.ID && HoldsOwnerState(r) {
+			return OwnerStateOf(a, []WorkItem{r})
+		}
+	}
 	return a
 }
 

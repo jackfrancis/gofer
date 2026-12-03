@@ -145,8 +145,10 @@ older, and relocation weighs it against the stored row. Several stages can each
 produce a write for one path; before relocation and the write-back the occupant is
 decided first, from the reads (the item the latest direct read of the path named,
 by `GitHubRef.SeenAt`, which a write keeps whichever snapshot supplies its state,
-apart from `DirectAt`, which marks a state that is a read's; a read that writes
-nothing, its state older than the store's, still counts (`readAdded`'s `seen`); a
+apart from `DirectAt`, which marks a state that is a read's; every read of the
+item at its path counts, recorded before deciding what it writes, so a read whose
+state is older than the store's (closed, or open and held by `keepNewerState`)
+still names the occupant (`readAdded`'s `seen`); a
 read is bound to the item it names, by issue ID or else type and creation time; writes of any other item there, a displaced item's retirement
 included, are dropped), and only then one version within that item by the same
 order (`agent.oneWritePerItem`), so batch order, which only frees add slots first,
@@ -243,12 +245,16 @@ item is, not which: Add Work reads the issue ID and creation time too, and when 
 row stored at the path is another GitHub item (`SameGitHubItem`), it archives that
 row with its conversation and stores the item as new, never writing one item's
 fields onto another, unless the item was itself archived from that path
-(`FindOwnerArchive`): then, as the merge brings a returning item back, its archive's
-owner state comes home and the archive keeps none of it. Both restore from the
-archive that holds the owner state (`FindOwnerArchive`, preferring
-`HoldsOwnerState`, then the newest), never by snapshot alone: an item archived
-before GitHub's issue ID was recorded and again after it has two archive keys,
-often at one GitHub version, and only one holds the conversation. The add records the GitHub version it read open (`WorkItem.AddedSeen`, which ingest compares states
+(`OwnerArchives`): then, as the merge brings a returning item back, its archives'
+owner state comes home and the archives keep none of it. Both restore every piece
+of owner state from the archive that holds it (`OwnerArchives`, `OwnerStateOf`:
+the conversation with its read cursor from the one holding the thread, the hidden
+flag from any that carries it, the add the latest, the creation time the
+earliest), never one archive whole: an item archived before GitHub's issue ID was
+recorded and again after it has two archive keys, often at one GitHub version, and
+the conversation may sit on one while the owner hid the other from its read-only
+page. Archiving onto a key that already keeps owner state gathers it in
+(`archiveOver`), so no archiving overwrites a conversation. The add records the GitHub version it read open (`WorkItem.AddedSeen`, which ingest compares states
 with; its GitHub fields carry no update time, so the refresh always writes its own).
 `WorkItem.AddedAt` is the owner's state:
 `MergeRunItems` keeps the stored one and clears a run's claim, so no run adds or
