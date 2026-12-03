@@ -578,12 +578,20 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 					if v := data.Draft; v.Index >= 0 && v.Receipt == nil {
 						q := r.URL.Query()
 						key := it.TurnKey(v.Index)
-						if q.Get("msg") == key && q.Get("digest") == v.Digest {
+						bound := q.Get("msg") == key && q.Get("digest") == v.Digest
+						if bound {
 							// The selection and the save's outcome name this very draft.
 							v.Sel = readDraftSelection(q)
 							v.EditNote = draftEditNote(q.Get("draft_edit"))
 						}
-						v.Editing = q.Get("edit_draft") == "1"
+						if q.Get("edit_draft") == "1" {
+							// The editor opens only on the revision the request was made from:
+							// its selection names that revision's parts, and opening another
+							// (saved in another tab meanwhile) would check everything again
+							// unseen. A stale request gets the selection as it stands, and says
+							// so (EditStale).
+							v.Editing, v.EditStale = bound, !bound
+						}
 						v.CancelURL = draftThreadURL(it.ID, draftQuery(key, v.Digest, v.Sel, nil))
 						if v.Editing {
 							// No timed reload over unsaved text: without script, the page offers

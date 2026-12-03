@@ -54,8 +54,7 @@ func TestThreadOffersDraftEditing(t *testing.T) {
 		!strings.Contains(page, `formmethod="get" formaction="/items/thread#draft-review" name="edit_draft" value="1"`) {
 		t.Fatalf("the selection offers no edit:\n%s", page)
 	}
-	got := getThread(h, "/items/thread?id="+url.QueryEscape(draftItemID)+"&edit_draft=1")
-	page = got.Body.String()
+	page = threadWith(t, h, url.Values{"msg": {"a"}, "digest": {th[3].Draft.Digest()}, "edit_draft": {"1"}})
 	for _, want := range []string{
 		`action="/items/draft-review/edit"`, `name="msg" value="a"`, `name="digest" value="` + th[3].Draft.Digest() + `"`,
 		`name="body-0" rows="4" maxlength="4096">Rename x.</textarea>`, `name="body-1" rows="4" maxlength="4096">Why remove this?</textarea>`,
@@ -219,7 +218,7 @@ func TestDraftEditHoldsTheTimedRefresh(t *testing.T) {
 	if page := threadWith(t, h, url.Values{}); !strings.Contains(page, `http-equiv="refresh"`) {
 		t.Fatal("a pending reply sets no refresh: the fixture is wrong")
 	}
-	page := threadWith(t, h, url.Values{"edit_draft": {"1"}})
+	page := threadWith(t, h, url.Values{"msg": {"a"}, "digest": {th[3].Draft.Digest()}, "edit_draft": {"1"}})
 	if strings.Contains(page, `http-equiv="refresh"`) || !strings.Contains(page, "does not reload by itself while you edit") || !strings.Contains(page, `action="/items/draft-review/edit"`) {
 		t.Errorf("edit mode with a pending reply:\n%s", page)
 	}
@@ -237,5 +236,29 @@ func TestEditedDraftCanBeRedrafted(t *testing.T) {
 	postEdit(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "body-0": {""}}, "Sec-Fetch-Site", "same-origin")
 	if page, _ := threadPage(t, h); !strings.Contains(page, `action="/items/draft-review"`) {
 		t.Error("after removing a comment, drafting again is not offered")
+	}
+}
+
+// Edit text from a stale tab (the draft was saved in another tab since) opens no
+// editor on the newer revision, where its selection would be lost unseen: the thread
+// says the draft changed and shows the selection as it stands. So does a request
+// naming no draft.
+func TestStaleEditRequestOpensNoEditor(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	th[3].Draft.Approve, th[3].Draft.Diff = true, draftDiff
+	h, _, _ := draftFixture(t, c, th)
+	old := th[3].Draft.Digest()
+	// Tab B saves a text change.
+	editLanding(t, h, postEdit(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {old}, "body-0": {"Rename x to count."}}, "Sec-Fetch-Site", "same-origin"), draftEditSaved)
+	// Tab A, rendered before it, unchecked the approval and chooses Edit text.
+	for _, q := range []url.Values{
+		{"msg": {"a"}, "digest": {old}, "sel": {"1"}, "c": {"0", "1"}, "summary": {"1"}, "edit_draft": {"1"}},
+		{"edit_draft": {"1"}},
+	} {
+		page := threadWith(t, h, q)
+		if strings.Contains(page, `action="/items/draft-review/edit"`) || !strings.Contains(page, "This draft changed since") || !strings.Contains(page, `action="/items/draft-review/create"`) {
+			t.Errorf("stale edit request %v: an editor opened, or no notice", q)
+		}
 	}
 }

@@ -120,6 +120,10 @@ type draftThread struct {
 	// this one.
 	Editing  bool
 	EditNote string
+	// EditStale marks an edit_draft request naming another draft revision than the
+	// one offered (or none): the editor is not opened, and the thread says the draft
+	// changed and to choose Edit text again from the selection as it stands.
+	EditStale bool
 	// Sel is the owner's selection carried through editing (draftSelection), applied
 	// only while the query names the offered draft; nil checks every part. CancelURL
 	// leaves the edit mode keeping it.

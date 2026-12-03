@@ -210,6 +210,7 @@
               <input type="hidden" name="digest" value="{{$.Draft.Digest}}">
               <input type="hidden" name="sel" value="1">
               {{with $.Draft.EditNote}}<p class="zz-meta" role="status">{{.}}</p>{{end}}
+              {{if $.Draft.EditStale}}<p class="zz-meta" role="alert">This draft changed since the page you chose Edit text on was shown (it was edited in another tab, perhaps), so gofer did not open it for editing: what you had checked there may not fit it. Below is the draft as it stands now, with every part checked. Check the selection again, then choose Edit text.</p>{{end}}
               <fieldset>
                 <legend>Pending review on {{$m.Draft.Repo}} #{{$m.Draft.Number}}, at commit <code>{{shortSHA $m.Draft.Commit}}</code> against <code>{{$m.Draft.BaseRef}}</code>{{if $m.Draft.Edited}}, as you edited it{{end}}. Exactly this text is sent:</legend>
                 {{range $j, $c := $m.Draft.Comments}}

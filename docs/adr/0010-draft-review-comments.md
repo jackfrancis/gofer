@@ -438,7 +438,11 @@ would take and transform on the way out.
   new position (`EditResult.Kept`), and a newly written summary is checked. An edit
   never checks the approval again. The selection and the save's notice
   (`draft_edit`) apply only while the query names the offered draft (turn key and
-  digest), so reopening an old landing after another save shows neither.
+  digest), so reopening an old landing after another save shows neither. The editor
+  itself opens only on the revision its request names: an Edit text from a tab
+  rendered before another tab's save (or a request naming no draft) opens nothing
+  and says the draft changed (`EditStale`), rather than editing the newer revision
+  with every part checked again unseen.
 - **Each edit is a new draft.** `DraftReview.Edited` counts saved edits and is part of
   the `Digest`, so a page rendered before an edit can neither confirm nor edit (the
   `OfferedDraft` check), and an edit that changes nothing writes nothing. Only the web

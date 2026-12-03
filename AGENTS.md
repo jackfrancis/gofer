@@ -1392,7 +1392,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   Edit text (a GET of the selection form), Save and Cancel (`webui.draftSelection`,
   re-mapped by `EditResult.Kept`), so an edit never checks the approval again; it and
   the save's notice apply only while the query names the offered draft (`msg`,
-  `digest`). Edit mode holds the `<noscript>` timed refreshes (`HoldRefresh`) and
+  `digest`), and the editor opens only then (otherwise `EditStale`: a notice, no
+  editor). Edit mode holds the `<noscript>` timed refreshes (`HoldRefresh`) and
   offers a manual reload. The agent reply's text keeps what was drafted.
   `webui.CreateDraftReview` (same-origin only) reads the draft from the store, never
   the form (which names the turn, the draft's `Digest`, covering the pin, and the
