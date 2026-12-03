@@ -2,15 +2,34 @@ package worklist
 
 import (
 	"context"
+	"slices"
 	"time"
 )
+
+// ReviewCriteria is what every review request asks the model to judge a pull request
+// by. The thread's review (webui's reviewPrompt) and the panel's blind one
+// (IndependentReviewPrompt) both carry it, so the consensus synthesis compares
+// reviews made against one standard, never two reviews asked different things.
+const ReviewCriteria = "Check that any changes to source code serve the intentions of the PR as expressed in the title and description, and no more. Feel free to suggest an improved (concise) title. If the description text is unclear or inconsistent, or if the source changes are not appropriately scoped, say so. Backwards-compatibility (especially API breakage), idiomatic consistency, and maintainability is more important than theoretical code perfection, or even general best practices, if those objectives are in conflict. Ideally new behaviors are captures with net new tests, so that behavioral changes do not sneak in (unit test scenarios represent user expectations, sometimes literally)."
 
 // IndependentReviewPrompt is the user turn the review panel posts for the
 // alternative model's blind review (Kind KindReviewRequest). It asks for a thorough,
 // independent assessment: the runtime answers without the prior thread, so the model
-// forms its own view before the consensus synthesis weighs every review. A panel
-// review is a review request with this text (Message.IsPanelReview).
-const IndependentReviewPrompt = "Give an independent review of this PR. There may be other humans actively reviewing the PR. Your value is to thoroughly review in detail, especially areas of ambiguity, and to make a practical assessment of the PR quality's readiness for acceptance, or if not, some concrete suggestions for next steps."
+// forms its own view before the consensus synthesis weighs every review. What it
+// withholds is only gofer's thread: reviews submitted on GitHub still reach the model
+// in the source context (agent.formatDiscussion), so the prompt says only the
+// conversation's reviews are hidden, and only that they may exist (a panel review can
+// be asked for when no visible review precedes it). A panel review is a review request
+// with this text, or an earlier panel text (Message.IsPanelReview).
+const IndependentReviewPrompt = "Give an independent review of this PR. Earlier reviews in this conversation may exist, which you are not shown; reviews submitted on GitHub are part of the context you are given, and other humans may be actively reviewing the PR too. Your value is to thoroughly review in detail, especially areas of ambiguity, and to make a practical assessment of the PR quality's readiness for acceptance, or if not, some concrete suggestions for next steps. " + ReviewCriteria
+
+// earlierPanelPrompts are the texts the panel posted before IndependentReviewPrompt.
+// Turns stored with one are still panel reviews (IsPanelReview), so changing the text
+// never strands a stored review's synthesis or its blind retry. Add the current text
+// here whenever it changes; never remove one.
+var earlierPanelPrompts = []string{
+	"Give an independent review of this PR. There may be other humans actively reviewing the PR. Your value is to thoroughly review in detail, especially areas of ambiguity, and to make a practical assessment of the PR quality's readiness for acceptance, or if not, some concrete suggestions for next steps.",
+}
 
 // SynthesisPrompt is the consensus turn (Kind KindSynthesisRequest) chained once a
 // panel review has another review to weigh it against: the default model weighs the
@@ -22,11 +41,15 @@ const SynthesisPrompt = "Do all the reviews of this PR in this conversation agre
 
 // IsPanelReview reports whether m is the review panel's independent-review request:
 // a review request (Kind KindReviewRequest, which only the web tier's panel and
-// review actions set) with the panel's text. The same text sent as an ordinary
-// Discuss turn has no kind, and is not one. Only the web tier writes user turns
-// (AppendReply makes every run's turn an agent turn), so a run cannot forge one.
+// review actions set) with the panel's text, current or earlier. The same text sent
+// as an ordinary Discuss turn has no kind, and is not one. Only the web tier writes
+// user turns (AppendReply makes every run's turn an agent turn), so a run cannot
+// forge one.
 func (m Message) IsPanelReview() bool {
-	return m.Role == RoleUser && m.Kind == KindReviewRequest && m.Content == IndependentReviewPrompt
+	if m.Role != RoleUser || m.Kind != KindReviewRequest {
+		return false
+	}
+	return m.Content == IndependentReviewPrompt || slices.Contains(earlierPanelPrompts, m.Content)
 }
 
 // ChainSynthesis appends the consensus synthesis request to item's thread when the

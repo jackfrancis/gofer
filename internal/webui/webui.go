@@ -1260,10 +1260,14 @@ func (h *Handler) HideItem(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
-// reviewPrompt is the message posted to every pull request's thread by the
-// "Review all PRs" action. Kept deliberately simple; the converse runtime gathers
-// the PR's diff and discussion as source context before answering.
-const reviewPrompt = "Can you review this PR?"
+// reviewPrompt is the review request (KindReviewRequest) that "Review all PRs" and
+// the thread's "Review this pull request" post. Nothing matches on this text, so it
+// may change; "Retry the earlier review" posts nothing new, so a retried request
+// keeps the text it was saved with. The converse runtime supplies the PR's
+// description, changed file paths, head commit and GitHub discussion as source
+// context; the model reads the code with its tools. Its criteria are shared with
+// "Review the current revision" and the 2nd opinion (worklist.ReviewCriteria).
+const reviewPrompt = "Can you review this PR? " + worklist.ReviewCriteria
 
 // independentReviewPrompt is the message posted by the "Get 2nd Opinion" action to the
 // alternative model (worklist.IndependentReviewPrompt).

@@ -32,8 +32,10 @@ import (
 // draftReviewPrompt is the request turn the button posts.
 const draftReviewPrompt = "Draft review comments for the points this conversation agrees on."
 
-// reviewAgainPrompt is the review request "Review the current revision" posts.
-const reviewAgainPrompt = "Review this PR again as it stands now: it changed since the earlier review."
+// reviewAgainPrompt is the review request "Review the current revision" posts. It
+// carries the shared criteria (worklist.ReviewCriteria), since ChainSynthesis weighs
+// its answer against a 2nd opinion like any other review's.
+const reviewAgainPrompt = "Review this PR again as it stands now: it changed since the earlier review. " + worklist.ReviewCriteria
 
 // outdatedDraft refuses a draft stored under older rules (DraftReview.Current).
 const outdatedDraft = "This draft was saved before gofer's current checks on drafted text, so gofer will not send it as it is. Nothing was created; draft the review comments again."
