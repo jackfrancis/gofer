@@ -299,6 +299,7 @@ body {
 .zz-thread-head .zz-item { margin-bottom: 0; }
 
 .zz-chat { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+.zz-hide-all { align-self: flex-end; margin: 0; }
 .zz-msg { padding: 10px 14px; border-radius: 10px; max-width: 85%; font-size: 14px; }
 .zz-msg :first-child { margin-top: 0; }
 .zz-msg :last-child { margin-bottom: 0; }
@@ -353,7 +354,8 @@ body {
 .zz-posted-ok { color: var(--success); }
 .zz-posted-fail { color: var(--danger); }
 .zz-posted-unknown { color: var(--attention); }
-.zz-compose-mode { align-self: flex-start; }
+.zz-compose-mode { margin-right: auto; max-width: 100%; }
+.zz-compose-mode select { max-width: 100%; }
 [data-review-only][hidden] { display: none; }
 .zz-hidden { align-self: center; display: flex; gap: 8px; align-items: center; font-size: 12px; font-style: italic; color: var(--muted); }
 .zz-hidden form { margin: 0; }
@@ -364,6 +366,7 @@ body {
 @media (prefers-reduced-motion: reduce) { .zz-pending-dot { animation: none; } }
 .zz-notice { align-self: center; margin: 2px 0; font-size: 12px; font-style: italic; color: var(--muted); }
 .zz-notice--reconnect { font-style: normal; color: var(--danger); }
+.zz-notice .zz-unhide { display: inline; margin: 0 0 0 6px; }
 .zz-reconnect { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--danger); border-radius: 6px; color: var(--danger); font-size: 14px; }
 .zz-reconnect a { color: inherit; font-weight: 600; }
 
@@ -373,7 +376,9 @@ body {
   font-family: inherit; font-size: 14px; resize: vertical;
 }
 .zz-chat-form button { align-self: flex-end; }
-.zz-chat-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+/* Wraps when the destination picker, Model picker and Send do not fit (a phone),
+   so the destination picker is never pushed off the left edge. */
+.zz-chat-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; }
 .zz-model-picker { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
 .zz-model-picker select {
   padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px;

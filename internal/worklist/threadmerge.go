@@ -233,24 +233,50 @@ func spliceThread(merged, other []Message) ([]Message, bool) {
 // different copies of the item: kept, with the owner's edits of other it lacks. A
 // hide on either copy stands (hiding withholds a turn from the model until the owner
 // unhides it, and the two copies' revisions cannot be ordered), with that copy's
-// revision; a draft that only other records is taken from it, and of two drafts the
-// one confirmed (it carries a receipt, so its text is what was sent; edits stop once a
-// draft is confirmed), else the one the owner edited more (DraftReview.Edited); and
-// the receipts of its confirmation are reconciled (mergeReceipt).
+// revision, and so does a Hide all's mark on a hidden copy (HiddenByAll); a draft that
+// only other records is taken from it, and of two drafts the one belonging to the
+// confirmation kept (mergeDraft); and the receipts of its confirmation are reconciled
+// (mergeReceipt).
 func reconcileTurn(kept, other Message) Message {
 	if other.Hidden && !kept.Hidden {
-		kept.Hidden, kept.HiddenRev = true, other.HiddenRev
+		kept.Hidden, kept.HiddenRev, kept.HiddenByAll = true, other.HiddenRev, other.HiddenByAll
+	} else if other.Hidden {
+		// Both hidden: a Hide all on either copy stands, whatever the merge order.
+		kept.HiddenByAll = kept.HiddenByAll || other.HiddenByAll
 	}
-	switch {
-	case other.Draft == nil:
-	case kept.Draft == nil:
-		kept.Draft = other.Draft
-	case kept.DraftReceipt != nil:
-	case other.DraftReceipt != nil || other.Draft.Edited > kept.Draft.Edited:
-		kept.Draft = other.Draft
-	}
+	kept.Draft = mergeDraft(kept, other)
 	kept.DraftReceipt = mergeReceipt(kept.DraftReceipt, other.DraftReceipt)
 	return kept
+}
+
+// mergeDraft returns the draft kept of two copies of one turn's: the one belonging to
+// the confirmation mergeReceipt keeps, so the turn's draft and receipt always describe
+// one confirmation (a receipt's text is the text of the draft it confirmed, and edits
+// stop once a draft is confirmed); with no receipt on either, the one the owner edited
+// more (DraftReview.Edited), else kept's.
+func mergeDraft(kept, other Message) *DraftReview {
+	switch a, b := kept.DraftReceipt, other.DraftReceipt; {
+	case other.Draft == nil:
+		return kept.Draft
+	case kept.Draft == nil:
+		return other.Draft
+	case a != nil && b != nil:
+		if !sameAttempt(a, b) && b.At.After(a.At) {
+			return other.Draft // mergeReceipt keeps the later claim's receipt
+		}
+		return kept.Draft
+	case a != nil:
+		return kept.Draft
+	case b != nil, other.Draft.Edited > kept.Draft.Edited:
+		return other.Draft
+	}
+	return kept.Draft
+}
+
+// sameAttempt reports whether two receipts record one confirmation attempt: the same
+// claim time, or the same GitHub review.
+func sameAttempt(a, b *DraftReceipt) bool {
+	return a.At.Equal(b.At) || a.ReviewID() != 0 && a.ReviewID() == b.ReviewID()
 }
 
 // mergeReceipt returns the receipt of a draft's confirmation that two copies of its
@@ -267,8 +293,7 @@ func mergeReceipt(a, b *DraftReceipt) *DraftReceipt {
 	case a == nil:
 		return b
 	}
-	same := a.At.Equal(b.At) || a.ReviewID() != 0 && a.ReviewID() == b.ReviewID()
-	if !same {
+	if !sameAttempt(a, b) {
 		if b.At.After(a.At) {
 			return b
 		}

@@ -115,26 +115,22 @@
       </div>{{end}}
       <div class="zz-chat">
         {{range $i, $m := .Item.Thread}}
-          {{if isSynthesisRequest $m}}{{else if isSecondOpinionRequest $m}}
-          <div class="zz-notice">{{userHandle $.User}} has requested a 2nd review</div>
+          {{/* A marker keeps its look when hidden (Hide all hides them too), and offers its Unhide: a hidden request leaves its draft or verdict unused until unhidden. */}}
+          {{if isSynthesisRequest $m}}{{if $m.Hidden}}
+          <div class="zz-hidden"><span>Hidden consensus request</span>{{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}</div>
+          {{end}}{{else if isSecondOpinionRequest $m}}
+          <div class="zz-notice">{{userHandle $.User}} has requested a 2nd review{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if isDraftReviewRequest $m}}
-          <div class="zz-notice">{{userHandle $.User}} asked for draft review comments</div>
+          <div class="zz-notice">{{userHandle $.User}} asked for draft review comments{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if eq $m.Notice "reconnect"}}
-          <div class="zz-notice zz-notice--reconnect">{{$m.Content}} <a href="/auth/{{$.User.Provider}}/login">Sign in again</a></div>
+          <div class="zz-notice zz-notice--reconnect">{{$m.Content}} <a href="/auth/{{$.User.Provider}}/login">Sign in again</a>{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if eq $m.Notice "panel_inputs"}}
-          <div class="zz-notice">{{$m.Content}}</div>
+          <div class="zz-notice">{{$m.Content}}{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if $m.Hidden}}
           <div class="zz-hidden">
             {{/* A comment's GitHub delivery may be unknown: say only what gofer did. */}}
             <span>{{if eq $m.Role "comment"}}Comment hidden in gofer{{else}}Hidden {{if eq $m.Role "agent"}}reply{{else}}message{{end}}{{end}}</span>
-            {{if not $.ReadOnly}}
-            <form method="post" action="/items/thread/hide">
-              <input type="hidden" name="id" value="{{$.Item.ID}}">
-              <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
-              <input type="hidden" name="hidden" value="false">
-              <button class="zz-linkbtn" type="submit">Unhide</button>
-            </form>
-            {{end}}
+            {{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}
           </div>
           {{else}}
           <div class="zz-msg zz-msg--{{$m.Role}}">
@@ -252,10 +248,18 @@
           </div>
           {{end}}
         {{else}}
-          <p class="zz-meta">Ask the assistant about this item &mdash; it can summarize the discussion, draft a review request, or suggest reviewers. It is read-only and never posts to GitHub.{{with .ThreadComment}}{{if .Offered}} To post your own comment on GitHub, switch the box below to Comment.{{end}}{{end}}</p>
+          <p class="zz-meta">Ask the assistant about this item &mdash; it can summarize the discussion, draft a review request, or suggest reviewers. It is read-only and never posts to GitHub.{{with .ThreadComment}}{{if .Offered}} To post your own comment on GitHub, choose Send to {{if eq $.Item.Type "pull_request"}}PR{{else}}Issue{{end}} as Comment below the box.{{end}}{{end}}</p>
         {{end}}
         {{if .ReplyPending}}
         <div class="zz-msg zz-msg--agent zz-pending" role="status"><span class="zz-pending-dot" aria-hidden="true"></span>Working on a reply &mdash; this page updates when it lands.</div>
+        {{end}}
+        {{if .HideAllOffered}}
+        {{/* The form names the GitHub item shown: the handler hides nothing if another item took this path since. */}}
+        <form class="zz-hide-all" method="post" action="/items/thread/hide-all">
+          <input type="hidden" name="id" value="{{.Item.ID}}">
+          <input type="hidden" name="key" value="{{itemIdentity .Item}}">
+          <button class="zz-linkbtn" type="submit" title="Hide every message in this conversation from the thread and from future model context, so the next conversation starts clean; a reply still on its way lands hidden too. Each one can be unhidden on its own. For a comment you posted, only gofer's copy is hidden: the comment stays on GitHub, where the assistant can still read it, and one still being posted is left as it is.">Hide all</button>
+        </form>
         {{end}}
       </div>
       {{if .ReplyStalled}}
@@ -338,17 +342,10 @@
       {{else if .ReadOnly}}
       <p class="zz-meta">This item is hidden.{{if .Assistant}} Unhide it to discuss it.{{end}}</p>
       {{else if .ConvEnabled}}
-      {{/* Comment mode (threadcomment.go): the mode picker sends the box as the owner's comment on GitHub instead of a question for the assistant. The server reads the mode, so it works without script; comment.js hides what the other mode does not use. */}}
+      {{/* Comment mode (threadcomment.go): the mode picker (below the box) sends the box as the owner's comment on GitHub instead of a question for the assistant. The server reads the mode, so it works without script; comment.js hides what the other mode does not use. */}}
       <form class="zz-chat-form" method="post" action="/items/thread"{{with .ThreadComment}}{{if .Offered}} id="zz-thread-comment" data-repo="{{.Repo}}"{{end}}{{end}}>
         <input type="hidden" name="id" value="{{.Item.ID}}">
         {{with .ThreadComment}}{{if .Offered}}
-        <label class="zz-model-picker zz-compose-mode">
-          <span class="zz-model-picker-label">Send as</span>
-          <select name="mode" data-compose-mode>
-            <option value="review"{{if ne .Mode "comment"}} selected{{end}}>Review</option>
-            <option value="comment"{{if eq .Mode "comment"}} selected{{end}}>Comment</option>
-          </select>
-        </label>
         {{/* The key makes this comment post at most once (comment.go); the item names its destination and the revision Approve PR approves. */}}<input type="hidden" name="key" value="{{.Key}}">
         <input type="hidden" name="item" value="{{.Item}}">
         {{end}}{{end}}
@@ -356,6 +353,14 @@
           {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" placeholder="e.g. draft a review request for this PR" aria-label="Message"{{with .ThreadComment}}{{if .Offered}} data-mentions data-review-placeholder="e.g. draft a review request for this PR" data-comment-placeholder="Your comment, posted on GitHub as you"{{end}}{{end}}>{{with .ThreadComment}}{{.Body}}{{end}}</textarea>
         </div>
         <div class="zz-chat-actions">
+          {{with .ThreadComment}}{{if .Offered}}
+          <label class="zz-model-picker zz-compose-mode">
+            <select name="mode" data-compose-mode aria-label="Where Send sends the message">
+              <option value="review"{{if ne .Mode "comment"}} selected{{end}}>Send to Discussion Thread</option>
+              <option value="comment"{{if eq .Mode "comment"}} selected{{end}}>Send to {{if eq $.Item.Type "pull_request"}}PR{{else}}Issue{{end}} as Comment</option>
+            </select>
+          </label>
+          {{end}}{{end}}
           {{if gt (len .ModelOptions) 1}}
           <label class="zz-model-picker" data-review-only>
             <span class="zz-model-picker-label">Model</span>
@@ -372,9 +377,9 @@
         {{if .Approve}}<p class="zz-compose-hint" data-approve-hint{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}}>Approve PR posts this comment, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code> (what gofer last read). Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since; one found pushed to right before the approval keeps the comment and skips the approval. Neither can be taken back from gofer.</p>{{end}}
         {{/* Without script the hints above never show and the hidden Approve PR never appears: say what Comment does, and offer Approve PR outright (it posts as a comment whatever the picker says; the server checks the words). */}}
         <noscript>
-          <p class="zz-compose-hint">With Send as Comment, Send posts the box on GitHub as you{{with userHandle $.User}} ({{.}}){{end}}, as a comment on this {{if eq $.Item.Type "pull_request"}}pull request{{else}}issue{{end}}, and records it in this conversation; no model is asked. gofer cannot take it back once it is posted.</p>
+          <p class="zz-compose-hint">With Send to {{if eq $.Item.Type "pull_request"}}PR{{else}}Issue{{end}} as Comment chosen, Send posts the box on GitHub as you{{with userHandle $.User}} ({{.}}){{end}}, as a comment on this {{if eq $.Item.Type "pull_request"}}pull request{{else}}issue{{end}}, and records it in this conversation; no model is asked. gofer cannot take it back once it is posted.</p>
           {{if .Approve}}<div class="zz-chat-actions"><button class="btn" type="submit" name="action" value="approve" title="Posts this comment on the pull request, then approves it as you">Approve PR</button></div>
-          <p class="zz-compose-hint">Approve PR posts the box as a comment, whichever Send as is chosen, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code>. The comment must say lgtm or approve. Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since. Neither can be taken back from gofer.</p>{{end}}
+          <p class="zz-compose-hint">Approve PR posts the box as a comment, whichever destination is chosen, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code>. The comment must say lgtm or approve. Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since. Neither can be taken back from gofer.</p>{{end}}
         </noscript>
         {{if .RevisionChanged}}<p class="zz-stalled" role="alert">The pull request has a new commit or base branch since you asked to approve it. Look at the changes before approving the revision shown now.</p>{{end}}
         {{end}}{{end}}
@@ -648,6 +653,13 @@
 </body>
 </html>
 {{/* The page's filters, posted back by each bulk form: the projects (scope), labels and authors it shows. */}}
+{{define "unhideTurn"}}{{if not .ReadOnly}}<form class="zz-unhide" method="post" action="/items/thread/hide">
+  <input type="hidden" name="id" value="{{.ID}}">
+  <input type="hidden" name="msg" value="{{.Key}}">
+  <input type="hidden" name="hidden" value="false">
+  <button class="zz-linkbtn" type="submit">Unhide</button>
+</form>{{end}}{{end}}
+
 {{define "copyIcons"}}<svg class="zz-icon zz-icon-copy" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="5.5" y="5.5" width="9" height="9" rx="1.75"/><path d="M3.5 10.5h-.25A1.75 1.75 0 0 1 1.5 8.75v-5.5A1.75 1.75 0 0 1 3.25 1.5h5.5a1.75 1.75 0 0 1 1.75 1.75v.25"/></svg><svg class="zz-icon zz-icon-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 8.5l3.25 3.25L13 5"/></svg><svg class="zz-icon zz-icon-fail" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v3.5M8 11.25h.01"/></svg><span class="zz-copy-fail" aria-hidden="true">Copy failed</span>{{end}}
 {{/* submittedReceipt is a created review gofer knows is no longer pending (a submittedView), on the thread's receipt and the result page alike. */}}
 {{define "submittedReceipt"}}{{if eq .Submitted "approved" "commented"}}

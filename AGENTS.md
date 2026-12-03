@@ -702,6 +702,25 @@ Wired on the web-tier side; they define what a runtime must respect:
   address shown, fragment included, is an in-page navigation that fetches nothing.
   A redirect naming any other anchor (`draftReceiptURL`'s `#pending-review`) lands
   on it: the saved offset gives way to every fragment but `#end`.
+- Hide all (`POST /items/thread/hide-all`, `webui.HideAllMessages`) hides every
+  visible turn of one item's thread in one store update (`WorkItem.HideAll`, all at
+  the thread's next visibility revision), so the next conversation starts with a
+  clean context; each turn can still be unhidden on its own, request markers and
+  notices included (the `unhideTurn` template). Every turn hidden when it runs (by
+  it, or already hidden, its revision kept) is marked `Message.HiddenByAll`, and
+  a mark alone is a change it saves. A run's read naming such a turn as its target
+  (or as the latest user turn) holds no thread (`worklist.ReadItem`,
+  `clearedTarget`), so a worker of any runtime, dispatched before the clear
+  included, answers nothing and calls no model (`agent.turnToAnswer` checks too);
+  `AppendReply` stores a reply already underway hidden at the turn's revision, so
+  a run the page judged ended (after a restart, the 5m heuristic alone) never
+  reenters the cleared conversation. A hide or unhide of the turn alone
+  (`SetHidden`) clears the mark; an archive merge keeps it if either hidden copy
+  has it (`reconcileTurn`). The form names
+  the item shown (`worklist.Identity`, form `key`) and nothing changes unless the
+  stored item at that ID is still it. It skips a comment still being posted
+  (`CommentInFlight`), is neither offered nor applied on a read-only thread or
+  while a reply is pending, and a failed write renders an error, not a redirect.
 - Hiding an item (`internal/worklist/hide.go`) is permanent until the owner unhides
   it: no run clears `Meta.HiddenAt`, whatever changes on GitHub. A hidden item
   carries no gofer judgment: `worklist.HideItem` deletes its signals (all but the
@@ -1496,7 +1515,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   `Approver` at compile time). Enrich must ship with the web tier: CI stored by an
   older runtime has no base, so Approve PR refuses those rows until a refresh.
 - The thread composer's comment mode (ADR 0013, `internal/webui/threadcomment.go`): a
-  picker above the box (Review, the default, or Comment; shown only while commenting
+  picker below the box ("Send to Discussion Thread", the default, or "Send to PR as
+  Comment" / "Send to Issue as Comment"; shown only while commenting
   is connected and the item is on the radar) makes Send post the box as the owner's
   comment on the thread's item, and Approve PR shows beside it while the comment asks
   for an approval, on a pull request whose revision gofer vouches for (shown beside

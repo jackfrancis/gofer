@@ -548,6 +548,9 @@ var ErrEmptyReply = errors.New("worklist: reply has no content")
 //     restarts between them. A system notice is not an answer (see noticed), so a
 //     turn answered only by a notice still accepts its answer. A hidden answer still
 //     counts: hiding does not reopen the turn.
+//   - A reply to a turn Hide all hid (Message.HiddenByAll) is stored hidden as well,
+//     at that turn's revision, so a late answer never reenters the conversation the
+//     owner cleared. The owner can unhide it like any turn.
 //
 // The reply goes at the end of the thread, after any turns posted while the run
 // worked; ReplyTo, not position, says which turn it answers.
@@ -558,7 +561,7 @@ func AppendReply(item *WorkItem, replyTo string, reply Message) (bool, error) {
 	reply.Role = RoleAgent
 	reply.Kind = "" // request kinds mark user turns only
 	reply.Reviews = nil
-	reply.Hidden = false
+	reply.Hidden, reply.HiddenByAll = false, false
 	reply.HiddenRev, reply.ReadRev, reply.ReadRevKnown = 0, 0, false // the web tier's revisions, never a run's
 	reply.Omitted, reply.BasisNamed = false, false                   // a read's marks, never stored
 	reply.Refused, reply.RefusedAttempt = false, ""                  // the web tier's record of a refusal, never a run's
@@ -596,6 +599,10 @@ func AppendReply(item *WorkItem, replyTo string, reply Message) (bool, error) {
 	}
 	if _, done := item.replies()[replyTo]; done {
 		return false, nil // the turn already has its answer
+	}
+	if i, _ := item.TurnIndex(replyTo); item.Thread[i].Hidden && item.Thread[i].HiddenByAll {
+		// The owner cleared the conversation with Hide all while this run answered.
+		reply.Hidden, reply.HiddenRev, reply.HiddenByAll = true, item.Thread[i].HiddenRev, true
 	}
 	// Only a draft-review request is answered with a draft, pinned to this item's
 	// pull request, and a stored draft is always within its bounds, whatever the run
