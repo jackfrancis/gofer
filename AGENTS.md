@@ -39,7 +39,7 @@ cmd/server/          web tier entrypoint (HTTP, UI); selects the backend
 cmd/runtime/         agent runtime entrypoint (one-line shim over internal/runtime/aei)
 cmd/snapshot/        takes and prunes data-volume snapshots (the backup CronJob runs it from the web image)
 hack/restore/       guarded restore script + fake-kubectl regression tests (make restore)
-hack/aeicheck/      the deploy-time AEI dispatch-listener check + fake-kubectl tests (make aei-check)
+hack/aeicheck/      the deploy-time AEI checks (dispatch listener, identity grant) + fake-kubectl tests (make aei-check)
 internal/runtime/    the backend contract (doc.go)
 internal/runtime/aei/  the AEI backend: dispatcher (aei.go) + workload entrypoint (workload.go)
 internal/config/     env configuration
@@ -320,6 +320,33 @@ Wired on the web-tier side; they define what a runtime must respect:
 - **Verify-only web tier.** It holds only the run-credential public key and can
   never mint. A runtime's control plane would be the sole minter — so a web-tier
   compromise cannot forge a job token.
+- **A run credential must be gofer's, not just validly signed.** AEI signs for every
+  app on the cluster, so the agent plane (`identity.NewEd25519Verifier`, `authn`)
+  accepts a token only with exactly gofer's audience (an empty one, a lifecycle
+  token, never; a verifier built with no audience accepts nothing), a non-empty
+  subject, the route's scope (`RequireScope`), and, when it carries an origin
+  (`Claims.Namespace`/`App`, stamped by AEI from agent-execution-interface PR #32),
+  exactly gofer's (`config.Config.AgentOrigin`: `AGENT_ORIGIN_NAMESPACE`, the pod's
+  namespace, and `AEI_APP`); with `AGENT_REQUIRE_ORIGIN=true` a token with no origin
+  is refused too. `internal/server`'s `TestAgentPlaneRefusesForeignRunCredentials`
+  holds every `/agent/*` route to it: add a new agent route to its list. On AEI's
+  side, an administrator's identity grant on the provider class for gofer's
+  namespace and app must cover what every run asks for (audience `gofer-agent`,
+  scopes `signals:read`/`metadata:write`, subjects under `github:`), or AEI refuses
+  every run; `make aei-check` (`hack/aeicheck/grant.sh`) checks it before deploying
+  (README, "AEI identity grant"): every class AEI could use (the cluster default,
+  as AEI resolves it, when `AGENT_PROVIDER_CLASS` is empty), for the namespace the
+  manifests deploy to (a different `KUBE_NS` is refused), judged as JSON with jq
+  (whole strings, as AEI compares them; the default class from the list alone),
+  failing on subjects that cover no subject gofer dispatches. gofer dispatches runs
+  only for GitHub accounts: every run goes through `Ingestor.submit`, which refuses
+  a subject that is not `ingest.GitHubSubject` (`github:<numeric id>`, no leading
+  zero; the grant check likewise counts no zero-padded ID), and a non-GitHub
+  account's empty radar says so and offers GitHub sign-in when it is enabled
+  (`pageData.NotGitHubAccount`, `GitHubSignIn`), never a retry. Without a complete origin (an image-only upgrade leaves
+  `AGENT_ORIGIN_NAMESPACE` unset) gofer refuses every token that names an origin.
+  `principal.ScopeAll` counts only for a `KindUser` principal: a run credential
+  naming `*` holds no route's scope.
 - **Credentials vended on demand.** Downstream provider tokens come from
   `GET /agent/credential` (behind RequireScope) and are held by the workload for the
   run only — never a standing secret, never logged, never persisted. gofer core

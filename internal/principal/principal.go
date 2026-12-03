@@ -23,7 +23,9 @@ type Scope string
 
 const (
 	// ScopeAll grants every capability; held by interactive users acting on their
-	// own data.
+	// own data. It counts only for a KindUser principal: a workload's scopes come
+	// from a signed run credential, whose issuer may sign any string, so a run
+	// credential naming "*" holds only the literal scope "*", which no route asks for.
 	ScopeAll Scope = "*"
 	// ScopeSignalsRead permits reading user-contextualized source signals.
 	ScopeSignalsRead Scope = "signals:read"
@@ -48,11 +50,11 @@ type Principal struct {
 	Scopes []Scope `json:"scopes"`
 }
 
-// HasScope reports whether the principal holds the given scope (ScopeAll
-// satisfies any scope check).
+// HasScope reports whether the principal holds the given scope. ScopeAll satisfies
+// any scope check for an interactive user only, never for a workload.
 func (p *Principal) HasScope(s Scope) bool {
 	for _, have := range p.Scopes {
-		if have == ScopeAll || have == s {
+		if have == s || (have == ScopeAll && p.Kind == KindUser) {
 			return true
 		}
 	}

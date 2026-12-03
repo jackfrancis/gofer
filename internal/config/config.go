@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackfrancis/gofer/internal/identity"
 )
 
 // Config holds all runtime configuration for the web tier and the dispatch tier.
@@ -35,6 +37,19 @@ type Config struct {
 	// Audience binds a run credential to gofer's agent plane; a runtime's token must
 	// carry this audience to authenticate there (AGENT_AUDIENCE).
 	Audience string
+
+	// AgentOrigin is the namespace and AgentApp whose run credentials the agent plane
+	// accepts (identity.Origin). AEI stamps each run credential with the namespace and
+	// app that dispatched it (agent-execution-interface PR #32); apps sharing AEI's
+	// signing key, even ones an administrator granted gofer's audience, are told apart
+	// by it. The app is AEI_APP, the AgentApp gofer dispatches as; the namespace is
+	// AGENT_ORIGIN_NAMESPACE, which the StatefulSet sets to the pod's own namespace,
+	// where gofer's AgentApp lives. AGENT_REQUIRE_ORIGIN=true also refuses a token with
+	// no origin claims, which a control plane from before PR #32 mints: turn it on
+	// once AEI is upgraded. Without a namespace or app gofer cannot name its own
+	// origin, so it refuses every token that carries one (server.New warns), and
+	// requiring it then is a startup error.
+	AgentOrigin identity.Origin
 
 	// BotReviewers are GitHub logins whose review requests are automated rather
 	// than an explicit human ask (e.g. Prow's "k8s-ci-robot"). gofer treats a
@@ -515,6 +530,10 @@ func Load() (*Config, error) {
 	if err := validateGitHubWrite(providers); err != nil {
 		return nil, err
 	}
+	origin, err := loadAgentOrigin(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 	baseURL := strings.TrimRight(getEnv("BASE_URL", "http://localhost:8080"), "/")
 	if providers.GitHubWriteTokens && !SecureOrLoopback(baseURL) {
 		return nil, fmt.Errorf("GITHUB_WRITE_TOKENS needs an https BASE_URL (or a loopback one for local development): a personal access token pasted over plain HTTP crosses the network in cleartext, and gofer cannot revoke it (ADR 0011)")
@@ -531,6 +550,7 @@ func Load() (*Config, error) {
 		Providers:           providers,
 		SinkURL:             getEnv("GOFER_SINK_URL", "http://gofer.gofer.svc.cluster.local:8080"),
 		Audience:            getEnv("AGENT_AUDIENCE", "gofer-agent"),
+		AgentOrigin:         origin,
 		BotReviewers:        botReviewers,
 		AllowedGitHubLogins: lowerAll(splitAndTrim(os.Getenv("ALLOWED_GITHUB_LOGINS"))),
 		ConversationEnabled: len(conns) > 0,
@@ -540,6 +560,27 @@ func Load() (*Config, error) {
 		MintPublicKey:   mintPub,
 		RefreshInterval: refreshInterval,
 	}, nil
+}
+
+// loadAgentOrigin reads the origin the agent plane accepts run credentials from (see
+// Config.AgentOrigin). A bad AGENT_REQUIRE_ORIGIN, or requiring an origin it cannot
+// name, fails startup rather than check less than asked.
+func loadAgentOrigin(getenv func(string) string) (identity.Origin, error) {
+	o := identity.Origin{
+		Namespace: strings.TrimSpace(getenv("AGENT_ORIGIN_NAMESPACE")),
+		App:       strings.TrimSpace(getenv("AEI_APP")),
+	}
+	if v := strings.TrimSpace(getenv("AGENT_REQUIRE_ORIGIN")); v != "" {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return identity.Origin{}, fmt.Errorf("AGENT_REQUIRE_ORIGIN must be true or false")
+		}
+		o.Required = on
+	}
+	if o.Required && (o.Namespace == "" || o.App == "") {
+		return identity.Origin{}, fmt.Errorf("AGENT_REQUIRE_ORIGIN needs both AGENT_ORIGIN_NAMESPACE (gofer's namespace) and AEI_APP (gofer's AgentApp): it requires run credentials minted for that namespace and app")
+	}
+	return o, nil
 }
 
 // loadVerifyKey resolves the Ed25519 public key the web tier uses to verify run

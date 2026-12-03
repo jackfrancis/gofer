@@ -88,6 +88,10 @@ app whose callback is `http://localhost:8080/auth/github/callback`.
    For a lighter setup with no extra substrate, use `PROVIDERS=k8s-job` and skip the
    two installs, then pass `AGENT_PROVIDER_CLASS=k8s-job` below.
 
+   On an AEI with identity grants, the class also needs gofer's grant (see
+   [AEI identity grant](#aei-identity-grant)); `dev-up` stops and prints the entry
+   when it is missing.
+
 2. Deploy gofer, from this checkout:
 
    ```sh
@@ -158,6 +162,65 @@ names another, and refuses to run without an explicit target. `dev-up` runs the
 same apply step after its kind-specific setup. The other kubectl targets
 (`dev-forward`, `dev-logs`, `dev-down`) accept `KUBECONFIG=` the same way.
 
+#### AEI identity grant
+
+From agent-execution-interface PR #32 on, AEI mints a run credential with an
+audience, scopes or a subject only under an administrator's grant on the
+`AgentProviderClass`, for the exact namespace and app that dispatches. gofer's runs
+ask for all three (audience `gofer-agent`, scopes `signals:read` and
+`metadata:write`, subject `github:<user id>`), so without a grant AEI refuses every
+run: the web pod turns Ready, but refreshes say they were refused and nothing is
+ever ingested. An AEI administrator adds, on the class gofer dispatches to
+(`AGENT_PROVIDER_CLASS`):
+
+```yaml
+spec:
+  identityGrants:
+    - namespace: gofer
+      app: gofer
+      audiences: [gofer-agent]
+      maxScopes: [signals:read, metadata:write]
+      subjectPrefixes: ["github:"]
+```
+
+The prefix delegates to gofer the check that a run acts for a signed-in user, which
+gofer makes at sign-in (`ALLOWED_GITHUB_LOGINS` narrows who that is). gofer dispatches
+runs only for GitHub accounts (`ingest.GitHubSubject`: `github:` and the numeric
+account ID): a Google or Microsoft session has no GitHub work to fetch, so it starts no
+run and its radar offers GitHub sign-in (or, with GitHub sign-in disabled, says an
+operator must enable it). An
+administrator who wants AEI itself to bound the users can list exact `subjects`
+(`github:<numeric id>`) instead; then only those users can start runs. When upgrading
+AEI, install its CRDs, add the grant, and only then upgrade the controller: an
+upgraded controller refuses gofer's runs until the grant exists, and a grant applied
+before the CRD knows the field is silently dropped.
+
+`deploy` and `dev-up` check the grant before they apply anything (`make aei-check`,
+`hack/aeicheck/grant.sh`). Against an AEI from before grants there is nothing to
+check. Otherwise a missing grant, audience or scope, or subjects that cover no
+subject gofer dispatches (none at all, only the workload-only `""`, a login such as
+`github:octocat`, or other providers' principals), stops the deploy and prints the
+entry to add; subjects that cover only some users (exact `github:<numeric id>`
+entries, or a longer prefix of digits, never zero-padded) are a warning. Values are compared whole, as
+AEI compares them, so an audience with a trailing newline (a YAML block scalar) does
+not pass. With `AGENT_PROVIDER_CLASS` empty, the check finds the cluster default as
+AEI does (the class annotated `agents.x-k8s.io/is-default-class: "true"`), judges
+every class so marked from that one list, and needs only `list`. The
+grant is keyed on the namespace the manifests deploy gofer to (`gofer`), so a
+`KUBE_NS` naming any other is refused before anything else.
+
+Such an AEI also stamps each run credential with the namespace and app it was
+minted for, and gofer's agent plane refuses a token naming another origin, since
+apps sharing AEI's signing key could be granted the same audience. The namespace is
+the pod's own (`AGENT_ORIGIN_NAMESPACE`, set by the StatefulSet) and the app is
+`AEI_APP`. A token naming no origin, from an AEI before grants, is still accepted;
+once the cluster's AEI stamps origins, set `AGENT_REQUIRE_ORIGIN: "true"` on the live
+`gofer-config` and restart `gofer-0` to refuse those too. Without
+`AGENT_ORIGIN_NAMESPACE` (an image-only upgrade, `kubectl set image`, does not add it)
+gofer cannot name its own origin, so it refuses every token that names one and logs a
+warning at startup: against an AEI that stamps origins, apply the StatefulSet
+(`make deploy`) before or with the new image.
+
 #### Deploy permissions
 
 Before it applies anything, `deploy` (and `dev-up`) checks that AEI serves its
@@ -197,7 +260,38 @@ subjects:
     namespace: <its namespace>
 ```
 
-Without it the check fails with the API server's `Forbidden` and names this
+The identity-grant check reads cluster-scoped objects, which the same identity needs
+too, bound with a ClusterRoleBinding. It only reads: the grant itself is an AEI
+administrator's to write.
+
+- **On every AEI, before you deploy this version of gofer:** `get` on the
+  `agentproviderclasses.agents.x-k8s.io` CRD. The check reads it on every deploy to
+  learn whether AEI enforces identity grants at all, so an AEI from before grants
+  needs it too.
+- **Once AEI enforces grants:** `get` on the provider class gofer deploys with
+  (`AGENT_PROVIDER_CLASS`), or, if you deploy with it empty (the cluster default),
+  `list` on `agentproviderclasses` to find the default.
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gofer-deployer-aei-grant-check
+rules:
+  # Needed on every AEI, grants or not.
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    resourceNames: [agentproviderclasses.agents.x-k8s.io]
+    verbs: [get]
+  # Needed once AEI enforces grants. With AGENT_PROVIDER_CLASS empty, grant `list`
+  # on agentproviderclasses (no resourceNames) instead.
+  - apiGroups: [agents.x-k8s.io]
+    resources: [agentproviderclasses]
+    resourceNames: [isolated] # the AGENT_PROVIDER_CLASS you deploy with
+    verbs: [get]
+```
+
+Without them the check fails with the API server's `Forbidden` and names the
 permission; nothing is applied.
 
 ### Example: AKS, end to end

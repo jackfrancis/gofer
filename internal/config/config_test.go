@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackfrancis/gofer/internal/identity"
 )
 
 func env(m map[string]string) func(string) string {
@@ -362,4 +364,44 @@ func TestLoadWriteTokens(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	})
+}
+
+func TestLoadAgentOrigin(t *testing.T) {
+	env := func(kv ...string) func(string) string {
+		m := map[string]string{}
+		for i := 0; i+1 < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return func(k string) string { return m[k] }
+	}
+	cases := []struct {
+		name    string
+		getenv  func(string) string
+		want    identity.Origin
+		wantErr string
+	}{
+		{"unset", env(), identity.Origin{}, ""},
+		{"lenient", env("AGENT_ORIGIN_NAMESPACE", " gofer ", "AEI_APP", "gofer"), identity.Origin{Namespace: "gofer", App: "gofer"}, ""},
+		{"required", env("AGENT_ORIGIN_NAMESPACE", "gofer", "AEI_APP", "gofer", "AGENT_REQUIRE_ORIGIN", "true"),
+			identity.Origin{Namespace: "gofer", App: "gofer", Required: true}, ""},
+		{"explicitly not required", env("AGENT_ORIGIN_NAMESPACE", "gofer", "AEI_APP", "gofer", "AGENT_REQUIRE_ORIGIN", "false"),
+			identity.Origin{Namespace: "gofer", App: "gofer"}, ""},
+		{"required without a namespace", env("AEI_APP", "gofer", "AGENT_REQUIRE_ORIGIN", "true"), identity.Origin{}, "AGENT_ORIGIN_NAMESPACE"},
+		{"required without an app", env("AGENT_ORIGIN_NAMESPACE", "gofer", "AGENT_REQUIRE_ORIGIN", "1"), identity.Origin{}, "AEI_APP"},
+		{"bad flag", env("AGENT_ORIGIN_NAMESPACE", "gofer", "AEI_APP", "gofer", "AGENT_REQUIRE_ORIGIN", "yes please"), identity.Origin{}, "must be true or false"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := loadAgentOrigin(tc.getenv)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want one naming %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("got %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
 }

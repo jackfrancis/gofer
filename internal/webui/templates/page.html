@@ -48,6 +48,16 @@
 
     {{else if eq .View "error"}}
       <div class="zz-empty">
+        {{if .NotGitHubAccount}}
+        <h1>gofer needs a GitHub account</h1>
+        <p>gofer ranks your GitHub work, and you are signed in with {{with .User}}{{.Provider | title}}{{end}}, which gives it none to fetch.</p>
+        {{if .GitHubSignIn}}
+        <p>Signing in with GitHub replaces this session.</p>
+        <div class="zz-actions"><a class="btn btn-primary" href="{{.GitHubSignIn}}">Sign in with GitHub</a></div>
+        {{else}}
+        <p>GitHub sign-in is not enabled on this gofer. Ask its operator to enable it.</p>
+        {{end}}
+        {{else}}
         <h1>Something went wrong</h1>
         {{if .Failure}}
         <p>{{.Failure}}</p>
@@ -58,6 +68,7 @@
         <p>We couldn't load your work right now. Try again in a moment.</p>
         {{end}}
         <div class="zz-actions"><a class="btn btn-primary" href="{{with .RetryURL}}{{.}}{{else}}/{{end}}">Try again</a></div>
+        {{end}}
       </div>
 
     {{else if eq .View "draft-review-result"}}

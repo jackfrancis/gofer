@@ -101,3 +101,20 @@ func TestBogusBearerRejected(t *testing.T) {
 		t.Fatalf("want 401, got %d", rec.Code)
 	}
 }
+
+// A validly signed token with no subject acts for nobody: gofer has no worklist or
+// credential to give it, so it never authenticates.
+func TestEmptySubjectRejected(t *testing.T) {
+	auth, authority := newAuth(t)
+	for _, sub := range []string{"", "  "} {
+		tok, err := authority.Mint(identity.Claims{RunID: "r1", Subject: sub, Scopes: []string{"signals:read"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/agent/x", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if rec := serve(auth.RequireScope(principal.ScopeSignalsRead, okHandler()), req); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("subject %q: want 401, got %d", sub, rec.Code)
+		}
+	}
+}

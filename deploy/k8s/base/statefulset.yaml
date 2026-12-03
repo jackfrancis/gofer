@@ -81,6 +81,14 @@ spec:
                 name: gofer-config
             - secretRef:
                 name: gofer-secrets
+          env:
+            # The namespace gofer's AgentApp lives in and dispatches from: the origin
+            # namespace AEI stamps on gofer's run credentials, which the agent plane
+            # checks (AGENT_REQUIRE_ORIGIN in gofer-config).
+            - name: AGENT_ORIGIN_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           volumeMounts:
             # Must match DATA_DIR in gofer-config. The root filesystem stays
             # read-only; this is the only writable path.

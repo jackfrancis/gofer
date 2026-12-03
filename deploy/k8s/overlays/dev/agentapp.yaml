@@ -12,6 +12,12 @@
 #   - a provider class with controlURL = http://aei-controller.aei-system.svc:8080/aei/v1alpha1.
 #     The runtime image is app-supplied (below), so the class is generic, not
 #     gofer-specific.
+#   - on an AEI with identity grants (agent-execution-interface PR #32 on), an
+#     administrator's grant for this app on that class, at least as wide as the
+#     identity below: namespace gofer, app gofer, audiences [gofer-agent], maxScopes
+#     [signals:read, metadata:write], subjectPrefixes ["github:"]. Without it AEI
+#     refuses every run. The identity block below can only narrow that grant
+#     (README, "AEI identity grant"; `make aei-check` checks it before deploying).
 #   - to enable LLM ranking, set gofer's chat-model token (AI_TOKEN) in the
 #     gofer-secrets Secret: the web tier brokers it to each runtime per run (provider
 #     "ai"), so no model secret lives in the sandbox. Unset means the runtime falls

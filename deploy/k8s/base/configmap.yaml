@@ -49,6 +49,13 @@ data:
   # Binds a run credential to gofer's agent plane; a runtime's token must carry this
   # audience to authenticate there.
   AGENT_AUDIENCE: "gofer-agent"
+  # The agent plane also checks the origin AEI stamps on each run credential (its
+  # namespace and app, agent-execution-interface PR #32): AEI_APP below and this pod's
+  # namespace (AGENT_ORIGIN_NAMESPACE, set by the StatefulSet). A token naming another
+  # origin is refused; one naming none, from an AEI before origin claims, is still
+  # accepted. Deliberately absent here: once the cluster's AEI stamps origin claims,
+  # set AGENT_REQUIRE_ORIGIN: "true" on the live ConfigMap and restart gofer-0 to
+  # refuse tokens without them too.
   # The selected agent-runtime backend's own configuration (internal/runtime/aei): the
   # AEI dispatch API (the pre-installed aei-controller's dispatch listener, port 8081,
   # apart from the runtime ABI and metrics on 8080), which gofer POSTs runs to through

@@ -2,8 +2,10 @@ package ingest
 
 import (
 	"context"
-	"github.com/jackfrancis/gofer/internal/worklist"
+	"errors"
 	"testing"
+
+	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
 // recordDispatcher is a test Dispatcher standing in for an agent-runtime backend: it
@@ -162,5 +164,73 @@ func TestBackfillFailureSurfacesFailedRun(t *testing.T) {
 	}
 	if len(d.specs) != 2 {
 		t.Fatalf("dispatched %d runs, want 2 (a failed run retries)", len(d.specs))
+	}
+}
+
+func TestGitHubSubject(t *testing.T) {
+	for s, want := range map[string]bool{
+		"github:1":        true,
+		"github:583231":   true,
+		"github:":         false,
+		"github:octocat":  false,
+		"github:12a":      false,
+		"github: 1":       false,
+		"google:1":        false,
+		"microsoft:1":     false,
+		"":                false,
+		"xgithub:1":       false,
+		"github:1/admin":  false,
+		"GitHub:1":        false,
+		"github:１２":       false, // full-width digits are not ASCII digits
+		"github:12345678": true,
+		"github:0":        false, // sign-in never writes a leading zero
+		"github:00042":    false,
+		"github:10":       true,
+	} {
+		if got := GitHubSubject(s); got != want {
+			t.Errorf("GitHubSubject(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
+
+// A run works a GitHub worklist with the account's GitHub credential, and AEI's grant
+// for gofer covers only GitHub subjects: a session of another provider dispatches
+// nothing, the refusal is definite (so no gate is left held), and a GitHub account's
+// run still goes out.
+func TestRunsActOnlyForGitHubAccounts(t *testing.T) {
+	d := &recordDispatcher{}
+	ig := New(d, "gofer-agent", "http://gofer/sink", nil, "https://api.example/chat", "model-x")
+	ctx := context.Background()
+	for _, owner := range []string{"google:1", "microsoft:1", "github:octocat"} {
+		if err := ig.Refresh(ctx, owner); !errors.Is(err, ErrNotAccepted) {
+			t.Errorf("Refresh(%q) = %v, want ErrNotAccepted", owner, err)
+		}
+		// The empty radar's backfill dispatches nothing and says why, rather than
+		// failing the page.
+		if err := ig.EnsureBackfill(ctx, owner); err != nil {
+			t.Errorf("EnsureBackfill(%q) = %v, want nil", owner, err)
+		}
+		if failed, msg, err := ig.BackfillFailure(ctx, owner); err != nil || !failed || msg != NotGitHubAccount {
+			t.Errorf("BackfillFailure(%q) = %v, %q, %v, want true, NotGitHubAccount", owner, failed, msg, err)
+		}
+		if err := ig.Converse(ctx, owner, worklist.TurnRef{Item: "i", Turn: "t"}, "", ""); !errors.Is(err, ErrNotAccepted) {
+			t.Errorf("Converse(%q) = %v, want ErrNotAccepted", owner, err)
+		}
+		if ok, err := ig.ScheduledResearch(ctx, owner, "i"); ok || !errors.Is(err, ErrNotAccepted) {
+			t.Errorf("ScheduledResearch(%q) = %v, %v, want false, ErrNotAccepted", owner, ok, err)
+		}
+		// Refused, not held: the gate is free again at once.
+		if err := ig.Refresh(ctx, owner); !errors.Is(err, ErrNotAccepted) {
+			t.Errorf("second Refresh(%q) = %v, want ErrNotAccepted", owner, err)
+		}
+	}
+	if len(d.specs) != 0 {
+		t.Fatalf("dispatched %d runs for non-GitHub subjects: %+v", len(d.specs), d.specs)
+	}
+	if err := ig.Refresh(ctx, "github:1"); err != nil {
+		t.Fatalf("Refresh(github:1): %v", err)
+	}
+	if len(d.specs) != 1 || d.specs[0].Subject != "github:1" {
+		t.Fatalf("specs = %+v, want one run for github:1", d.specs)
 	}
 }
