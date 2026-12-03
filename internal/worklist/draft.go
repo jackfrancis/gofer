@@ -572,6 +572,7 @@ func (w *WorkItem) SetHidden(i int, hidden bool) bool {
 	rev := w.VisibilityRev() + 1
 	w.Thread[i].Hidden = hidden
 	w.Thread[i].HiddenRev = rev
+	w.Thread[i].HiddenByAll = false // the owner's decision about this turn alone
 	return true
 }
 
@@ -580,8 +581,10 @@ func (w *WorkItem) SetHidden(i int, hidden bool) bool {
 // withheld from every model read (Message.WithheldFromModel). It skips a comment whose
 // post may still be running (CommentInFlight, with now and window), as the owner
 // cannot hide one turn by turn either. Every turn it hides takes one new visibility
-// revision, the thread's next (SetHidden): one change, saved by one store update. It
-// reports how many turns it hid. Call it inside the store update that saves it.
+// revision, the thread's next (SetHidden): one change, saved by one store update.
+// Each is marked HiddenByAll, so a reply that lands for it later is stored hidden
+// (AppendReply). It reports how many turns it hid. Call it inside the store update
+// that saves it.
 func (w *WorkItem) HideAll(now time.Time, window time.Duration) int {
 	rev := w.VisibilityRev() + 1
 	n := 0
@@ -591,6 +594,7 @@ func (w *WorkItem) HideAll(now time.Time, window time.Duration) int {
 		}
 		w.Thread[i].Hidden = true
 		w.Thread[i].HiddenRev = rev
+		w.Thread[i].HiddenByAll = true
 		n++
 	}
 	return n

@@ -237,7 +237,7 @@ func spliceThread(merged, other []Message) ([]Message, bool) {
 // confirmation are reconciled (mergeReceipt).
 func reconcileTurn(kept, other Message) Message {
 	if other.Hidden && !kept.Hidden {
-		kept.Hidden, kept.HiddenRev = true, other.HiddenRev
+		kept.Hidden, kept.HiddenRev, kept.HiddenByAll = true, other.HiddenRev, other.HiddenByAll
 	}
 	if kept.Draft == nil && other.Draft != nil {
 		kept.Draft = other.Draft

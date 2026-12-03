@@ -678,10 +678,16 @@ Wired on the web-tier side; they define what a runtime must respect:
 - Hide all (`POST /items/thread/hide-all`, `webui.HideAllMessages`) hides every
   visible turn of one item's thread in one store update (`WorkItem.HideAll`, all at
   the thread's next visibility revision), so the next conversation starts with a
-  clean context; each turn can still be unhidden on its own. It skips a comment
-  still being posted (`CommentInFlight`), and is neither offered nor applied on a
-  read-only thread or while a reply is pending (`ReplyPending`, against `replyRuns`):
-  that reply would land visible after its question was hidden.
+  clean context; each turn can still be unhidden on its own, request markers and
+  notices included (the `unhideTurn` template). Each turn it hides is marked
+  `Message.HiddenByAll`, and `AppendReply` stores a reply to such a turn hidden at
+  its revision, so a run still answering when the page judged none pending (after
+  a restart, the 5m heuristic alone) never reenters the cleared conversation; a
+  hide or unhide of the turn alone (`SetHidden`) clears the mark. The form names
+  the item shown (`worklist.Identity`, form `key`) and nothing changes unless the
+  stored item at that ID is still it. It skips a comment still being posted
+  (`CommentInFlight`), is neither offered nor applied on a read-only thread or
+  while a reply is pending, and a failed write renders an error, not a redirect.
 - Hiding an item (`internal/worklist/hide.go`) is permanent until the owner unhides
   it: no run clears `Meta.HiddenAt`, whatever changes on GitHub. A hidden item
   carries no gofer judgment: `worklist.HideItem` deletes its signals (all but the

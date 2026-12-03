@@ -53,3 +53,48 @@ func TestHideAllHidesEveryVisibleTurn(t *testing.T) {
 		t.Fatal("an empty thread has nothing to hide")
 	}
 }
+
+// A reply that lands for a turn Hide all hid is stored hidden too, at that turn's
+// revision, whatever the run sent, so a late answer never reenters the conversation
+// the owner cleared; once the owner unhides the turn itself, its reply lands visible.
+func TestReplyToTurnHiddenByAllLandsHidden(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	w := WorkItem{ID: "pr1", Type: TypePullRequest, Thread: []Message{
+		{ID: "q1", Role: RoleUser, Content: "late", At: now.Add(-6 * time.Minute)},
+		{ID: "q2", Role: RoleUser, Content: "also late", At: now.Add(-6 * time.Minute)},
+	}}
+	w.HideAll(now, time.Minute)
+	if !w.Thread[0].HiddenByAll || !w.Thread[1].HiddenByAll {
+		t.Fatal("HideAll marks the turns it hid")
+	}
+	ok, err := AppendReply(&w, "q1", Message{ID: "a1", Content: "the answer", Hidden: false})
+	if !ok || err != nil {
+		t.Fatalf("the reply is recorded (%v, %v)", ok, err)
+	}
+	if a := w.Thread[2]; !a.Hidden || a.HiddenRev != w.Thread[0].HiddenRev || !a.HiddenByAll || !a.WithheldFromModel() {
+		t.Fatalf("a reply to a turn Hide all hid lands hidden at its revision, got %+v", a)
+	}
+
+	// The owner unhides q2 alone: that decision replaces Hide all's for it.
+	if !w.SetHidden(1, false) || w.Thread[1].HiddenByAll {
+		t.Fatalf("unhiding a turn clears its Hide all mark, got %+v", w.Thread[1])
+	}
+	if ok, _ := AppendReply(&w, "q2", Message{ID: "a2", Content: "visible"}); !ok || w.Thread[3].Hidden {
+		t.Fatalf("a reply to a turn the owner unhid lands visible, got %+v", w.Thread[3])
+	}
+
+	// A turn hidden on its own (not by Hide all) keeps today's rule.
+	v := WorkItem{ID: "pr2", Thread: []Message{{ID: "q", Role: RoleUser, Content: "q"}}}
+	v.SetHidden(0, true)
+	if ok, _ := AppendReply(&v, "q", Message{ID: "a", Content: "a", HiddenByAll: true}); !ok || v.Thread[1].Hidden || v.Thread[1].HiddenByAll {
+		t.Fatalf("a run cannot mark its reply hidden, got %+v", v.Thread[1])
+	}
+}
+
+// Merging two copies of a turn keeps a Hide all on either copy, with its mark.
+func TestReconcileTurnKeepsHiddenByAll(t *testing.T) {
+	got := reconcileTurn(Message{ID: "q"}, Message{ID: "q", Hidden: true, HiddenRev: 3, HiddenByAll: true})
+	if !got.Hidden || got.HiddenRev != 3 || !got.HiddenByAll {
+		t.Fatalf("got %+v", got)
+	}
+}
