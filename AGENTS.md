@@ -142,7 +142,9 @@ on it; where a direct read of the fetch settled that path to the same other item
 (closed, `github.Fetch.Closed`, after a search returned it), it is a later copy of
 that item, kept when newer (`agent.withOtherReads`: a merge confirmed after the
 close replaces it, so a stale open hit cannot resurface it; a reopen joins the hits
-with the relationships both copies prove; nothing of the added item moves to it),
+with the relationships both copies prove, and relocation observes it there like any
+hit, so its owner state follows it from a former address; nothing of the added item
+moves to it),
 and one at a renamed repository's new path settles the search's observation
 there, a hit or another contributor's draft, by the same order
 (`agent.withMovedReads`); the read proves where the item is even when its state is
@@ -255,13 +257,18 @@ owner state comes home and the archives keep none of it. Both restore every piec
 of owner state from the archives that hold it (`OwnerArchives`, `OwnerStateOf`:
 the conversation is every turn any archive holds, once (`mergeConversations`):
 each copy is first made self-describing (`selfKeyed`: a turn stored before IDs gets
-a stable ID, the same in every copy, and every position reference in its copy, a
+a stable ID, the same in every copy of its item and never another item's, since a
+reply is routed by turn ID across rows (`legacyTurnID` within `turnNamespace`, the
+item's type and creation time), and every position reference in its copy, a
 reply's `ReplyTo`, a synthesis request's `Reviews`, the read cursor, names it, as do
 the links positions implied, a legacy reply's question and a legacy synthesis
-request's reviews); then each copy is spliced in its own order (`spliceThread`: a
+request's reviews, stated as none (`noTurn`) where the source had none to name, so
+the merge never infers one from a turn it placed next to them); then each copy is spliced in its own order (`spliceThread`: a
 missing turn goes after the turn before it in its copy and past unrelated turns no
 later than it, so a reply follows its question whatever a retry did to a turn's
-time), a turn both hold keeps a hide either copy made (`reconcileTurn`), a
+time), a turn both hold keeps a hide either copy made and the furthest state of a
+draft receipt both record for one attempt, a submission never undone
+(`reconcileTurn`, `mergeReceipt`), a
 merged-in copy's visibility revisions move past the thread's, and a draft-review
 request stops claiming to know what changed since it was saved (`ReadRevKnown`);
 read only if some copy's cursor names the merged latest reply; the hidden flag from any that

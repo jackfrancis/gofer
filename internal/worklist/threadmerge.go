@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -60,8 +61,9 @@ func mergeConversations(copies []WorkItem) ([]Message, string, time.Time) {
 		}
 	}
 	convs[0], convs[longest] = convs[longest], convs[0]
+	ns := turnNamespace(copies)
 	for i := range convs {
-		convs[i] = selfKeyed(convs[i])
+		convs[i] = selfKeyed(convs[i], ns)
 	}
 	merged := slices.Clone(convs[0].Thread)
 	inserted := false
@@ -95,13 +97,47 @@ func mergeConversations(copies []WorkItem) ([]Message, string, time.Time) {
 	return out.Thread, out.ThreadReadThrough, out.ThreadReadAt
 }
 
+// noTurn prefixes a link that names no turn: what selfKeyed states for a legacy link
+// whose source had nothing to point to (a legacy reply with no question before it, a
+// legacy synthesis request with no reviews to weigh), so the merged thread never
+// infers one from a turn the merge put next to it. TurnKey never starts with it.
+const noTurn = "none:"
+
+// turnNamespace names the item a conversation belongs to, the same for every copy of
+// it (its type and GitHub creation time, which a copy stored before the issue ID was
+// recorded keeps too, else its issue ID, else its path), so a legacy turn's ID
+// (legacyTurnID) never equals another item's: turns of different items can share a
+// role, time and text (Review all once stamped one prompt and time on every item of
+// a batch), and a reply is routed to a turn by its ID across rows.
+func turnNamespace(copies []WorkItem) string {
+	for _, c := range copies {
+		if !c.Signals.OpenedAt.IsZero() {
+			return string(c.Type) + "-" + c.Signals.OpenedAt.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	for _, c := range copies {
+		if c.GitHub.IssueID != 0 {
+			return "gh-" + strconv.FormatInt(c.GitHub.IssueID, 10)
+		}
+	}
+	for _, c := range copies {
+		if c.ID != "" {
+			id, _, _ := strings.Cut(c.ID, "@")
+			return id
+		}
+	}
+	return ""
+}
+
 // selfKeyed returns c with every turn of its thread keyed by an ID and every link
 // stated, not implied by position: a turn without an ID gets a stable one
-// (legacyTurnID, the same for the same turn in every copy), each reference to a
-// position (ReplyTo, Reviews, the read cursor) names that ID, a legacy reply names
-// the user turn before it (as replies reads it), and a legacy synthesis request names
-// the reviews it weighed (synthesisReviews). The input is not changed.
-func selfKeyed(c WorkItem) WorkItem {
+// (legacyTurnID in namespace ns, the same for the same turn in every copy of one
+// item, never another item's), each reference to a position (ReplyTo, Reviews, the
+// read cursor) names that ID, a legacy reply names the user turn before it (as
+// replies reads it), and a legacy synthesis request names the reviews it weighed
+// (synthesisReviews). Where its source had none to name, the link is stated as none
+// (noTurn), never left to be inferred again. The input is not changed.
+func selfKeyed(c WorkItem, ns string) WorkItem {
 	ids := make(map[string]string)
 	seen := make(map[string]int)
 	for i, m := range c.Thread {
@@ -109,7 +145,7 @@ func selfKeyed(c WorkItem) WorkItem {
 			continue
 		}
 		sig := m.Role + "\x00" + m.At.UTC().Format(time.RFC3339Nano) + "\x00" + m.Content
-		ids[c.TurnKey(i)] = legacyTurnID(sig, seen[sig])
+		ids[c.TurnKey(i)] = legacyTurnID(ns, sig, seen[sig])
 		seen[sig]++
 	}
 	replies := c.replies()
@@ -121,11 +157,18 @@ func selfKeyed(c WorkItem) WorkItem {
 	}
 	th := make([]Message, len(c.Thread))
 	for i, m := range c.Thread {
+		self := key(c.TurnKey(i))
 		if m.Kind == KindSynthesisRequest && len(m.Reviews) == 0 {
-			m.Reviews = c.synthesisReviews(i, replies)
+			if m.Reviews = c.synthesisReviews(i, replies); len(m.Reviews) == 0 {
+				m.Reviews = []string{noTurn + self}
+			}
 		}
-		if m.Role == RoleAgent && m.ReplyTo == "" && m.Notice == "" && i > 0 && c.Thread[i-1].Role == RoleUser {
-			m.ReplyTo = c.TurnKey(i - 1)
+		if m.Role == RoleAgent && m.ReplyTo == "" && m.Notice == "" {
+			if i > 0 && c.Thread[i-1].Role == RoleUser {
+				m.ReplyTo = c.TurnKey(i - 1)
+			} else {
+				m.ReplyTo = noTurn + self
+			}
 		}
 		m.ReplyTo = key(m.ReplyTo)
 		if len(m.Reviews) > 0 {
@@ -135,7 +178,7 @@ func selfKeyed(c WorkItem) WorkItem {
 			}
 			m.Reviews = rs
 		}
-		m.ID = key(c.TurnKey(i))
+		m.ID = self
 		th[i] = m
 	}
 	c.Thread = th
@@ -143,11 +186,12 @@ func selfKeyed(c WorkItem) WorkItem {
 	return c
 }
 
-// legacyTurnID is the ID given a turn stored before turns had IDs, from what the turn
-// is (sig: its role, time and content) and which such turn of its thread it is (n),
-// so the same turn gets the same ID in every copy.
-func legacyTurnID(sig string, n int) string {
-	h := sha256.Sum256([]byte(sig + "\x00" + strconv.Itoa(n)))
+// legacyTurnID is the ID given a turn stored before turns had IDs, from the item it
+// belongs to (ns, turnNamespace), what the turn is (sig: its role, time and content)
+// and which such turn of its thread it is (n), so the same turn gets the same ID in
+// every copy of its item and no other item's turn gets it.
+func legacyTurnID(ns, sig string, n int) string {
+	h := sha256.Sum256([]byte(ns + "\x00" + sig + "\x00" + strconv.Itoa(n)))
 	return "legacy-" + hex.EncodeToString(h[:12])
 }
 
@@ -187,8 +231,8 @@ func spliceThread(merged, other []Message) ([]Message, bool) {
 // different copies of the item: kept, with the owner's edits of other it lacks. A
 // hide on either copy stands (hiding withholds a turn from the model until the owner
 // unhides it, and the two copies' revisions cannot be ordered), with that copy's
-// revision; a draft or a receipt of its confirmation that only other records is
-// taken from it.
+// revision; a draft that only other records is taken from it, and the receipts of its
+// confirmation are reconciled (mergeReceipt).
 func reconcileTurn(kept, other Message) Message {
 	if other.Hidden && !kept.Hidden {
 		kept.Hidden, kept.HiddenRev = true, other.HiddenRev
@@ -196,8 +240,41 @@ func reconcileTurn(kept, other Message) Message {
 	if kept.Draft == nil && other.Draft != nil {
 		kept.Draft = other.Draft
 	}
-	if kept.DraftReceipt == nil && other.DraftReceipt != nil {
-		kept.DraftReceipt = other.DraftReceipt
-	}
+	kept.DraftReceipt = mergeReceipt(kept.DraftReceipt, other.DraftReceipt)
 	return kept
+}
+
+// mergeReceipt returns the receipt of a draft's confirmation that two copies of its
+// turn record. Two receipts of one attempt (the same claim time, or the same GitHub
+// review) are one record, kept as far as either got: created over unknown over
+// creating, with the review's link, and a submission over none (a confirmed one over
+// "elsewhere", as MarkDraftSubmitted records it), so a submitted review is never
+// offered for submission again. Receipts of different attempts are not merged: the
+// later claim's stands, as the turn records only its latest attempt.
+func mergeReceipt(a, b *DraftReceipt) *DraftReceipt {
+	switch {
+	case b == nil:
+		return a
+	case a == nil:
+		return b
+	}
+	same := a.At.Equal(b.At) || a.ReviewID() != 0 && a.ReviewID() == b.ReviewID()
+	if !same {
+		if b.At.After(a.At) {
+			return b
+		}
+		return a
+	}
+	rank := map[string]int{DraftCreating: 0, DraftUnknown: 1, DraftCreated: 2}
+	out := *a
+	if rank[b.State] > rank[out.State] || out.URL == "" && b.URL != "" {
+		out.State, out.URL = b.State, b.URL
+	}
+	if out.Body == "" {
+		out.Body = b.Body
+	}
+	if out.Submitted == "" || out.Submitted == SubmittedElsewhere && b.Submitted != "" {
+		out.Submitted = b.Submitted
+	}
+	return &out
 }

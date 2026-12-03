@@ -389,7 +389,11 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// renamed) takes its owner state from whichever holds it, and never an older
 	// state; a row a rename left holding another item's former address is retired
 	// (relocate).
-	items = relocate(items, existing, fetch, carried, now)
+	// The reopened item a read moved out of fetch.Closed is observed at its path like
+	// any hit, so its owner state follows it from a former address (withOtherReads).
+	observed := fetch
+	observed.Items = slices.Concat(fetch.Items, reopened)
+	items = relocate(items, existing, observed, carried, now)
 	// An empty write-back does not mean there is nothing to enrich: a live item the
 	// search found as an older copy is left out when nothing about it changed
 	// (settlePins), yet its CI may have moved on the same commit, and a request kept
