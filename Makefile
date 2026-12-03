@@ -11,7 +11,7 @@
         cluster-up cluster-down dev-up dev-down dev-forward dev-logs \
         deploy deploy-target deploy-apply deploy-public public-address public-down \
         install-ingress deploy-tls tls-status \
-        aei-check aei-grant params-check secrets-check dev-secrets \
+        aei-check aei-grant params-check tls-check secrets-check dev-secrets \
         backup-apply backup-down snapshot snapshots restore \
         model-gateway-apply model-gateway-check model-gateway-down model-gateway-test \
         monitoring-load dev-monitoring dev-monitoring-down dev-forward-grafana dev-forward-prometheus
@@ -178,8 +178,9 @@ GOFER_RAW_AGENT_REQUIRE_ORIGIN := $(value AGENT_REQUIRE_ORIGIN)
 GOFER_RAW_ALLOWED_GITHUB_LOGINS := $(value ALLOWED_GITHUB_LOGINS)
 GOFER_RAW_BASE_URL := $(value BASE_URL)
 GOFER_RAW_TLS_HOST := $(value TLS_HOST)
+GOFER_RAW_PUBLIC_SERVICE := $(value PUBLIC_SERVICE)
 export GOFER_RAW_GITHUB_CLIENT_KIND GOFER_RAW_GITHUB_WRITE_TOKENS GOFER_RAW_AGENT_REQUIRE_ORIGIN \
-	GOFER_RAW_ALLOWED_GITHUB_LOGINS GOFER_RAW_BASE_URL GOFER_RAW_TLS_HOST
+	GOFER_RAW_ALLOWED_GITHUB_LOGINS GOFER_RAW_BASE_URL GOFER_RAW_TLS_HOST GOFER_RAW_PUBLIC_SERVICE
 # How long public-address waits for the cloud to assign the address, in seconds.
 PUBLIC_ADDRESS_TIMEOUT ?= 300
 # HTTPS (see README, "HTTPS"). `make install-ingress` installs Traefik and cert-manager
@@ -435,6 +436,19 @@ aei-check:
 params-check:
 	@bash hack/deploycheck/config.sh values
 
+# With TLS_HOST, the base apply already writes BASE_URL=https://TLS_HOST and
+# COOKIE_SECURE=true, so everything the HTTPS route needs is checked before anything is
+# applied: a pod is never configured for a route that cannot be installed. Values are
+# read from the raw environment (data, not shell source).
+tls-check:
+	@[ -z "$$GOFER_RAW_TLS_HOST" ] || [ "$$GOFER_RAW_PUBLIC_SERVICE" != true ] || { \
+		echo "ERROR: TLS_HOST and PUBLIC_SERVICE=true are alternatives; drop PUBLIC_SERVICE. Nothing was applied."; exit 1; }
+	@[ -z "$$GOFER_RAW_TLS_HOST" ] || [ -n "$(ACME_SERVER)" ] || { \
+		echo "ERROR: ACME_ENV must be production or staging. Nothing was applied."; exit 1; }
+	@[ -z "$$GOFER_RAW_TLS_HOST" ] || $(KUBECTL) get crd certificates.cert-manager.io middlewares.traefik.io >/dev/null 2>&1 || { \
+		echo "ERROR: cert-manager and Traefik are not installed on this cluster. Run 'make install-ingress' first."; \
+		echo "       Nothing was applied."; exit 1; }
+
 # An AEI administrator's action: add gofer's identity grant to the provider class
 # (AGENT_PROVIDER_CLASS, named explicitly), exactly the entry aei-check asks for, from
 # gofer's own manifests. It only adds a missing grant, never edits one, guards the
@@ -468,7 +482,7 @@ secrets-check:
 # The checks are prerequisites and the apply is a sub-make, so nothing is applied
 # until every check has passed, also under `make -j`, where sibling prerequisites run
 # at the same time.
-deploy: deploy-target params-check aei-check secrets-check
+deploy: deploy-target params-check tls-check aei-check secrets-check
 	@$(MAKE) --no-print-directory deploy-apply
 
 # The kind dev loop. SESSION_SECRET and VAULT_ENCRYPTION_KEY are generated;
@@ -624,11 +638,7 @@ install-ingress: deploy-target
 # then BASE_URL=https://TLS_HOST (unless BASE_URL is given) and COOKIE_SECURE=true so
 # the session cookie never travels over plain HTTP. Run by deploy-apply when TLS_HOST
 # is set; the rollout that follows picks up the configuration.
-deploy-tls:
-	@[ "$(PUBLIC_SERVICE)" != true ] || { echo "ERROR: TLS_HOST and PUBLIC_SERVICE=true are alternatives; drop PUBLIC_SERVICE"; exit 1; }
-	@[ -n "$(ACME_SERVER)" ] || { echo "ERROR: ACME_ENV must be production or staging (got '$(ACME_ENV)')"; exit 1; }
-	@$(KUBECTL) get crd certificates.cert-manager.io middlewares.traefik.io >/dev/null 2>&1 || { \
-		echo "ERROR: cert-manager and Traefik are not installed on this cluster. Run 'make install-ingress' first."; exit 1; }
+deploy-tls: tls-check
 	@# gofer-public held the address before HTTPS; Traefik's Service holds it now.
 	$(KUBECTL) -n $(KUBE_NS) delete service gofer-public --ignore-not-found
 	sed 's|__ACME_SERVER__|$(ACME_SERVER)|' deploy/k8s/tls/issuer.yaml | $(KUBECTL) apply -f -

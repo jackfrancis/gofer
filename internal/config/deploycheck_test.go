@@ -37,6 +37,11 @@ var deployCheckURLs = []string{
 	"https://gofer.example.test:8x",
 	"https://gofer_example.test",
 	"https://gofer.example.test\x7f",
+	"https://münchen.example",
+	"https://xn--mnchen-3ya.example",
+	"https://münchen.example:8443/pfad",
+	"https://m%C3%BCnchen.example",
+	"https://user:pässword@münchen.example",
 	// http: loopback only.
 	"http://localhost",
 	"http://localhost:8080",
@@ -78,6 +83,10 @@ var deployCheckURLs = []string{
 	"http://localhost/%zz",
 	"http://localhost#%zz",
 	"http://localhost?x=%zz",
+	"http://münchen.localhost",
+	"http://MÜNCHEN.LOCALHOST:8080",
+	"http://münchen.example",
+	"http://ünicode",
 	// neither.
 	"ftp://localhost",
 	"localhost:8080",

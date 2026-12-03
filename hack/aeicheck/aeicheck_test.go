@@ -85,9 +85,48 @@ case "$*" in
 	for a; do last=$a; done
 	exec "$REAL_KUBECTL" kustomize "$last" ;;
 *"apply -f "*base.final.yaml*)
-	# The base apply: keep what it sent, to test the ConfigMap rather than the calls.
+	# The base apply: keep what it sent, to test the ConfigMap rather than the calls;
+	# MOCK_APPLY_CONFLICT answers as the API server does when gofer-config changed since
+	# the resourceVersion the manifest names.
+	if [ -n "$MOCK_APPLY_CONFLICT" ]; then
+		echo 'Error from server (Conflict): error when applying patch: Operation cannot be fulfilled on configmaps "gofer-config": the object has been modified; please apply your changes to the latest version and try again' >&2
+		exit 1
+	fi
 	for a; do last=$a; done
 	cp "$last" "$MOCK_DIR/applied.yaml" ;;
+*"get configmap gofer-config -o json")
+	# One revision of gofer-config: MOCK_LIVE_<KEY> values at resourceVersion 42.
+	if [ -n "$MOCK_NO_CONFIGMAP" ]; then
+		echo 'Error from server (NotFound): configmaps "gofer-config" not found' >&2
+		exit 1
+	fi
+	env | sed -n 's/^MOCK_LIVE_//p' | "$REAL_JQ" -Rn \
+		'[inputs | capture("^(?<k>[A-Z_]+)=(?<v>.*)$") | {(.k): .v}] | add // {} | {metadata: {name: "gofer-config", resourceVersion: "42"}, data: .}' ;;
+*"get service gofer-public"*)
+	if [ -n "$MOCK_PUBLIC_SERVICE_EXISTS" ]; then
+		echo service/gofer-public
+	else
+		echo 'Error from server (NotFound): services "gofer-public" not found' >&2
+		exit 1
+	fi ;;
+*"get crd certificates.cert-manager.io middlewares.traefik.io"*)
+	[ -z "$MOCK_NO_INGRESS_CRDS" ] || exit 1 ;;
+*"get secret gofer-secrets -o json")
+	# The whole Secret, built as the per-key reads below answer; MOCK_SECRET_READ_FAIL
+	# fails the read.
+	if [ -n "$MOCK_SECRET_READ_FAIL" ]; then
+		echo 'Unable to connect to the server: net/http: TLS handshake timeout' >&2
+		exit 1
+	fi
+	d='{}'
+	for key in SESSION_SECRET VAULT_ENCRYPTION_KEY MINT_PUBLIC_KEY GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET GITHUB_WRITE_CLIENT_ID GITHUB_WRITE_CLIENT_SECRET; do
+		case $key in GITHUB_WRITE_CLIENT_*) [ -z "$MOCK_NO_WRITE_CLIENT" ] || continue ;; esac
+		eval "v=\${MOCK_SECRET_$key:-}"
+		[ "$v" != - ] || continue
+		[ -n "$v" ] || v=$(printf '%s' "$key" | base64)
+		d=$(printf '%s' "$d" | "$REAL_JQ" -c --arg k "$key" --arg v "$v" '.[$k] = $v')
+	done
+	printf '%s' "$d" | "$REAL_JQ" -c '{data: .}' ;;
 *"get secret gofer-secrets"*)
 	# Each key holds its own name (distinct client IDs), unless MOCK_SECRET_<KEY> says
 	# otherwise ("-" for absent); MOCK_NO_WRITE_CLIENT empties the write pair.
@@ -143,6 +182,10 @@ func runWith(t *testing.T, scenario string, files map[string]string, env []strin
 	if err != nil {
 		t.Skipf("aei-check tests need kubectl (for kustomize, which needs no cluster): %v", err)
 	}
+	realJQ, err := exec.LookPath("jq") // the fake's own, whatever stand-in a test puts first
+	if err != nil {
+		t.Skipf("aei-check tests need jq: %v", err)
+	}
 	dir := t.TempDir()
 	kubectl := filepath.Join(dir, "kubectl")
 	if err := os.WriteFile(kubectl, []byte(fakeKubectl), 0o700); err != nil {
@@ -171,7 +214,7 @@ func runWith(t *testing.T, scenario string, files map[string]string, env []strin
 	// configuration from the caller.
 	cmd.Env = append([]string{
 		"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir, "LC_ALL=C",
-		"MOCK_DIR=" + dir, "MOCK_SCENARIO=" + scenario, "REAL_KUBECTL=" + realKubectl,
+		"MOCK_DIR=" + dir, "MOCK_SCENARIO=" + scenario, "REAL_KUBECTL=" + realKubectl, "REAL_JQ=" + realJQ,
 	}, env...)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
@@ -889,6 +932,14 @@ func TestDeployChecksWriteTokenPrerequisites(t *testing.T) {
 		{name: "write client without sign-in", env: []string{"MOCK_SECRET_GITHUB_CLIENT_SECRET=-"}, want: "not GitHub sign-in"},
 		{name: "write client is the sign-in app", env: []string{"MOCK_SECRET_GITHUB_WRITE_CLIENT_ID=" + signIn}, want: "same app as GITHUB_CLIENT_ID"},
 		{name: "tokens off, no write client", env: []string{"MOCK_NO_WRITE_CLIENT=1"}, args: []string{"GITHUB_WRITE_TOKENS=false", "BASE_URL=http://gofer.example.test"}, ok: true},
+		{name: "a public HTTP Service", args: []string{"GITHUB_WRITE_TOKENS=true", "PUBLIC_SERVICE=true"}, want: "PUBLIC_SERVICE=true publishes it"},
+		{name: "a gofer-public Service left behind", env: []string{"MOCK_PUBLIC_SERVICE_EXISTS=1"}, args: []string{"GITHUB_WRITE_TOKENS=true"},
+			want: "the gofer-public Service publishes it"},
+		{name: "a gofer-public Service TLS replaces", env: []string{"MOCK_PUBLIC_SERVICE_EXISTS=1"}, args: []string{"GITHUB_WRITE_TOKENS=true", "TLS_HOST=gofer.example.test"}, ok: true},
+		{name: "a public HTTP Service, tokens off", args: []string{"GITHUB_WRITE_TOKENS=false", "PUBLIC_SERVICE=true"}, ok: true},
+		{name: "unreadable gofer-secrets, tokens off", env: []string{"MOCK_SECRET_READ_FAIL=1"}, args: []string{"GITHUB_WRITE_TOKENS=false"},
+			want: "could not read gofer-secrets"},
+		{name: "a write client ID that is not base64", env: []string{"MOCK_SECRET_GITHUB_WRITE_CLIENT_ID=!!not-base64!!"}, want: "GITHUB_WRITE_CLIENT_ID is not valid base64"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := run(t, "ok", tc.env, append(append([]string{}, tc.args...), "secrets-check")...)
@@ -898,7 +949,7 @@ func TestDeployChecksWriteTokenPrerequisites(t *testing.T) {
 			if tc.want != "" && !strings.Contains(r.output, tc.want) {
 				t.Errorf("output does not mention %q:\n%s", tc.want, r.output)
 			}
-			for _, v := range secretValues() {
+			for _, v := range append(secretValues(), "not-base64") {
 				if strings.Contains(r.output, v) {
 					t.Errorf("output prints a secret value:\n%s", r.output)
 				}
@@ -942,6 +993,10 @@ func TestDeployParametersAreData(t *testing.T) {
 		`GITHUB_WRITE_TOKENS=$(UNDEFINED)`,
 		`AGENT_REQUIRE_ORIGIN=$(UNDEFINED)`,
 		`ALLOWED_GITHUB_LOGINS=$(UNDEFINED)`,
+		`TLS_HOST=$(DNS_NAME)`,
+		`TLS_HOST=gofer.example.test;echo PWNED`,
+		`TLS_HOST=-gofer.example.test`,
+		`BASE_URL=https://$(DNS_NAME)`,
 	} {
 		t.Run(arg, func(t *testing.T) {
 			r := run(t, "ok", nil, arg, "-j4", "deploy")
@@ -977,12 +1032,74 @@ func TestDeployStopsWhenTheSettingsCannotBeRendered(t *testing.T) {
 	if r.err == nil {
 		t.Fatalf("deploy passed with a failing jq:\n%s", r.output)
 	}
-	if !strings.Contains(r.output, "gofer-config's deploy settings") && !strings.Contains(r.output, "could not render gofer-config's settings") {
+	if !strings.Contains(r.output, "jq failed") {
 		t.Errorf("output does not say the settings failed:\n%s", r.output)
 	}
 	for _, c := range r.calls {
 		if strings.Contains(c, "base.final.yaml") || strings.Contains(c, "rollout") {
 			t.Errorf("deploy went on to %q", c)
+		}
+	}
+}
+
+// Everything the HTTPS route needs is checked before anything is applied: the base
+// apply already writes BASE_URL=https://TLS_HOST and COOKIE_SECURE=true, so a pod must
+// never be configured for a route that cannot be installed.
+func TestDeployChecksTLSBeforeApplying(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+		args []string
+		want string
+	}{
+		{name: "public HTTP and TLS", args: []string{"TLS_HOST=gofer.example.test", "PUBLIC_SERVICE=true"}, want: "alternatives"},
+		{name: "unknown ACME environment", args: []string{"TLS_HOST=gofer.example.test", "ACME_ENV=testing"}, want: "ACME_ENV must be"},
+		{name: "no ingress controller", env: []string{"MOCK_NO_INGRESS_CRDS=1"}, args: []string{"TLS_HOST=gofer.example.test"}, want: "make install-ingress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run(t, "ok", tc.env, append(append([]string{}, tc.args...), "-j4", "deploy")...)
+			if r.err == nil || !strings.Contains(r.output, tc.want) {
+				t.Fatalf("deploy passed, or did not say %q:\n%s", tc.want, r.output)
+			}
+			if w := r.writes(); len(w) > 0 {
+				t.Errorf("deploy wrote to the cluster before refusing:\n%s", strings.Join(w, "\n"))
+			}
+		})
+	}
+}
+
+// The deploy reads gofer-config once and sends that revision's resourceVersion with
+// the ConfigMap it applies, so a change made meanwhile (an administrator narrowing the
+// allowlist) makes the apply fail instead of being overwritten, and the deploy says to
+// run again, which reads and checks it afresh.
+func TestDeployNeverOverwritesAConcurrentChange(t *testing.T) {
+	r := run(t, "ok", []string{"MOCK_LIVE_ALLOWED_GITHUB_LOGINS=octocat"}, "deploy")
+	if r.err != nil {
+		t.Fatalf("deploy: %v\n%s", r.err, r.output)
+	}
+	b, err := os.ReadFile(filepath.Join(r.dir, "applied.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "metadata:\n  resourceVersion: \"42\"\n  name: gofer-config\n") {
+		t.Errorf("the applied gofer-config does not name the revision read:\n%s", b)
+	}
+
+	r = run(t, "ok", []string{"MOCK_NO_CONFIGMAP=1"}, "deploy")
+	if r.err != nil {
+		t.Fatalf("first deploy: %v\n%s", r.err, r.output)
+	}
+	if b, _ := os.ReadFile(filepath.Join(r.dir, "applied.yaml")); strings.Contains(string(b), "resourceVersion") {
+		t.Errorf("a first deploy names a revision:\n%s", b)
+	}
+
+	r = run(t, "ok", []string{"MOCK_LIVE_ALLOWED_GITHUB_LOGINS=octocat", "MOCK_APPLY_CONFLICT=1"}, "deploy")
+	if r.err == nil || !strings.Contains(r.output, "run the deploy again") {
+		t.Fatalf("a conflicting apply passed, or did not say to run again:\n%s", r.output)
+	}
+	for _, c := range r.calls {
+		if strings.Contains(c, "rollout") {
+			t.Errorf("deploy went on to %q after the conflict", c)
 		}
 	}
 }

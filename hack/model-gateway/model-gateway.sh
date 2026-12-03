@@ -487,7 +487,12 @@ do_apply_base() {
     # the ConfigMap this apply sends, so it can never delete them.
     KUBE_NS=$ns bash "${BASH_SOURCE[0]%/*}/../deploycheck/config.sh" render "${kubectl[@]}" \
         <"$tmp/base.rendered.yaml" >"$tmp/base.final.yaml" || fail "could not write gofer-config's deploy settings into the rendered base."
-    kube apply -f "$tmp/base.final.yaml"
+    if ! kube apply -f "$tmp/base.final.yaml" 2>"$tmp/apply.err"; then
+        cat "$tmp/apply.err" >&2
+        grep -q 'the object has been modified' "$tmp/apply.err" &&
+            fail "gofer-config changed while this deploy read it, so it was not overwritten: run the deploy again, which reads and checks it afresh."
+        fail "could not apply the base."
+    fi
 }
 
 do_sync() {

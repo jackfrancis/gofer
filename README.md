@@ -169,16 +169,25 @@ them only when given, and keeps them across later deploys that omit them. Each o
 given or kept, is written into the `gofer-config` the base apply sends, together with
 `BASE_URL` and `COOKIE_SECURE` resolved from `BASE_URL` and `TLS_HOST` (without either,
 the base's `http://localhost:8080`), so the apply can never delete one and the first
-pod starts with the final values.
+pod starts with the final values. The deploy reads `gofer-config` once and sends that
+revision's `resourceVersion`: if someone changes it meanwhile, the apply fails rather
+than overwrite the change, and running the deploy again reads and checks it afresh.
 
 Before anything is applied (on `dev-up` too), the deploy refuses what gofer would not
 start with, judged as gofer judges it on the settings it will run with, given or kept:
 a value it cannot parse (a kept `1` counts as true, as gofer reads it);
 `GITHUB_WRITE_TOKENS=true` without a usable write client in `gofer-secrets` (both
 halves, GitHub sign-in beside it, a different app) or with a base URL that is neither
-https nor loopback; and `AGENT_REQUIRE_ORIGIN=true` on an AEI that stamps no origins.
-No value or secret is printed. The values reach `hack/deploycheck/config.sh` raw, as
-given: make neither expands them nor pastes them into shell source.
+https nor loopback; `GITHUB_WRITE_TOKENS=true` while gofer is reachable over plain
+HTTP (`PUBLIC_SERVICE=true`, or a `gofer-public` Service left from an earlier deploy,
+without `TLS_HOST`), since the token form posts to whatever address the browser used;
+and `AGENT_REQUIRE_ORIGIN=true` on an AEI that stamps no origins. An unreadable
+`gofer-secrets` stops the deploy rather than pass as empty. With `TLS_HOST` (a DNS name,
+nothing else), everything the HTTPS route needs (no `PUBLIC_SERVICE`, a valid
+`ACME_ENV`, cert-manager and Traefik installed) is checked before anything is applied,
+since the base apply already points gofer at it. No value or secret is printed. The
+values reach `hack/deploycheck/config.sh` raw, as given: make neither expands them nor
+pastes them into shell source.
 
 | Parameter | Values | What it sets |
 | --- | --- | --- |

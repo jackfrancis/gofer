@@ -11,12 +11,20 @@
 #                                    kept value gofer cannot parse; GITHUB_WRITE_TOKENS
 #                                    on without a usable write client, or with a base
 #                                    URL that is neither https nor loopback; a write
-#                                    client gofer refuses (validateGitHubWrite)
+#                                    client gofer refuses (validateGitHubWrite); or
+#                                    GITHUB_WRITE_TOKENS on while gofer is reachable
+#                                    over plain HTTP (PUBLIC_SERVICE, or a gofer-public
+#                                    Service left from an earlier deploy, without
+#                                    TLS_HOST), since the token form posts to whatever
+#                                    address the browser used
 #   config.sh render <kubectl>       read the rendered base on stdin and write it to
 #                                    stdout with every setting above written into the
 #                                    gofer-config ConfigMap the base apply sends: a key
 #                                    the apply sends is one it can never delete, and
-#                                    the first pod starts with the final values
+#                                    the first pod starts with the final values. It
+#                                    reads gofer-config once and sends that revision's
+#                                    resourceVersion, so a change made meanwhile makes
+#                                    the apply fail rather than be overwritten
 #   config.sh url URL                exit 0 when URL passes config.SecureOrLoopback
 #                                    (for internal/config's cross-check)
 #
@@ -40,6 +48,7 @@ origin=${GOFER_RAW_AGENT_REQUIRE_ORIGIN:-}
 logins=${GOFER_RAW_ALLOWED_GITHUB_LOGINS:-}
 base_url=${GOFER_RAW_BASE_URL:-}
 tls_host=${GOFER_RAW_TLS_HOST:-}
+public=${GOFER_RAW_PUBLIC_SERVICE:-}
 ns=${KUBE_NS:-}
 
 need_kubectl() {
@@ -65,11 +74,59 @@ effective_url() {
     fi
 }
 
-# secret KEY prints gofer-secrets' KEY decoded (never shown), or nothing.
+# read_config sets config_json to gofer-config, one revision of it (empty when there is
+# none yet). A read that fails for any other reason stops the script: an unreadable
+# ConfigMap is not an absent one.
+read_config() {
+    local err
+    err=$(mktemp)
+    if config_json=$("${kubectl[@]}" -n "$ns" get configmap gofer-config -o json 2>"$err"); then
+        rm -f "$err"
+        return 0
+    fi
+    config_json=
+    if grep -q NotFound "$err"; then
+        rm -f "$err"
+        return 0
+    fi
+    echo "ERROR: could not read gofer-config in namespace $ns:" >&2
+    sed 's/^/         /' "$err" >&2
+    rm -f "$err"
+    exit 1
+}
+
+# stored KEY prints the value of KEY in the revision read_config read, or nothing.
+stored() {
+    [[ -n $config_json ]] || return 0
+    jq -r --arg k "$1" '.data[$k] // empty' <<<"$config_json" ||
+        { echo "ERROR: could not read gofer-config's $1 (jq failed). Nothing was applied." >&2; return 1; }
+}
+
+# read_secrets sets secrets_json to gofer-secrets, read once. Any failure stops the
+# script, NotFound included (gofer does not start without it); the Secret is never
+# printed.
+read_secrets() {
+    local err
+    err=$(mktemp)
+    if ! secrets_json=$("${kubectl[@]}" -n "$ns" get secret gofer-secrets -o json 2>"$err"); then
+        echo "ERROR: could not read gofer-secrets in namespace $ns:" >&2
+        sed 's/^/         /' "$err" >&2
+        rm -f "$err"
+        exit 1
+    fi
+    rm -f "$err"
+}
+
+# secret KEY prints gofer-secrets' KEY decoded, or nothing when the Secret has no KEY;
+# a value that is not base64 stops the script (jq's own error, which would quote the
+# value, is discarded).
 secret() {
     local v
-    v=$("${kubectl[@]}" -n "$ns" get secret gofer-secrets -o "jsonpath={.data.$1}" 2>/dev/null || true)
-    [[ -z $v ]] || printf '%s' "$v" | base64 --decode 2>/dev/null || true
+    if ! v=$(jq -r --arg k "$1" '.data[$k] // empty | @base64d' <<<"$secrets_json" 2>/dev/null); then
+        echo "ERROR: gofer-secrets' $1 is not valid base64; gofer could not read it. Nothing was applied." >&2
+        exit 1
+    fi
+    printf '%s' "$v"
 }
 
 case $mode in
@@ -86,6 +143,16 @@ values)
         echo "ERROR: AGENT_REQUIRE_ORIGIN must be true or false. Nothing was applied." >&2
         exit 1 ;;
     esac
+    # TLS_HOST names the Ingress's host and the callback's: a DNS name, nothing else (make
+    # and the shell see it too, so it must read the same to both).
+    if [[ -n $tls_host ]] && ! [[ ${#tls_host} -le 253 && $tls_host =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]; then
+        echo "ERROR: TLS_HOST must be a DNS name (letters, digits, hyphens and dots). Nothing was applied." >&2
+        exit 1
+    fi
+    case $base_url in *'$('* | *'${'*)
+        echo "ERROR: BASE_URL holds a make variable reference, not a URL. Nothing was applied." >&2
+        exit 1 ;;
+    esac
     case $logins in *'$('* | *'${'*) # an unexpanded make reference: never a login list
         echo "ERROR: ALLOWED_GITHUB_LOGINS holds a make variable reference, not a login list. Nothing was applied." >&2
         exit 1 ;;
@@ -94,12 +161,13 @@ values)
 
 prereqs)
     need_kubectl "$@"
-    # Kept values gofer will read on its next start: refuse one it cannot parse, with
-    # the way out (give the setting, which replaces it). A failed read stops here (live_config
-    # runs in a subshell, so its exit status is checked).
-    stored_kind=$(live_config GITHUB_CLIENT_KIND) || exit 1
-    stored_origin=$(live_config AGENT_REQUIRE_ORIGIN) || exit 1
-    stored_tokens=$(live_config GITHUB_WRITE_TOKENS) || exit 1
+    command -v jq >/dev/null 2>&1 || { echo "ERROR: deploying gofer needs jq." >&2; exit 1; }
+    # Kept values gofer will read on its next start, from one read of gofer-config:
+    # refuse one it cannot parse, with the way out (give the setting, which replaces it).
+    read_config
+    stored_kind=$(stored GITHUB_CLIENT_KIND) || exit 1
+    stored_origin=$(stored AGENT_REQUIRE_ORIGIN) || exit 1
+    stored_tokens=$(stored GITHUB_WRITE_TOKENS) || exit 1
     if [[ -z $kind ]] && ! parse_client_kind "$stored_kind"; then
         echo "ERROR: gofer-config holds a GITHUB_CLIENT_KIND gofer refuses to start with. Deploy with" >&2
         echo "       GITHUB_CLIENT_KIND=oauth-app or github-app to replace it. Nothing was applied." >&2
@@ -120,9 +188,13 @@ prereqs)
             exit 1
         fi
     fi
-    # The write client, as validateGitHubWrite judges it (the write pair trimmed).
-    wid=$(trim "$(secret GITHUB_WRITE_CLIENT_ID)")
-    wsecret=$(trim "$(secret GITHUB_WRITE_CLIENT_SECRET)")
+    # The write client, as validateGitHubWrite judges it (the write pair trimmed), from
+    # one read of gofer-secrets.
+    read_secrets
+    wid=$(secret GITHUB_WRITE_CLIENT_ID) || exit 1
+    wsecret=$(secret GITHUB_WRITE_CLIENT_SECRET) || exit 1
+    wid=$(trim "$wid")
+    wsecret=$(trim "$wsecret")
     if [[ -z $wid && -z $wsecret ]]; then
         if [[ $effective == true ]]; then
             echo "ERROR: GITHUB_WRITE_TOKENS is on, but gofer-secrets has no GITHUB_WRITE_CLIENT_ID and" >&2
@@ -137,8 +209,8 @@ prereqs)
             echo "       gofer needs both or neither. Nothing was applied." >&2
             exit 1
         fi
-        sid=$(secret GITHUB_CLIENT_ID)
-        ssecret=$(secret GITHUB_CLIENT_SECRET)
+        sid=$(secret GITHUB_CLIENT_ID) || exit 1
+        ssecret=$(secret GITHUB_CLIENT_SECRET) || exit 1
         if [[ -z $sid || -z $ssecret ]]; then
             echo "ERROR: gofer-secrets has the write client but not GitHub sign-in (GITHUB_CLIENT_ID and" >&2
             echo "       GITHUB_CLIENT_SECRET): the write grant is connected by a signed-in GitHub user, so" >&2
@@ -161,31 +233,64 @@ prereqs)
         echo "       GITHUB_WRITE_TOKENS=false. Nothing was applied." >&2
         exit 1
     fi
+    # The token form posts to whatever address the browser used, not to BASE_URL, so the
+    # loopback exception holds only while nothing serves gofer over plain HTTP: no
+    # PUBLIC_SERVICE, and no gofer-public Service left from an earlier deploy (a deploy
+    # with TLS_HOST removes it).
+    if [[ $effective == true && -z $tls_host ]]; then
+        exposed=
+        if [[ $public == true ]]; then
+            exposed="PUBLIC_SERVICE=true publishes it"
+        else
+            err=$(mktemp)
+            if out=$("${kubectl[@]}" -n "$ns" get service gofer-public -o name 2>"$err"); then
+                [[ -z $out ]] || exposed="the gofer-public Service publishes it"
+            elif ! grep -q NotFound "$err"; then
+                echo "ERROR: could not read Service gofer-public in namespace $ns:" >&2
+                sed 's/^/         /' "$err" >&2
+                rm -f "$err"
+                exit 1
+            fi
+            rm -f "$err"
+        fi
+        if [[ -n $exposed ]]; then
+            echo "ERROR: GITHUB_WRITE_TOKENS is on, but gofer is reachable over plain HTTP ($exposed):" >&2
+            echo "       the token form posts to whatever address the browser used, so a pasted token" >&2
+            echo "       would cross the network in cleartext (ADR 0011). Deploy with TLS_HOST (which" >&2
+            echo "       replaces gofer-public), or with GITHUB_WRITE_TOKENS=false. Nothing was applied." >&2
+            exit 1
+        fi
+    fi
     ;;
 
 render)
     need_kubectl "$@"
     command -v jq >/dev/null 2>&1 || { echo "ERROR: deploying gofer needs jq." >&2; exit 1; }
-    # KEY<TAB>JSON-string, one per setting to write.
-    pairs=
-    add() {
-        local q
-        q=$(printf '%s' "$2" | jq -Rs .) || { echo "ERROR: could not render gofer-config's settings (jq failed). Nothing was applied." >&2; exit 1; }
-        pairs+="$1"$'\t'"$q"$'\n'
-    }
-    for key in ALLOWED_GITHUB_LOGINS GITHUB_CLIENT_KIND GITHUB_WRITE_TOKENS AGENT_REQUIRE_ORIGIN; do
-        case $key in
-        ALLOWED_GITHUB_LOGINS) v=$logins ;;
-        GITHUB_CLIENT_KIND) v=$kind ;;
-        GITHUB_WRITE_TOKENS) v=$tokens ;;
-        AGENT_REQUIRE_ORIGIN) v=$origin ;;
-        esac
-        [[ -n $v ]] || v=$(live_config "$key") || exit 1 # kept from an earlier deploy
-        [[ -z $v ]] || add "$key" "$v"
-    done
-    [[ -z $base_url && -z $tls_host ]] || add BASE_URL "$(effective_url)"
-    [[ -z $tls_host ]] || add COOKIE_SECURE true
-    PAIRS=$pairs awk '
+    # One revision of gofer-config: the kept values come from it, and its resourceVersion
+    # goes into the ConfigMap applied, so the apply fails if anyone changed it meanwhile.
+    read_config
+    url=
+    [[ -z $base_url && -z $tls_host ]] || url=$(effective_url)
+    # KEY<TAB>JSON-string, one per setting to write, built in jq so a value is never
+    # altered (a kept value keeps even a trailing newline).
+    if ! pairs=$(jq -rn --argjson cm "${config_json:-null}" --arg logins "$logins" --arg kind "$kind" \
+        --arg tokens "$tokens" --arg origin "$origin" --arg url "$url" --arg tls "$tls_host" '
+        (($cm // {}).data // {}) as $d
+        | ([["ALLOWED_GITHUB_LOGINS", $logins], ["GITHUB_CLIENT_KIND", $kind],
+            ["GITHUB_WRITE_TOKENS", $tokens], ["AGENT_REQUIRE_ORIGIN", $origin]]
+           | map(.[0] as $k | (if .[1] != "" then .[1] else ($d[$k] // "") end) as $v
+                 | select($v != "") | [$k, $v]))
+          + (if $url != "" then [["BASE_URL", $url]] else [] end)
+          + (if $tls != "" then [["COOKIE_SECURE", "true"]] else [] end)
+        | .[] | "\(.[0])\t\(.[1] | tojson)"'); then
+        echo "ERROR: could not render gofer-config's settings (jq failed). Nothing was applied." >&2
+        exit 1
+    fi
+    if ! rv=$(jq -rn --argjson cm "${config_json:-null}" '($cm // {}).metadata.resourceVersion // empty'); then
+        echo "ERROR: could not read gofer-config's resourceVersion (jq failed). Nothing was applied." >&2
+        exit 1
+    fi
+    RV=$rv PAIRS="$pairs"$'\n' awk '
         BEGIN {
             n = split(ENVIRON["PAIRS"], rows, "\n")
             for (i = 1; i <= n; i++) {
@@ -211,6 +316,7 @@ render)
                             }
                         }
                         out = out l[i] "\n"
+                        if (l[i] == "metadata:" && ENVIRON["RV"] != "") out = out "  resourceVersion: \"" ENVIRON["RV"] "\"\n"
                         if (l[i] == "data:") {
                             # Keys the base does not carry go right after data:.
                             for (j = 1; j <= nk; j++) if (!(keys[j] in present)) out = out "  " keys[j] ": " val[keys[j]] "\n"

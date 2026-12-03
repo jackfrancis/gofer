@@ -399,12 +399,19 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`params-check`); refuses what gofer would not start with on the settings it will run
   with, given or kept (`prereqs`, in `secrets-check` and `dev-up`: kept values parsed as
   gofer parses them, the write client as `validateGitHubWrite` judges it, the
-  effective `BASE_URL` with `SecureOrLoopback`'s rules; `grant.sh` refuses a given or
+  effective `BASE_URL` with `SecureOrLoopback`'s rules, and no write tokens while gofer is reachable over plain
+  HTTP, since the token form posts to the browser's origin (`PUBLIC_SERVICE`, or a
+  `gofer-public` Service without `TLS_HOST`); `gofer-config` and `gofer-secrets` are each
+  read once, and a failed read or decode stops the deploy; `grant.sh` refuses a given or
   kept `AGENT_REQUIRE_ORIGIN=true` on an AEI that stamps no origins); and writes every
   setting, given or kept, plus `BASE_URL`/`COOKIE_SECURE` from the transport, into the
   `gofer-config` the base apply sends (`render`, called by `model-gateway.sh
   apply-base`), since a client-side apply deletes a key its last manifest had and this
-  one lacks. Values are read with the shared `hack/deploycheck/lib.sh`, whose URL
+  one lacks; it sends the revision it read (`resourceVersion`), so a concurrent change
+  fails the apply instead of being overwritten (`apply-base` says to run again). With
+  `TLS_HOST` (a DNS name, `params-check`), `tls-check` verifies the HTTPS route's
+  prerequisites before anything is applied. Values are read with the shared
+  `hack/deploycheck/lib.sh`, whose URL
   check `internal/config`'s `TestDeployCheckMatchesSecureOrLoopback` holds to
   `SecureOrLoopback` over a shared corpus: extend it when either changes. `aei-check`
   runs `grant.sh` with `GRANT_APPLY` cleared, so it never writes, and `aei-grant`

@@ -133,6 +133,8 @@ valid_host_chars() {
         [[ $hex == 25 || ${hex:0:1} == [89A-Fa-f] ]] || return 1
         h=${h/"%$hex"/}
     done
+    # Bytes at or above 0x80 (an internationalized name) pass, as url.Parse lets them.
+    h=$(printf '%s' "$h" | LC_ALL=C tr -d '\200-\377')
     [[ ! $h =~ [^A-Za-z0-9._~!\$\&\'\(\)*+,\;=:\<\>\"-] ]]
 }
 
