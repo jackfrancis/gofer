@@ -334,7 +334,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   namespace and app must cover what every run asks for (audience `gofer-agent`,
   scopes `signals:read`/`metadata:write`, subjects under `github:`), or AEI refuses
   every run; `make aei-check` (`hack/aeicheck/grant.sh`) checks it before deploying
-  (README, "AEI identity grant").
+  (README, "AEI identity grant"): every class AEI could use (the cluster default,
+  as AEI resolves it, when `AGENT_PROVIDER_CLASS` is empty), for the namespace the
+  manifests deploy to (a different `KUBE_NS` is refused), failing on subjects that
+  cover no gofer user. Without a complete origin (an image-only upgrade leaves
+  `AGENT_ORIGIN_NAMESPACE` unset) gofer refuses every token that names an origin.
+  `principal.ScopeAll` counts only for a `KindUser` principal: a run credential
+  naming `*` holds no route's scope.
 - **Credentials vended on demand.** Downstream provider tokens come from
   `GET /agent/credential` (behind RequireScope) and are held by the workload for the
   run only — never a standing secret, never logged, never persisted. gofer core

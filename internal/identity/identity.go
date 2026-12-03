@@ -48,8 +48,13 @@ type Claims struct {
 //
 // With Namespace and App both set, a token that carries any origin claim must carry
 // exactly this origin; a token with none (minted by a control plane from before
-// origin claims) is accepted unless Required. Required with an incomplete Origin
-// accepts no token: it fails closed rather than check nothing.
+// origin claims) is accepted unless Required.
+//
+// With either missing, gofer cannot tell its own origin from another app's, so it
+// accepts only a token that names no origin: a token stamped with any origin is
+// refused, since it may name another app (an image-only upgrade that left
+// AGENT_ORIGIN_NAMESPACE unset must not accept those). Required with an incomplete
+// Origin accepts no token at all.
 type Origin struct {
 	Namespace string
 	App       string
@@ -63,10 +68,10 @@ func (o Origin) complete() bool { return o.Namespace != "" && o.App != "" }
 func (o Origin) admits(c Claims) bool {
 	carried := c.Namespace != "" || c.App != ""
 	switch {
-	case o.Required && !o.complete():
-		return false
 	case !o.complete():
-		return true // no expected origin: nothing to compare (the server warns at startup)
+		// No origin of its own to compare with (the server warns at startup): only a
+		// token from before origin claims can be accepted, and none once required.
+		return !carried && !o.Required
 	case carried:
 		return c.Namespace == o.Namespace && c.App == o.App
 	default:

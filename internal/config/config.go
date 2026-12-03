@@ -46,8 +46,9 @@ type Config struct {
 	// AGENT_ORIGIN_NAMESPACE, which the StatefulSet sets to the pod's own namespace,
 	// where gofer's AgentApp lives. AGENT_REQUIRE_ORIGIN=true also refuses a token with
 	// no origin claims, which a control plane from before PR #32 mints: turn it on
-	// once AEI is upgraded. Without a namespace or app the origin is not checked
-	// (server.New warns), and requiring it then is a startup error.
+	// once AEI is upgraded. Without a namespace or app gofer cannot name its own
+	// origin, so it refuses every token that carries one (server.New warns), and
+	// requiring it then is a startup error.
 	AgentOrigin identity.Origin
 
 	// BotReviewers are GitHub logins whose review requests are automated rather

@@ -108,8 +108,13 @@ func TestOrigin(t *testing.T) {
 		ns, app string
 		want    bool
 	}{
-		{"unchecked, no claims", Origin{}, "", "", true},
-		{"unchecked, any claims", Origin{}, "team-a", "pyfer", true},
+		{"no expected origin, no claims", Origin{}, "", "", true},
+		{"no expected origin, stamped with another app", Origin{}, "team-a", "pyfer", false},
+		{"no expected origin, stamped with gofer's", Origin{}, "gofer", "gofer", false},
+		{"app only (image-only upgrade), no claims", Origin{App: "gofer"}, "", "", true},
+		{"app only (image-only upgrade), stamped with another app", Origin{App: "gofer"}, "team-a", "pyfer", false},
+		{"app only (image-only upgrade), stamped with gofer's", Origin{App: "gofer"}, "gofer", "gofer", false},
+		{"namespace only, stamped with another app in it", Origin{Namespace: "gofer"}, "gofer", "pyfer", false},
 		{"matching", gofer, "gofer", "gofer", true},
 		{"pre-origin control plane", gofer, "", "", true},
 		{"wrong namespace", gofer, "team-a", "gofer", false},

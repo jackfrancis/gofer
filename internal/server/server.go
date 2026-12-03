@@ -318,12 +318,13 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 // logAgentOrigin says at startup which run credentials the agent plane accepts by
-// origin (config.Config.AgentOrigin), and warns when it checks none.
+// origin (config.Config.AgentOrigin), and warns when it cannot name its own origin
+// and so accepts only tokens that name none.
 func logAgentOrigin(log *slog.Logger, o identity.Origin) {
 	switch {
 	case o.Namespace == "" || o.App == "":
-		log.Warn("agent plane does not check run-credential origin: set AGENT_ORIGIN_NAMESPACE and AEI_APP so a token AEI minted for another app is refused",
-			"namespace", o.Namespace, "app", o.App)
+		log.Warn("agent plane cannot tell its own run-credential origin, so it refuses every token that names one: set AGENT_ORIGIN_NAMESPACE and AEI_APP (the StatefulSet sets the namespace; an image-only upgrade does not)",
+			"namespace", o.Namespace, "app", o.App, "required", o.Required)
 	case o.Required:
 		log.Info("agent plane requires run-credential origin", "namespace", o.Namespace, "app", o.App)
 	default:

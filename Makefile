@@ -375,6 +375,10 @@ AEI_DISPATCH_PORT := $(shell sed -n 's|^ *AEI_DISPATCH_ENDPOINT: *"[a-z]*://[^/:
 AEI_APP_NAME := $(shell sed -n 's|^ *AEI_APP: *"\([^"]*\)".*|\1|p' deploy/k8s/base/configmap.yaml)
 AGENT_AUDIENCE_NAME := $(shell sed -n 's|^ *AGENT_AUDIENCE: *"\([^"]*\)".*|\1|p' deploy/k8s/base/configmap.yaml)
 AGENT_SCOPES := $(shell sed -n '/^ *maxScopes:/,/^ *[a-zA-Z]/s|^ *- *\([^ \#]*\).*|\1|p' deploy/k8s/overlays/dev/agentapp.yaml)
+# The namespaces the manifests deploy gofer's AgentApp and StatefulSet to: AEI keys the
+# grant on them, whatever KUBE_NS says.
+AGENTAPP_NS := $(shell sed -n '/^metadata:/,/^[a-z]/s|^  namespace: *\([^ \#]*\).*|\1|p' deploy/k8s/overlays/dev/agentapp.yaml)
+STATEFULSET_NS := $(shell sed -n '/^metadata:/,/^[a-z]/s|^  namespace: *\([^ \#]*\).*|\1|p' deploy/k8s/base/statefulset.yaml)
 
 aei-check:
 	@$(KUBECTL) get crd agentapps.agents.x-k8s.io >/dev/null 2>&1 || { \
@@ -388,7 +392,8 @@ aei-check:
 	@# From agent-execution-interface PR #32 on, AEI mints gofer's run credentials only
 	@# under an administrator's identity grant on the provider class; without one every
 	@# run is refused. This reads the class and its CRD (README, "Deploy permissions").
-	@GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
+	@GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(AGENTAPP_NS)" GRANT_POD_NAMESPACE="$(STATEFULSET_NS)" \
+		GRANT_DEPLOY_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
 		GRANT_AUDIENCE="$(AGENT_AUDIENCE_NAME)" GRANT_SCOPES="$(AGENT_SCOPES)" \
 		bash hack/aeicheck/grant.sh $(KUBECTL)
 

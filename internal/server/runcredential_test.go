@@ -104,6 +104,7 @@ func TestAgentPlaneRefusesForeignRunCredentials(t *testing.T) {
 		"another audience":                   with(func(c *identity.Claims) { c.Audience = "pyfer-agent" }),
 		"no subject":                         with(func(c *identity.Claims) { c.Subject = "" }),
 		"no scopes":                          with(func(c *identity.Claims) { c.Scopes = nil }),
+		"the interactive wildcard scope":     with(func(c *identity.Claims) { c.Scopes = []string{"*"} }),
 	}
 	for _, origin := range []identity.Origin{gofer, required} {
 		h, mint := agentPlane(t, origin)
@@ -150,6 +151,34 @@ func TestAgentPlaneTokensWithoutOrigin(t *testing.T) {
 		code := agentCall(h, http.MethodGet, "/agent/worklist/select", mint(legacy))
 		if got := code != http.StatusUnauthorized && code != http.StatusForbidden; got != tc.ok {
 			t.Errorf("required=%v: answered %d, accepted=%v, want %v", tc.required, code, got, tc.ok)
+		}
+	}
+}
+
+// An image-only upgrade leaves AGENT_ORIGIN_NAMESPACE unset while AEI_APP is set:
+// gofer then cannot name its own origin, and must refuse every token stamped with
+// one, another app's above all, on every route, while a token from before origin
+// claims still works.
+func TestAgentPlaneWithoutItsOwnNamespace(t *testing.T) {
+	h, mint := agentPlane(t, identity.Origin{App: "gofer"})
+	base := identity.Claims{RunID: "r1", Subject: "github:1", Scopes: []string{"signals:read", "metadata:write"}, Audience: "gofer-agent"}
+	for name, origin := range map[string][2]string{
+		"another app's": {"team-a", "pyfer"},
+		"gofer's":       {"gofer", "gofer"},
+	} {
+		c := base
+		c.Namespace, c.App = origin[0], origin[1]
+		tok := mint(c)
+		for _, r := range agentRoutes {
+			if code := agentCall(h, r.method, r.path, tok); code != http.StatusUnauthorized && code != http.StatusForbidden {
+				t.Errorf("token stamped with %s origin: %s %s answered %d, want 401 or 403", name, r.method, r.path, code)
+			}
+		}
+	}
+	legacy := mint(base)
+	for _, r := range agentRoutes {
+		if code := agentCall(h, r.method, r.path, legacy); code == http.StatusUnauthorized || code == http.StatusForbidden {
+			t.Errorf("token from before origin claims: %s %s answered %d", r.method, r.path, code)
 		}
 	}
 }
