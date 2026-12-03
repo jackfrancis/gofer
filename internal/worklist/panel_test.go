@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+// storedPanelPrompt is the panel's text as threads stored it before PR #91, copied
+// here rather than read from earlierPanelPrompts: an accidental edit of that entry
+// must fail this test, since real stored turns carry exactly these bytes.
+const storedPanelPrompt = "Give an independent review of this PR. There may be other humans actively reviewing the PR. Your value is to thoroughly review in detail, especially areas of ambiguity, and to make a practical assessment of the PR quality's readiness for acceptance, or if not, some concrete suggestions for next steps."
+
 func panelThread() []Message {
 	return []Message{
 		{ID: "q1", Role: RoleUser, Content: "Can you review this PR?", Kind: KindReviewRequest, At: t0},
@@ -34,7 +39,7 @@ func TestChainSynthesis(t *testing.T) {
 		}, "d1", false},
 		"panel text sent as a Discuss turn": {func(w *WorkItem) { w.Thread[2].Kind = "" }, "p1", false},
 		// A panel review stored before the panel's text changed is still one.
-		"panel review stored with an earlier text": {func(w *WorkItem) { w.Thread[2].Content = earlierPanelPrompts[0] }, "p1", true},
+		"panel review stored with an earlier text": {func(w *WorkItem) { w.Thread[2].Content = storedPanelPrompt }, "p1", true},
 		"two ordinary reviews, no panel review":    {func(w *WorkItem) { w.Thread[2].Content = "Can you review this PR?" }, "p1", false},
 		"already covered by a synthesis": {func(w *WorkItem) {
 			w.Thread = append(w.Thread, Message{ID: "s1", Role: RoleUser, Content: SynthesisPrompt, Kind: KindSynthesisRequest, Reviews: []string{"q1", "p1"}, At: t2})

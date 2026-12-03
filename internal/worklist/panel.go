@@ -15,11 +15,13 @@ const ReviewCriteria = "Check that any changes to source code serve the intentio
 // IndependentReviewPrompt is the user turn the review panel posts for the
 // alternative model's blind review (Kind KindReviewRequest). It asks for a thorough,
 // independent assessment: the runtime answers without the prior thread, so the model
-// forms its own view before the consensus synthesis weighs every review. It says only
-// that other reviews may exist, since the model is shown none of them (and a panel
-// review can be asked for when no visible review precedes it). A panel review is a
-// review request with this text, or an earlier panel text (Message.IsPanelReview).
-const IndependentReviewPrompt = "Give an independent review of this PR. Other reviews of it may already exist, which you are not shown, and other humans may be actively reviewing it too. Your value is to thoroughly review in detail, especially areas of ambiguity, and to make a practical assessment of the PR quality's readiness for acceptance, or if not, some concrete suggestions for next steps. " + ReviewCriteria
+// forms its own view before the consensus synthesis weighs every review. What it
+// withholds is only gofer's thread: reviews submitted on GitHub still reach the model
+// in the source context (agent.formatDiscussion), so the prompt says only the
+// conversation's reviews are hidden, and only that they may exist (a panel review can
+// be asked for when no visible review precedes it). A panel review is a review request
+// with this text, or an earlier panel text (Message.IsPanelReview).
+const IndependentReviewPrompt = "Give an independent review of this PR. Earlier reviews in this conversation may exist, which you are not shown; reviews submitted on GitHub are part of the context you are given, and other humans may be actively reviewing the PR too. Your value is to thoroughly review in detail, especially areas of ambiguity, and to make a practical assessment of the PR quality's readiness for acceptance, or if not, some concrete suggestions for next steps. " + ReviewCriteria
 
 // earlierPanelPrompts are the texts the panel posted before IndependentReviewPrompt.
 // Turns stored with one are still panel reviews (IsPanelReview), so changing the text
