@@ -345,19 +345,22 @@ afterwards. When upgrading an install made before this:
   label; label it the same way.
 
   That label is Pod Security only. Egress is a separate choice: AEI's
-  NetworkPolicy that keeps run pods off the cloud instance metadata endpoint
-  (`aei-runtime-egress`, which blocks 169.254.169.254, where a pod could take the
-  node's cloud credentials) is kept only in a namespace whose egress is AEI's,
-  labelled `agents.x-k8s.io/runtime-egress=aei`. AEI sets that on a namespace it
-  creates, but an existing `gofer-runtime` lacks it, so it gets no such policy and
-  can pass the check above unprotected. Decide which applies (AEI's README covers
-  the details):
+  NetworkPolicy that keeps run pods off the cloud instance metadata endpoints
+  (`aei-runtime-egress`, which blocks 169.254.169.254 and, on IPv6, AWS's
+  `fd00:ec2::254` and GCP's `fd20:ce::254`, where a pod could take the node's cloud
+  credentials) is kept only in an AEI-managed namespace (`<app>-runtime`) whose
+  egress is AEI's, labelled `agents.x-k8s.io/runtime-egress=aei`. AEI sets that on
+  a managed namespace it creates, unless the class's `runtimeEgress` is `admin`
+  (`RUNTIME_EGRESS=admin` on AEI's `make deploy`, set before the first run when the
+  cluster's own policies govern runtime egress). An existing `gofer-runtime` lacks
+  the label, so it gets no such policy and can pass the check above unprotected.
+  Decide which applies (AEI's README covers the details):
 
-  - **Hand egress to AEI** when nothing else restricts egress there (no other
-    NetworkPolicy or policy-engine rule governing it). Egress allow rules add up, so
-    AEI's allow-all-but-metadata policy would widen any restriction already there,
-    and with the label any other NetworkPolicy governing egress there stops the
-    namespace's runs.
+  - **Hand egress to AEI**, for the managed `gofer-runtime` only, when nothing else
+    restricts egress there (no other NetworkPolicy or policy-engine rule governing
+    it). Egress allow rules add up, so AEI's allow-all-but-metadata policy would
+    widen any restriction already there, and with the label any other NetworkPolicy
+    governing egress there stops the namespace's runs.
 
     ```sh
     kubectl --kubeconfig <file> label namespace gofer-runtime agents.x-k8s.io/runtime-egress=aei
@@ -365,9 +368,12 @@ afterwards. When upgrading an install made before this:
 
     After the next run, `kubectl --kubeconfig <file> -n gofer-runtime get
     networkpolicy aei-runtime-egress` shows AEI's policy.
-  - **Keep your own egress policy**, leaving the label off, and confirm that it
-    blocks the metadata endpoint: a request from a pod in `gofer-runtime` to
-    `http://169.254.169.254/` should time out.
+  - **Keep your own egress policy**, leaving the label off. This is the only choice
+    for a namespace an administrator named in the provider class: AEI manages no
+    policy in one, label or not. Confirm the policy blocks every metadata address
+    your provider serves on each address family the cluster runs. On IPv4 a request
+    from a pod in the namespace to `http://169.254.169.254/` should time out; on a
+    dual-stack AWS or GCP cluster, check the IPv6 endpoint above too.
 
   Either way the cluster needs a NetworkPolicy engine, or no policy is enforced.
 

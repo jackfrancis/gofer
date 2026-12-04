@@ -399,10 +399,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   an administrator's labels and annotations. The runtime's pods are AEI's
   (`<app>-runtime`); AEI labels that namespace `restricted`, and hands its egress to
   AEI (`agents.x-k8s.io/runtime-egress=aei`, which AEI's metadata-blocking egress
-  policy needs), only when it creates it (agent-execution-interface#35). So an
-  existing `gofer-runtime` needs a one-time Pod Security label, and its egress is the
-  administrator's choice; never add the egress label unconditionally (README, "Pod
-  Security"). Their size and scratch space come from AEI's class (README, AKS
+  policy needs, unless the class's `runtimeEgress` is `admin`), only when it creates
+  it (agent-execution-interface#35); a literal namespace named in the class gets no
+  AEI policy at all. So an existing `gofer-runtime` needs a one-time Pod Security
+  label, and its egress is the administrator's choice; never add the egress label
+  unconditionally, and never call an IPv4 check alone a complete metadata check
+  (README, "Pod Security"). Their size and scratch space come from AEI's class (README, AKS
   example).
 - gofer imports no client-go and no provider. The runtime socket is the
   `ingest.Dispatcher` interface; `cmd/server` wires `aei.Dispatcher`, and
