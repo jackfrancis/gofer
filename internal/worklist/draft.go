@@ -128,6 +128,12 @@ type DraftReview struct {
 	// move the merge base, and with it the lines, without moving the head or the base
 	// branch.
 	Patches map[string]string `json:"patches,omitempty"`
+	// Edited counts the owner's saved edits of the draft's text (EditDraft), 0 for the
+	// text as drafted. Only the web tier sets it (AppendReply clears whatever a run
+	// sends); it is part of the Digest, so every saved edit retires a page rendered
+	// before it, and of two copies of one turn the more edited is the newer
+	// (reconcileTurn).
+	Edited int `json:"edited,omitempty"`
 }
 
 // PatchDigest identifies one file's patch as GitHub lists it on the pull request's
@@ -266,8 +272,9 @@ func BoundDraft(d *DraftReview) *DraftReview {
 	}
 	out := &DraftReview{
 		Repo: d.Repo, Number: d.Number, Commit: strings.ToLower(d.Commit), BaseRef: d.BaseRef,
-		Body:    cutText(NeutralizeCommands(strings.TrimSpace(d.Body)), MaxDraftBodyBytes),
+		Body:    boundDraftText(d.Body, MaxDraftBodyBytes),
 		Approve: d.Approve && validDigest(d.Diff),
+		Edited:  max(d.Edited, 0),
 	}
 	if out.Approve {
 		out.Diff = strings.ToLower(d.Diff)
@@ -285,7 +292,7 @@ func BoundDraft(d *DraftReview) *DraftReview {
 		if body == "" || c.Line < 1 || (side != SideRight && side != SideLeft) || !ValidDraftPath(c.Path) || !validDigest(digest) {
 			continue
 		}
-		out.Comments = append(out.Comments, DraftComment{Path: c.Path, Line: c.Line, Side: side, Body: cutText(NeutralizeCommands(body), MaxDraftCommentBytes)})
+		out.Comments = append(out.Comments, DraftComment{Path: c.Path, Line: c.Line, Side: side, Body: boundDraftText(body, MaxDraftCommentBytes)})
 		if out.Patches == nil {
 			out.Patches = map[string]string{}
 		}
@@ -295,6 +302,12 @@ func BoundDraft(d *DraftReview) *DraftReview {
 		return nil
 	}
 	return out
+}
+
+// boundDraftText is a draft text as BoundDraft stores it: trimmed, its command lines
+// neutralized (with its line endings LF), and cut to max bytes.
+func boundDraftText(s string, max int) string {
+	return cutText(NeutralizeCommands(strings.TrimSpace(s)), max)
 }
 
 // validDigest reports whether s is a hex SHA-256.
@@ -506,8 +519,10 @@ func (w WorkItem) latestDraft() (req, reply int) {
 // its draft never counts as redundant: the thread keeps the button, as it did then.
 // A toggle after
 // the request but before its run read the thread counts too, which errs toward
-// offering the button. A confirmed draft (any receipt) is used up: the thread says to
-// draft again to start over. A retired draft (an empty redraft, a hidden request or
+// offering the button. An edited draft (DraftReview.Edited) is no longer what the
+// drafter would repeat: an edit can remove a comment but never put one back, so
+// drafting again is how the owner recovers what they removed. A confirmed draft (any
+// receipt) is used up: the thread says to draft again to start over. A retired draft (an empty redraft, a hidden request or
 // reply, another pull request) leaves drafting open.
 //
 // The head the draft is anchored to is not compared with the item's: gofer has no
@@ -519,7 +534,7 @@ func (w WorkItem) RedraftRedundant() bool {
 	if i < 0 {
 		return false
 	}
-	if !w.Thread[i].Draft.For(w) || !w.Thread[i].Draft.Current() || w.Thread[i].DraftReceipt != nil {
+	if d := w.Thread[i].Draft; !d.For(w) || !d.Current() || d.Edited > 0 || w.Thread[i].DraftReceipt != nil {
 		return false
 	}
 	if w.toggledSince(req) {
@@ -671,6 +686,123 @@ func ClaimDraft(ctx context.Context, store Store, ownerID, itemID, key, digest, 
 		return nil, ErrDraftNotOffered
 	})
 	return item, prior, err
+}
+
+// ErrDraftConfirmed is an edit of a draft the owner already confirmed (it carries a
+// receipt): what was sent is recorded, and drafting again starts over.
+var ErrDraftConfirmed = errors.New("the draft was already confirmed")
+
+// ErrDraftEditEmpty is an edit that would leave the draft nothing to post: every
+// comment emptied and no summary or approval left.
+var ErrDraftEditEmpty = errors.New("the edit leaves nothing to post")
+
+// DraftEdit is the owner's edit of a draft's text: Comments maps a comment's
+// position to its new body (a position it does not name keeps its text; an empty
+// body removes the comment), and Summary, when set, replaces the summary (empty
+// removes it). Nothing else of a draft is editable: where each comment is anchored,
+// the pull request and revision it is pinned to, and the approval, which the owner
+// only keeps or leaves out with its checkbox.
+type DraftEdit struct {
+	Comments map[int]string
+	Summary  *string
+}
+
+// EditResult is what EditDraft did: the draft's Digest now (the one the thread
+// offers), whether it changed anything, and whether gofer stored any text other than
+// what the owner typed (Adjusted: a command line neutralized, or text past its bound
+// cut; line endings and surrounding space do not count).
+//
+// Kept maps each comment of the draft now to its position before the edit (an
+// emptied comment is gone, so later ones move up), and HadSummary says whether the
+// draft had a summary before it, so the caller can carry the owner's selection
+// across the edit.
+type EditResult struct {
+	Digest     string
+	Changed    bool
+	Adjusted   bool
+	Kept       []int
+	HadSummary bool
+}
+
+// EditDraft saves the owner's edit of their draft (item itemID, turn key, digest),
+// in one Store.Update, as the draft's new text. The draft must be the one the thread
+// offers (OfferedDraft) on an item on the radar, and unconfirmed: confirming reads
+// the stored draft, so the edited text is what a confirmation sends, and the new
+// Digest retires every page rendered before the edit. The edited text is bounded as
+// any draft is (BoundDraft: neutralized commands, cut to its bounds), so the edit can
+// never put a bot command in the review: the approval commands still come from
+// DraftReview.Approve alone. ErrDraftNotOffered, ErrDraftConfirmed or
+// ErrDraftEditEmpty when it cannot be saved; an edit that changes nothing writes
+// nothing.
+func EditDraft(ctx context.Context, store Store, ownerID, itemID, key, digest string, edit DraftEdit) (res EditResult, err error) {
+	err = store.Update(ctx, ownerID, func(current []WorkItem) ([]WorkItem, error) {
+		res = EditResult{}
+		for n := range current {
+			if current[n].ID != itemID {
+				continue
+			}
+			if !current[n].OnRadar() {
+				return nil, ErrDraftNotOffered
+			}
+			i, ok := current[n].OfferedDraft(key, digest)
+			if !ok {
+				return nil, ErrDraftNotOffered
+			}
+			if current[n].Thread[i].DraftReceipt != nil {
+				return nil, ErrDraftConfirmed
+			}
+			d := current[n].Thread[i].Draft
+			next := *d
+			next.Comments = slices.Clone(d.Comments)
+			next.Patches = nil // BoundDraft keeps the digests of the files still commented
+			if len(d.Patches) > 0 {
+				next.Patches = make(map[string]string, len(d.Patches))
+				for p, v := range d.Patches {
+					next.Patches[p] = v
+				}
+			}
+			typed := func(s string) string { // what the owner typed, as a browser and BoundDraft count it
+				return strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(s), "\r\n", "\n"), "\r", "\n")
+			}
+			for j, body := range edit.Comments {
+				if j < 0 || j >= len(next.Comments) {
+					continue
+				}
+				next.Comments[j].Body = body
+				res.Adjusted = res.Adjusted || boundDraftText(body, MaxDraftCommentBytes) != typed(body)
+			}
+			if edit.Summary != nil {
+				next.Body = *edit.Summary
+				res.Adjusted = res.Adjusted || boundDraftText(next.Body, MaxDraftBodyBytes) != typed(next.Body)
+			}
+			bounded := BoundDraft(&next)
+			if bounded == nil {
+				return nil, ErrDraftEditEmpty
+			}
+			res.HadSummary = d.Body != ""
+			for j, c := range next.Comments {
+				if strings.TrimSpace(c.Body) != "" { // as BoundDraft drops an emptied comment; a stored one is otherwise valid
+					res.Kept = append(res.Kept, j)
+				}
+			}
+			if len(res.Kept) != len(bounded.Comments) {
+				res.Kept = nil // not expected; the caller then knows no positions
+			}
+			if bounded.Digest() == d.Digest() {
+				res.Digest = digest
+				return nil, nil
+			}
+			bounded.Edited = d.Edited + 1
+			current[n].Thread[i].Draft = bounded
+			res.Digest, res.Changed = bounded.Digest(), true
+			return current[n : n+1], nil
+		}
+		return nil, ErrDraftNotOffered
+	})
+	if err != nil {
+		return EditResult{}, err
+	}
+	return res, nil
 }
 
 // SettleDraft records what happened to a claim ClaimDraft made at claimedAt:

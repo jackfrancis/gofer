@@ -410,6 +410,56 @@ and the paste box stays for that path.
   before the call, unlike creation: the read-then-submit is idempotent on GitHub's
   side.
 
+### Editing the text before confirming
+
+The owner may want a comment worded their way before it goes out under their name.
+Under the offered draft, "Edit text" (a GET of the selection form, `edit_draft=1`)
+shows each comment's and the summary's stored text in a box; **"Save edits"** (`POST /items/draft-review/edit`,
+`webui.EditDraftReview`, same-origin only) saves them as the draft's text
+(`worklist.EditDraft`, one store update), and sends nothing to GitHub. The thread then
+shows the selection again, with the saved text, and confirming reads it from the store
+as before. So "what is sent comes from the store" still holds, and the owner sees
+exactly what Create sends before pressing it, rather than a form whose text the server
+would take and transform on the way out.
+
+- **Only the text.** Where each comment is anchored (path, line, side), the pull
+  request, revision and patch digests it is pinned to, and the approval are not
+  editable; an emptied comment is removed (with its patch digest), and a summary may
+  be added where the draft had none. An edit that would leave nothing to post is
+  refused: unchecking leaves a part out.
+- **Bounded as drafted text is.** The edit passes `BoundDraft`: trimmed, LF line
+  endings, cut to its bound, and every bot-command line made inert. The approval
+  commands still come from the checkbox alone, so a typed `/approve` cannot skip the
+  revision check that guards them. When gofer stored anything other than what was
+  typed, the thread says so (`draft_edit=adjusted`).
+- **The selection survives editing.** What the owner unchecked stays unchecked: the
+  selection travels with Edit text, Save edits and Cancel (`webui.draftSelection`,
+  query `sel`, `c`, `summary`, `approve`), a surviving comment keeps its mark at its
+  new position (`EditResult.Kept`), and a newly written summary is checked. An edit
+  never checks the approval again. The selection and the save's notice
+  (`draft_edit`) apply only while the query names the offered draft (turn key and
+  digest), so reopening an old landing after another save shows neither. The editor
+  itself opens only on the revision its request names: an Edit text from a tab
+  rendered before another tab's save (or a request naming no draft) opens nothing
+  and says the draft changed (`EditStale`), rather than editing the newer revision
+  with every part checked again unseen.
+- **Each edit is a new draft.** `DraftReview.Edited` counts saved edits and is part of
+  the `Digest`, so a page rendered before an edit can neither confirm nor edit (the
+  `OfferedDraft` check), and an edit that changes nothing writes nothing. Only the web
+  tier sets it: `AppendReply` clears whatever a run sends. An edited draft is never
+  redundant (`RedraftRedundant`): an edit can remove a comment but not bring it back,
+  so drafting again recovers it. Of two copies of one turn (an archive merge), the
+  draft kept is the one belonging to the confirmation `mergeReceipt` keeps, else the
+  more edited one (`mergeDraft`).
+- **No reload over unsaved text.** In edit mode the thread's `<noscript>` timed
+  refreshes are held (`pageData.HoldRefresh`) and a manual reload is offered; with
+  script, the pollers already wait while a box holds an edit.
+- **Before confirming only.** A draft with a receipt is what was sent; it is not
+  editable (`ErrDraftConfirmed`). After creation the review is edited on GitHub.
+- **The reply keeps what was drafted.** The agent turn's text, which later runs read,
+  still describes the model's draft; the owner's edits live on the structured draft,
+  which no run reads.
+
 ### Once per draft
 
 ADR 0009's bulk comment form carries a one-time key held in memory. GitHub's
@@ -454,7 +504,9 @@ does not.
 - Comments are anchored to the head, base branch and patches the run read. After a
   push, a retarget, or a merge into the base that changed a commented file's patch,
   the review is refused ("draft again"), never anchored to moved lines.
-- Each draft creates at most one review; starting over means drafting again.
+- Each draft creates at most one review; starting over means drafting again. Its
+  text can be edited until it is confirmed; the edit is saved as the draft, so what
+  is created is still what the thread showed.
 - Long threads are read through the bounded thread window (`MaxItemBytes`), as every
   converse run reads them; the oldest turns of a very long thread may be left out.
 - The web and runtime images must ship together: an older runtime answers a draft
