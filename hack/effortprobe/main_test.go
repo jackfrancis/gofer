@@ -150,3 +150,20 @@ func TestDisplayRedactsBeforeCutting(t *testing.T) {
 		t.Fatalf("display did not shorten: %d bytes", len(got))
 	}
 }
+
+// A malformed endpoint (it passes the config's non-blank check) is reported on the
+// probe's result, with the token redacted, instead of panicking, so the remaining
+// models are still probed.
+func TestProbeReportsAMalformedEndpoint(t *testing.T) {
+	token := "ghu_secret"
+	r := call(http.DefaultClient, "http://bad host/"+token+"/chat/completions", token, "m", "high", false)
+	if r.ok || r.status != 0 || !strings.HasPrefix(r.err, "building the request:") {
+		t.Fatalf("result = %+v, want a request-building error and no answer", r)
+	}
+	if strings.Contains(r.err, token) {
+		t.Fatalf("the error leaked the token: %q", r.err)
+	}
+	if got := suggest([]result{r}); got != nil {
+		t.Fatalf("suggest = %v, want nothing", got)
+	}
+}

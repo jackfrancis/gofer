@@ -121,7 +121,12 @@ func call(client *http.Client, endpoint, token, model, effort string, temp bool)
 	raw, _ := json.Marshal(body)
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		// A malformed endpoint: report it for this model and go on to the next.
+		r.err = display("building the request: "+err.Error(), token)
+		return r
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
