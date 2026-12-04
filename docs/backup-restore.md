@@ -114,7 +114,8 @@ parameters:
 ```
 
 The managed Azure Disk CSI driver acts as the cluster's own managed identity
-(`az aks show -g <cluster-group> -n <cluster> --query identity.principalId`). Give it
+(`az aks show -g <cluster-group> -n <cluster> --query "identity.principalId || values(identity.userAssignedIdentities)[0].principalId"`,
+which covers a system-assigned and a user-assigned identity). Give it
 the built-in **Disk Snapshot Contributor** role on that resource group, which allows
 creating, reading and deleting snapshots there and nothing else:
 
@@ -498,6 +499,9 @@ StatefulSet creates an empty one:
    instead (its claim's recorded request). Expand the claim once it is bound if you
    need more.
 4. Deploy gofer (`make deploy`). The StatefulSet adopts the claim.
+
+To move a running gofer onto a new cluster this way, with a rehearsal and a cutover,
+see [rebuild.md](rebuild.md).
 
 ### A content left behind
 

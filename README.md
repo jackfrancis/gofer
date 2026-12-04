@@ -479,6 +479,10 @@ What each piece is, and why:
   is AEI's agent-sandbox class with `kata-vm-isolation`: each run in its own Kata VM
   on the Kata pool.
 
+To replace a running deployment's cluster (a new generation built beside the old one,
+its data restored from a snapshot, then a cutover), or to recover after losing one,
+see [docs/rebuild.md](docs/rebuild.md).
+
 ### HTTPS
 
 HTTPS replaces `gofer-public` with an ingress: [Traefik](https://traefik.io) holds the
