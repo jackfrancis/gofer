@@ -15,7 +15,7 @@
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
 </head>
-<body data-view="{{.View}}">
+<body data-view="{{.View}}"{{with .User}} data-account="{{.ID}}"{{end}}>
   <div class="zz-container">
     <header class="zz-header">
       <span class="zz-brand">gofer</span>

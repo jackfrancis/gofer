@@ -1,8 +1,12 @@
 package webui
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/jackfrancis/gofer/internal/session"
 )
 
 // The radar is updated by a background swap (reload.js): the body names the view, so
@@ -38,6 +42,33 @@ func TestRadarSwapMarkup(t *testing.T) {
 	if out := renderPage(t, pageData{View: "processing"}); !strings.Contains(out, `<body data-view="processing">`) {
 		t.Error("every view names itself on the body")
 	}
+	// The account the page belongs to, so a swap never morphs one account's radar
+	// (its search, checked rows, comment box) into another's.
+	data.User = &session.User{ID: "github:42"}
+	if out := renderPage(t, data); !strings.Contains(out, `<body data-view="worklist" data-account="github:42">`) {
+		t.Error("the radar does not name its account")
+	}
+}
+
+// The radar's background read is not a visit: a comment kept through reconnecting
+// stays kept for the next visit, which offers it as before.
+func TestRadarSwapReadKeepsDraft(t *testing.T) {
+	c := &fakeCommenter{enabled: true}
+	h := commentFixture(t, c)
+	form := commentForm(h, "/assign @a", "github:b/two#2")
+	post(h, form)
+	c.connected = true
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set(swapHeader, "1")
+	rec := httptest.NewRecorder()
+	h.Index(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "/assign @a") {
+		t.Fatalf("the background read took the kept comment (%d)", rec.Code)
+	}
+	if page := radar(t, h, "/"); !strings.Contains(page, ">/assign @a</textarea>") || !strings.Contains(page, `name="key" value="`+form.Get("key")+`"`) {
+		t.Error("the visit after a background read does not offer the kept comment")
+	}
 }
 
 // reload.js swaps the radar in place and reloads only elsewhere or when the render
@@ -58,7 +89,22 @@ func TestRadarSwapScripts(t *testing.T) {
 		`"[data-swap-keep]"`,
 		`"[data-swap-sync]"`,
 		`querySelectorAll("noscript")`,
-		`out.push(c.closest(".zz-item") || c)`, // a checked row stays as rendered, with its revision
+		`"X-Gofer-Swap": "1"`, // the server keeps what only a visit takes
+		// Another account's radar is never morphed into: the page reloads.
+		`doc.body.getAttribute("data-account")`, `return "account";`,
+		// What the user holds is kept whole: a row (its checkbox carries the revision
+		// the row shows) or a form (a submitter's label, action and fields together).
+		`return el.closest(".zz-item") || el.closest("form") || el;`,
+		// A form matches only one posting to the same action, never another action's.
+		`(n.getAttribute("action") || "")`,
+		// The id attribute, never a form's control named "id".
+		`var id = n.getAttribute("id");`,
+		// A held row the render moved to another section moves with it.
+		`n.setAttribute("data-swap-held"`,
+		// The view anchors to item rows, never the sections around them.
+		`var ROWS = ".zz-item[id], .zz-item[data-key]";`,
+		// A label stylesheet that failed to load is dropped; the working one stays.
+		`resolve(false);`, `link.remove();`,
 	} {
 		if !strings.Contains(reload, want) {
 			t.Errorf("reload.js lacks %s", want)

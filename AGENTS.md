@@ -936,20 +936,29 @@ Wired on the web-tier side; they define what a runtime must respect:
   On the radar (`<body data-view="worklist">`) the update is a background swap, never
   a reload: the script fetches the page and morphs it into the one on screen, rows
   matched by `id` or `data-key` (give any new repeated block on the radar a stable
-  key), keeping scroll (anchored to the first row on screen), focus and caret, search
-  and unsent text. What the user holds is kept as it is, its surroundings updated
-  around it: the focused control, a changed control, an open `<details>`, and the
-  whole row of an item checked for a bulk comment (its checkbox carries the revision
-  the row shows, which Approve PR approves); once they let go, a later poll swaps
-  again. `data-swap-keep` islands (the title search, the bulk comment box, whose
-  scripts hold references to them) are never replaced; a `data-swap-sync` field in
-  one (the comment's one-time key, not on a comment offered back) takes the new
-  render's value while the island holds nothing typed. The new label stylesheet loads
-  before the swap. A swap fires `gofer:swapped`, which search.js, projects.js and
-  avatar.js handle: a script that binds to radar rows must too. A render of another
-  view or with other head scripts falls back to a full reload. Elsewhere (a thread)
-  the update is still a full reload, held while a `<details>` menu is open, a form
-  control has focus, items are checked or a control was changed.
+  key; read an element's key with `getAttribute("id")`, never `.id`, which on a form
+  names its field called `id`), keeping scroll (anchored to the first item row on
+  screen, never a section), focus and caret, search and unsent text. An unkeyed form
+  matches only one posting to the same action, so a form never takes another
+  action's place. What the user holds is kept whole, its surroundings updated around
+  it, in units (`heldUnit`): the item row of a focused, changed or checked control
+  (its checkbox carries the revision the row shows, which Approve PR approves), else
+  its enclosing form (a submitter's label, action and fields; a filter's options with
+  their labels), and every open `<details>`. A held row the new render places in
+  another section moves there, never leaving a copy behind. Once none of it is held,
+  a later poll swaps again. `data-swap-keep` islands (the title search, the bulk
+  comment box, whose scripts hold references to them) are never replaced; a
+  `data-swap-sync` field in one (the comment's one-time key, not on a comment
+  offered back) takes the new render's value while the island holds nothing typed.
+  The new label stylesheet replaces the old only once it loaded; one that failed is
+  dropped. The read sends `X-Gofer-Swap` (`webui.swapRead`): it is not a visit, so
+  the render consumes nothing only a visit should take (`restoreDraft`). A swap fires
+  `gofer:swapped`, which search.js, projects.js and avatar.js handle: a script that
+  binds to radar rows must too. The body names the account (`data-account`): another
+  account's render reloads the page at once, and one of another view or with other
+  head scripts falls back to a full reload. Elsewhere (a thread) the update is still
+  a full reload, held while a `<details>` menu is open, a form control has focus,
+  items are checked or a control was changed.
 - With persistent storage, each owner's ingest gate state (generation counter,
   refresh version, and the current run's generation, id, time and whether its
   acceptance is known) is kept in `ingest_runs` (`ingest.RunLedger`, implemented by

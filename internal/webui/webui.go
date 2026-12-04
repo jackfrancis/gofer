@@ -1669,6 +1669,14 @@ func (h *Handler) view(r *http.Request) (pageData, int) {
 	return data, status
 }
 
+// swapHeader marks a request as the radar's background read (static/reload.js), which
+// morphs the new render into the page on screen: not a visit. A render must not
+// consume, for such a read, anything only a visit should take.
+const swapHeader = "X-Gofer-Swap"
+
+// swapRead reports whether r is the radar's background read.
+func swapRead(r *http.Request) bool { return r.Header.Get(swapHeader) != "" }
+
 // signedInView renders the views for a signed-in user.
 func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, int) {
 	// The refresh state is read BEFORE the items, from what gofer already knows (no
@@ -1798,9 +1806,11 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 				_, data.CommentApprove = h.approver()
 			}
 			data.Comment = h.commentOutcome(r, user, "")
-			if data.CommentConnected && data.Comment == nil {
+			if data.CommentConnected && data.Comment == nil && !swapRead(r) {
 				// An unsent comment kept through reconnecting comes back once, to post
-				// with an explicit Post. A page showing an outcome leaves it kept.
+				// with an explicit Post. A page showing an outcome leaves it kept, and so
+				// does the radar's own background read (swapRead), whose page keeps the
+				// composer it has: only a visit takes it.
 				if view, key, ok := h.restoreDraft(user.ID, h.now()); ok {
 					data.Comment, data.CommentKey = view, key
 				}
