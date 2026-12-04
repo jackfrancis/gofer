@@ -154,7 +154,7 @@ func TestAuthorFilterShowsSelectedAuthors(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Authors: 2 of 5", "Show all authors", "2 of 5 items on your radar",
-		`<ul class="zz-selected-projects zz-selected-authors" aria-label="Selected authors">`,
+		`<ul class="zz-selected-projects zz-selected-authors" aria-label="Selected authors" data-scoped>`,
 		`<span class="zz-filter-author" data-avatar="https://avatars.githubusercontent.com/u/3?s=40&amp;v=4">carol</span>`,
 	} {
 		if !strings.Contains(page, want) {

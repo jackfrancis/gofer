@@ -150,7 +150,7 @@ func TestRadarSwapScripts(t *testing.T) {
 		// A bulk form held across a change of selection defers the whole swap.
 		`scopeOf(doc) !== scopeOf(document) && scopedHeld()`, `if (due && !(deferred && scopedHeld())) {`,
 		// Checked again right before the swap, after the stylesheet loaded.
-		`if (leaving || mustWait(doc)) {`,
+		`if (leaving || mustWait(doc) || pressing()) {`,
 		// A comment checkbox holds its row only while checked.
 		`isChanged(c) && !c.matches("[data-comment-item]")`,
 		// A section the render left out keeps only its held rows.
