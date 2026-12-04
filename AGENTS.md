@@ -385,9 +385,16 @@ Wired on the web-tier side; they define what a runtime must respect:
   `make install-ingress` labels `traefik` and `cert-manager` the same way: every pod
   there must run non-root (a numeric `runAsUser`), with `seccompProfile:
   RuntimeDefault`, `allowPrivilegeEscalation: false` and `capabilities.drop: [ALL]`,
-  or the API server refuses it. The runtime's pods are AEI's (`<app>-runtime`, which
-  AEI labels `restricted`); their size and scratch space come from AEI's class
-  (README, AKS example).
+  or the API server refuses it. Both bootstrap paths (`deploy-apply`, `dev-secrets`)
+  apply the namespace from `namespace.yaml` (`APPLY_NAMESPACE`), never a bare
+  `kubectl create namespace`, whose client-side apply would drop the labels; they
+  first stop if an installed model gateway's template lacks `runAsNonRoot`
+  (`model-gateway.sh preflight` / `pod-security`: `make model-gateway-apply` updates
+  it). `install-ingress` applies `deploy/k8s/ingress/namespaces.yaml` before Helm. The
+  runtime's pods are AEI's (`<app>-runtime`); AEI labels that namespace `restricted`
+  only when it creates it (agent-execution-interface#35), so an existing
+  `gofer-runtime` needs a one-time label (README, "Pod Security"). Their size and
+  scratch space come from AEI's class (README, AKS example).
 - gofer imports no client-go and no provider. The runtime socket is the
   `ingest.Dispatcher` interface; `cmd/server` wires `aei.Dispatcher`, and
   `NoopDispatcher` remains as the reference no-op (used by tests).

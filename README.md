@@ -294,6 +294,44 @@ rules:
 Without them the check fails with the API server's `Forbidden` and names the
 permission; nothing is applied.
 
+#### Pod Security
+
+The `gofer` namespace (and `gofer-monitoring`, for `make dev-monitoring`) enforces
+the Pod Security `restricted` profile: the API server refuses a pod there unless it
+runs non-root, with seccomp `RuntimeDefault`, no privilege escalation and every
+capability dropped. Every gofer workload meets it. `deploy` and `dev-secrets` apply
+the namespace from `deploy/k8s/base/namespace.yaml`, labels included, and
+`make install-ingress` applies `deploy/k8s/ingress/namespaces.yaml` (`cert-manager`
+and `traefik`, labelled the same) before either chart installs. Labelling a namespace
+never evicts a running pod; it applies to every pod created there afterwards. When
+upgrading an install made before this:
+
+- **Model gateway.** A gateway installed by an earlier gofer has a pod template
+  without `runAsNonRoot`. Its pod would keep serving, but the next one (a node drain,
+  an eviction) would be refused, leaving the gateway with no endpoints. So `deploy`
+  and `dev-secrets` check it first and stop, changing nothing, until you run
+  `make model-gateway-apply KUBECONFIG=<file>`. It keeps the gateway's key; pass the
+  `MODEL_GATEWAY_BURST`, `MODEL_GATEWAY_REFILL` and `MODEL_GATEWAY_INTERVAL` you
+  installed it with, if not the defaults.
+- **Ingress.** Re-run `make install-ingress` to label the existing namespaces.
+- **The runtime namespace.** AEI creates the namespace gofer's runs execute in
+  (`gofer-runtime`, its `<app>-runtime`), and from agent-execution-interface#35 on
+  labels it `restricted`, but only when it creates it: a `gofer-runtime` made by an
+  earlier AEI keeps its labels. Once AEI includes #35 (earlier run pods do not meet
+  `restricted`), label it once. A server-side dry run first lists any running pod the
+  profile would not admit:
+
+  ```sh
+  kubectl --kubeconfig <file> label namespace gofer-runtime --overwrite --dry-run=server \
+      pod-security.kubernetes.io/enforce=restricted \
+      pod-security.kubernetes.io/warn=restricted \
+      pod-security.kubernetes.io/audit=restricted
+  # no warnings: run it again without --dry-run=server
+  ```
+
+  A run namespace an administrator named in the provider class is never AEI's to
+  label; label it the same way.
+
 ### Example: AKS, end to end
 
 From nothing to gofer at a stable public address with its database on an Azure
@@ -304,6 +342,22 @@ exists (about $0.50/hour with the defaults, Standard tier included). `create-aks
 builds it hardened (local accounts off, so its kubeconfig signs in through
 kubelogin; Cilium, which enforces AEI's runtime NetworkPolicies; KMS with
 `AKS_KMS=true`): see AEI's `hack/aks/README.md`.
+
+This needs an AEI checkout that includes
+[agent-execution-interface#34](https://github.com/jackfrancis/agent-execution-interface/pull/34)
+(the hardened `create-aks`) and
+[agent-execution-interface#35](https://github.com/jackfrancis/agent-execution-interface/pull/35)
+(the `RUNTIME_*` run-pod settings below, and `restricted` run pods). An older AEI's
+`make deploy` accepts `RUNTIME_*=...` and ignores it, so the deploy succeeds with a
+writable root and no scratch volume or limits. After AEI's `make deploy`, check that
+the class holds them:
+
+```sh
+kubectl --kubeconfig <file> get agentproviderclass isolated -o jsonpath='{.spec.parameters}{"\n"}'
+```
+
+It should show `"readOnlyRootFilesystem":"true"`, `"scratchSize":"3Gi"` and the
+requests and limits; if they are missing, the AEI checkout predates #35.
 
 ```sh
 # --- in the AEI checkout -----------------------------------------------------------
