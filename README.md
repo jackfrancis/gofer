@@ -294,13 +294,115 @@ rules:
 Without them the check fails with the API server's `Forbidden` and names the
 permission; nothing is applied.
 
+#### Pod Security
+
+The `gofer` namespace (and `gofer-monitoring`, for `make dev-monitoring`) enforces
+the Pod Security `restricted` profile: the API server refuses a pod there unless it
+runs non-root, with seccomp `RuntimeDefault`, no privilege escalation and every
+capability dropped. Every gofer workload meets it. `deploy` and `dev-secrets` apply
+the namespace from `deploy/k8s/base/namespace.yaml`, labels included, and refuse a
+`KUBE_NS` naming any other namespace before changing anything. Before either chart
+installs, `make install-ingress` creates `cert-manager` and `traefik` with the same
+three labels when they are missing, or sets just those labels on existing ones,
+touching no other label or annotation. Labelling
+a namespace never evicts a running pod; it applies to every pod created there
+afterwards. When upgrading an install made before this:
+
+- **Model gateway.** A gateway installed by an earlier gofer has a pod template
+  without `runAsNonRoot`. Its pod would keep serving, but the next one (a node drain,
+  an eviction) would be refused, leaving the gateway with no endpoints. So `deploy`
+  and `dev-secrets` check it first and stop, changing nothing, until you update it:
+
+  ```sh
+  make model-gateway-apply KUBECONFIG=<file> AI_TOKEN=
+  ```
+
+  The empty `AI_TOKEN=` keeps the gateway's own key: without it, a key your shell
+  exports (as the `dev-secrets` setup has you do) would replace it. Also pass the
+  `MODEL_GATEWAY_BURST`, `MODEL_GATEWAY_REFILL` and `MODEL_GATEWAY_INTERVAL` you
+  installed it with, if not the defaults.
+- **Ingress.** `make ingress-pod-security KUBECONFIG=<file>` labels the existing
+  `cert-manager` and `traefik` namespaces and changes nothing else. Don't re-run
+  `install-ingress` for this: it is a Helm upgrade, and without the original
+  `INGRESS_SERVICE_ANNOTATIONS` it would render Traefik's Service without the static
+  IP annotations, moving the public address.
+- **The runtime namespace.** AEI creates the namespace gofer's runs execute in
+  (`gofer-runtime`, its `<app>-runtime`), and from agent-execution-interface#35 on
+  labels it `restricted`, but only when it creates it: a `gofer-runtime` made by an
+  earlier AEI keeps its labels. Once AEI includes #35 (earlier run pods do not meet
+  `restricted`), label it once. A server-side dry run first lists any running pod the
+  profile would not admit:
+
+  ```sh
+  kubectl --kubeconfig <file> label namespace gofer-runtime --overwrite --dry-run=server \
+      pod-security.kubernetes.io/enforce=restricted \
+      pod-security.kubernetes.io/warn=restricted \
+      pod-security.kubernetes.io/audit=restricted
+  # no warnings: run it again without --dry-run=server
+  ```
+
+  A run namespace an administrator named in the provider class is never AEI's to
+  label; label it the same way.
+
+  That label is Pod Security only. Egress is a separate choice: AEI's
+  NetworkPolicy that keeps run pods off the cloud instance metadata endpoints
+  (`aei-runtime-egress`, which blocks 169.254.169.254 and, on IPv6, AWS's
+  `fd00:ec2::254` and GCP's `fd20:ce::254`, where a pod could take the node's cloud
+  credentials) is kept only in an AEI-managed namespace (`<app>-runtime`) whose
+  egress is AEI's, labelled `agents.x-k8s.io/runtime-egress=aei`. AEI sets that on
+  a managed namespace it creates, unless the class's `runtimeEgress` is `admin`
+  (`RUNTIME_EGRESS=admin` on AEI's `make deploy`, set before the first run when the
+  cluster's own policies govern runtime egress). An existing `gofer-runtime` lacks
+  the label, so it gets no such policy and can pass the check above unprotected.
+  Decide which applies (AEI's README covers the details):
+
+  - **Hand egress to AEI**, for the managed `gofer-runtime` only, when nothing else
+    restricts egress there (no other NetworkPolicy or policy-engine rule governing
+    it). Egress allow rules add up, so AEI's allow-all-but-metadata policy would
+    widen any restriction already there, and with the label any other NetworkPolicy
+    governing egress there stops the namespace's runs.
+
+    ```sh
+    kubectl --kubeconfig <file> label namespace gofer-runtime agents.x-k8s.io/runtime-egress=aei
+    ```
+
+    After the next run, `kubectl --kubeconfig <file> -n gofer-runtime get
+    networkpolicy aei-runtime-egress` shows AEI's policy.
+  - **Keep your own egress policy**, leaving the label off. This is the only choice
+    for a namespace an administrator named in the provider class: AEI manages no
+    policy in one, label or not. Confirm the policy blocks every metadata address
+    your provider serves on each address family the cluster runs. On IPv4 a request
+    from a pod in the namespace to `http://169.254.169.254/` should time out; on a
+    dual-stack AWS or GCP cluster, check the IPv6 endpoint above too.
+
+  Either way the cluster needs a NetworkPolicy engine, or no policy is enforced.
+
 ### Example: AKS, end to end
 
 From nothing to gofer at a stable public address with its database on an Azure
 Disk. The cluster comes from AEI's `make create-aks` (in the AEI checkout; see its
 README); everything after that is the ordinary any-cluster flow above. Each step is
 a make command, so a CI job can run the same sequence. The cluster bills while it
-exists (about $0.40/hour with the defaults).
+exists (about $0.50/hour with the defaults, Standard tier included). `create-aks`
+builds it hardened (local accounts off, so its kubeconfig signs in through
+kubelogin; Cilium, which enforces AEI's runtime NetworkPolicies; KMS with
+`AKS_KMS=true`): see AEI's `hack/aks/README.md`.
+
+This needs an AEI checkout that includes
+[agent-execution-interface#34](https://github.com/jackfrancis/agent-execution-interface/pull/34)
+(the hardened `create-aks`) and
+[agent-execution-interface#35](https://github.com/jackfrancis/agent-execution-interface/pull/35)
+(the `RUNTIME_*` run-pod settings below, and `restricted` run pods). An older AEI's
+`make deploy` accepts `RUNTIME_*=...` and ignores it, so the deploy succeeds with a
+writable root and no scratch volume or limits. After AEI's `make deploy`, check that
+the class holds them:
+
+```sh
+kubectl --kubeconfig <file> get agentproviderclass isolated -o jsonpath='{.spec.parameters}{"\n"}'
+```
+
+It should show `"readOnlyRootFilesystem":"true"`, `"scratchSize":"3Gi"` and the
+requests and limits; if they are missing, the AEI checkout predates #35.
 
 ```sh
 # --- in the AEI checkout -----------------------------------------------------------
@@ -310,7 +412,12 @@ exists (about $0.40/hour with the defaults).
 #   http://<label>.westus2.cloudapp.azure.com/auth/github/callback
 make create-aks AKS_PUBLIC_IP=gofer AKS_PUBLIC_IP_DNS_LABEL=<label>
 # then the install commands create-aks prints (az acr login, make push,
-# make install-agent-sandbox, make deploy ... ISOLATION_CLASS=kata-vm-isolation ...)
+# make install-agent-sandbox, make deploy ... ISOLATION_CLASS=kata-vm-isolation ...),
+# adding the shape gofer's runs need to that make deploy: a read-only image with a
+# writable /tmp big enough for repository checkouts and CI logs (gofer caps those at
+# 2.5 GiB a run), and a memory limit, which under Kata also sizes each run's VM:
+#   RUNTIME_READ_ONLY_ROOT=true RUNTIME_SCRATCH=3Gi \
+#   RUNTIME_REQUESTS=cpu=250m,memory=512Mi RUNTIME_LIMITS=memory=1Gi,ephemeral-storage=4Gi
 
 # --- in this checkout ----------------------------------------------------------------
 KC=~/.kube/aei-aks-aei.kubeconfig  REG=<registry>.azurecr.io  TAG=$(git rev-parse --short HEAD)

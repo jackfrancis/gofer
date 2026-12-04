@@ -13,7 +13,7 @@
         install-ingress deploy-tls tls-status \
         aei-check secrets-check dev-secrets \
         backup-apply backup-down snapshot snapshots restore \
-        model-gateway-apply model-gateway-check model-gateway-down model-gateway-test \
+        model-gateway-apply model-gateway-check model-gateway-down model-gateway-test ingress-pod-security \
         monitoring-load dev-monitoring dev-monitoring-down dev-forward-grafana dev-forward-prometheus
 
 build:
@@ -414,6 +414,17 @@ secrets-check:
 deploy: deploy-target aei-check secrets-check
 	@$(MAKE) --no-print-directory deploy-apply
 
+# The gofer namespace, applied from the base manifest so it keeps its Pod Security
+# labels: a client-side apply of a bare `kubectl create namespace` would remove labels
+# an earlier apply of the base set (the three-way merge drops them). Both bootstrap
+# paths first refuse a KUBE_NS naming any other namespace (NAMESPACE_CHECK), so none
+# but gofer's is ever labelled; make deploy's grant check refuses one too.
+BASE_NS := $(shell sed -n '/^metadata:/,/^[a-z]/s|^  name: *\([^ \#]*\).*|\1|p' deploy/k8s/base/namespace.yaml)
+NAMESPACE_CHECK = [ "$(KUBE_NS)" = "$(BASE_NS)" ] || { \
+	echo "ERROR: KUBE_NS=$(KUBE_NS), but the manifests deploy gofer to namespace $(BASE_NS) (deploy/k8s/base/namespace.yaml)."; \
+	echo "       Unset KUBE_NS, or change the manifests' namespace too. Nothing was changed."; exit 1; }
+APPLY_NAMESPACE = $(KUBECTL) apply -f deploy/k8s/base/namespace.yaml
+
 # The kind dev loop. SESSION_SECRET and VAULT_ENCRYPTION_KEY are generated;
 # MINT_PUBLIC_KEY is AEI's published verify key (read from
 # the cluster's aei-signing secret, or passed explicitly); GITHUB_CLIENT_ID /
@@ -422,7 +433,11 @@ deploy: deploy-target aei-check secrets-check
 # defaults from the configmap but can likewise be overridden from the shell.
 # The GitHub OAuth callback for the port-forward is http://localhost:$(WEB_LOCAL_PORT)/auth/github/callback.
 dev-secrets:
-	@$(KUBECTL) create namespace $(KUBE_NS) --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@$(NAMESPACE_CHECK)
+	@# The namespace enforces Pod Security "restricted" from here on; refuse first if an
+	@# installed model gateway's next pod would be refused there.
+	@$(MODEL_GATEWAY_SH) pod-security $(KUBECTL)
+	@$(APPLY_NAMESPACE)
 	@# AEI owns the run-credential keypair and is the sole minter; gofer's web tier only
 	@# VERIFIES, with AEI's PUBLIC key. Provide it via MINT_PUBLIC_KEY, or let dev-up read
 	@# AEI's published key from the cluster (both share one kind cluster in dev). gofer
@@ -465,15 +480,17 @@ dev-secrets:
 # The shared apply path: the web tier, its config, and the AgentApp, with the images
 # set to IMAGE / RUNTIME_IMAGE, then a rollout. Cluster-agnostic.
 deploy-apply:
-	@$(KUBECTL) create namespace $(KUBE_NS) --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@$(NAMESPACE_CHECK)
+	@# With the model gateway installed, refuse before applying anything if gofer would
+	@# get AI_TOKEN beside it, or if the gateway's pod template would be refused once the
+	@# namespace enforces Pod Security "restricted" (make model-gateway-apply updates it).
+	@$(MODEL_GATEWAY_SH) preflight $(KUBECTL)
+	@$(APPLY_NAMESPACE)
 	@# The web tier was a Deployment before it had a volume. Remove a leftover one so it
 	@# does not keep serving, in memory, beside the StatefulSet behind the same Service.
 	$(KUBECTL) -n $(KUBE_NS) delete deployment gofer --ignore-not-found
 	@# The manifests name the kind-loaded dev images; substitute the ones being deployed
 	@# (a no-op for the dev defaults).
-	@# With the model gateway installed, refuse before applying anything if gofer would
-	@# get AI_TOKEN beside it.
-	@$(MODEL_GATEWAY_SH) preflight $(KUBECTL)
 	@# gofer-config's AI_CONNECTIONS is set in the rendered base, so one apply writes the
 	@# final config: the AI_CONNECTIONS override if given, and with the model gateway
 	@# installed, the gateway endpoints built from the saved provider connections. The
@@ -545,8 +562,11 @@ public-down:
 # which leaves cert-manager's challenge route answering on port 80.
 install-ingress: deploy-target
 	@[ "$(PUBLIC_SERVICE)" != true ] || { echo "ERROR: install-ingress replaces gofer-public; do not pass PUBLIC_SERVICE=true"; exit 1; }
+	@# Both namespaces enforce Pod Security "restricted" before either chart installs, so
+	@# admission covers the installation itself, even one that stops part-way.
+	@$(INGRESS_POD_SECURITY)
 	$(HELM) upgrade --install cert-manager cert-manager --repo https://charts.jetstack.io \
-		--version $(CERT_MANAGER_CHART_VERSION) --namespace cert-manager --create-namespace \
+		--version $(CERT_MANAGER_CHART_VERSION) --namespace cert-manager \
 		--set crds.enabled=true --wait --timeout 5m
 	jq -n --arg a "$(INGRESS_SERVICE_ANNOTATIONS)" '{ \
 		ingressClass: {enabled: true, isDefaultClass: false, name: "traefik"}, \
@@ -555,10 +575,35 @@ install-ingress: deploy-target
 			if ($$t | test("=")) then . + [$$t] else .[:-1] + [.[-1] + "," + $$t] end) \
 			| map({key: (split("=")[0]), value: (split("=")[1:] | join("="))}) | from_entries)}}' | \
 		$(HELM) upgrade --install traefik traefik --repo https://traefik.github.io/charts \
-			--version $(TRAEFIK_CHART_VERSION) --namespace traefik --create-namespace \
+			--version $(TRAEFIK_CHART_VERSION) --namespace traefik \
 			--values - --wait --timeout 5m
 	@echo "ingress installed. Its address (point the DNS name / TLS_HOST at it):"
 	@$(KUBECTL) -n traefik get service traefik -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}{"\n"}'
+
+# The Pod Security "restricted" labels, and the ingress namespaces' step: a missing
+# namespace is created with the labels in its create request (a cluster may refuse a
+# namespace created without them); an existing one gets only those three labels set.
+# Never apply a Namespace manifest over an existing one: a client-side apply would
+# drop labels and annotations an administrator's earlier apply set (namespace
+# selectors use them). Both charts' pods meet "restricted" at the pinned chart
+# versions. Helm runs without --create-namespace, so it never creates one unlabelled.
+PSA_RESTRICTED_LABELS = pod-security.kubernetes.io/enforce=restricted \
+	pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
+INGRESS_POD_SECURITY = for ns in cert-manager traefik; do \
+		found=$$($(KUBECTL) get namespace $$ns --ignore-not-found -o name) || { echo "ERROR: could not read namespace $$ns."; exit 1; }; \
+		if [ -n "$$found" ]; then \
+			$(KUBECTL) label namespace $$ns --overwrite $(PSA_RESTRICTED_LABELS) || exit 1; \
+		else \
+			$(KUBECTL) create namespace $$ns --dry-run=client -o yaml | \
+				$(KUBECTL) label --local -f - $(PSA_RESTRICTED_LABELS) -o yaml | $(KUBECTL) create -f - || exit 1; \
+		fi; \
+	done
+
+# The same step alone, for an ingress installed before gofer enforced Pod Security:
+# unlike re-running install-ingress (a Helm upgrade, which renders Traefik's Service
+# from this run's INGRESS_SERVICE_ANNOTATIONS), it changes nothing but the labels.
+ingress-pod-security: deploy-target
+	@$(INGRESS_POD_SECURITY)
 
 # gofer's HTTPS route: the ACME Issuer, the allow-list, and the Ingress for TLS_HOST,
 # then BASE_URL=https://TLS_HOST (unless BASE_URL is given) and COOKIE_SECURE=true so

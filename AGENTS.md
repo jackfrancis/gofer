@@ -380,6 +380,32 @@ Wired on the web-tier side; they define what a runtime must respect:
 ## Conventions & gotchas
 
 - Each `.go` file has exactly one `package` clause.
+- The `gofer` and `gofer-monitoring` namespaces enforce Pod Security `restricted`
+  (`deploy/k8s/base/namespace.yaml`, `deploy/k8s/monitoring/namespace.yaml`), and
+  `make install-ingress` labels `traefik` and `cert-manager` the same way: every pod
+  there must run non-root (a numeric `runAsUser`), with `seccompProfile:
+  RuntimeDefault`, `allowPrivilegeEscalation: false` and `capabilities.drop: [ALL]`,
+  or the API server refuses it. Both bootstrap paths (`deploy-apply`, `dev-secrets`)
+  apply the namespace from `namespace.yaml` (`APPLY_NAMESPACE`), never a bare
+  `kubectl create namespace`, whose client-side apply would drop the labels; they
+  first refuse a `KUBE_NS` other than the manifests' (`NAMESPACE_CHECK`), then stop
+  if an installed model gateway's template does not require `runAsNonRoot`
+  (`model-gateway.sh preflight` / `pod-security`: `make model-gateway-apply ...
+  AI_TOKEN=` updates it, keeping its key). On namespaces gofer does not own
+  (`cert-manager`, `traefik`) set only the three labels on an existing one, and put
+  them in the create request of a missing one (`INGRESS_POD_SECURITY`, before Helm,
+  which runs without `--create-namespace`, in `install-ingress`, and alone as
+  `make ingress-pod-security`); never apply a Namespace manifest, which would drop
+  an administrator's labels and annotations. The runtime's pods are AEI's
+  (`<app>-runtime`); AEI labels that namespace `restricted`, and hands its egress to
+  AEI (`agents.x-k8s.io/runtime-egress=aei`, which AEI's metadata-blocking egress
+  policy needs, unless the class's `runtimeEgress` is `admin`), only when it creates
+  it (agent-execution-interface#35); a literal namespace named in the class gets no
+  AEI policy at all. So an existing `gofer-runtime` needs a one-time Pod Security
+  label, and its egress is the administrator's choice; never add the egress label
+  unconditionally, and never call an IPv4 check alone a complete metadata check
+  (README, "Pod Security"). Their size and scratch space come from AEI's class (README, AKS
+  example).
 - gofer imports no client-go and no provider. The runtime socket is the
   `ingest.Dispatcher` interface; `cmd/server` wires `aei.Dispatcher`, and
   `NoopDispatcher` remains as the reference no-op (used by tests).

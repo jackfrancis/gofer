@@ -22,7 +22,9 @@
 #            only then forget the saved AI_CONNECTIONS. Each step is skipped when it
 #            is already done, so a down that stopped part-way can simply be re-run.
 #   make deploy (never touches a key):
-#     preflight  refuse a deploy that would hand gofer AI_TOKEN beside the gateway.
+#     preflight  refuse a deploy that would hand gofer AI_TOKEN beside the gateway, or
+#                enforce Pod Security "restricted" under a gateway whose template
+#                does not set runAsNonRoot.
 #     apply-base render deploy/k8s/base with IMAGE, then render and apply it from this
 #                invocation's own temporary directory.
 #     render     stdin -> stdout: the rendered base with gofer-config's AI_CONNECTIONS
@@ -33,10 +35,13 @@
 #                the gateway, before gofer restarts.
 #   check:   read-only check of a deployed profile.
 #   gateway-installed:  prints yes or no (a failed read stops it); dev-secrets uses it.
+#   pod-security:  fails if an installed gateway's template does not set runAsNonRoot
+#                  (preflight's first check);
+#                  dev-secrets runs it before it applies the namespace.
 #   validate:  exits 0 when gofer, with the model enabled, would accept $AI_CONNECTIONS.
 set -euo pipefail
 
-cmd=${1:?usage: model-gateway.sh apply|down|preflight|render|apply-base|sync|check|gateway-installed kubectl [flags...]}
+cmd=${1:?usage: model-gateway.sh apply|down|preflight|pod-security|render|apply-base|sync|check|gateway-installed kubectl [flags...]}
 shift
 [[ $# -gt 0 ]] || { echo "ERROR: pass kubectl and its cluster-selection flags." >&2; exit 1; }
 kubectl=("$@")
@@ -389,10 +394,39 @@ do_down() {
     echo "model gateway removed. Secret $ns/gofer-model-gateway is kept; delete it when you no longer need it."
 }
 
+# require_restricted_ready DEPLOYMENT_JSON fails unless the installed gateway's pod
+# template runs non-root as Pod Security "restricted" judges it: runAsNonRoot is
+# true for the pod and false for no container, or, with the pod's unset, true for
+# every container; an explicit false at the pod refuses the pod whatever the
+# containers say. It is the one restricted rule a gateway installed before gofer
+# enforced it breaks. The gofer namespace enforces restricted once the base is
+# applied; the old pod keeps serving, but its replacement (a node drain, an eviction)
+# would be refused and leave the gateway with no endpoints. So nothing labels the
+# namespace until model-gateway-apply has updated the template.
+require_restricted_ready() {
+    jq -e '.spec.template.spec as $p |
+        [($p.containers // [])[], ($p.initContainers // [])[]] as $c |
+        $p.securityContext.runAsNonRoot as $pod |
+        ($c | length) > 0 and $pod != false and
+        (if $pod == true
+         then all($c[]; .securityContext.runAsNonRoot != false)
+         else all($c[]; .securityContext.runAsNonRoot == true) end)' <<<"$1" >/dev/null ||
+        fail "the installed model gateway's pod template does not require runAsNonRoot, and namespace $ns is about to enforce the Pod Security \"restricted\" profile, which would refuse its next pod. Update the gateway first with 'make model-gateway-apply KUBECONFIG=<file> AI_TOKEN=' (the empty AI_TOKEN keeps the gateway's own key, whatever your shell exports; pass the MODEL_GATEWAY_BURST, MODEL_GATEWAY_REFILL and MODEL_GATEWAY_INTERVAL you installed it with, if not the defaults), then re-run this. Nothing was changed."
+}
+
+# do_pod_security: the check above, on its own (make dev-secrets runs it before it
+# applies the namespace).
+do_pod_security() {
+    local dep
+    dep=$(gateway_deployment)
+    [[ -z $dep ]] || require_restricted_ready "$dep"
+}
+
 do_preflight() {
     local dep web cfg
     dep=$(gateway_deployment)
     [[ -n $dep ]] || return 0
+    require_restricted_ready "$dep"
     web=$(secret_get gofer-secrets AI_TOKEN)
     [[ -n $web ]] || return 0
     cfg=$(config_get)
@@ -550,6 +584,7 @@ case $cmd in
     apply) do_apply ;;
     down) do_down ;;
     preflight) do_preflight ;;
+    pod-security) do_pod_security ;;
     render) do_render ;;
     apply-base) do_apply_base ;;
     gateway-installed) dep=$(gateway_deployment); [[ -n $dep ]] && echo yes || echo no ;;
