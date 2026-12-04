@@ -180,10 +180,12 @@ Production's apps never name the temporary hostname.
 Create `gofer-secrets` with production's `VAULT_ENCRYPTION_KEY` and `SESSION_SECRET`
 from your secret manager, the test app's client, no `GITHUB_WRITE_CLIENT_*`, and
 `AI_TOKEN` unless the old generation ran the model gateway (it goes to the gateway
-instead). Then add AEI's new verify key, read from the new cluster:
+instead). Then add AEI's new verify key, read from the new cluster. The namespace
+comes from the base manifest, as `make deploy` applies it, so it enforces Pod Security
+`restricted` from the start:
 
 ```sh
-kubectl --kubeconfig $KC create namespace gofer
+kubectl --kubeconfig $KC apply -f deploy/k8s/base/namespace.yaml
 kubectl --kubeconfig $KC -n gofer create secret generic gofer-secrets \
     --from-literal=VAULT_ENCRYPTION_KEY=... --from-literal=SESSION_SECRET=... \
     --from-literal=GITHUB_CLIENT_ID=<test app> --from-literal=GITHUB_CLIENT_SECRET=... # and AI_TOKEN
