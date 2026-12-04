@@ -317,16 +317,21 @@ rehearsal's data, which starts gofer on all of them. Each step must succeed befo
 the next:
 
 ```sh
-kubectl --kubeconfig $KC -n gofer get statefulset gofer -o jsonpath='{.spec.replicas}{"\n"}'   # 0, since the drain
-kubectl --kubeconfig $KC -n gofer patch secret gofer-secrets --type=merge \
+[ "$(kubectl --kubeconfig $KC -n gofer get statefulset gofer -o jsonpath='{.spec.replicas}')" = 0 ] &&
+  kubectl --kubeconfig $KC -n gofer wait --for=delete pod/gofer-0 --timeout=1m &&
+  kubectl --kubeconfig $KC -n gofer patch secret gofer-secrets --type=merge \
     -p '{"stringData":{"GITHUB_CLIENT_ID":"...","GITHUB_CLIENT_SECRET":"...","GITHUB_WRITE_CLIENT_ID":"...","GITHUB_WRITE_CLIENT_SECRET":"..."}}' &&
   kubectl --kubeconfig $KC -n gofer patch configmap gofer-config --type=merge \
     -p "$(jq -c '{data: (. + {GITHUB_CLIENT_KIND: (.GITHUB_CLIENT_KIND // null)})}' <hand-set.json>)" &&
   make restore KUBECONFIG=$KC SNAPSHOT=gofer-cutover CONFIRM=gofer-cutover
 ```
 
-A `null` in a merge patch removes the key, and removing one already gone succeeds, so
-the block can be run again if `restore` stops.
+A `null` in a merge patch removes the key, and removing one already gone succeeds.
+If a step before `restore` fails, or `restore` stops saying nothing changed (or to
+retry), run the block again. If `restore` fails later, do not: it may already have
+replaced the claim and started gofer, and running it again would replace the claim
+once more, losing what gofer wrote since. Follow the recovery steps it prints
+instead, for the phase it reached.
 
 `restore` keeps the rehearsal's volume and prints how to go back to it; delete it
 once the cutover is checked.
@@ -398,16 +403,24 @@ the old one, as above) only when the old gofer serves the data you chose:
 
   ```sh
   git diff --quiet <old-commit> HEAD -- deploy/k8s/base deploy/k8s/overlays/dev &&
-    kubectl --kubeconfig $OLD -n gofer get statefulset gofer -o jsonpath='{.spec.replicas}{"\n"}' &&   # 0
+    [ "$(kubectl --kubeconfig $OLD -n gofer get statefulset gofer -o jsonpath='{.spec.replicas}')" = 0 ] &&
+    kubectl --kubeconfig $OLD -n gofer wait --for=delete pod/gofer-0 --timeout=1m &&
     kubectl --kubeconfig $OLD -n gofer set image statefulset/gofer server=<old-registry>/gofer:$TAG &&
     kubectl --kubeconfig $OLD -n gofer patch agentapp gofer --type=merge -p "{\"spec\":{\"image\":\"<old-registry>/gofer-runtime:$TAG\"}}"
   ```
 
-  Take a snapshot in the new cluster, and read the handle of the one it just took:
+  Take a snapshot in the new cluster. Its name comes from the backup job that took it
+  (`make snapshot` names the job, and the job logs `snapshot ready` with the
+  snapshot's name), never from the newest snapshot in the namespace, which another
+  could be. Check it is gofer's data volume's and ready, then read its handle:
 
   ```sh
-  make snapshot KUBECONFIG=$KC &&
-    snap=$(kubectl --kubeconfig $KC -n gofer get volumesnapshot --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}') &&
+  out=$(make snapshot KUBECONFIG=$KC) && printf '%s\n' "$out" &&
+    job=$(sed -n 's/^job \(gofer-snapshot-manual-[0-9]*\) started.*/\1/p' <<<"$out") && [ -n "$job" ] &&
+    snap=$(kubectl --kubeconfig $KC -n gofer logs "job/$job" --all-containers |
+      jq -rR 'fromjson? | select(.msg == "snapshot ready") | .snapshot') && [ -n "$snap" ] &&
+    [ "$(kubectl --kubeconfig $KC -n gofer get volumesnapshot "$snap" \
+      -o jsonpath='{.spec.source.persistentVolumeClaimName} {.status.readyToUse}')" = "data-gofer-0 true" ] &&
     handle=$(kubectl --kubeconfig $KC get volumesnapshotcontent \
       "$(kubectl --kubeconfig $KC -n gofer get volumesnapshot "$snap" -o jsonpath='{.status.boundVolumeSnapshotContentName}')" \
       -o jsonpath='{.status.snapshotHandle}') && echo "$snap $handle"
@@ -424,6 +437,9 @@ the old one, as above) only when the old gofer serves the data you chose:
       -o jsonpath='{.spec.source.snapshotHandle}')" = "$handle" ] &&
     make restore KUBECONFIG=$OLD SNAPSHOT="$back" CONFIRM="$back"
   ```
+
+  As at the cutover, run `restore` again only if it stopped saying nothing changed;
+  after a later failure, follow the steps it prints.
 
   Then move the label back, and check a run at once (sign in, Refresh), which needs
   the hostname. If no run starts, stop the old gofer again and look at its log.
