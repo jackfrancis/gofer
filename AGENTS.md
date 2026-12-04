@@ -947,13 +947,16 @@ Wired on the web-tier side; they define what a runtime must respect:
   submitter's label, action and fields; a filter's options with their labels), and
   every open `<details>`. A held row the new render places in another section moves
   there, never leaving a copy behind; a section the render left out keeps only its
-  held rows and their wrappers (`prune`). Once anything held is released, a later poll
-  swaps again, and tracks only what is still held. The body carries the selection
-  every bulk form posts (`data-scope`, from `projectScope`'s values), and each bulk
-  form is marked `data-scoped`: when a render's selection differs while the user
-  holds a bulk form, the whole swap waits until they let go, so a kept bulk form
-  never posts another selection than the filters on screen. Body attributes follow
-  each swap. `data-swap-keep` islands (the title search, the bulk
+  held rows and their wrappers (`prune`, which tracks each row it keeps). Once
+  anything held is released, a later poll swaps again, and tracks only what is still
+  held. The body carries the selection every bulk form posts (`data-scope`, from
+  `projectScope`'s values), and everything that posts or shows it is marked
+  `data-scoped`: each bulk form and each filter menu. When a render's selection
+  differs while the user holds one of them, the whole swap waits until they let go
+  (`mustWait`, checked again right before the swap, after the label stylesheet
+  loads; a swap that waits drops that stylesheet), so a kept bulk form never posts,
+  and a kept filter menu never shows, another selection than the rest of the page.
+  Body attributes follow each swap. `data-swap-keep` islands (the title search, the bulk
   comment box, whose scripts hold references to them) are never replaced; a
   `data-swap-sync` field in one (the comment's one-time key, not on a comment
   offered back) takes the new render's value while the island holds nothing typed.

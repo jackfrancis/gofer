@@ -244,17 +244,13 @@
           fallback = true;
           return null;
         }
-        if (scopeOf(doc) !== scopeOf(document) && scopedHeld()) {
-          // The render's bulk actions cover another selection (a filtered project
-          // left the radar, a filter changed in another tab) while the user holds a
-          // bulk form: keeping that form would post the page's old selection beside
-          // filters showing the new one. The whole swap waits until they let go.
-          deferred = true;
+        if (mustWait(doc)) {
           return null;
         }
-        deferred = false;
         return labelsFor(doc).then(function (finish) {
-          if (leaving) {
+          // Checked again now: the user may have taken hold of a bulk form while the
+          // stylesheet loaded. A swap that must wait drops the stylesheet it loaded.
+          if (leaving || mustWait(doc)) {
             finish(false);
             return;
           }
@@ -293,12 +289,24 @@
     }
     return "swap";
   }
+  // mustWait reports (and records, in deferred) whether the swap into doc must wait:
+  // the render's bulk selection differs from the page's (a filtered project left the
+  // radar, a filter changed in another tab) while the user holds something that
+  // posts or shows it (scopedHeld). Keeping that would leave a bulk form posting, or
+  // a filter menu showing, another selection than the rest of the page. The whole
+  // swap waits until they let go.
+  function mustWait(doc) {
+    deferred = scopeOf(doc) !== scopeOf(document) && scopedHeld();
+    return deferred;
+  }
   // scopeOf is the selection the page's bulk forms post (body data-scope).
   function scopeOf(d) {
     return d.body.getAttribute("data-scope") || "";
   }
-  // scopedHeld reports whether the user holds a bulk form (data-scoped): focused in
-  // it, or a menu of them open.
+  // scopedHeld reports whether the user holds what posts or shows the bulk selection
+  // (data-scoped): a bulk form (focused in it, or a menu of them open), or a filter
+  // menu (open, focused, or with a choice not yet applied), whose summary says what
+  // the bulk forms cover.
   function scopedHeld() {
     return holds().some(function (h) {
       return !!(h.closest("[data-scoped]") || h.querySelector("[data-scoped]"));
@@ -609,10 +617,11 @@
       if (o.nodeType !== 1 || o.parentNode !== oldP || result.indexOf(o) !== -1 || !within(o, holding)) {
         return; // an island the new render has no place for goes with it
       }
-      if (!isHeld(o)) {
-        prune(o);
+      if (isHeld(o)) {
+        keep(o);
+      } else {
+        prune(o); // keeps (and tracks) each held element inside, not o itself
       }
-      keep(o);
       var at = after ? result.indexOf(after) + 1 : 0;
       result.splice(at, 0, o);
       after = o;
@@ -622,11 +631,15 @@
   // prune strips an element the new render left out down to what is held in it and
   // the wrappers that hold it: a section that went away keeps its checked row, never
   // its other rows, which may now be elsewhere on the page or gone.
+  // Each held element it keeps is tracked on its own (keep), so releasing one row
+  // catches it up while another still holds the wrapper.
   function prune(o) {
     Array.prototype.slice.call(o.children).forEach(function (c) {
       if (!within(c, holding)) {
         o.removeChild(c);
-      } else if (!isHeld(c)) {
+      } else if (isHeld(c)) {
+        keep(c);
+      } else {
         prune(c);
       }
     });

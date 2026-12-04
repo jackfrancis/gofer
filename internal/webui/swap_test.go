@@ -25,7 +25,9 @@ func TestRadarSwapMarkup(t *testing.T) {
 	out := renderPage(t, data)
 	for _, want := range []string{
 		`<body data-view="worklist" data-scope=`,
-		`data-key="filter-projects"`,
+		// A filter menu shows what the bulk forms cover: holding it defers a change of
+		// selection as holding a bulk form does.
+		`data-key="filter-projects" data-scoped>`,
 		`<details class="zz-compose" data-compose data-swap-keep>`,
 		`<input type="hidden" name="key" value="k1" data-swap-sync>`,
 	} {
@@ -147,10 +149,14 @@ func TestRadarSwapScripts(t *testing.T) {
 		`resolve(false);`, `link.remove();`,
 		// A bulk form held across a change of selection defers the whole swap.
 		`scopeOf(doc) !== scopeOf(document) && scopedHeld()`, `if (due && !(deferred && scopedHeld())) {`,
+		// Checked again right before the swap, after the stylesheet loaded.
+		`if (leaving || mustWait(doc)) {`,
 		// A comment checkbox holds its row only while checked.
 		`isChanged(c) && !c.matches("[data-comment-item]")`,
 		// A section the render left out keeps only its held rows.
 		`prune(o);`,
+		// Each row a pruned section keeps is tracked on its own.
+		"} else if (isHeld(c)) {\n        keep(c);",
 		// The body (account, bulk selection) describes the render on screen.
 		`syncAttrs(document.body, doc.body);`,
 		// Catch up as soon as anything held is released.
