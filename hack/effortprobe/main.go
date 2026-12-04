@@ -46,6 +46,7 @@ type result struct {
 	effort    string // "" for none
 	temp      bool   // the request carried temperature 0.3
 	status    int
+	ok        bool // a successful model response: HTTP 200 and an answer in the API's envelope (answered)
 	secs      float64
 	out       int // output tokens
 	reasoning int // reasoning tokens, -1 when the usage does not say
@@ -131,16 +132,25 @@ func call(client *http.Client, endpoint, token, model, effort string, temp bool)
 	resp, err := client.Do(req)
 	r.secs = time.Since(start).Seconds()
 	if err != nil {
-		r.err = scrub(err.Error(), token)
+		r.err = display(err.Error(), token)
 		return r
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	r.status = resp.StatusCode
-	if resp.StatusCode != http.StatusOK {
-		r.err = scrub(errMessage(b), token)
+	if err != nil {
+		r.err = display("reading the answer: "+err.Error(), token)
 		return r
 	}
+	if resp.StatusCode != http.StatusOK {
+		r.err = display(errMessage(b), token)
+		return r
+	}
+	if why := answered(b, strings.Contains(strings.ToLower(mustPath(endpoint)), "/responses")); why != "" {
+		r.err = display("HTTP 200 without an answer: "+why, token)
+		return r
+	}
+	r.ok = true
 	var u struct {
 		Usage struct {
 			CompletionTokens int `json:"completion_tokens"`
@@ -162,6 +172,63 @@ func call(client *http.Client, endpoint, token, model, effort string, temp bool)
 		r.reasoning = u.Usage.OutputDetail.Reasoning
 	}
 	return r
+}
+
+// answered returns "" when body is a successful answer in the selected API's
+// envelope, else why not: an HTTP 200 alone proves nothing (a Responses reply can
+// say status "failed", carry an error and no output).
+func answered(body []byte, responses bool) string {
+	if responses {
+		var r struct {
+			Status string `json:"status"`
+			Error  *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Output []struct {
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"output"`
+		}
+		if err := json.Unmarshal(body, &r); err != nil {
+			return "undecodable: " + err.Error()
+		}
+		if r.Error != nil {
+			return "error " + r.Error.Message
+		}
+		if r.Status != "" && r.Status != "completed" {
+			return "status " + r.Status
+		}
+		for _, o := range r.Output {
+			for _, c := range o.Content {
+				if c.Type == "output_text" && strings.TrimSpace(c.Text) != "" {
+					return ""
+				}
+			}
+		}
+		return "no output text"
+	}
+	var c struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &c); err != nil {
+		return "undecodable: " + err.Error()
+	}
+	if c.Error != nil {
+		return "error " + c.Error.Message
+	}
+	if len(c.Choices) == 0 || strings.TrimSpace(c.Choices[0].Message.Content) == "" {
+		return "no answer text"
+	}
+	return ""
 }
 
 func report(endpoint, model string, rs []result) {
@@ -197,7 +264,7 @@ func report(endpoint, model string, rs []result) {
 func verdict(rs []result) string {
 	var ok []result // accepted efforts, lowest first
 	for _, r := range rs {
-		if r.effort != "" && r.status == http.StatusOK {
+		if r.effort != "" && r.ok {
 			ok = append(ok, r)
 		}
 	}
@@ -226,7 +293,7 @@ const growthFactor = 2.0
 func suggest(rs []result) map[string]string {
 	ok := map[string]bool{}
 	for _, r := range rs {
-		if r.effort != "" && r.status == http.StatusOK {
+		if r.effort != "" && r.ok {
 			ok[r.effort] = true
 		}
 	}
@@ -246,6 +313,8 @@ func suggest(rs []result) map[string]string {
 	return m
 }
 
+// errMessage is a refusal's message (or its whole body), unredacted and uncut:
+// display redacts, then shortens.
 func errMessage(b []byte) string {
 	var e struct {
 		Error struct {
@@ -253,10 +322,14 @@ func errMessage(b []byte) string {
 		} `json:"error"`
 	}
 	if json.Unmarshal(b, &e) == nil && e.Error.Message != "" {
-		return oneLine(e.Error.Message)
+		return e.Error.Message
 	}
-	return oneLine(string(b))
+	return string(b)
 }
+
+// display readies provider text for printing: the token redacted from the whole text
+// first, then the text shortened, so a cut can never leave part of a token behind.
+func display(s, token string) string { return oneLine(scrub(s, token)) }
 
 func oneLine(s string) string {
 	s = strings.Join(strings.Fields(s), " ")

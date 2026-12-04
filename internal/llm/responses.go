@@ -69,6 +69,18 @@ type responsesItem struct {
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
 	Output    string `json:"output,omitempty"`
+	// raw, when set, is an output item of an earlier reply sent back verbatim
+	// (chatMessage.items); the fields above are then empty.
+	raw json.RawMessage
+}
+
+// MarshalJSON sends a replayed output item exactly as the provider returned it.
+func (it responsesItem) MarshalJSON() ([]byte, error) {
+	if it.raw != nil {
+		return it.raw, nil
+	}
+	type plain responsesItem // no MarshalJSON: no recursion; raw is unexported
+	return json.Marshal(plain(it))
 }
 
 // responsesTool is the Responses API's flattened function-tool schema (name and
@@ -156,7 +168,17 @@ func responsesChat(ctx context.Context, httpClient *http.Client, endpoint, token
 			rr.Instructions += m.Content
 		case "tool":
 			rr.Input = append(rr.Input, responsesItem{Type: "function_call_output", CallID: m.ToolCallID, Output: m.Content})
-		default: // user / assistant
+		case "assistant":
+			if len(m.items) > 0 {
+				// A reply of this transport: replay its output items as they came, so
+				// reasoning stays with the function calls it led to.
+				for _, raw := range m.items {
+					rr.Input = append(rr.Input, responsesItem{raw: raw})
+				}
+				continue
+			}
+			fallthrough
+		default: // user, or an assistant turn from the thread
 			if strings.TrimSpace(m.Content) != "" {
 				rr.Input = append(rr.Input, responsesItem{Role: m.Role, Content: m.Content})
 			}
@@ -211,8 +233,13 @@ func responsesChat(ctx context.Context, httpClient *http.Client, endpoint, token
 	if err := json.Unmarshal(raw, &rres); err != nil {
 		return chatMessage{}, fmt.Errorf("decode responses reply: %w", err)
 	}
+	var verbatim struct {
+		Output []json.RawMessage `json:"output"`
+	}
+	_ = json.Unmarshal(raw, &verbatim) // it decoded above, so this does too
 	// Aggregate output: text from message items, tool calls from function_call items.
-	// Reasoning and other item types carry no output_text and are ignored.
+	// Reasoning and other item types carry no output_text; they are kept only in
+	// items, for the replay.
 	var (
 		content   strings.Builder
 		toolCalls []chatToolCall
@@ -234,5 +261,5 @@ func responsesChat(ctx context.Context, httpClient *http.Client, endpoint, token
 			}
 		}
 	}
-	return chatMessage{Role: "assistant", Content: content.String(), ToolCalls: toolCalls, raw: raw}, nil
+	return chatMessage{Role: "assistant", Content: content.String(), ToolCalls: toolCalls, raw: raw, items: verbatim.Output}, nil
 }

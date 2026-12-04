@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -193,8 +194,11 @@ type AIConnection struct {
 	// for each of gofer's levels (EffortMedium, EffortMax): the value sent as
 	// reasoning_effort (chat completions) or reasoning.effort (Responses). A model it
 	// does not name is sent no effort, as before: some models refuse the parameter, and
-	// what the highest level is called differs by model. Optional.
-	Effort map[string]map[string]string `json:"effort,omitempty"`
+	// what the highest level is called differs by model. Optional. Read by
+	// LoadConnections from the LAST field named "effort" in any case (lastField), as
+	// the model-gateway script's field() reads it: encoding/json would merge the maps
+	// of repeated fields, so the gateway rewrite and gofer would disagree.
+	Effort map[string]map[string]string `json:"-"`
 	Token  string                       `json:"-"` // shared AI_TOKEN, fanned out at load; not wire data
 	ID     string                       `json:"-"` // stable, non-positional id (hash of Endpoint); set at load
 	// Gateway marks a connection served by gofer's model gateway (AI_GATEWAY_URL):
@@ -364,6 +368,20 @@ func LoadConnections(getenv func(string) string) ([]AIConnection, error) {
 	if err := json.Unmarshal([]byte(raw), &conns); err != nil {
 		return nil, fmt.Errorf("AI_CONNECTIONS is not valid JSON (want an array of {endpoint, models}): %w", err)
 	}
+	var elems []json.RawMessage
+	_ = json.Unmarshal([]byte(raw), &elems) // it decoded as a list above
+	for i := range conns {
+		if i >= len(elems) {
+			break
+		}
+		v, ok := lastField(elems[i], "effort")
+		if !ok {
+			continue
+		}
+		if err := json.Unmarshal(v, &conns[i].Effort); err != nil {
+			return nil, fmt.Errorf("AI_CONNECTIONS[%d]: effort is not an object of models, each an object of levels to strings: %w", i, err)
+		}
+	}
 	if len(conns) == 0 {
 		return nil, fmt.Errorf("AI_CONNECTIONS has no connections (provide at least one {endpoint, models})")
 	}
@@ -389,6 +407,41 @@ func LoadConnections(getenv func(string) string) ([]AIConnection, error) {
 		conns[i].ID = connID(conns[i].Endpoint) // stable, non-positional id for UI selection
 	}
 	return conns, nil
+}
+
+// lastField returns the value the model-gateway script's field(name) reads from obj,
+// and whether there is one; a non-object has none. It follows jq's object model, so
+// the two always agree: a repeated identical key keeps its first position and takes
+// its last value, and field() then takes the last key, in that order, that matches
+// name in any case.
+func lastField(obj json.RawMessage, name string) (json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(obj))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+	var keys []string // distinct keys, in first-seen order
+	vals := map[string]json.RawMessage{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, _ := t.(string)
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, false
+		}
+		if _, seen := vals[key]; !seen {
+			keys = append(keys, key)
+		}
+		vals[key] = v
+	}
+	for i := len(keys) - 1; i >= 0; i-- {
+		if strings.EqualFold(keys[i], name) {
+			return vals[keys[i]], true
+		}
+	}
+	return nil, false
 }
 
 // gatewayOrigin returns raw's scheme://host, lowercased, or "" when raw is blank. It

@@ -1654,12 +1654,22 @@ Wired on the web-tier side; they define what a runtime must respect:
   mapping a model, run `AI_TOKEN=... go run ./hack/effortprobe`: it sends what gofer
   sends at each candidate value and reports which the provider accepts and whether
   the reasoning grows; `internal/modelgateway`'s test checks the gateway passes the
-  field through.
+  field through. A repeated `effort` field (any case) is read as the gateway
+  script's `field()` reads it, the last one in jq's object order
+  (`config.lastField`), never merged, so direct and gateway mode agree. Behind an
+  installed gateway, `make deploy` routes the saved `AI_CONNECTIONS_BEFORE_GATEWAY`:
+  mappings added to the base after the install need the provider `AI_CONNECTIONS`
+  passed to `make deploy` once. On the Responses API a reply's output items
+  (reasoning included) are replayed verbatim on the next tool round
+  (`chatMessage.items`), since a function call sent back without its reasoning item
+  is refused.
 - The conversation's tool loop also answers early (`timeRunsShort`, `timeShortNote`)
   when the run's deadline would not cover another round and the answer (at least
   `answerReserveMin` or twice its slowest call, plus `replyReserve`): a turn the
-  deadline cuts off posts nothing, and a retry starts over. Each model call's
-  duration and effort are logged ("converse model turn").
+  deadline cuts off posts nothing, and a retry starts over. A round's tool calls run
+  under a deadline that leaves the same reserve (`toolContext`); once it passes the
+  rest are skipped (`toolSkippedResult`, each call still answered) and the next round
+  answers. Each model call's duration and effort are logged ("converse model turn").
 - The conversation's tool loop is capped at `maxToolIterations` rounds
   (`internal/llm/converse.go`); the model's GitHub tools are in `internal/agent/tools.go`,
   and the whole-repository tools (`repo_checkout`/`repo_search`/`repo_list`/`repo_read`)

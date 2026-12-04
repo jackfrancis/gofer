@@ -94,6 +94,10 @@ data:
   # sent no effort, so leave out any model that refuses the parameter, e.g.
   #   {"endpoint":".../responses","models":["m"],"effort":{"m":{"medium":"medium","max":"high"}}}
   # To find what each model accepts: AI_TOKEN=... go run ./hack/effortprobe
+  # Behind the model gateway, `make deploy` routes the provider connections it saved
+  # at install (AI_CONNECTIONS_BEFORE_GATEWAY), not this value: if they predate the
+  # effort mappings, pass the provider AI_CONNECTIONS to make deploy once, e.g.
+  #   make deploy ... AI_CONNECTIONS="$(the value below)"
   #
   # Optional model gateway (docs/adr/0008-model-gateway.md): `make model-gateway-apply`
   # moves the key to agentgateway, sets AI_GATEWAY_URL here and rewrites these

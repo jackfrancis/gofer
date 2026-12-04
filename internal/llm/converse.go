@@ -66,9 +66,32 @@ func timeRunsShort(ctx context.Context, slowest time.Duration) bool {
 	if !ok {
 		return false
 	}
-	need := max(2*slowest, answerReserveMin) + replyReserve
-	return time.Until(deadline) < need
+	return time.Until(deadline) < answerNeed(slowest)
 }
+
+// answerNeed is the time a forced answer needs before the run's deadline: the answer
+// round (at least answerReserveMin, or twice the slowest model call so far) and
+// posting the reply.
+func answerNeed(slowest time.Duration) time.Duration {
+	return max(2*slowest, answerReserveMin) + replyReserve
+}
+
+// toolContext bounds a round's tool calls so they end while the answer still fits:
+// its deadline is the run's less answerNeed. Tools run one after another under it,
+// and once it passes the rest are skipped (toolSkippedResult), so one slow tool (a CI
+// search, a checkout) cannot spend the time the answer and its posting need. With no
+// run deadline it is ctx, uncancelled.
+func toolContext(ctx context.Context, slowest time.Duration) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, deadline.Add(-answerNeed(slowest)))
+}
+
+// toolSkippedResult is the result of a tool call left unrun because the round's time
+// for tools was spent: every call still gets a result, which the APIs require.
+const toolSkippedResult = "tool skipped: no time was left for it before the answer is due. Answer from what you have, and say what you could not verify."
 
 // toolBudgetNote tells the model its tool-round budget up front, so it plans its
 // lookups instead of discovering the ceiling by hitting it. Appended to the system
@@ -245,15 +268,25 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 		// Record the assistant's tool-call turn, then execute each call and feed
 		// the results back as tool messages for the next round.
 		msgs = append(msgs, msg)
+		toolCtx, cancelTools := toolContext(ctx, slowest)
 		for _, tc := range msg.ToolCalls {
+			if toolCtx.Err() != nil {
+				// The time for tools is spent: the next round answers (timeRunsShort).
+				if c.log != nil {
+					c.log.Info("converse tool call skipped: out of time", "name", tc.Function.Name)
+				}
+				msgs = append(msgs, chatMessage{Role: "tool", ToolCallID: tc.ID, Content: toolSkippedResult})
+				continue
+			}
 			if c.log != nil {
 				c.log.Info("converse tool call", "name", tc.Function.Name)
 			}
 			recordToolCall(ctx)
-			result, err := tools.Invoke(ctx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
+			result, err := tools.Invoke(toolCtx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 			if errors.Is(err, worklist.ErrSignInRequired) {
 				// The user's GitHub access is gone: that ends the turn, it is not a
 				// result for the model. The run posts a reconnect notice instead.
+				cancelTools()
 				return "", err
 			}
 			if err != nil {
@@ -261,6 +294,7 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 			}
 			msgs = append(msgs, chatMessage{Role: "tool", ToolCallID: tc.ID, Content: clampResult(result)})
 		}
+		cancelTools()
 		if i == maxToolIterations-1 {
 			// The next request is the forced final round: say so where the model will
 			// read it, right after the results it just asked for.

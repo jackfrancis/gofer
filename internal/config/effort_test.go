@@ -40,14 +40,16 @@ func TestLoadConnectionsEffort(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct{ conns, want string }{
-		"unknown model":  {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"b":{"max":"high"}}}]`, "not one of its models"},
-		"unknown level":  {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"low":"low"}}}]`, "names level"},
-		"empty value":    {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":""}}}]`, "lowercase word"},
-		"uppercase":      {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"High"}}}]`, "lowercase word"},
-		"space":          {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"hi gh"}}}]`, "lowercase word"},
-		"too long":       {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"` + strings.Repeat("h", maxEffortValue+1) + `"}}}]`, "lowercase word"},
-		"not an object":  {`[{"endpoint":"https://x/responses","models":["a"],"effort":"high"}]`, "not valid JSON"},
-		"value a number": {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":3}}}]`, "not valid JSON"},
+		"unknown model":                   {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"b":{"max":"high"}}}]`, "not one of its models"},
+		"unknown level":                   {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"low":"low"}}}]`, "names level"},
+		"empty value":                     {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":""}}}]`, "lowercase word"},
+		"uppercase":                       {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"High"}}}]`, "lowercase word"},
+		"space":                           {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"hi gh"}}}]`, "lowercase word"},
+		"too long":                        {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"` + strings.Repeat("h", maxEffortValue+1) + `"}}}]`, "lowercase word"},
+		"not an object":                   {`[{"endpoint":"https://x/responses","models":["a"],"effort":"high"}]`, "effort is not an object"},
+		"value a number":                  {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":3}}}]`, "effort is not an object"},
+		"last repeat bad":                 {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high"}},"Effort":5}]`, "effort is not an object"},
+		"last repeat names another model": {`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high"}},"effort":{"b":{"max":"high"}}}]`, "not one of its models"},
 	} {
 		if _, err := load(tc.conns); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want one mentioning %q", name, err, tc.want)
@@ -79,6 +81,29 @@ func TestShippedConnectionsEffort(t *testing.T) {
 			if e[EffortMedium] != "medium" || e[EffortMax] != want[m] {
 				t.Errorf("%s: efforts %v, want medium->medium, max->%s", m, e, want[m])
 			}
+		}
+	}
+}
+
+// Repeated effort fields (in any case) are read as the model-gateway script reads
+// them: the last one alone, never merged, so direct and gateway mode agree.
+func TestRepeatedEffortLastWins(t *testing.T) {
+	for name, conns := range map[string]string{
+		"case variants": `[{"endpoint":"https://x/responses","models":["a","b"],"effort":{"a":{"max":"high"}},"Effort":{"b":{"max":"xhigh"}}}]`,
+		"exact repeat":  `[{"endpoint":"https://x/responses","models":["a","b"],"effort":{"a":{"max":"high"}},"effort":{"b":{"max":"xhigh"}}}]`,
+		"earlier bad":   `[{"endpoint":"https://x/responses","models":["a","b"],"EFFORT":5,"effort":{"b":{"max":"xhigh"}}}]`,
+		// jq keeps "effort" first (its later value) and "Effort" last: Effort wins.
+		"repeat around a variant": `[{"endpoint":"https://x/responses","models":["a","b"],"effort":{"a":{"max":"high"}},"Effort":{"b":{"max":"xhigh"}},"effort":{"a":{"max":"low"}}}]`,
+	} {
+		got, err := LoadConnections(env(map[string]string{"AI_TOKEN": "t", "AI_CONNECTIONS": conns}))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if e := got[0].Efforts("a"); e != nil {
+			t.Errorf("%s: a's efforts = %v, want none (an earlier field is replaced, not merged)", name, e)
+		}
+		if e := got[0].Efforts("b"); e[EffortMax] != "xhigh" {
+			t.Errorf("%s: b's efforts = %v, want max->xhigh", name, e)
 		}
 	}
 }

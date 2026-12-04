@@ -115,3 +115,90 @@ func TestTimeRunsShort(t *testing.T) {
 		t.Fatal("2m left, a 1m slowest call: 2m10s needed, short")
 	}
 }
+
+// slowToolBox's tool runs until its context ends, as a CI search can, and records
+// each call it ran.
+type slowToolBox struct {
+	mu  sync.Mutex
+	ran []string
+}
+
+func (s *slowToolBox) Definitions() []worklist.ToolDef { return (&fakeToolBox{}).Definitions() }
+
+func (s *slowToolBox) Invoke(ctx context.Context, name string, _ json.RawMessage) (string, error) {
+	s.mu.Lock()
+	s.ran = append(s.ran, name)
+	s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-time.After(30 * time.Second):
+		return "too late", nil
+	}
+}
+
+// A slow tool cannot spend the time the answer needs: tool calls run under a deadline
+// that leaves the answer reserve, the round's remaining calls are skipped once it
+// passes (each still answered, as the API requires), and the next round answers.
+func TestSlowToolLeavesTimeToAnswer(t *testing.T) {
+	shrinkReserves(t, 400*time.Millisecond, 100*time.Millisecond)
+	var (
+		mu     sync.Mutex
+		rounds []string
+		gotIDs []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ToolChoice string `json:"tool_choice"`
+			Messages   []struct {
+				Role       string `json:"role"`
+				ToolCallID string `json:"tool_call_id"`
+				Content    string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		rounds = append(rounds, req.ToolChoice)
+		for _, m := range req.Messages {
+			if m.Role == "tool" {
+				gotIDs = append(gotIDs, m.ToolCallID+": "+m.Content)
+			}
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if req.ToolChoice == "none" {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"what I found"}}]}`))
+			return
+		}
+		call := func(id string) map[string]any {
+			return map[string]any{"id": id, "type": "function", "function": map[string]any{"name": "github_read_file", "arguments": `{"path":"a"}`}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{
+			"tool_calls": []any{call("c1"), call("c2")},
+		}}}})
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	tools := &slowToolBox{}
+	c := NewConverser(Config{Endpoint: srv.URL + "/chat/completions", Model: "m", Token: "t"})
+	reply, err := c.Reply(ctx, worklist.WorkItem{ID: "i"}, "", "", nil, "review this", tools)
+	if err != nil {
+		t.Fatalf("Reply: %v (the slow tool spent the answer's time)", err)
+	}
+	if !strings.HasPrefix(reply, "what I found") || !strings.HasSuffix(reply, timeShortNote) {
+		t.Fatalf("reply = %q, want the gathered answer marked as cut short", reply)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(rounds) != 2 || rounds[1] != "none" {
+		t.Fatalf("rounds = %v, want a tool round then a forced answer", rounds)
+	}
+	if len(tools.ran) != 1 {
+		t.Fatalf("ran %d tool calls, want only the first (the second skipped)", len(tools.ran))
+	}
+	if len(gotIDs) != 2 || !strings.HasPrefix(gotIDs[0], "c1: tool error") || !strings.HasPrefix(gotIDs[1], "c2: "+toolSkippedResult) {
+		t.Fatalf("tool results = %q, want c1's deadline error and c2 skipped", gotIDs)
+	}
+}

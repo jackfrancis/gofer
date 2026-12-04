@@ -110,6 +110,12 @@ type chatMessage struct {
 	// raw is the unparsed response body, retained for diagnostics when a tool-call
 	// turn does not parse as expected (unexported -> never serialized).
 	raw []byte
+	// items are a Responses API reply's output items, verbatim and in order
+	// (reasoning, message, function_call, ...). When this turn is replayed on the next
+	// round, the Responses translation sends them as they came instead of rebuilding
+	// the function calls: a reasoning model's reasoning item must accompany its
+	// function calls on the follow-up, or the provider refuses it. Never serialized.
+	items []json.RawMessage
 }
 
 // chatToolCall is one tool invocation the model requested.
