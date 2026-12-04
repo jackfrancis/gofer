@@ -412,12 +412,16 @@ the old one, as above) only when the old gofer serves the data you chose:
   Take a snapshot in the new cluster. Its name comes from the backup job that took it
   (`make snapshot` names the job, and the job logs `snapshot ready` with the
   snapshot's name), never from the newest snapshot in the namespace, which another
-  could be. Check it is gofer's data volume's and ready, then read its handle:
+  could be. The job retries once in a new pod, so read the pod of that job that
+  succeeded. Check it is gofer's data volume's and ready, then read its handle:
 
   ```sh
   out=$(make snapshot KUBECONFIG=$KC) && printf '%s\n' "$out" &&
     job=$(sed -n 's/^job \(gofer-snapshot-manual-[0-9]*\) started.*/\1/p' <<<"$out") && [ -n "$job" ] &&
-    snap=$(kubectl --kubeconfig $KC -n gofer logs "job/$job" --all-containers |
+    uid=$(kubectl --kubeconfig $KC -n gofer get job "$job" -o jsonpath='{.metadata.uid}') && [ -n "$uid" ] &&
+    pod=$(kubectl --kubeconfig $KC -n gofer get pods -l batch.kubernetes.io/controller-uid="$uid" \
+      --field-selector=status.phase=Succeeded -o jsonpath='{.items[0].metadata.name}') && [ -n "$pod" ] &&
+    snap=$(kubectl --kubeconfig $KC -n gofer logs "$pod" -c snapshot |
       jq -rR 'fromjson? | select(.msg == "snapshot ready") | .snapshot') && [ -n "$snap" ] &&
     [ "$(kubectl --kubeconfig $KC -n gofer get volumesnapshot "$snap" \
       -o jsonpath='{.spec.source.persistentVolumeClaimName} {.status.readyToUse}')" = "data-gofer-0 true" ] &&
