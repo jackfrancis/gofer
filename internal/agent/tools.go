@@ -105,6 +105,12 @@ func (t *githubToolBox) Definitions() []worklist.ToolDef {
 // the model. Unknown tools and malformed arguments return an error, which the
 // converser relays to the model as a tool error.
 func (t *githubToolBox) Invoke(ctx context.Context, name string, args json.RawMessage) (string, error) {
+	if worklist.AnswerReserved(ctx) {
+		// The converser's tool deadline already leaves the answer's time: the CI log
+		// fetches spend up to it rather than reserving again (checkouts check the
+		// mark themselves, checkoutBudget).
+		ctx = prow.WithoutReserve(ctx)
+	}
 	if out, ok, err := t.invokeRepoTool(ctx, name, args); ok {
 		return out, err
 	}

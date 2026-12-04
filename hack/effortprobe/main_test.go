@@ -123,8 +123,17 @@ func TestProbeRequiresAnAnswer(t *testing.T) {
 			t.Errorf("%s: counted as an answer", name)
 		}
 	}
-	if why := answered([]byte(`{"choices":[{"message":{"content":"ok"}}]}`), false); why != "" {
-		t.Errorf("a chat answer was refused: %s", why)
+	for _, body := range []string{
+		`{"choices":[{"message":{"content":"ok"}}]}`,
+		// Copilot can split one turn across choices: text in a later one is an answer.
+		`{"choices":[{"message":{"content":""}},{"message":{"content":"ok"}}]}`,
+	} {
+		if why := answered([]byte(body), false); why != "" {
+			t.Errorf("%s: a chat answer was refused: %s", body, why)
+		}
+	}
+	if answered([]byte(`{"choices":[{"message":{"content":" "}},{"message":{"content":""}}]}`), false) == "" {
+		t.Error("choices with no text counted as an answer")
 	}
 }
 

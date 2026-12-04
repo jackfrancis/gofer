@@ -93,6 +93,24 @@ func (r *repoCheckouts) Close() {
 
 // get returns the checkout of repo at ref, creating it on first use. fresh reports
 // whether this call did the download.
+// checkoutBudget is how long one checkout may take under ctx: checkoutTimeout, cut to
+// the time left before ctx's deadline less checkoutTimeReserve, the answer's time; or
+// less nothing when ctx already leaves it (worklist.AnswerReserved, the converser's
+// tool deadline), which would count it twice. Zero or less: no time for one.
+func checkoutBudget(ctx context.Context) time.Duration {
+	timeout := checkoutTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		reserve := checkoutTimeReserve
+		if worklist.AnswerReserved(ctx) {
+			reserve = 0
+		}
+		if left := time.Until(dl) - reserve; left < timeout {
+			timeout = left
+		}
+	}
+	return timeout
+}
+
 func (r *repoCheckouts) get(ctx context.Context, repo, ref string) (c *repoCheckout, fresh bool, err error) {
 	if repo == "" {
 		return nil, false, fmt.Errorf("repo is required")
@@ -119,12 +137,7 @@ func (r *repoCheckouts) get(ctx context.Context, repo, ref string) (c *repoCheck
 	if len(r.trees)-len(have) >= maxFailedCheckouts {
 		return nil, false, fmt.Errorf("too many failed checkout attempts in this answer; use github_read_file, or answer from what you have")
 	}
-	timeout := checkoutTimeout
-	if dl, ok := ctx.Deadline(); ok {
-		if left := time.Until(dl) - checkoutTimeReserve; left < timeout {
-			timeout = left
-		}
-	}
+	timeout := checkoutBudget(ctx)
 	if timeout <= 0 {
 		// Not remembered: this is about the clock, not about the repository.
 		return nil, false, fmt.Errorf("not enough time left in this run to check out a repository; answer from what you have")

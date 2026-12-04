@@ -50,3 +50,20 @@ func EffortFrom(ctx context.Context) string {
 	}
 	return level
 }
+
+type answerReservedKey struct{}
+
+// WithAnswerReserved marks ctx as one whose deadline already leaves the time a turn's
+// answer needs (the converser's tool deadline): a tool running under it may spend up
+// to that deadline, and reserves nothing more for the answer, which would count the
+// reserve twice.
+func WithAnswerReserved(ctx context.Context) context.Context {
+	return context.WithValue(ctx, answerReservedKey{}, true)
+}
+
+// AnswerReserved reports whether ctx's deadline already leaves the answer's time
+// (WithAnswerReserved).
+func AnswerReserved(ctx context.Context) bool {
+	v, _ := ctx.Value(answerReservedKey{}).(bool)
+	return v
+}

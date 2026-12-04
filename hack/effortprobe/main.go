@@ -225,10 +225,14 @@ func answered(body []byte, responses bool) string {
 	if c.Error != nil {
 		return "error " + c.Error.Message
 	}
-	if len(c.Choices) == 0 || strings.TrimSpace(c.Choices[0].Message.Content) == "" {
-		return "no answer text"
+	// Copilot can split one assistant turn across choices, and gofer's transport
+	// reads them all: any choice with text is an answer.
+	for _, ch := range c.Choices {
+		if strings.TrimSpace(ch.Message.Content) != "" {
+			return ""
+		}
 	}
-	return ""
+	return "no answer text"
 }
 
 func report(endpoint, model string, rs []result) {

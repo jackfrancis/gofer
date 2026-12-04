@@ -79,14 +79,16 @@ func answerNeed(slowest time.Duration) time.Duration {
 // toolContext bounds a round's tool calls so they end while the answer still fits:
 // its deadline is the run's less answerNeed. Tools run one after another under it,
 // and once it passes the rest are skipped (toolSkippedResult), so one slow tool (a CI
-// search, a checkout) cannot spend the time the answer and its posting need. With no
-// run deadline it is ctx, uncancelled.
+// search, a checkout) cannot spend the time the answer and its posting need. It is
+// marked worklist.WithAnswerReserved, so a tool that keeps a reserve of its own for
+// the answer (a checkout, a CI log fetch) spends up to this deadline instead of
+// reserving again. With no run deadline it is ctx, uncancelled and unmarked.
 func toolContext(ctx context.Context, slowest time.Duration) (context.Context, context.CancelFunc) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		return context.WithCancel(ctx)
 	}
-	return context.WithDeadline(ctx, deadline.Add(-answerNeed(slowest)))
+	return context.WithDeadline(worklist.WithAnswerReserved(ctx), deadline.Add(-answerNeed(slowest)))
 }
 
 // toolSkippedResult is the result of a tool call left unrun because the round's time

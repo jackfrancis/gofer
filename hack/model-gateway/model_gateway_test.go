@@ -1113,6 +1113,12 @@ func TestValidatorMatchesLoadConnections(t *testing.T) {
 		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"b":{"max":"high"}},"effort":{"a":{"max":"high"}}}]`,
 		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high"}},"Effort":{"b":{"max":"high"}},"effort":{"a":{"max":"low"}}}]`,
 		`[{"endpoint":"https://x/responses","models":["a"],"Effort":{"b":{"max":"high"}},"effort":{"a":{"max":"high"}},"Effort":{"a":{"max":"low"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":5,"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high","max":5}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":"high","a":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high"},"a":"high"}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"b":{"max":"high"},"b":null}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"low":"x","max":"high"},"a":{"max":"high"}}}]`,
 		`[{"endpoint":"https://x/responses","models":["a"]`,
 		`  `,
 	} {

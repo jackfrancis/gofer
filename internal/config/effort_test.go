@@ -92,6 +92,8 @@ func TestRepeatedEffortLastWins(t *testing.T) {
 		"case variants": `[{"endpoint":"https://x/responses","models":["a","b"],"effort":{"a":{"max":"high"}},"Effort":{"b":{"max":"xhigh"}}}]`,
 		"exact repeat":  `[{"endpoint":"https://x/responses","models":["a","b"],"effort":{"a":{"max":"high"}},"effort":{"b":{"max":"xhigh"}}}]`,
 		"earlier bad":   `[{"endpoint":"https://x/responses","models":["a","b"],"EFFORT":5,"effort":{"b":{"max":"xhigh"}}}]`,
+		// A repeated nested key keeps its last value, whatever an earlier one was.
+		"nested repeat": `[{"endpoint":"https://x/responses","models":["a","b"],"effort":{"b":{"max":5,"max":"xhigh"},"a":{"max":"high"},"a":null}}]`,
 		// jq keeps "effort" first (its later value) and "Effort" last: Effort wins.
 		"repeat around a variant": `[{"endpoint":"https://x/responses","models":["a","b"],"effort":{"a":{"max":"high"}},"Effort":{"b":{"max":"xhigh"}},"effort":{"a":{"max":"low"}}}]`,
 	} {

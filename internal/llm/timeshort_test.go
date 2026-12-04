@@ -202,3 +202,49 @@ func TestSlowToolLeavesTimeToAnswer(t *testing.T) {
 		t.Fatalf("tool results = %q, want c1's deadline error and c2 skipped", gotIDs)
 	}
 }
+
+// ctxToolBox records the context its tool ran under.
+type ctxToolBox struct {
+	reserved bool
+	deadline time.Time
+	has      bool
+}
+
+func (c *ctxToolBox) Definitions() []worklist.ToolDef { return (&fakeToolBox{}).Definitions() }
+
+func (c *ctxToolBox) Invoke(ctx context.Context, _ string, _ json.RawMessage) (string, error) {
+	c.reserved = worklist.AnswerReserved(ctx)
+	c.deadline, c.has = ctx.Deadline()
+	return "file body", nil
+}
+
+// Tools run under the reserved deadline and are told so (worklist.AnswerReserved),
+// so a tool with a reserve of its own does not count the answer's time twice. With no
+// run deadline they are neither bounded nor marked.
+func TestToolsRunUnderTheMarkedToolDeadline(t *testing.T) {
+	shrinkReserves(t, 10*time.Second, 5*time.Second)
+	srv, _ := toolHungryServer(t, 0)
+	c := NewConverser(Config{Endpoint: srv.URL + "/chat/completions", Model: "m", Token: "t"})
+
+	runEnd := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithDeadline(context.Background(), runEnd)
+	defer cancel()
+	tools := &ctxToolBox{}
+	if _, err := c.Reply(ctx, worklist.WorkItem{ID: "i"}, "", "", nil, "q", tools); err != nil {
+		t.Fatal(err)
+	}
+	if !tools.reserved || !tools.has {
+		t.Fatalf("tool context: reserved=%v deadline=%v, want both", tools.reserved, tools.has)
+	}
+	if want := runEnd.Add(-15 * time.Second); tools.deadline.After(want.Add(time.Second)) || tools.deadline.Before(want.Add(-time.Second)) {
+		t.Fatalf("tool deadline %v, want the run's less the 15s answer need (%v)", tools.deadline, want)
+	}
+
+	tools = &ctxToolBox{}
+	if _, err := c.Reply(context.Background(), worklist.WorkItem{ID: "i"}, "", "", nil, "q", tools); err != nil {
+		t.Fatal(err)
+	}
+	if tools.reserved || tools.has {
+		t.Fatalf("with no run deadline: reserved=%v deadline=%v, want neither", tools.reserved, tools.has)
+	}
+}

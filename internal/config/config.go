@@ -378,6 +378,14 @@ func LoadConnections(getenv func(string) string) ([]AIConnection, error) {
 		if !ok {
 			continue
 		}
+		// Inside the effort object a repeated key keeps its last value, as jq reads
+		// it: decoded untyped first (a later value replaces an earlier one, whatever
+		// its type), so a value jq never sees cannot fail the typed decode.
+		var untyped any
+		if err := json.Unmarshal(v, &untyped); err != nil {
+			return nil, fmt.Errorf("AI_CONNECTIONS[%d]: effort: %w", i, err)
+		}
+		v, _ = json.Marshal(untyped)
 		if err := json.Unmarshal(v, &conns[i].Effort); err != nil {
 			return nil, fmt.Errorf("AI_CONNECTIONS[%d]: effort is not an object of models, each an object of levels to strings: %w", i, err)
 		}

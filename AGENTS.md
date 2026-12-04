@@ -1656,7 +1656,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   the reasoning grows; `internal/modelgateway`'s test checks the gateway passes the
   field through. A repeated `effort` field (any case) is read as the gateway
   script's `field()` reads it, the last one in jq's object order
-  (`config.lastField`), never merged, so direct and gateway mode agree. Behind an
+  (`config.lastField`), never merged, and inside it a repeated key keeps its last
+  value (decoded untyped first), so direct and gateway mode agree. Behind an
   installed gateway, `make deploy` routes the saved `AI_CONNECTIONS_BEFORE_GATEWAY`:
   mappings added to the base after the install need the provider `AI_CONNECTIONS`
   passed to `make deploy` once. On the Responses API a reply's output items
@@ -1669,7 +1670,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   deadline cuts off posts nothing, and a retry starts over. A round's tool calls run
   under a deadline that leaves the same reserve (`toolContext`); once it passes the
   rest are skipped (`toolSkippedResult`, each call still answered) and the next round
-  answers. Each model call's duration and effort are logged ("converse model turn").
+  answers. That context is marked `worklist.WithAnswerReserved`, so a tool with a
+  reserve of its own (a checkout, `checkoutBudget`; a CI log fetch, through
+  `prow.WithoutReserve`) spends up to it rather than reserving the answer's time
+  twice. Each model call's duration and effort are logged ("converse model turn").
 - The conversation's tool loop is capped at `maxToolIterations` rounds
   (`internal/llm/converse.go`); the model's GitHub tools are in `internal/agent/tools.go`,
   and the whole-repository tools (`repo_checkout`/`repo_search`/`repo_list`/`repo_read`)

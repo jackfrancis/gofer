@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"github.com/jackfrancis/gofer/internal/worklist"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -276,6 +277,39 @@ func TestRepoToolsRespectRunDeadline(t *testing.T) {
 	// Not remembered as a failure of the repository: with time, it works.
 	if out := invoke(t, box, "repo_checkout", `{"ref":"v1.2.3"}`); !strings.Contains(out, "Checked out o/r@v1.2.3") {
 		t.Errorf("checkout after deadline refusal:\n%s", out)
+	}
+}
+
+// Under the converser's tool deadline, which already leaves the answer's time
+// (worklist.AnswerReserved), a checkout spends up to that deadline instead of
+// reserving the answer's time a second time: the same short deadline that refuses an
+// unmarked checkout lets a marked one download.
+func TestRepoCheckoutUnderTheToolDeadlineReservesOnce(t *testing.T) {
+	srv, downloads := repoServer(t, repoFiles)
+	defer srv.Close()
+	box := repoBox(t, srv)
+	ctx, cancel := context.WithTimeout(worklist.WithAnswerReserved(context.Background()), checkoutTimeReserve-time.Second)
+	defer cancel()
+	out, err := box.Invoke(ctx, "repo_checkout", json.RawMessage(`{"ref":"v1.2.3"}`))
+	if err != nil || !strings.Contains(out, "Checked out o/r@v1.2.3") {
+		t.Fatalf("checkout under the tool deadline: %v\n%s", err, out)
+	}
+	if downloads.Load() != 1 {
+		t.Fatalf("downloads = %d, want 1", downloads.Load())
+	}
+}
+
+func TestCheckoutBudget(t *testing.T) {
+	if got := checkoutBudget(context.Background()); got != checkoutTimeout {
+		t.Fatalf("no deadline: %v, want %v", got, checkoutTimeout)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	if got := checkoutBudget(ctx); got > time.Minute+time.Second || got < time.Minute-time.Second {
+		t.Fatalf("3m left, unmarked: %v, want about 1m (3m less the 2m reserve)", got)
+	}
+	if got := checkoutBudget(worklist.WithAnswerReserved(ctx)); got < 3*time.Minute-time.Second {
+		t.Fatalf("3m left, already reserved: %v, want about 3m", got)
 	}
 }
 
