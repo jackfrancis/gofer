@@ -392,14 +392,18 @@ Wired on the web-tier side; they define what a runtime must respect:
   if an installed model gateway's template does not require `runAsNonRoot`
   (`model-gateway.sh preflight` / `pod-security`: `make model-gateway-apply ...
   AI_TOKEN=` updates it, keeping its key). On namespaces gofer does not own
-  (`cert-manager`, `traefik`) set only the three labels (`INGRESS_POD_SECURITY`,
-  before Helm in `install-ingress`, and alone as `make ingress-pod-security`), never
-  apply a Namespace manifest, which would drop an administrator's labels and
-  annotations. The
-  runtime's pods are AEI's (`<app>-runtime`); AEI labels that namespace `restricted`
-  only when it creates it (agent-execution-interface#35), so an existing
-  `gofer-runtime` needs a one-time label (README, "Pod Security"). Their size and
-  scratch space come from AEI's class (README, AKS example).
+  (`cert-manager`, `traefik`) set only the three labels on an existing one, and put
+  them in the create request of a missing one (`INGRESS_POD_SECURITY`, before Helm,
+  which runs without `--create-namespace`, in `install-ingress`, and alone as
+  `make ingress-pod-security`); never apply a Namespace manifest, which would drop
+  an administrator's labels and annotations. The runtime's pods are AEI's
+  (`<app>-runtime`); AEI labels that namespace `restricted`, and hands its egress to
+  AEI (`agents.x-k8s.io/runtime-egress=aei`, which AEI's metadata-blocking egress
+  policy needs), only when it creates it (agent-execution-interface#35). So an
+  existing `gofer-runtime` needs a one-time Pod Security label, and its egress is the
+  administrator's choice; never add the egress label unconditionally (README, "Pod
+  Security"). Their size and scratch space come from AEI's class (README, AKS
+  example).
 - gofer imports no client-go and no provider. The runtime socket is the
   `ingest.Dispatcher` interface; `cmd/server` wires `aei.Dispatcher`, and
   `NoopDispatcher` remains as the reference no-op (used by tests).

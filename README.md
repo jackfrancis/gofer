@@ -302,8 +302,9 @@ runs non-root, with seccomp `RuntimeDefault`, no privilege escalation and every
 capability dropped. Every gofer workload meets it. `deploy` and `dev-secrets` apply
 the namespace from `deploy/k8s/base/namespace.yaml`, labels included, and refuse a
 `KUBE_NS` naming any other namespace before changing anything. Before either chart
-installs, `make install-ingress` creates `cert-manager` and `traefik` if missing and
-sets the same three labels on them, touching no other label or annotation. Labelling
+installs, `make install-ingress` creates `cert-manager` and `traefik` with the same
+three labels when they are missing, or sets just those labels on existing ones,
+touching no other label or annotation. Labelling
 a namespace never evicts a running pod; it applies to every pod created there
 afterwards. When upgrading an install made before this:
 
@@ -342,6 +343,33 @@ afterwards. When upgrading an install made before this:
 
   A run namespace an administrator named in the provider class is never AEI's to
   label; label it the same way.
+
+  That label is Pod Security only. Egress is a separate choice: AEI's
+  NetworkPolicy that keeps run pods off the cloud instance metadata endpoint
+  (`aei-runtime-egress`, which blocks 169.254.169.254, where a pod could take the
+  node's cloud credentials) is kept only in a namespace whose egress is AEI's,
+  labelled `agents.x-k8s.io/runtime-egress=aei`. AEI sets that on a namespace it
+  creates, but an existing `gofer-runtime` lacks it, so it gets no such policy and
+  can pass the check above unprotected. Decide which applies (AEI's README covers
+  the details):
+
+  - **Hand egress to AEI** when nothing else restricts egress there (no other
+    NetworkPolicy or policy-engine rule governing it). Egress allow rules add up, so
+    AEI's allow-all-but-metadata policy would widen any restriction already there,
+    and with the label any other NetworkPolicy governing egress there stops the
+    namespace's runs.
+
+    ```sh
+    kubectl --kubeconfig <file> label namespace gofer-runtime agents.x-k8s.io/runtime-egress=aei
+    ```
+
+    After the next run, `kubectl --kubeconfig <file> -n gofer-runtime get
+    networkpolicy aei-runtime-egress` shows AEI's policy.
+  - **Keep your own egress policy**, leaving the label off, and confirm that it
+    blocks the metadata endpoint: a request from a pod in `gofer-runtime` to
+    `http://169.254.169.254/` should time out.
+
+  Either way the cluster needs a NetworkPolicy engine, or no policy is enforced.
 
 ### Example: AKS, end to end
 

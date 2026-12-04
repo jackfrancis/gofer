@@ -566,7 +566,7 @@ install-ingress: deploy-target
 	@# admission covers the installation itself, even one that stops part-way.
 	@$(INGRESS_POD_SECURITY)
 	$(HELM) upgrade --install cert-manager cert-manager --repo https://charts.jetstack.io \
-		--version $(CERT_MANAGER_CHART_VERSION) --namespace cert-manager --create-namespace \
+		--version $(CERT_MANAGER_CHART_VERSION) --namespace cert-manager \
 		--set crds.enabled=true --wait --timeout 5m
 	jq -n --arg a "$(INGRESS_SERVICE_ANNOTATIONS)" '{ \
 		ingressClass: {enabled: true, isDefaultClass: false, name: "traefik"}, \
@@ -575,22 +575,28 @@ install-ingress: deploy-target
 			if ($$t | test("=")) then . + [$$t] else .[:-1] + [.[-1] + "," + $$t] end) \
 			| map({key: (split("=")[0]), value: (split("=")[1:] | join("="))}) | from_entries)}}' | \
 		$(HELM) upgrade --install traefik traefik --repo https://traefik.github.io/charts \
-			--version $(TRAEFIK_CHART_VERSION) --namespace traefik --create-namespace \
+			--version $(TRAEFIK_CHART_VERSION) --namespace traefik \
 			--values - --wait --timeout 5m
 	@echo "ingress installed. Its address (point the DNS name / TLS_HOST at it):"
 	@$(KUBECTL) -n traefik get service traefik -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}{"\n"}'
 
-# The Pod Security "restricted" labels, and the ingress namespaces' step: create a
-# missing namespace, then set only those three labels. Never apply a Namespace
-# manifest over an existing one: a client-side apply would drop labels and
-# annotations an administrator's earlier apply set (namespace selectors use them).
-# Both charts' pods meet "restricted" at the pinned chart versions.
+# The Pod Security "restricted" labels, and the ingress namespaces' step: a missing
+# namespace is created with the labels in its create request (a cluster may refuse a
+# namespace created without them); an existing one gets only those three labels set.
+# Never apply a Namespace manifest over an existing one: a client-side apply would
+# drop labels and annotations an administrator's earlier apply set (namespace
+# selectors use them). Both charts' pods meet "restricted" at the pinned chart
+# versions. Helm runs without --create-namespace, so it never creates one unlabelled.
 PSA_RESTRICTED_LABELS = pod-security.kubernetes.io/enforce=restricted \
 	pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
 INGRESS_POD_SECURITY = for ns in cert-manager traefik; do \
 		found=$$($(KUBECTL) get namespace $$ns --ignore-not-found -o name) || { echo "ERROR: could not read namespace $$ns."; exit 1; }; \
-		[ -n "$$found" ] || $(KUBECTL) create namespace $$ns || exit 1; \
-		$(KUBECTL) label namespace $$ns --overwrite $(PSA_RESTRICTED_LABELS) || exit 1; \
+		if [ -n "$$found" ]; then \
+			$(KUBECTL) label namespace $$ns --overwrite $(PSA_RESTRICTED_LABELS) || exit 1; \
+		else \
+			$(KUBECTL) create namespace $$ns --dry-run=client -o yaml | \
+				$(KUBECTL) label --local -f - $(PSA_RESTRICTED_LABELS) -o yaml | $(KUBECTL) create -f - || exit 1; \
+		fi; \
 	done
 
 # The same step alone, for an ingress installed before gofer enforced Pod Security:
