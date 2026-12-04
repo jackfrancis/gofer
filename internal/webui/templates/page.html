@@ -714,7 +714,7 @@
 {{end}}
 {{/* A referenced issue or pull request that is not on the radar, attached to the item that references it: what enrich last read of it (worklist.RefSummary), read-only, with no score and no controls. Its link is built from its repository and number. */}}
 {{define "refItem"}}{{with .Item}}
-        {{/* Keyed by the item it is attached to and the item it names, so a background swap (reload.js) matches each with its own new render. */}}<div class="zz-item zz-item--attached zz-item--context" data-key="ref-{{$.Attached}}-{{.GitHub.Repo}}#{{.GitHub.Number}}">
+        {{/* The id its tracked copy carries (copyAnchor: the item it names, in the item it is attached to), so a background swap (reload.js) matches each with its own new render, and with its tracked copy once it joins the radar. */}}<div class="zz-item zz-item--attached zz-item--context" id="{{copyAnchor .ID $.Attached}}">
           <div class="zz-item-head">
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a></div>
           </div>

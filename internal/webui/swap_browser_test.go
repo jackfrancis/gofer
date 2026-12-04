@@ -331,12 +331,12 @@ func TestRadarSwapInBrowser(t *testing.T) {
 	unreviewed.Thread = nil // so Review all PRs offers it
 	// parent references o/r#9 (read-only: not on the radar); after the refresh it
 	// references o/r#8 first too.
-	parent := func(nums ...int) worklist.WorkItem {
+	parent := func(repo string, nums ...int) worklist.WorkItem {
 		it := pr("o/r", 1, "Parent", 0.9)
 		refs := &worklist.RefList{}
 		for _, n := range nums {
-			refs.Refs = append(refs.Refs, worklist.RefKey{Repo: "o/r", Number: n})
-			it.GitHub.RefInfo = append(it.GitHub.RefInfo, worklist.RefSummary{Repo: "o/r", Number: n, Type: worklist.TypeIssue,
+			refs.Refs = append(refs.Refs, worklist.RefKey{Repo: repo, Number: n})
+			it.GitHub.RefInfo = append(it.GitHub.RefInfo, worklist.RefSummary{Repo: repo, Number: n, Type: worklist.TypeIssue,
 				Title: fmt.Sprintf("Context %d", n), State: "open"})
 		}
 		it.GitHub.CommentRefs = refs
@@ -587,8 +587,8 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the comment box being typed in stays put", window.scrollY === y && Math.abs(ta.getBoundingClientRect().top - at) < 1 && document.activeElement === ta);`,
 	}, {
 		name:   "a focused reference keeps its own row",
-		before: browserPage{items: []worklist.WorkItem{parent(9)}},
-		after:  browserPage{items: []worklist.WorkItem{parent(8, 9)}},
+		before: browserPage{items: []worklist.WorkItem{parent("o/r", 9)}},
+		after:  browserPage{items: []worklist.WorkItem{parent("o/r", 8, 9)}},
 		js: `
 			var refs = function () { return T.all(".zz-item--context .zz-meta > span:first-child").map(function (e) { return e.textContent.trim(); }).join(","); };
 			T.expect("the reference shows", refs() === "o/r #9");
@@ -597,6 +597,26 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("a refresh swaps the radar", await T.swapped(8000));
 			T.expect("each reference shows once, in order", refs() === "o/r #8,o/r #9");
 			T.expect("the focused link stays focused, on its own reference", document.activeElement === link && /Context 9/.test(link.textContent));`,
+	}, {
+		name: "a reference joining the radar stays one row",
+		// The reference is written O/R; the tracked item's ID says o/r.
+		before: browserPage{items: []worklist.WorkItem{parent("O/R", 9)}},
+		after:  browserPage{items: []worklist.WorkItem{parent("O/R", 9), pr("o/r", 9, "Context 9 tracked", 0.5)}},
+		js: `
+			var inRefs = function () {
+				return T.all('[data-key="group-github:o/r#1"] .zz-refs .zz-item').filter(function (r) { return /o\/r #9/i.test(r.querySelector(".zz-meta").textContent); });
+			};
+			var link = T.q(".zz-item--context .zz-title a"); link.focus();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("the parent shows the reference once", inRefs().length === 1);
+			T.expect("the focused link stays focused", document.activeElement === link);
+			link.blur();
+			T.expect("letting go catches up", await T.swapped(8000));
+			var rows = inRefs();
+			T.expect("the reference is now its tracked copy, once", rows.length === 1 && !rows[0].classList.contains("zz-item--context") && !!rows[0].querySelector(".zz-discuss"));
+			T.expect("and has its own row on the radar", !!T.q('[data-key="group-github:o/r#9"]'));
+			T.expect("no id repeats", T.noDupIds());`,
 	}}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {

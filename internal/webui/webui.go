@@ -1062,9 +1062,13 @@ func itemAnchor(id string) string {
 }
 
 // copyAnchor is the HTML id of the copy of the item's row attached to the references
-// of item via: an item is attached at most once to each parent, so it is unique.
+// of item via: an item is attached at most once to each parent, so it is unique. A
+// reference shown read-only (not on the radar) carries the same id as its tracked
+// copy once it joins the radar, so a background swap (reload.js) takes one for the
+// other; the read-only one names the item as the reference wrote it, so the id
+// ignores case, as GitHub repository names do (worklist.RefIndexKey).
 func copyAnchor(id, via string) string {
-	return itemAnchor(id) + "-in-" + hex.EncodeToString([]byte(via))
+	return itemAnchor(worklist.RefIndexKey(id)) + "-in-" + hex.EncodeToString([]byte(via))
 }
 
 // refreshControl is an item's refresh button (the "refreshItem" template): the item,
