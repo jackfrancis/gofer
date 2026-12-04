@@ -956,7 +956,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`mustWait`, checked again right before the swap, after the label stylesheet
   loads; a swap that waits drops that stylesheet), so a kept bulk form never posts,
   and a kept filter menu never shows, another selection than the rest of the page.
-  Body attributes follow each swap. `data-swap-keep` islands (the title search, the bulk
+  Body attributes follow each swap. `internal/webui/swap_browser_test.go` holds the
+  swap to all of this in headless Chrome (no Go dependency: `--virtual-time-budget`
+  and `--dump-dom`): each scenario renders the radar before and after a refresh with
+  the real handler, an injected script acts as the user and records expectations,
+  and Go reads them back. Add a scenario there for any change to the swap or to what
+  the radar renders that the swap must keep consistent; reverting a fix should fail
+  one. `data-swap-keep` islands (the title search, the bulk
   comment box, whose scripts hold references to them) are never replaced; a
   `data-swap-sync` field in one (the comment's one-time key, not on a comment
   offered back) takes the new render's value while the island holds nothing typed.
@@ -1768,7 +1774,8 @@ Wired on the web-tier side; they define what a runtime must respect:
 
 ```
 make build   # go build ./...
-make test    # go test ./...
+make test    # go test ./... (the radar swap's browser tests skip without Chrome)
+make browser-test  # those browser tests, required: fails without Chrome or Chromium (GOFER_CHROME)
 make run     # run the web tier alone (local UI/OAuth; dispatch needs an aei-controller)
 make genkey  # an Ed25519 keypair for local runs (in-cluster, AEI's public key is used)
 make dev-up  # deploy web + runtime images and the AgentApp to kind (AEI must be installed first)

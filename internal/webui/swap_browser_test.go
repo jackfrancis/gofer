@@ -1,0 +1,528 @@
+package webui
+
+// Browser tests for the radar's background swap (static/reload.js). Each scenario
+// renders a radar before and after a refresh with the real handler, serves them
+// with the page's real scripts, and runs headless Chrome on it. A scenario script,
+// injected into the page, acts as the user would (focus, check, open a menu), asks
+// for the refresh, and records what it finds; Go reads that back from the page Chrome
+// dumps. Chrome runs with a virtual-time budget, so the scripts' waits and polls
+// take no real time, and no Go dependency drives it.
+//
+// Chrome or Chromium is found through GOFER_CHROME, then the usual names on PATH,
+// then the macOS application. Without one the tests skip, unless
+// GOFER_REQUIRE_BROWSER is set (make browser-test), when they fail.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"html"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackfrancis/gofer/internal/session"
+	"github.com/jackfrancis/gofer/internal/worklist"
+)
+
+// chromePath is the browser the tests run, or "".
+func chromePath() string {
+	if p := os.Getenv("GOFER_CHROME"); p != "" {
+		return p
+	}
+	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	for _, p := range []string{
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+	} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// browserPage is one render of the radar: its items, its project filter cookie
+// (none for every project) and its owner.
+type browserPage struct {
+	items  []worklist.WorkItem
+	cookie *http.Cookie
+	user   string
+}
+
+// swapScenario is a radar before and after a refresh, and what a user does across
+// it. js is the body of an async function given T (swapHarness); it records each
+// expectation with T.expect(name, ok). onReload runs instead if the page reloads.
+type swapScenario struct {
+	name          string
+	before, after browserPage
+	js            string
+	onReload      string
+}
+
+// swapHarness is the scenario script's prologue. Results go on <html>, which no
+// swap touches (a swap follows the body's attributes).
+const swapHarness = `(function () {
+  var results = {};
+  var swaps = 0, waiters = [];
+  document.addEventListener("gofer:swapped", function () {
+    swaps++;
+    waiters.splice(0).forEach(function (f) { f(true); });
+  });
+  var T = window.T = {
+    q: function (s) { return document.querySelector(s); },
+    all: function (s) { return Array.prototype.slice.call(document.querySelectorAll(s)); },
+    box: function (repo, n) { return document.querySelector('[aria-label="Select ' + repo + ' #' + n + ' for a comment"]'); },
+    row: function (repo, n) { var b = T.box(repo, n); return b && b.closest(".zz-item"); },
+    title: function (repo, n) { var r = T.row(repo, n); return r ? r.querySelector(".zz-title a").textContent : null; },
+    next: function () { return fetch("/test/next"); },
+    wait: function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); },
+    swapped: function (ms) { return new Promise(function (r) { waiters.push(r); setTimeout(function () { r(false); }, ms); }); },
+    swaps: function () { return swaps; },
+    same: function () { return window.__same === 1; },
+    noDupIds: function () {
+      var seen = {};
+      return T.all("[id]").every(function (e) { var i = e.getAttribute("id"); if (seen[i]) { return false; } seen[i] = 1; return true; });
+    },
+    anchor: function () {
+      var r = T.all(".zz-item[id]").filter(function (e) { return e.getBoundingClientRect().bottom > 0; })[0];
+      return r && { id: r.getAttribute("id"), top: r.getBoundingClientRect().top };
+    },
+    anchorKept: function (a) {
+      var e = a && document.getElementById(a.id);
+      return !!e && Math.abs(e.getBoundingClientRect().top - a.top) < 1;
+    },
+    scope: function (action) {
+      var f = T.q('form[action="' + action + '"]');
+      var s = f && f.querySelector("input[name=scope]");
+      return f ? (s ? s.value : "*") : null;
+    },
+    expect: function (name, ok) { results[name] = !!ok; },
+  };
+  var started = sessionStorage.getItem("gofer-test-started");
+  sessionStorage.setItem("gofer-test-started", "1");
+  (async function () {
+    if (document.readyState !== "complete") {
+      await new Promise(function (r) { window.addEventListener("load", r); });
+    }
+    try {
+      if (started) {
+        await (async function (T) { %ONRELOAD% })(T);
+      } else {
+        window.__same = 1;
+        await (async function (T) { %SCENARIO% })(T);
+      }
+    } catch (e) {
+      results["no script error: " + e] = false;
+    }
+    document.documentElement.setAttribute("data-test-result", JSON.stringify(results));
+  })();
+})();
+`
+
+// noReload is a scenario's onReload unless it expects one.
+const noReload = `T.expect("the page is updated in place, never reloaded", false);`
+
+var testResult = regexp.MustCompile(`data-test-result="([^"]*)"`)
+
+// runSwapScenario serves sc and runs Chrome on it, failing t on every expectation
+// the scenario recorded as unmet.
+func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
+	now := time.Now()
+	render := func(p browserPage, done uint64) []byte {
+		user := p.user
+		if user == "" {
+			user = "u1"
+		}
+		store := worklist.NewMemoryStore()
+		store.Seed(user, p.items...)
+		h := New(fakeSessions{&session.User{ID: user, Provider: "github", Login: "octocat"}}, store,
+			browserPipe{&recordPipeline{}, done}, reconnectProviders{}, true, nil)
+		h.UseCommenter(&fakeCommenter{enabled: true, connected: true})
+		h.now = func() time.Time { return now }
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		if p.cookie != nil {
+			req.AddCookie(p.cookie)
+		}
+		h.Index(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("render: %d", rec.Code)
+		}
+		// Polls every second (virtual time), and the scenario script at the end of the
+		// body, outside what a swap changes.
+		out := strings.Replace(rec.Body.String(), `data-idle-poll-secs="30"`, `data-idle-poll-secs="1"`, 1)
+		return []byte(strings.Replace(out, "</body>", `<script src="/test/scenario.js"></script></body>`, 1))
+	}
+	pages := [2][]byte{render(sc.before, 1), render(sc.after, 2)}
+	onReload := sc.onReload
+	if onReload == "" {
+		onReload = noReload
+	}
+	script := strings.Replace(strings.Replace(swapHarness, "%SCENARIO%", sc.js, 1), "%ONRELOAD%", onReload, 1)
+
+	var mu sync.Mutex
+	version := 1
+	assets := New(fakeSessions{nil}, worklist.NewMemoryStore(), &recordPipeline{}, reconnectProviders{}, false, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		page := pages[version-1]
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write(page)
+	})
+	mux.HandleFunc("GET /test/next", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		version = 2
+		mu.Unlock()
+	})
+	mux.HandleFunc("GET /test/scenario.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript")
+		w.Write([]byte(script))
+	})
+	mux.HandleFunc("GET /items/refresh-status", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		v := version
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		done, _ := strconv.Atoi(r.URL.Query().Get("done"))
+		fmt.Fprintf(w, `{"active":false,"reload":%t}`, v > done)
+	})
+	mux.Handle("GET /static/", assets.Static())
+	mux.HandleFunc("GET "+LabelStylesheetPath, func(w http.ResponseWriter, r *http.Request) {
+		c := r.URL.Query().Get("c")
+		switch {
+		case strings.Contains(c, failingLabel):
+			http.Error(w, "unavailable", http.StatusInternalServerError)
+			return
+		case strings.Contains(c, slowLabel):
+			time.Sleep(time.Second)
+		}
+		assets.LabelCSS(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, chrome, "--headless", "--disable-gpu", "--no-first-run",
+		"--no-default-browser-check", "--disable-extensions", "--window-size=1280,900",
+		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=60000", "--dump-dom", srv.URL+"/")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("chrome: %v", err)
+	}
+	m := testResult.FindSubmatch(out)
+	if m == nil {
+		t.Fatalf("the scenario recorded no result; page:\n%.2000s", out)
+	}
+	var results map[string]bool
+	if err := json.Unmarshal([]byte(html.UnescapeString(string(m[1]))), &results); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+	if len(results) == 0 {
+		t.Fatal("the scenario checked nothing")
+	}
+	for name, ok := range results {
+		if !ok {
+			t.Errorf("%s: not so", name)
+		}
+	}
+}
+
+// failingLabel and slowLabel are label colors whose stylesheet, in these tests,
+// fails to load or loads slowly.
+const (
+	failingLabel = "badbad"
+	slowLabel    = "abc123"
+)
+
+type browserPipe struct {
+	*recordPipeline
+	done uint64
+}
+
+func (p browserPipe) LocalRefreshState(string) (uint64, bool) { return p.done, false }
+func (p browserPipe) RefreshState(context.Context, string) (uint64, bool, error) {
+	return p.done, false, nil
+}
+
+func TestRadarSwapInBrowser(t *testing.T) {
+	chrome := chromePath()
+	if chrome == "" {
+		if os.Getenv("GOFER_REQUIRE_BROWSER") != "" {
+			t.Fatal("no Chrome or Chromium found (set GOFER_CHROME)")
+		}
+		t.Skip("no Chrome or Chromium found (set GOFER_CHROME to run the browser tests)")
+	}
+	now := time.Now()
+	pr := func(repo string, n int, title string, rank float64, labels ...string) worklist.WorkItem {
+		colors := map[string]string{}
+		for _, l := range labels {
+			colors[l] = map[string]string{"bug": "d73a4a", "oops": failingLabel, "slow": slowLabel}[l]
+		}
+		return worklist.WorkItem{
+			ID: fmt.Sprintf("github:%s#%d", repo, n), Source: "github", Type: worklist.TypePullRequest,
+			GitHub: worklist.GitHubRef{Repo: repo, Number: n, Title: title, State: "open",
+				URL: fmt.Sprintf("https://github.com/%s/pull/%d", repo, n), LabelColors: colors},
+			Signals: worklist.Signals{Labels: labels},
+			// A thread, so Reset Conversations is offered.
+			Thread: []worklist.Message{{Role: worklist.RoleUser, Content: "hi", At: now}},
+			Meta:   worklist.Metadata{Origin: worklist.OriginUser, Rank: rank, Rationale: "r"},
+		}
+	}
+	closed := func(it worklist.WorkItem) worklist.WorkItem {
+		it.GitHub.State = "closed"
+		it.Meta.CompletedAt = now
+		return it
+	}
+	waiting := func(n int, title string) worklist.WorkItem {
+		it := waitingPR(fmt.Sprintf("github:o/b#%d", n), now.Add(-time.Hour))
+		it.Source, it.GitHub.Repo, it.GitHub.Number, it.GitHub.Title, it.GitHub.State = "github", "o/b", n, title, "open"
+		return it
+	}
+	// many is fourteen PRs across o/b and o/c, titled "PR <n> <gen>".
+	many := func(gen string, extra ...worklist.WorkItem) []worklist.WorkItem {
+		out := append([]worklist.WorkItem{}, extra...)
+		for i := 1; i <= 14; i++ {
+			out = append(out, pr([]string{"o/b", "o/c"}[i%2], i, fmt.Sprintf("PR %d %s", i, gen), 1-float64(i)/30, "bug"))
+		}
+		return out
+	}
+	without := func(items []worklist.WorkItem, id string) []worklist.WorkItem {
+		var out []worklist.WorkItem
+		for _, it := range items {
+			if it.ID != id {
+				out = append(out, it)
+			}
+		}
+		return out
+	}
+	waits := func() []worklist.WorkItem {
+		var out []worklist.WorkItem
+		for i := 1; i <= 6; i++ {
+			w := waiting(200+i, fmt.Sprintf("Waiting %d", i))
+			w.Meta = worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.5 - float64(i)/100}
+			out = append(out, w)
+		}
+		return out
+	}
+	a1, b2, c3 := pr("o/a", 1, "A one", 0.9), pr("o/b", 2, "B two", 0.8), pr("o/c", 3, "C three", 0.7)
+	unreviewed := pr("o/b", 1, "Only PR", 0.9)
+	unreviewed.Thread = nil // so Review all PRs offers it
+	moved := waiting(3, "PR 3 now waiting")
+	moved.ID, moved.GitHub.Repo = "github:o/c#3", "o/c"
+	moved.Meta = worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.98}
+	newWait := waiting(300, "Waiting new")
+	newWait.Meta = worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.99}
+
+	scenarios := []swapScenario{{
+		name:   "in place",
+		before: browserPage{items: many("gen1")},
+		after:  browserPage{items: many("gen2", pr("o/b", 99, "Brand new", 0.99, "bug"))},
+		js: `
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			T.q("details[data-compose]").open = true;
+			var key = T.q("#zz-bulk-comment input[name=key]").value;
+			window.scrollTo(0, 400); var a = T.anchor();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("without reloading", T.same());
+			T.expect("a new item appears", !!T.q('[data-search-title="Brand new"]'));
+			T.expect("rows update", T.title("o/c", 1) === "PR 1 gen2");
+			T.expect("the search stays and applies to the new rows", s.value === "PR 1" && T.q('[data-search-title="PR 2 gen2"]').hidden && !T.q('[data-search-title="PR 1 gen2"]').hidden);
+			T.expect("the open comment box stays open", T.q("details[data-compose]").open);
+			T.expect("an untouched comment form takes the new render's key", T.q("#zz-bulk-comment input[name=key]").value !== key);
+			T.expect("the row on screen keeps its place", T.anchorKept(a));
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "a focused bulk button keeps its action",
+		before: browserPage{items: []worklist.WorkItem{unreviewed, pr("o/b", 90, "Threaded", 0.2)}},
+		after:  browserPage{items: []worklist.WorkItem{pr("o/b", 90, "Threaded", 0.2)}},
+		js: `
+			var b = T.q('form[action="/items/review-all"] button'); b.focus();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			var a = document.activeElement;
+			T.expect("the focused button still reads Review all PRs and posts there", a === b && /Review all PRs/.test(a.textContent) && a.form.getAttribute("action") === "/items/review-all");
+			var reset = T.q('form[action="/items/reset-conversations"]');
+			T.expect("Reset Conversations stays its own form", !!reset && reset !== a.form);
+			T.expect("the gone item is gone", !T.box("o/b", 1));
+			b.blur();
+			T.expect("letting go catches up", await T.swapped(8000));
+			T.expect("the stale Review all PRs form goes", !T.q('form[action="/items/review-all"]'));`,
+	}, {
+		name:   "another account reloads",
+		before: browserPage{items: many("gen1")},
+		after:  browserPage{items: many("gen2"), user: "u2"},
+		js: `
+			T.box("o/c", 1).click();
+			T.q("details[data-compose]").open = true;
+			await T.next();
+			await T.wait(10000);
+			T.expect("another account's radar reloads the page", false);`,
+		onReload: `
+			T.expect("another account's radar reloads the page", document.body.getAttribute("data-account") === "u2");
+			T.expect("nothing checked carries over", T.all("[data-comment-item]:checked").length === 0);
+			T.expect("the comment box is not kept", !T.q("details[data-compose]").open);`,
+	}, {
+		name:   "a held row and an edited filter stay whole",
+		before: browserPage{items: many("gen1")},
+		after:  browserPage{items: many("gen2", pr("o/a", 50, "New project", 0.99, "bug"))},
+		js: `
+			var d = T.q('details[data-key="filter-projects"]'); d.open = true;
+			d.querySelector('input[value="o/b"]').click(); d.open = false;
+			var cb = T.box("o/b", 2); cb.focus(); var v = cb.value;
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("the focused row stays whole, its checkbox with its row", T.title("o/b", 2) === "PR 2 gen1" && T.box("o/b", 2).value === v && document.activeElement === cb);
+			T.expect("other rows update", T.title("o/c", 1) === "PR 1 gen2");
+			T.expect("the edited filter keeps each option with its label", T.all('details[data-key="filter-projects"] label.zz-filter-opt').every(function (l) {
+				var n = l.querySelector(".zz-filter-name"), i = l.querySelector("input");
+				return !n || n.textContent === i.value;
+			}));
+			T.expect("no filter option is duplicated", T.all('input[name=project][value="o/b"]').length === 1);
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "a focused Hide keeps its row",
+		before: browserPage{items: many("gen1")},
+		after:  browserPage{items: many("gen2")},
+		js: `
+			var row = T.row("o/b", 4), hide = row.querySelector('form[action="/items/hide"] button'); hide.focus();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("the row stays, with one Hide", T.row("o/b", 4) === row && row.querySelectorAll('form[action="/items/hide"]').length === 1 && document.activeElement === hide);
+			T.expect("one Hide per row", T.all('form[action="/items/hide"]').length === T.all(".zz-item").length);
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "a held row moves with its section",
+		before: browserPage{items: append(many("gen1"), waits()...)},
+		// The moved row and a new one land in Waiting above the row being read.
+		after: browserPage{items: append(append(without(many("gen1"), "github:o/c#3"), newWait, moved), waits()...)},
+		js: `
+			T.box("o/c", 3).click(); document.activeElement.blur();
+			var w = T.row("o/b", 203); window.scrollBy(0, w.getBoundingClientRect().top - 40);
+			var a = T.anchor();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			var copies = T.all('[aria-label="Select o/c #3 for a comment"]');
+			T.expect("the checked row moved, once, still checked", copies.length === 1 && copies[0].checked && !!copies[0].closest('[data-key="waiting"]'));
+			T.expect("rows landed above the row being read", copies[0].getBoundingClientRect().top < T.row("o/b", 203).getBoundingClientRect().top);
+			T.expect("the row being read keeps its place", T.anchorKept(a));
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "a failed label stylesheet keeps the working one",
+		before: browserPage{items: many("gen1")},
+		after:  browserPage{items: many("gen2", pr("o/b", 77, "Bad label", 0.99, "bug", "oops"))},
+		js: `
+			var before = T.all('link[href^="/labels.css"]').map(function (l) { return l.getAttribute("href"); });
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			var after = T.all('link[href^="/labels.css"]').map(function (l) { return l.getAttribute("href"); });
+			T.expect("the working stylesheet stays and the failed one goes", after.length === 1 && after[0] === before[0]);`,
+	}, {
+		name:   "a held Reset waits for a narrower selection",
+		before: browserPage{items: []worklist.WorkItem{a1, b2, c3}, cookie: filterCookie("o/b", "o/c")},
+		after:  browserPage{items: []worklist.WorkItem{a1, b2, closed(c3)}, cookie: filterCookie("o/b", "o/c")},
+		js: `
+			var s0 = T.scope("/items/reset-conversations");
+			T.q('form[action="/items/reset-conversations"] button').focus();
+			await T.next(); await T.wait(5000);
+			T.expect("the swap waits while Reset is held", T.swaps() === 0 && T.scope("/items/reset-conversations") === s0 && T.all(".zz-selected-projects li").length === 2);
+			document.activeElement.blur();
+			T.expect("letting go swaps", await T.swapped(8000));
+			T.expect("Reset, the selected projects and the page agree", T.scope("/items/reset-conversations") === "p=o%2Fb" && T.all(".zz-selected-projects li").length === 1 && document.body.getAttribute("data-scope") === "p:p=o%2Fb||");`,
+	}, {
+		name:   "a held Reset waits through a slow stylesheet",
+		before: browserPage{items: []worklist.WorkItem{a1, b2, c3}, cookie: filterCookie("o/b", "o/c")},
+		after:  browserPage{items: []worklist.WorkItem{a1, pr("o/b", 2, "B two", 0.8, "slow"), closed(c3)}, cookie: filterCookie("o/b", "o/c")},
+		js: `
+			var s0 = T.scope("/items/reset-conversations"), caught = false;
+			new MutationObserver(function () {
+				if (!caught && T.q('link[href*="` + slowLabel + `"]')) {
+					caught = true;
+					T.q('form[action="/items/reset-conversations"] button').focus();
+				}
+			}).observe(document.head, { childList: true });
+			await T.next(); await T.wait(6000);
+			T.expect("Reset was taken while the stylesheet loaded", caught);
+			T.expect("the swap waits, and drops the stylesheet it loaded", T.swaps() === 0 && T.scope("/items/reset-conversations") === s0 && !T.q('link[href*="` + slowLabel + `"]'));
+			document.activeElement.blur();
+			T.expect("letting go swaps", await T.swapped(8000));
+			T.expect("Reset covers what the page shows", T.scope("/items/reset-conversations") === "p=o%2Fb" && T.all(".zz-selected-projects li").length === 1);`,
+	}, {
+		name:   "an open filter menu waits for a cleared filter",
+		before: browserPage{items: []worklist.WorkItem{a1, b2, c3}, cookie: filterCookie("o/b")},
+		after:  browserPage{items: []worklist.WorkItem{a1, b2, c3}},
+		js: `
+			var d = T.q('details[data-key="filter-projects"]'); d.open = true;
+			await T.next(); await T.wait(5000);
+			var summary = function () { return T.q('details[data-key="filter-projects"] summary').textContent.trim(); };
+			T.expect("the swap waits while the menu is open", T.swaps() === 0 && /1 of 3/.test(summary()) && T.scope("/items/reset-conversations") === "p=o%2Fb");
+			d.open = false; T.q('form[action="/items/reset-conversations"] button').focus();
+			await T.wait(5000);
+			T.expect("and while Reset is held", T.swaps() === 0 && /1 of 3/.test(summary()) && T.scope("/items/reset-conversations") === "p=o%2Fb");
+			document.activeElement.blur();
+			T.expect("letting go swaps", await T.swapped(8000));
+			T.expect("the menu and Reset agree", /All/.test(summary()) && T.scope("/items/reset-conversations") === "*");`,
+	}, {
+		name: "a removed section keeps only its held row",
+		before: browserPage{items: []worklist.WorkItem{pr("o/b", 10, "Ranked ten", 0.9), pr("o/b", 11, "Ranked eleven", 0.8),
+			waiting(20, "Wait twenty"), waiting(21, "Wait twenty-one"), waiting(22, "Wait twenty-two")}},
+		after: browserPage{items: []worklist.WorkItem{pr("o/b", 10, "Ranked ten", 0.9), pr("o/b", 11, "Ranked eleven", 0.8),
+			closed(waiting(20, "Wait twenty")), pr("o/b", 21, "Twenty-one ranked now", 0.85), closed(waiting(22, "Wait twenty-two"))}},
+		js: `
+			T.box("o/b", 20).click(); document.activeElement.blur();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			var sec = T.q('[data-key="waiting"]');
+			T.expect("the section keeps only the checked row", !!sec && sec.querySelectorAll(".zz-item").length === 1 && T.box("o/b", 20).checked);
+			T.expect("the row that moved shows once", T.all('[aria-label="Select o/b #21 for a comment"]').length === 1);
+			T.expect("the closed unchecked row goes", !T.box("o/b", 22));
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "released rows catch up on their own",
+		before: browserPage{items: []worklist.WorkItem{pr("o/b", 30, "R one", 0.9), pr("o/b", 31, "R two", 0.8), pr("o/b", 32, "R three", 0.7)}},
+		after:  browserPage{items: []worklist.WorkItem{closed(pr("o/b", 30, "R one", 0.9)), pr("o/b", 31, "R two gen2", 0.8), pr("o/b", 32, "R three gen2", 0.7)}},
+		js: `
+			T.box("o/b", 30).click(); T.box("o/b", 31).click(); document.activeElement.blur();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("both checked rows stay", !!T.box("o/b", 30) && T.box("o/b", 31).checked);
+			T.box("o/b", 30).click(); document.activeElement.blur();
+			T.expect("unchecking one catches it up", await T.swapped(8000));
+			T.expect("it goes while the other stays checked", !T.box("o/b", 30) && T.box("o/b", 31).checked);`,
+	}, {
+		name:   "rows held in a removed section catch up on their own",
+		before: browserPage{items: []worklist.WorkItem{pr("o/b", 10, "Ranked ten", 0.9), waiting(20, "Wait twenty"), waiting(21, "Wait twenty-one")}},
+		after:  browserPage{items: []worklist.WorkItem{pr("o/b", 10, "Ranked ten", 0.9), closed(waiting(20, "Wait twenty")), closed(waiting(21, "Wait twenty-one"))}},
+		js: `
+			T.box("o/b", 20).click(); T.box("o/b", 21).click(); document.activeElement.blur();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("both held rows stay", !!T.box("o/b", 20) && !!T.box("o/b", 21));
+			T.box("o/b", 20).click(); document.activeElement.blur();
+			T.expect("unchecking one catches it up", await T.swapped(8000));
+			T.expect("it goes while the other stays checked", !T.box("o/b", 20) && T.box("o/b", 21).checked);`,
+	}}
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+			runSwapScenario(t, chrome, sc)
+		})
+	}
+}
