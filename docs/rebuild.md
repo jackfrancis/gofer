@@ -320,12 +320,13 @@ the next:
 kubectl --kubeconfig $KC -n gofer get statefulset gofer -o jsonpath='{.spec.replicas}{"\n"}'   # 0, since the drain
 kubectl --kubeconfig $KC -n gofer patch secret gofer-secrets --type=merge \
     -p '{"stringData":{"GITHUB_CLIENT_ID":"...","GITHUB_CLIENT_SECRET":"...","GITHUB_WRITE_CLIENT_ID":"...","GITHUB_WRITE_CLIENT_SECRET":"..."}}' &&
-  kubectl --kubeconfig $KC -n gofer patch configmap gofer-config --type=merge -p "$(jq -c '{data: .}' <hand-set.json>)" &&
-  { jq -e 'has("GITHUB_CLIENT_KIND")' <hand-set.json> >/dev/null ||
-    kubectl --kubeconfig $KC -n gofer patch configmap gofer-config --type=json \
-      -p '[{"op":"remove","path":"/data/GITHUB_CLIENT_KIND"}]'; } &&
+  kubectl --kubeconfig $KC -n gofer patch configmap gofer-config --type=merge \
+    -p "$(jq -c '{data: (. + {GITHUB_CLIENT_KIND: (.GITHUB_CLIENT_KIND // null)})}' <hand-set.json>)" &&
   make restore KUBECONFIG=$KC SNAPSHOT=gofer-cutover CONFIRM=gofer-cutover
 ```
+
+A `null` in a merge patch removes the key, and removing one already gone succeeds, so
+the block can be run again if `restore` stops.
 
 `restore` keeps the rehearsal's volume and prints how to go back to it; delete it
 once the cutover is checked.
@@ -383,19 +384,49 @@ the old one, as above) only when the old gofer serves the data you chose:
 - **Bring it back:** the old cluster must run the new images, since only they are
   sure to keep what they wrote: an older gofer refuses a newer schema, and drops the
   fields it does not know when it rewrites an item, even with no migration between
-  them. Skip the first command if both generations run the same images. Push the new
-  images to the old registry and set them while the old gofer stays at zero replicas,
-  so nothing writes to its pre-cutover volume; take a snapshot in the new cluster,
-  bring it into the old one as a pre-provisioned VolumeSnapshot the same way (say
-  `gofer-back`), and restore it, which starts the old gofer on that data and waits
-  until it is ready. Then move the label back.
+  them. The images alone are not enough: they run on the old cluster's pod template
+  and AgentApp, and a newer web image on an older template can pass its readiness
+  check while refusing every run (a template without `AGENT_ORIGIN_NAMESPACE`, say).
+  So this way back is open only when both generations run the same images, or the
+  manifests have not changed between their commits (`<old-commit>`, the old image's
+  tag); otherwise give the writes up. Run each block below only if the one before it
+  succeeded.
+
+  Check the manifests, then set the new images (pushed to the old registry) while the
+  old gofer stays at zero replicas, so nothing writes to its pre-cutover volume. Skip
+  this block if both generations run the same images:
 
   ```sh
-  kubectl --kubeconfig $OLD -n gofer set image statefulset/gofer server=<old-registry>/gofer:$TAG &&
+  git diff --quiet <old-commit> HEAD -- deploy/k8s/base deploy/k8s/overlays/dev &&
+    kubectl --kubeconfig $OLD -n gofer get statefulset gofer -o jsonpath='{.spec.replicas}{"\n"}' &&   # 0
+    kubectl --kubeconfig $OLD -n gofer set image statefulset/gofer server=<old-registry>/gofer:$TAG &&
     kubectl --kubeconfig $OLD -n gofer patch agentapp gofer --type=merge -p "{\"spec\":{\"image\":\"<old-registry>/gofer-runtime:$TAG\"}}"
-  make snapshot KUBECONFIG=$KC
-  make restore KUBECONFIG=$OLD SNAPSHOT=gofer-back CONFIRM=gofer-back
   ```
+
+  Take a snapshot in the new cluster, and read the handle of the one it just took:
+
+  ```sh
+  make snapshot KUBECONFIG=$KC &&
+    snap=$(kubectl --kubeconfig $KC -n gofer get volumesnapshot --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}') &&
+    handle=$(kubectl --kubeconfig $KC get volumesnapshotcontent \
+      "$(kubectl --kubeconfig $KC -n gofer get volumesnapshot "$snap" -o jsonpath='{.status.boundVolumeSnapshotContentName}')" \
+      -o jsonpath='{.status.snapshotHandle}') && echo "$snap $handle"
+  ```
+
+  Bring it into the old cluster as a pre-provisioned VolumeSnapshot under a name used
+  for nothing else (`back=gofer-back-$(date -u +%Y%m%d%H%M)`), as in step 3. Restore
+  it only if the imported snapshot names that handle, which starts the old gofer on
+  that data and waits until it is ready:
+
+  ```sh
+  [ -n "$handle" ] && [ "$(kubectl --kubeconfig $OLD get volumesnapshotcontent \
+      "$(kubectl --kubeconfig $OLD -n gofer get volumesnapshot "$back" -o jsonpath='{.status.boundVolumeSnapshotContentName}')" \
+      -o jsonpath='{.spec.source.snapshotHandle}')" = "$handle" ] &&
+    make restore KUBECONFIG=$OLD SNAPSHOT="$back" CONFIRM="$back"
+  ```
+
+  Then move the label back, and check a run at once (sign in, Refresh), which needs
+  the hostname. If no run starts, stop the old gofer again and look at its log.
 
 ## 5. Check, then delete the old generation
 
