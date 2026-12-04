@@ -43,7 +43,7 @@ func TestRadarAttachesReferences(t *testing.T) {
 		`value="` + strings.ReplaceAll(selectionOn(b, a.ID), "&", "&amp;") + `"`,
 		`data-item-id="github:o/r#2"`,
 		`/items/thread?id=github%3Ao%2Fr%232`,
-		`<div class="zz-item zz-item--attached zz-item--context">`,
+		`<div class="zz-item zz-item--attached zz-item--context" data-key="ref-github:o/r#1-o/r#9">`,
 		`href="https://github.com/o/r/issues/9"`,
 		`Context &lt;issue&gt;`,
 		`Not on your radar`,

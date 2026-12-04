@@ -329,6 +329,19 @@ func TestRadarSwapInBrowser(t *testing.T) {
 	a1, b2, c3 := pr("o/a", 1, "A one", 0.9), pr("o/b", 2, "B two", 0.8), pr("o/c", 3, "C three", 0.7)
 	unreviewed := pr("o/b", 1, "Only PR", 0.9)
 	unreviewed.Thread = nil // so Review all PRs offers it
+	// parent references o/r#9 (read-only: not on the radar); after the refresh it
+	// references o/r#8 first too.
+	parent := func(nums ...int) worklist.WorkItem {
+		it := pr("o/r", 1, "Parent", 0.9)
+		refs := &worklist.RefList{}
+		for _, n := range nums {
+			refs.Refs = append(refs.Refs, worklist.RefKey{Repo: "o/r", Number: n})
+			it.GitHub.RefInfo = append(it.GitHub.RefInfo, worklist.RefSummary{Repo: "o/r", Number: n, Type: worklist.TypeIssue,
+				Title: fmt.Sprintf("Context %d", n), State: "open"})
+		}
+		it.GitHub.CommentRefs = refs
+		return it
+	}
 	moved := waiting(3, "PR 3 now waiting")
 	moved.ID, moved.GitHub.Repo = "github:o/c#3", "o/c"
 	moved.Meta = worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.98}
@@ -524,7 +537,7 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("unchecking one catches it up", await T.swapped(8000));
 			T.expect("it goes while the other stays checked", !T.box("o/b", 20) && T.box("o/b", 21).checked);`,
 	}, {
-		name:   "a press holds the swap until it ends",
+		name:   "a press, however long, holds the swap until it ends",
 		before: browserPage{items: many("gen1")},
 		after:  browserPage{items: append(without(many("gen2"), "github:o/c#1"), closed(pr("o/c", 1, "PR 1 gen2", 1-1.0/30)), pr("o/b", 98, "Slow label", 0.99, "slow"))},
 		js: `
@@ -536,7 +549,8 @@ func TestRadarSwapInBrowser(t *testing.T) {
 					b1.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
 				}
 			}).observe(document.head, { childList: true });
-			await T.next(); await T.wait(2000);
+			// Held well past any timeout: a long press is still a press.
+			await T.next(); await T.wait(6000);
 			T.expect("the press began while the swap was in flight", down);
 			T.expect("nothing is swapped while pressed", T.swaps() === 0 && row1.isConnected);
 			b1.dispatchEvent(new PointerEvent("pointerup", { bubbles: true })); b1.click();
@@ -571,6 +585,18 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			await T.next();
 			T.expect("a refresh swaps the radar", await T.swapped(8000));
 			T.expect("the comment box being typed in stays put", window.scrollY === y && Math.abs(ta.getBoundingClientRect().top - at) < 1 && document.activeElement === ta);`,
+	}, {
+		name:   "a focused reference keeps its own row",
+		before: browserPage{items: []worklist.WorkItem{parent(9)}},
+		after:  browserPage{items: []worklist.WorkItem{parent(8, 9)}},
+		js: `
+			var refs = function () { return T.all(".zz-item--context .zz-meta > span:first-child").map(function (e) { return e.textContent.trim(); }).join(","); };
+			T.expect("the reference shows", refs() === "o/r #9");
+			var link = T.q(".zz-item--context .zz-title a"); link.focus();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("each reference shows once, in order", refs() === "o/r #8,o/r #9");
+			T.expect("the focused link stays focused, on its own reference", document.activeElement === link && /Context 9/.test(link.textContent));`,
 	}}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {

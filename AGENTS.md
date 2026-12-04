@@ -939,9 +939,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   key; read an element's key with `getAttribute("id")`, never `.id`, which on a form
   names its field called `id`), keeping scroll (anchored to the first item row in the
   viewport, never a section; with none on screen the scroll is left alone), focus
-  and caret, search and unsent text. A press (pointer down until a moment after it
-  is released) holds the swap, checked before the fetch and again right before the
-  page changes, so a tap never lands on a row that moved under it. An unkeyed form
+  and caret, search and unsent text. A press holds the swap: each pointer from its
+  pointerdown until its own pointerup or pointercancel, however long (never a
+  timeout), and a moment after; a window blur or hidden tab ends every press. It is
+  checked before the fetch and again right before the page changes, so a tap or long
+  press never lands on a row that moved under it. Read-only reference rows are keyed
+  by their parent and the item they name (`refItem`). An unkeyed form
   matches only one posting to the same action, so a form never takes another
   action's place. What the user holds is kept whole, its surroundings updated around
   it, in units (`heldUnit`): the item row of a focused, changed or checked control

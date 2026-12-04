@@ -175,24 +175,37 @@
   // A press in progress (a click or tap not yet released) holds a swap, so the
   // element under the pointer is not replaced between its press and its click: a tap
   // would land on whatever row moved under the finger. It is checked before the fetch
-  // and again right before the page changes. The click that follows a release comes
-  // after it (a touch's in a later task), so a press counts a moment past its release.
-  // A release outside the window may never arrive, so a press counts for a few
-  // seconds at most.
-  var pressedAt = 0;
+  // and again right before the page changes. Each pointer counts from pointerdown
+  // until its own pointerup or pointercancel, however long it is held (a long press
+  // is still a press). The click that follows a release comes after it (a touch's in
+  // a later task), so a press counts a moment past its release. A release the page
+  // can no longer receive (the window lost focus, the tab was hidden) ends every
+  // press, never mere time.
+  var pressed = {}; // pointerId -> true, while that pointer is down
   var releasedAt = 0;
-  document.addEventListener("pointerdown", function () { pressedAt = Date.now(); releasedAt = 0; }, true);
-  function release() {
-    if (pressedAt) {
+  document.addEventListener("pointerdown", function (e) { pressed[e.pointerId] = true; }, true);
+  function release(e) {
+    if (pressed[e.pointerId]) {
+      delete pressed[e.pointerId];
       releasedAt = Date.now();
     }
-    pressedAt = 0;
+  }
+  function releaseAll() {
+    if (Object.keys(pressed).length) {
+      pressed = {};
+      releasedAt = Date.now();
+    }
   }
   document.addEventListener("pointerup", release, true);
   document.addEventListener("pointercancel", release, true);
+  window.addEventListener("blur", releaseAll);
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      releaseAll();
+    }
+  });
   function pressing() {
-    var now = Date.now();
-    return (pressedAt > 0 && now - pressedAt < 3000) || (releasedAt > 0 && now - releasedAt < 400);
+    return Object.keys(pressed).length > 0 || (releasedAt > 0 && Date.now() - releasedAt < 400);
   }
 
   var swapping = false;
