@@ -151,6 +151,22 @@ type chatRequest struct {
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
+// MarshalJSON leaves the temperature out of a request that carries a reasoning
+// effort: a model reasoning at an effort (thinking) commonly refuses any temperature
+// but its default, and the model's default is what reasoning runs at anyway. Every
+// other request sends its temperature as before.
+func (r chatRequest) MarshalJSON() ([]byte, error) {
+	type wire chatRequest // no MarshalJSON: no recursion
+	if r.ReasoningEffort == "" {
+		return json.Marshal(wire(r))
+	}
+	return json.Marshal(struct {
+		wire
+		// Shallower than wire's Temperature, so it is the field encoded: nil, omitted.
+		Temperature *float64 `json:"temperature,omitempty"`
+	}{wire: wire(r)})
+}
+
 // reasoningEffort is the effort value to send for the level ctx carries
 // (worklist.EffortFrom), from a model's mapping (Config.Efforts), or "" for none.
 func reasoningEffort(ctx context.Context, efforts map[string]string) string {

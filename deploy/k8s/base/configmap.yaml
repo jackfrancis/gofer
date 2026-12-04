@@ -93,6 +93,7 @@ data:
   # Discuss message at medium unless the user picks Max. A model it does not name is
   # sent no effort, so leave out any model that refuses the parameter, e.g.
   #   {"endpoint":".../responses","models":["m"],"effort":{"m":{"medium":"medium","max":"high"}}}
+  # To find what each model accepts: AI_TOKEN=... go run ./hack/effortprobe
   #
   # Optional model gateway (docs/adr/0008-model-gateway.md): `make model-gateway-apply`
   # moves the key to agentgateway, sets AI_GATEWAY_URL here and rewrites these

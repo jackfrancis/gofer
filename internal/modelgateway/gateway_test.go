@@ -40,6 +40,9 @@ const upstreamKey = "upstream-model-key"
 // upstreamCall is what the fake provider saw of one request.
 type upstreamCall struct {
 	Path, Model, Auth string
+	// Effort is the reasoning effort the request carried, in either API's shape
+	// (reasoning_effort, or reasoning.effort on the Responses API), or "".
+	Effort string
 }
 
 // fakeProvider answers chat-completions and Responses requests the way a provider
@@ -51,11 +54,19 @@ type fakeProvider struct {
 
 func (p *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Model string `json:"model"`
+		Model           string `json:"model"`
+		ReasoningEffort string `json:"reasoning_effort"`
+		Reasoning       struct {
+			Effort string `json:"effort"`
+		} `json:"reasoning"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	effort := body.ReasoningEffort
+	if effort == "" {
+		effort = body.Reasoning.Effort
+	}
 	p.mu.Lock()
-	p.calls = append(p.calls, upstreamCall{Path: r.URL.Path, Model: body.Model, Auth: r.Header.Get("Authorization")})
+	p.calls = append(p.calls, upstreamCall{Path: r.URL.Path, Model: body.Model, Auth: r.Header.Get("Authorization"), Effort: effort})
 	p.mu.Unlock()
 	if r.Header.Get("Authorization") != "Bearer "+upstreamKey {
 		http.Error(w, `{"error":{"message":"bad key"}}`, http.StatusUnauthorized)
@@ -222,9 +233,15 @@ func TestModelGateway(t *testing.T) {
 	// opinion from model-b over the Responses API. Both use the workload's real model
 	// client, configured as the runtime configures it behind the gateway.
 	item := worklist.WorkItem{ID: "github:o/r#7", Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: "o/r", Number: 7, Title: "T"}}
+	// A review runs at max effort, which each model maps to its own value: the gateway
+	// must pass the effort field through on both APIs.
+	efforts := map[string]map[string]string{
+		"model-a": {worklist.EffortMax: "xhigh"},
+		"model-b": {worklist.EffortMax: "high"},
+	}
 	review := func(endpoint, model, cred string) (string, error) {
-		c := llm.NewConverser(llm.Config{Endpoint: endpoint, Model: model, Token: cred, Logger: log})
-		return c.Reply(ctx, item, "alice", "", nil, "review this", nil)
+		c := llm.NewConverser(llm.Config{Endpoint: endpoint, Model: model, Token: cred, Efforts: efforts[model], Logger: log})
+		return c.Reply(worklist.WithEffort(ctx, worklist.EffortMax), item, "alice", "", nil, "review this", nil)
 	}
 	var wg sync.WaitGroup
 	var replyA, replyB string
@@ -251,6 +268,9 @@ func TestModelGateway(t *testing.T) {
 			t.Errorf("provider got Authorization %q, want the gateway's upstream key", c.Auth)
 		}
 		seen[c.Path+" "+c.Model] = true
+		if want := efforts[c.Model][worklist.EffortMax]; c.Effort != want {
+			t.Errorf("provider got effort %q for %s on %s, want %q: the gateway must pass it through", c.Effort, c.Model, c.Path, want)
+		}
 	}
 	// 3: the second opinion reached the other model, on its own API.
 	if !seen["/chat/completions model-a"] || !seen["/responses model-b"] {

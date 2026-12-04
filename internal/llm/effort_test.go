@@ -101,6 +101,9 @@ func TestConverserSendsTurnEffort(t *testing.T) {
 					if effort != tc.want {
 						t.Fatalf("sent effort %q, want %q", effort, tc.want)
 					}
+					if _, temp := b["temperature"]; path == "/chat/completions" && temp == (tc.want != "") {
+						t.Fatalf("temperature sent = %v with effort %q, want it only without one: %v", temp, tc.want, b)
+					}
 				}
 			})
 		}
@@ -138,12 +141,33 @@ func TestOnlyTurnAnsweringModelsSendEffort(t *testing.T) {
 }
 
 // A chatRequest with no effort marshals with no reasoning_effort field, so a model
-// that refuses the parameter never sees it.
-func TestChatRequestOmitsEmptyEffort(t *testing.T) {
-	raw, _ := json.Marshal(chatRequest{Model: "m"})
-	var b map[string]any
-	_ = json.Unmarshal(raw, &b)
+// that refuses the parameter never sees it, and with its temperature (even 0); one
+// with an effort marshals without a temperature, which reasoning models refuse.
+func TestChatRequestEffortAndTemperature(t *testing.T) {
+	decode := func(r chatRequest) map[string]any {
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b map[string]any
+		_ = json.Unmarshal(raw, &b)
+		return b
+	}
+	b := decode(chatRequest{Model: "m", Temperature: 0.3})
 	if _, ok := b["reasoning_effort"]; ok {
-		t.Fatalf("empty effort marshalled: %s", raw)
+		t.Fatalf("empty effort marshalled: %v", b)
+	}
+	if b["temperature"] != 0.3 {
+		t.Fatalf("temperature = %v, want 0.3", b["temperature"])
+	}
+	if b := decode(chatRequest{Model: "m"}); b["temperature"] != 0.0 {
+		t.Fatalf("a zero temperature must still be sent, got %v", b)
+	}
+	b = decode(chatRequest{Model: "m", Temperature: 0.3, ReasoningEffort: "high", ToolChoice: "auto"})
+	if _, ok := b["temperature"]; ok {
+		t.Fatalf("a request with an effort sent a temperature: %v", b)
+	}
+	if b["reasoning_effort"] != "high" || b["model"] != "m" || b["tool_choice"] != "auto" {
+		t.Fatalf("a request with an effort lost a field: %v", b)
 	}
 }

@@ -1648,8 +1648,18 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`ingest.EffortMediumParam`/`EffortMaxParam`); the run puts the turn's level on
   the context (`worklist.WithEffort`) of the converser and drafter calls alone, which
   send it as `reasoning_effort` (chat completions) or `reasoning.effort`
-  (Responses); ranking, research and the turn reading never send one. An older
-  runtime ignores all of it and answers at the model's default.
+  (Responses), with no temperature (`chatRequest.MarshalJSON`: reasoning models
+  refuse a non-default one); ranking, research and the turn reading never send one.
+  An older runtime ignores all of it and answers at the model's default. Before
+  mapping a model, run `AI_TOKEN=... go run ./hack/effortprobe`: it sends what gofer
+  sends at each candidate value and reports which the provider accepts and whether
+  the reasoning grows; `internal/modelgateway`'s test checks the gateway passes the
+  field through.
+- The conversation's tool loop also answers early (`timeRunsShort`, `timeShortNote`)
+  when the run's deadline would not cover another round and the answer (at least
+  `answerReserveMin` or twice its slowest call, plus `replyReserve`): a turn the
+  deadline cuts off posts nothing, and a retry starts over. Each model call's
+  duration and effort are logged ("converse model turn").
 - The conversation's tool loop is capped at `maxToolIterations` rounds
   (`internal/llm/converse.go`); the model's GitHub tools are in `internal/agent/tools.go`,
   and the whole-repository tools (`repo_checkout`/`repo_search`/`repo_list`/`repo_read`)

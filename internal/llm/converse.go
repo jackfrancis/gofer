@@ -43,6 +43,33 @@ const budgetExhaustedReply = "I reached my research limit for this item before I
 // own gets no note.
 const partialResearchNote = "\n\n*(Answered at my research limit for this item, so this may rest on incomplete investigation.)*"
 
+// timeShortNote is appended instead of partialResearchNote to an answer the model was
+// forced to give early because the run's time was running out (timeRunsShort).
+const timeShortNote = "\n\n*(Answered early because my time for this item was running out, so this may rest on incomplete investigation.)*"
+
+// answerReserveMin and replyReserve size the time a forced answer needs before the
+// run's deadline (timeRunsShort): the answer round itself, at least
+// answerReserveMin or twice the slowest model call so far, plus replyReserve to post
+// the reply. Variables so tests can shrink them.
+var (
+	answerReserveMin = 90 * time.Second
+	replyReserve     = 30 * time.Second
+)
+
+// timeRunsShort reports whether ctx's deadline leaves too little time for another
+// tool round and then an answer: the next round would risk the run ending mid-call,
+// which loses the whole turn (nothing is posted, and a retry starts over). A
+// reasoning model at a high effort makes each call slower, so the loop answers from
+// what it has instead. A context without a deadline never runs short.
+func timeRunsShort(ctx context.Context, slowest time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return false
+	}
+	need := max(2*slowest, answerReserveMin) + replyReserve
+	return time.Until(deadline) < need
+}
+
 // toolBudgetNote tells the model its tool-round budget up front, so it plans its
 // lookups instead of discovering the ceiling by hitting it. Appended to the system
 // prompt only when tools are offered.
@@ -153,12 +180,24 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 	// Everything from here on is the tool transcript of THIS turn; the prefix is the
 	// conversation proper (system, history, the user's question).
 	base := len(msgs)
+	var slowest time.Duration // the slowest model call of this turn so far
 	for i := 0; i <= maxToolIterations; i++ {
 		// The final round forces a text answer: keep the tool schema in the request
 		// (so the tool_calls already in the history stay valid — dropping it makes
 		// some backends return an empty message) but set tool_choice="none" to forbid
 		// new calls, so the model must summarize what it has gathered.
 		final := i == maxToolIterations
+		// After a tool round, answer now if the run's time would not cover another
+		// round and the answer: a turn cut off by the deadline posts nothing at all.
+		short := !final && i > 0 && timeRunsShort(ctx, slowest)
+		if short {
+			final = true
+			msgs[len(msgs)-1].Content += lastRoundNote
+		}
+		note := partialResearchNote
+		if short {
+			note = timeShortNote
+		}
 		req := chatRequest{Model: c.model, Messages: msgs, Temperature: 0.3, ReasoningEffort: reasoningEffort(ctx, c.efforts)}
 		if len(chatTools) > 0 {
 			req.Tools = chatTools
@@ -167,13 +206,17 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 				req.ToolChoice = "none"
 			}
 		}
+		start := time.Now()
 		msg, err := chat(ctx, c.client, c.endpoint, c.token, req)
+		elapsed := time.Since(start)
+		slowest = max(slowest, elapsed)
 		if err != nil {
 			return "", err
 		}
 		if c.log != nil {
 			c.log.Info("converse model turn",
-				"iteration", i, "final", final, "finish_reason", msg.FinishReason,
+				"iteration", i, "final", final, "time_short", short, "effort", req.ReasoningEffort,
+				"elapsed", elapsed.Round(time.Millisecond).String(), "finish_reason", msg.FinishReason,
 				"tool_calls", len(msg.ToolCalls), "content_len", len(strings.TrimSpace(msg.Content)))
 		}
 		// Return when the model answers on its own (no tool calls), or on the final
@@ -189,13 +232,14 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 				// tool_choice="none" and asked for more tools. Ask once more in a shape
 				// that cannot yield a tool call; only if that is empty too, say so plainly.
 				if fallback := c.answerFromTranscript(ctx, msgs, base); fallback != "" {
-					return fallback + partialResearchNote, nil
+					return fallback + note, nil
 				}
 				return budgetExhaustedReply, nil
 			default:
-				// Forced to answer at the tool-call ceiling, so the investigation may
-				// be incomplete; mark the answer as partial.
-				return answer + partialResearchNote, nil
+				// Forced to answer at the tool-call ceiling (or early, as time ran
+				// short), so the investigation may be incomplete; mark the answer as
+				// partial.
+				return answer + note, nil
 			}
 		}
 		// Record the assistant's tool-call turn, then execute each call and feed
