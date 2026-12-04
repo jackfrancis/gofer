@@ -13,6 +13,7 @@ import (
 	"github.com/jackfrancis/gofer/internal/agent"
 	"github.com/jackfrancis/gofer/internal/ingest"
 	"github.com/jackfrancis/gofer/internal/llm"
+	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
 // This file is the WORKLOAD half of the backend: what AEI launches per run. The
@@ -98,16 +99,34 @@ func work(ctx context.Context, rt *aeiruntime.Runtime) error {
 		cfg := llm.Config{Endpoint: endpoint, Model: model, Token: token, Logger: log}
 		params.Model = model
 		params.Ranker = llm.NewRanker(cfg)
-		params.Converser = llm.NewConverser(cfg)
 		params.Researcher = llm.NewResearchRanker(cfg)
-		params.Drafter = llm.NewReviewDrafter(cfg)
 		params.TurnReader = llm.NewTurnReader(cfg)
-		log.Info("chat model configured", "endpoint", endpoint, "model", model)
+		// Only the models that answer a turn get the effort mapping: ranking, research
+		// and the turn reading run at the model's default.
+		cfg.Efforts = efforts(spec.Parameters)
+		params.Converser = llm.NewConverser(cfg)
+		params.Drafter = llm.NewReviewDrafter(cfg)
+		log.Info("chat model configured", "endpoint", endpoint, "model", model, "efforts", cfg.Efforts)
 	} else {
 		log.Info("chat model not configured; ranking with the deterministic stub")
 	}
 
 	return agent.Run(ctx, params, plane, plane)
+}
+
+// efforts is a converse run's reasoning-effort mapping (ingest.EffortMediumParam,
+// ingest.EffortMaxParam), by gofer level, or nil when the run names none.
+func efforts(params map[string]string) map[string]string {
+	var out map[string]string
+	for level, key := range map[string]string{worklist.EffortMedium: ingest.EffortMediumParam, worklist.EffortMax: ingest.EffortMaxParam} {
+		if v := strings.TrimSpace(params[key]); v != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[level] = v
+		}
+	}
+	return out
 }
 
 // focusItems is the run's focus_items parameter (ingest.FocusItemsParam): the items an

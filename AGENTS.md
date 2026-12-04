@@ -1633,6 +1633,23 @@ Wired on the web-tier side; they define what a runtime must respect:
 - To ship a workload-only change (`internal/agent`, `internal/llm`,
   `internal/github`) to the kind cluster without restarting the web pod, use
   `make kind-load-runtime`.
+- Reasoning effort (`internal/worklist/effort.go`): a turn is answered at a level,
+  `worklist.EffortMax` or `EffortMedium`, read only through `Message.EffortLevel`:
+  the level the user asked for (`Message.Effort`, set by the composer's Effort picker
+  only when the chosen model accepts one, `webui.turnEffort`; a run's reply never
+  carries it, `AppendReply`), else the kind's: a review request (a 2nd opinion
+  included) and a draft-review request at max, a Discuss turn and a synthesis at
+  medium. A connection maps each level to its models' own word
+  (`AIConnection.Effort`, `"effort": {model: {"medium": v, "max": v}}`, checked by
+  `config.checkEffort` and mirrored in the gateway script's jq validator, which
+  `TestValidatorMatchesLoadConnections` holds together; the gateway rewrite carries
+  it), and a model it does not name is sent no effort, since some refuse the
+  parameter. Dispatch carries the answering model's mapping on converse runs only
+  (`ingest.EffortMediumParam`/`EffortMaxParam`); the run puts the turn's level on
+  the context (`worklist.WithEffort`) of the converser and drafter calls alone, which
+  send it as `reasoning_effort` (chat completions) or `reasoning.effort`
+  (Responses); ranking, research and the turn reading never send one. An older
+  runtime ignores all of it and answers at the model's default.
 - The conversation's tool loop is capped at `maxToolIterations` rounds
   (`internal/llm/converse.go`); the model's GitHub tools are in `internal/agent/tools.go`,
   and the whole-repository tools (`repo_checkout`/`repo_search`/`repo_list`/`repo_read`)

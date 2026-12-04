@@ -243,6 +243,7 @@
             {{end}}
             <div class="zz-msgfoot">
               {{if $m.Model}}<span class="zz-model">via {{$m.Model}}</span>{{end}}
+              {{if and (eq $m.Role "user") (eq $m.Effort "max")}}<span class="zz-model" title="Asked at max reasoning effort">max effort</span>{{end}}
               {{if eq $m.Role "agent"}}<button class="zz-iconbtn zz-copy" type="button" data-copy="{{$m.Content}}" title="Copy" aria-label="Copy reply" hidden>{{template "copyIcons"}}</button>{{end}}
               {{/* A comment still being posted cannot be hidden yet (its post may remove it). */}}
               {{if and (not $.ReadOnly) (not (commentPosting $m))}}
@@ -375,6 +376,15 @@
             <span class="zz-model-picker-label">Model</span>
             <select name="choice">
               {{range .ModelOptions}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
+            </select>
+          </label>
+          {{end}}
+          {{if effortOffered .ModelOptions}}{{/* A Discuss message runs at medium effort, for a faster answer that builds on the thread; Max asks the model to work as hard as a review does. Only a model with an effort mapping applies it. */}}
+          <label class="zz-model-picker" data-review-only>
+            <span class="zz-model-picker-label">Effort</span>
+            <select name="effort" title="Medium answers faster; Max reasons as hard as a review does. Applies only to models configured with an effort mapping.">
+              <option value="medium" selected>Medium</option>
+              <option value="max">Max</option>
             </select>
           </label>
           {{end}}

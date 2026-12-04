@@ -151,6 +151,7 @@ type ModelChoice struct {
 	Endpoint string
 	Model    string
 	Label    string
+	Effort   bool // the model has a reasoning-effort mapping (AIConnection.Effort)
 }
 
 // ModelChoices flattens every connection's models into one ordered list of selectable
@@ -172,7 +173,7 @@ func (c *Config) ModelChoices() []ModelChoice {
 			if connsPerModel[m] > 1 {
 				label = m + " (" + conn.Label() + ")"
 			}
-			out = append(out, ModelChoice{ConnID: conn.ID, Endpoint: conn.Endpoint, Model: m, Label: label})
+			out = append(out, ModelChoice{ConnID: conn.ID, Endpoint: conn.Endpoint, Model: m, Label: label, Effort: conn.Efforts(m)[EffortMax] != ""})
 		}
 	}
 	return out
@@ -180,7 +181,7 @@ func (c *Config) ModelChoices() []ModelChoice {
 
 // AIConnection is a configured connection to one chat-model API: an endpoint and the
 // model ids reachable over it, plus a bearer token. The structured config
-// (AI_CONNECTIONS) carries only endpoint+models per connection; the token is the
+// (AI_CONNECTIONS) carries endpoint+models (and an optional effort mapping) per connection; the token is the
 // shared AI_TOKEN, fanned out to every connection at load, so Token is never part of
 // the wire format (json:"-"). Models[0] is the default model (used when a run names
 // none); the rest are selectable alternatives (e.g. a "second opinion" review). The
@@ -188,12 +189,83 @@ func (c *Config) ModelChoices() []ModelChoice {
 type AIConnection struct {
 	Endpoint string   `json:"endpoint"` // OpenAI-compatible chat-completions endpoint
 	Models   []string `json:"models"`   // model ids in order; Models[0] is the default
-	Token    string   `json:"-"`        // shared AI_TOKEN, fanned out at load; not wire data
-	ID       string   `json:"-"`        // stable, non-positional id (hash of Endpoint); set at load
+	// Effort maps a model of this connection to the reasoning effort its API accepts
+	// for each of gofer's levels (EffortMedium, EffortMax): the value sent as
+	// reasoning_effort (chat completions) or reasoning.effort (Responses). A model it
+	// does not name is sent no effort, as before: some models refuse the parameter, and
+	// what the highest level is called differs by model. Optional.
+	Effort map[string]map[string]string `json:"effort,omitempty"`
+	Token  string                       `json:"-"` // shared AI_TOKEN, fanned out at load; not wire data
+	ID     string                       `json:"-"` // stable, non-positional id (hash of Endpoint); set at load
 	// Gateway marks a connection served by gofer's model gateway (AI_GATEWAY_URL):
 	// the gateway holds the upstream key, so Token is empty and a runtime presents
 	// its run credential instead of vending a model token. Set at load.
 	Gateway bool `json:"-"`
+}
+
+// gofer's reasoning-effort levels (worklist.EffortMedium, worklist.EffortMax, whose
+// values these must equal): the keys of an AIConnection.Effort entry.
+const (
+	EffortMedium = "medium"
+	EffortMax    = "max"
+)
+
+// maxEffortValue bounds an effort value; validEffortValue admits the lowercase words
+// providers use (low, medium, high, xhigh, max, ...), which travel as run parameters
+// and into the model request.
+const maxEffortValue = 32
+
+func validEffortValue(v string) bool {
+	if v == "" || len(v) > maxEffortValue {
+		return false
+	}
+	for _, r := range v {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// Efforts returns the effort values model accepts on this connection, by gofer
+// level, or nil when none is configured. The map is a copy.
+func (c AIConnection) Efforts(model string) map[string]string {
+	e := c.Effort[model]
+	if len(e) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(e))
+	for k, v := range e {
+		out[k] = v
+	}
+	return out
+}
+
+// checkEffort validates an AIConnection's Effort against its (cleaned) models: each
+// key a model of the connection, each level EffortMedium or EffortMax, each value a
+// lowercase word (validEffortValue). An entry that is null or {} configures nothing.
+func checkEffort(i int, c AIConnection) error {
+	for model, levels := range c.Effort {
+		known := false
+		for _, m := range c.Models {
+			if m == model {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return fmt.Errorf("AI_CONNECTIONS[%d] (%s): effort names %q, which is not one of its models", i, c.Endpoint, model)
+		}
+		for level, v := range levels {
+			if level != EffortMedium && level != EffortMax {
+				return fmt.Errorf("AI_CONNECTIONS[%d] (%s): effort for %q names level %q (want %q or %q)", i, c.Endpoint, model, level, EffortMedium, EffortMax)
+			}
+			if !validEffortValue(v) {
+				return fmt.Errorf("AI_CONNECTIONS[%d] (%s): effort for %q at %q is not a lowercase word of at most %d letters, digits, _ or -", i, c.Endpoint, model, level, maxEffortValue)
+			}
+		}
+	}
+	return nil
 }
 
 // Enabled reports whether any chat model is configured.
@@ -257,6 +329,9 @@ func (c AIConnection) Label() string {
 //   - AI_CONNECTIONS is a JSON array of {endpoint, models} objects in priority order —
 //     element 0 is the default connection, and each connection's models[0] is its
 //     default model. The connections carry no token (that is AI_TOKEN, shared).
+//     A connection may add "effort": {model: {"medium": v, "max": v}}, the reasoning
+//     effort that model accepts for each of gofer's levels (checkEffort); a Discuss
+//     turn runs at medium unless the user asks for max, and a review at max.
 //
 // AI_CONNECTIONS (with at least one valid {endpoint, models}) is required whenever
 // AI_TOKEN is set, so a half-configured deployment fails fast.
@@ -300,6 +375,9 @@ func LoadConnections(getenv func(string) string) ([]AIConnection, error) {
 		}
 		if len(conns[i].Models) == 0 {
 			return nil, fmt.Errorf("AI_CONNECTIONS[%d] (%s): at least one model is required", i, conns[i].Endpoint)
+		}
+		if err := checkEffort(i, conns[i]); err != nil {
+			return nil, err
 		}
 		if gateway != "" {
 			if o, err := gatewayOrigin(conns[i].Endpoint); err != nil || o != gateway {

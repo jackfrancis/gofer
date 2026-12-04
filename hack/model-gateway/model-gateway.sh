@@ -141,19 +141,29 @@ form() {
 #   - each element an object, or null (a zero connection);
 #   - field names match case-insensitively, the last match winning, as encoding/json;
 #   - endpoint a string or null; models a list or null of strings or nulls;
-#   - endpoint non-blank, and at least one non-blank model.
+#   - endpoint non-blank, and at least one non-blank model;
+#   - effort (config.checkEffort) null, or an object whose keys are models of the
+#     connection (trimmed, non-blank) and whose values are null or objects of levels
+#     "medium"/"max", each a string of 1-32 lowercase letters, digits, _ or -.
 jq_valid=$jq_lib'def valid:
     if length != 1 then error("AI_CONNECTIONS is not one JSON value") else .[0] end |
     if type == "null" then [] elif type != "array" then error("AI_CONNECTIONS is not a list of {endpoint, models}") else . end |
     if length == 0 then error("AI_CONNECTIONS has no connections") else . end |
     to_entries[] | .key as $i | .value |
     (if . == null then {} elif type != "object" then error("AI_CONNECTIONS[\($i)] is not an object") else . end) |
-    field("endpoint") as $e | field("models") as $m |
+    field("endpoint") as $e | field("models") as $m | field("effort") as $f |
     if ($e | type | . != "string" and . != "null") then error("AI_CONNECTIONS[\($i)]: endpoint is not a string")
     elif ($m | type | . != "array" and . != "null") then error("AI_CONNECTIONS[\($i)]: models is not a list")
     elif any($m[]?; type != "string" and type != "null") then error("AI_CONNECTIONS[\($i)]: every model must be a string")
     elif (($e // "") | trim) == "" then error("AI_CONNECTIONS[\($i)]: endpoint is required")
     elif ([$m[]? | strings | trim | select(length > 0)] | length) == 0 then error("AI_CONNECTIONS[\($i)] (\($e)): at least one model is required")
+    elif ($f | type | . != "object" and . != "null") then error("AI_CONNECTIONS[\($i)]: effort is not an object of models")
+    elif any(($f // {})[]; type | . != "object" and . != "null") then error("AI_CONNECTIONS[\($i)]: effort for a model is not an object of levels")
+    elif any(($f // {}) | keys[]; . as $k | all($m[]? | strings | trim | select(length > 0); . != $k)) then error("AI_CONNECTIONS[\($i)]: effort names a model that is not one of its models")
+    elif any(($f // {})[] | objects | to_entries[];
+            (.key | . != "medium" and . != "max") or
+            (.value | if type == "string" then (test("\\A[a-z0-9_-]{1,32}\\z") | not) else true end))
+        then error("AI_CONNECTIONS[\($i)]: an effort level is not medium or max, or its value is not a lowercase word")
     else empty end;'
 
 # validate CONNS fails unless gofer, with the model enabled, would accept CONNS at
@@ -164,8 +174,8 @@ validate() {
 }
 
 # rewrite PROVIDER prints the gateway form of a provider AI_CONNECTIONS (compact
-# JSON), or fails. Each connection is first normalized to exactly the two fields gofer
-# reads, {endpoint, models}, with their effective values, so no other spelling of
+# JSON), or fails. Each connection is first normalized to exactly the fields gofer
+# reads, {endpoint, models} and any effort, with their effective values, so no other spelling of
 # "endpoint" can survive to name the provider. Each endpoint must be exactly the
 # upstream (origin and base path) plus an API the gateway serves, /chat/completions or
 # /responses: that is the only place the gateway forwards to, so anything else would
@@ -178,7 +188,7 @@ rewrite() {
         def split_url: capture("^(?<o>[A-Za-z][A-Za-z0-9+.-]*://[^/?#]+)(?<p>[^?#]*)$") // error("\(.) is not a URL with no query") |
             {o: (.o | ascii_downcase), p: (.p | sub("/+$"; ""))};
         ($up | split_url) as $u |
-        map({endpoint: endpoint, models: field("models")}) |
+        map({endpoint: endpoint, models: field("models")} + (field("effort") | if . == null then {} else {effort: .} end)) |
         map(.endpoint |= (
             (split_url) as $e |
             if $e.o != $u.o then error("AI_CONNECTIONS endpoint \(.) is not on the gateway upstream \($up)")

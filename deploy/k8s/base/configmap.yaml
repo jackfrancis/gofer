@@ -87,6 +87,13 @@ data:
   # endpoint that does not serve it fails at call time, not at startup. Model ids go
   # stale; list the current ones with GET https://api.githubcopilot.com/models.
   #
+  # A connection may add "effort": {"<model>": {"medium": "<value>", "max": "<value>"}},
+  # the reasoning effort each model accepts for gofer's two levels (sent as
+  # reasoning_effort, or reasoning.effort on .../responses). Reviews run at max; a
+  # Discuss message at medium unless the user picks Max. A model it does not name is
+  # sent no effort, so leave out any model that refuses the parameter, e.g.
+  #   {"endpoint":".../responses","models":["m"],"effort":{"m":{"medium":"medium","max":"high"}}}
+  #
   # Optional model gateway (docs/adr/0008-model-gateway.md): `make model-gateway-apply`
   # moves the key to agentgateway, sets AI_GATEWAY_URL here and rewrites these
   # endpoints to the gateway's. gofer then holds no model key.

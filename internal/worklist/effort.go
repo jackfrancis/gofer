@@ -1,0 +1,52 @@
+package worklist
+
+import "context"
+
+// Reasoning-effort levels: how hard the model works on a turn. They are gofer's own
+// names; each connection maps them to what its models accept (config.AIConnection's
+// Effort), and a model it maps nothing for is sent no effort. config.EffortMedium and
+// config.EffortMax must equal these.
+const (
+	// EffortMedium is a Discuss turn's default: a faster answer, which usually builds
+	// on a thread where a review already did the heavy reading.
+	EffortMedium = "medium"
+	// EffortMax is a review's level (a first review, a re-review, a blind 2nd opinion,
+	// a review draft), and what the user can ask for on a Discuss turn.
+	EffortMax = "max"
+)
+
+// ValidEffort reports whether level is one of gofer's effort levels.
+func ValidEffort(level string) bool { return level == EffortMedium || level == EffortMax }
+
+// EffortLevel is the effort a run answers the turn at: the level the user asked for
+// (Effort), or else the turn kind's: EffortMax for a review request (a 2nd opinion
+// included) and a draft-review request, EffortMedium for everything else (a Discuss
+// turn, a consensus synthesis, which only compares the reviews it is handed).
+func (m Message) EffortLevel() string {
+	if ValidEffort(m.Effort) {
+		return m.Effort
+	}
+	switch m.Kind {
+	case KindReviewRequest, KindDraftReviewRequest:
+		return EffortMax
+	}
+	return EffortMedium
+}
+
+type effortKey struct{}
+
+// WithEffort returns ctx carrying the effort level a run's model calls for one turn
+// are made at. The models that answer a turn (the converser and the review drafter)
+// read it with EffortFrom; ranking, research and the turn reading never do.
+func WithEffort(ctx context.Context, level string) context.Context {
+	return context.WithValue(ctx, effortKey{}, level)
+}
+
+// EffortFrom returns the effort level ctx carries, or "" for none.
+func EffortFrom(ctx context.Context) string {
+	level, _ := ctx.Value(effortKey{}).(string)
+	if !ValidEffort(level) {
+		return ""
+	}
+	return level
+}

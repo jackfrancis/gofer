@@ -80,6 +80,7 @@ type Converser struct {
 	endpoint string
 	model    string
 	token    string
+	efforts  map[string]string // Config.Efforts
 	client   *http.Client
 	log      *slog.Logger
 }
@@ -89,7 +90,7 @@ var _ worklist.Conversationalist = (*Converser)(nil)
 // NewConverser builds a Converser from an explicit endpoint + model (no defaults;
 // the caller validates them). A nil Client gets a default.
 func NewConverser(cfg Config) *Converser {
-	return &Converser{endpoint: cfg.Endpoint, model: cfg.Model, token: cfg.Token, client: modelClient(cfg), log: cfg.Logger}
+	return &Converser{endpoint: cfg.Endpoint, model: cfg.Model, token: cfg.Token, efforts: cfg.Efforts, client: modelClient(cfg), log: cfg.Logger}
 }
 
 // newMessageLead marks the user's new message when it is joined to an earlier user
@@ -158,7 +159,7 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 		// some backends return an empty message) but set tool_choice="none" to forbid
 		// new calls, so the model must summarize what it has gathered.
 		final := i == maxToolIterations
-		req := chatRequest{Model: c.model, Messages: msgs, Temperature: 0.3}
+		req := chatRequest{Model: c.model, Messages: msgs, Temperature: 0.3, ReasoningEffort: reasoningEffort(ctx, c.efforts)}
 		if len(chatTools) > 0 {
 			req.Tools = chatTools
 			req.ToolChoice = "auto"
@@ -253,7 +254,7 @@ func (c *Converser) answerFromTranscript(ctx context.Context, msgs []chatMessage
 	// Fold the research into the user's own (last) message rather than adding a second
 	// consecutive user turn, which some backends reject.
 	flat[base-1].Content += "\n\n" + transcriptAnswerPrompt + "\n<<<\n" + research.String() + ">>>"
-	msg, err := chat(ctx, c.client, c.endpoint, c.token, chatRequest{Model: c.model, Messages: flat, Temperature: 0.3})
+	msg, err := chat(ctx, c.client, c.endpoint, c.token, chatRequest{Model: c.model, Messages: flat, Temperature: 0.3, ReasoningEffort: reasoningEffort(ctx, c.efforts)})
 	if err != nil {
 		if c.log != nil {
 			c.log.Warn("converse fallback failed", "err", err)

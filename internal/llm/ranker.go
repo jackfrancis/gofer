@@ -54,6 +54,12 @@ type Config struct {
 	Model    string       // model identifier (required; no default)
 	Token    string       // bearer token
 	Client   *http.Client // shared HTTP client; nil gets a default
+	// Efforts maps gofer's effort levels (worklist.EffortMedium, worklist.EffortMax) to
+	// the reasoning effort this model accepts (config.AIConnection's Effort). The
+	// converser and the review drafter send the value for the level their context
+	// carries (worklist.WithEffort, reasoningEffort); a level it does not map, and
+	// every other model call, sends none. Nil for a model with no mapping.
+	Efforts map[string]string
 	// Logger, when set, records the converser's tool-call loop (one line per
 	// model turn and tool call); nil disables that logging. Only the Converser
 	// consults it.
@@ -139,6 +145,20 @@ type chatRequest struct {
 	ResponseFormat *responseFormat `json:"response_format,omitempty"`
 	Tools          []chatTool      `json:"tools,omitempty"`
 	ToolChoice     string          `json:"tool_choice,omitempty"`
+	// ReasoningEffort is the model's reasoning effort (chat completions'
+	// reasoning_effort; the Responses translation sends it as reasoning.effort). Empty
+	// sends none, so a model that refuses the parameter never sees it.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+}
+
+// reasoningEffort is the effort value to send for the level ctx carries
+// (worklist.EffortFrom), from a model's mapping (Config.Efforts), or "" for none.
+func reasoningEffort(ctx context.Context, efforts map[string]string) string {
+	level := worklist.EffortFrom(ctx)
+	if level == "" {
+		return ""
+	}
+	return efforts[level]
 }
 
 type chatResponse struct {

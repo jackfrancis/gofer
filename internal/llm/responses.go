@@ -43,12 +43,19 @@ func setAuthHeaders(req *http.Request, endpoint, token string) {
 // Responses API commonly fronts reasoning models that reject it, and the model
 // default is fine for an advisory assistant.
 type responsesRequest struct {
-	Model        string          `json:"model"`
-	Instructions string          `json:"instructions,omitempty"`
-	Input        []responsesItem `json:"input"`
-	Tools        []responsesTool `json:"tools,omitempty"`
-	ToolChoice   string          `json:"tool_choice,omitempty"`
-	Text         *responsesText  `json:"text,omitempty"`
+	Model        string              `json:"model"`
+	Instructions string              `json:"instructions,omitempty"`
+	Input        []responsesItem     `json:"input"`
+	Tools        []responsesTool     `json:"tools,omitempty"`
+	ToolChoice   string              `json:"tool_choice,omitempty"`
+	Text         *responsesText      `json:"text,omitempty"`
+	Reasoning    *responsesReasoning `json:"reasoning,omitempty"`
+}
+
+// responsesReasoning carries the model's reasoning effort (chatRequest's
+// ReasoningEffort).
+type responsesReasoning struct {
+	Effort string `json:"effort"`
 }
 
 // responsesItem is one input item: a message ({role, content}), a function_call (the
@@ -136,6 +143,9 @@ func inputMentionsJSON(items []responsesItem) bool {
 // oblivious to which transport answered.
 func responsesChat(ctx context.Context, httpClient *http.Client, endpoint, token string, body chatRequest) (chatMessage, error) {
 	rr := responsesRequest{Model: body.Model, ToolChoice: body.ToolChoice}
+	if body.ReasoningEffort != "" {
+		rr.Reasoning = &responsesReasoning{Effort: body.ReasoningEffort}
+	}
 	for _, m := range body.Messages {
 		switch m.Role {
 		case "system":

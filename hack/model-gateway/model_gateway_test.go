@@ -1079,6 +1079,32 @@ func TestValidatorMatchesLoadConnections(t *testing.T) {
 		`42`,
 		`[] []`,
 		`[{"endpoint":"https://x/responses","models":["a"]}] x`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"medium":"medium","max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a","b"],"effort":{"b":{"max":"xhigh"}}}]`,
+		`[{"endpoint":"https://x/responses","models":[" a "],"effort":{"a":{"max":"max"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"EFFORT":{"a":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":null}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":null}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high_1-x"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"abcdefghijklmnopqrstuvwxyz012345"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"abcdefghijklmnopqrstuvwxyz0123456"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"b":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{" a ":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"," "],"effort":{"":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"low":"low"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"Max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"High"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":""}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":null}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":3}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"hi gh"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high\n"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":"high"}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":["high"]}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":["a"]}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":"high"}]`,
 		`[{"endpoint":"https://x/responses","models":["a"]`,
 		`  `,
 	} {
@@ -1089,6 +1115,26 @@ func TestValidatorMatchesLoadConnections(t *testing.T) {
 		if (goErr == nil) != (err == nil) {
 			t.Errorf("AI_CONNECTIONS=%s: gofer error %v, script accepted=%v\n%s", conns, goErr, err == nil, out)
 		}
+	}
+}
+
+// A connection's effort mapping rides through the rewrite (keyed by model, which the
+// rewrite does not change), so the gateway profile keeps the effort levels.
+func TestRoutingKeepsEffort(t *testing.T) {
+	conns := `[{"endpoint":"https://models.example/v1/responses","models":["a","b"],"Effort":{"a":{"medium":"medium","max":"high"}}}]`
+	c := newCluster(t, conns, webKey)
+	if err, out := c.run("apply", "MODEL_GATEWAY_UPSTREAM="+customUp); err != nil {
+		t.Fatalf("apply: %v\n%s", err, out)
+	}
+	got := c.goferStarts()
+	if len(got) != 1 || !got[0].Gateway {
+		t.Fatalf("gofer reads %+v, want one gateway connection", got)
+	}
+	if e := got[0].Efforts("a"); e["medium"] != "medium" || e["max"] != "high" || len(e) != 2 {
+		t.Fatalf("model a's effort through the gateway is %v, want medium/high", e)
+	}
+	if e := got[0].Efforts("b"); e != nil {
+		t.Fatalf("model b's effort through the gateway is %v, want none", e)
 	}
 }
 

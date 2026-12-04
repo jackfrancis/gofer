@@ -87,6 +87,12 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 	// Runs read the timeline with the same bot list the web tier classifies review
 	// requests by, so a bot's comment is never taken for the last human word.
 	ingestor.UseBots(cfg.BotReviewers)
+	// Each model's reasoning-effort mapping rides on the converse runs it answers.
+	for _, c := range cfg.AIConnections {
+		for _, m := range c.Models {
+			ingestor.UseEfforts(c.Endpoint, m, c.Efforts(m))
+		}
+	}
 	// The thread's model picker spans every configured connection's models (default
 	// first). A model id offered by more than one connection is disambiguated with the
 	// connection label; the selected option carries the connection endpoint the turn
@@ -99,6 +105,7 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 				Label:    ch.Label,
 				Endpoint: ch.Endpoint,
 				Model:    ch.Model,
+				Effort:   ch.Effort,
 			})
 		}
 	}
