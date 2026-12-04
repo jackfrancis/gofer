@@ -557,6 +557,10 @@ install-ingress: deploy-target
 		$(HELM) upgrade --install traefik traefik --repo https://traefik.github.io/charts \
 			--version $(TRAEFIK_CHART_VERSION) --namespace traefik --create-namespace \
 			--values - --wait --timeout 5m
+	@# Both charts' pods meet the Pod Security "restricted" profile (checked at these
+	@# chart versions); enforce it, so nothing weaker is admitted there later.
+	$(KUBECTL) label namespace cert-manager traefik --overwrite pod-security.kubernetes.io/enforce=restricted \
+		pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
 	@echo "ingress installed. Its address (point the DNS name / TLS_HOST at it):"
 	@$(KUBECTL) -n traefik get service traefik -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}{"\n"}'
 

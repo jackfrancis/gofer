@@ -77,6 +77,14 @@ needs no change for that — it already writes only under the temp directory, an
 reports a clear tool error if there is no writable scratch space. This is a
 recommended follow-up, not a prerequisite.
 
+**Update (2026-12):** AEI's run pods now take that shape from the provider class
+(`readOnlyRootFilesystem`, `scratchSize`, `requests`/`limits`, set through AEI's
+`RUNTIME_*` make variables), and always run non-root with no ServiceAccount token.
+Checked on AKS with Kata: a 349 MiB repository tarball unpacked into a disk-backed
+3Gi scratch volume as UID 65532 with a read-only root, with 50 MiB peak memory in a
+VM sized by a 1Gi limit (the scratch volume does not use the VM's memory). The
+deploy settings are in the README's AKS example.
+
 ### 3. Limits
 
 | Limit | Value | On breach |

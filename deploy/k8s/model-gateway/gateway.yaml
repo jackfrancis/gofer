@@ -26,7 +26,12 @@ spec:
         app.kubernetes.io/part-of: gofer
     spec:
       automountServiceAccountToken: false
+      # Pod Security "restricted" (the gofer namespace enforces it): a non-root UID,
+      # set numerically so the kubelet can verify it whatever the image declares.
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:

@@ -300,7 +300,10 @@ From nothing to gofer at a stable public address with its database on an Azure
 Disk. The cluster comes from AEI's `make create-aks` (in the AEI checkout; see its
 README); everything after that is the ordinary any-cluster flow above. Each step is
 a make command, so a CI job can run the same sequence. The cluster bills while it
-exists (about $0.40/hour with the defaults).
+exists (about $0.50/hour with the defaults, Standard tier included). `create-aks`
+builds it hardened (local accounts off, so its kubeconfig signs in through
+kubelogin; Cilium, which enforces AEI's runtime NetworkPolicies; KMS with
+`AKS_KMS=true`): see AEI's `hack/aks/README.md`.
 
 ```sh
 # --- in the AEI checkout -----------------------------------------------------------
@@ -310,7 +313,12 @@ exists (about $0.40/hour with the defaults).
 #   http://<label>.westus2.cloudapp.azure.com/auth/github/callback
 make create-aks AKS_PUBLIC_IP=gofer AKS_PUBLIC_IP_DNS_LABEL=<label>
 # then the install commands create-aks prints (az acr login, make push,
-# make install-agent-sandbox, make deploy ... ISOLATION_CLASS=kata-vm-isolation ...)
+# make install-agent-sandbox, make deploy ... ISOLATION_CLASS=kata-vm-isolation ...),
+# adding the shape gofer's runs need to that make deploy: a read-only image with a
+# writable /tmp big enough for repository checkouts and CI logs (gofer caps those at
+# 2.5 GiB a run), and a memory limit, which under Kata also sizes each run's VM:
+#   RUNTIME_READ_ONLY_ROOT=true RUNTIME_SCRATCH=3Gi \
+#   RUNTIME_REQUESTS=cpu=250m,memory=512Mi RUNTIME_LIMITS=memory=1Gi,ephemeral-storage=4Gi
 
 # --- in this checkout ----------------------------------------------------------------
 KC=~/.kube/aei-aks-aei.kubeconfig  REG=<registry>.azurecr.io  TAG=$(git rev-parse --short HEAD)

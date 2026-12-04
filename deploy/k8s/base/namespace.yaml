@@ -2,3 +2,10 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: gofer
+  labels:
+    # Every gofer workload here (the web tier, the snapshot CronJob, the optional
+    # model gateway) meets the Pod Security "restricted" profile; keep it that way:
+    # the API server refuses a pod that does not.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

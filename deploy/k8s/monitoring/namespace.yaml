@@ -4,3 +4,7 @@ metadata:
   name: gofer-monitoring
   labels:
     app.kubernetes.io/part-of: gofer
+    # Prometheus and Grafana here meet the Pod Security "restricted" profile.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

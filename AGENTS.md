@@ -380,6 +380,14 @@ Wired on the web-tier side; they define what a runtime must respect:
 ## Conventions & gotchas
 
 - Each `.go` file has exactly one `package` clause.
+- The `gofer` and `gofer-monitoring` namespaces enforce Pod Security `restricted`
+  (`deploy/k8s/base/namespace.yaml`, `deploy/k8s/monitoring/namespace.yaml`), and
+  `make install-ingress` labels `traefik` and `cert-manager` the same way: every pod
+  there must run non-root (a numeric `runAsUser`), with `seccompProfile:
+  RuntimeDefault`, `allowPrivilegeEscalation: false` and `capabilities.drop: [ALL]`,
+  or the API server refuses it. The runtime's pods are AEI's (`<app>-runtime`, which
+  AEI labels `restricted`); their size and scratch space come from AEI's class
+  (README, AKS example).
 - gofer imports no client-go and no provider. The runtime socket is the
   `ingest.Dispatcher` interface; `cmd/server` wires `aei.Dispatcher`, and
   `NoopDispatcher` remains as the reference no-op (used by tests).
