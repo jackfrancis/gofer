@@ -937,8 +937,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   a reload: the script fetches the page and morphs it into the one on screen, rows
   matched by `id` or `data-key` (give any new repeated block on the radar a stable
   key; read an element's key with `getAttribute("id")`, never `.id`, which on a form
-  names its field called `id`), keeping scroll (anchored to the first item row on
-  screen, never a section), focus and caret, search and unsent text. An unkeyed form
+  names its field called `id`), keeping scroll (anchored to the first item row in the
+  viewport, never a section; with none on screen the scroll is left alone), focus
+  and caret, search and unsent text. A press (pointer down until a moment after it
+  is released) holds the swap, checked before the fetch and again right before the
+  page changes, so a tap never lands on a row that moved under it. An unkeyed form
   matches only one posting to the same action, so a form never takes another
   action's place. What the user holds is kept whole, its surroundings updated around
   it, in units (`heldUnit`): the item row of a focused, changed or checked control
@@ -951,7 +954,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   anything held is released, a later poll swaps again, and tracks only what is still
   held. The body carries the selection every bulk form posts (`data-scope`, from
   `projectScope`'s values), and everything that posts or shows it is marked
-  `data-scoped`: each bulk form and each filter menu. When a render's selection
+  `data-scoped`: each bulk form, each filter menu and each list of selected
+  projects, labels or authors. When a render's selection
   differs while the user holds one of them, the whole swap waits until they let go
   (`mustWait`, checked again right before the swap, after the label stylesheet
   loads; a swap that waits drops that stylesheet), so a kept bulk form never posts,

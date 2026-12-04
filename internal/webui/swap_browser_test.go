@@ -69,6 +69,7 @@ type swapScenario struct {
 	before, after browserPage
 	js            string
 	onReload      string
+	window        string // Chrome's window size, "1280,900" if empty
 }
 
 // swapHarness is the scenario script's prologue. Results go on <html>, which no
@@ -217,10 +218,14 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
+	window := sc.window
+	if window == "" {
+		window = "1280,900"
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, chrome, "--headless", "--disable-gpu", "--no-first-run",
-		"--no-default-browser-check", "--disable-extensions", "--window-size=1280,900",
+		"--no-default-browser-check", "--disable-extensions", "--window-size="+window,
 		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=60000", "--dump-dom", srv.URL+"/")
 	out, err := cmd.Output()
 	if err != nil {
@@ -518,6 +523,54 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.box("o/b", 20).click(); document.activeElement.blur();
 			T.expect("unchecking one catches it up", await T.swapped(8000));
 			T.expect("it goes while the other stays checked", !T.box("o/b", 20) && T.box("o/b", 21).checked);`,
+	}, {
+		name:   "a press holds the swap until it ends",
+		before: browserPage{items: many("gen1")},
+		after:  browserPage{items: append(without(many("gen2"), "github:o/c#1"), closed(pr("o/c", 1, "PR 1 gen2", 1-1.0/30)), pr("o/b", 98, "Slow label", 0.99, "slow"))},
+		js: `
+			var b1 = T.box("o/c", 1), row1 = T.row("o/c", 1), down = false;
+			// Pressed while the swap is in flight: its render fetched, its stylesheet loading.
+			new MutationObserver(function () {
+				if (!down && T.q('link[href*="` + slowLabel + `"]')) {
+					down = true;
+					b1.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+				}
+			}).observe(document.head, { childList: true });
+			await T.next(); await T.wait(2000);
+			T.expect("the press began while the swap was in flight", down);
+			T.expect("nothing is swapped while pressed", T.swaps() === 0 && row1.isConnected);
+			b1.dispatchEvent(new PointerEvent("pointerup", { bubbles: true })); b1.click();
+			T.expect("the swap follows the release", await T.swapped(8000));
+			T.expect("the tap checked the row it touched, and only it", b1.checked && T.all("[data-comment-item]:checked").length === 1);`,
+	}, {
+		name:   "a held selected-project link waits for another single project",
+		before: browserPage{items: []worklist.WorkItem{a1, b2, c3}, cookie: filterCookie("o/a")},
+		after:  browserPage{items: []worklist.WorkItem{a1, b2, c3}, cookie: filterCookie("o/b")},
+		js: `
+			var named = function () { return T.all(".zz-selected-projects li").map(function (l) { return l.textContent.trim(); }).join(","); };
+			T.q(".zz-selected-projects a").focus();
+			await T.next(); await T.wait(5000);
+			T.expect("the swap waits while the list's link is held", T.swaps() === 0 && named() === "o/a" && T.scope("/items/reset-conversations") === "p=o%2Fa");
+			T.q('form[action="/items/reset-conversations"] button').focus();
+			await T.wait(5000);
+			T.expect("and while Reset is held", T.swaps() === 0 && named() === "o/a" && T.scope("/items/reset-conversations") === "p=o%2Fa");
+			document.activeElement.blur();
+			T.expect("letting go swaps", await T.swapped(8000));
+			T.expect("the list and Reset name the same project", named() === "o/b" && T.scope("/items/reset-conversations") === "p=o%2Fb");`,
+	}, {
+		name:   "no row on screen leaves the scroll alone",
+		window: "1280,300",
+		before: browserPage{items: many("gen1")},
+		after:  browserPage{items: many("gen2", pr("o/b", 99, "Brand new", 0.99, "bug"))},
+		js: `
+			T.q("details[data-compose]").open = true;
+			var ta = T.q("#zz-bulk-comment textarea"); ta.focus();
+			window.scrollTo(0, 40);
+			T.expect("scrolled, with the first row below the viewport", window.scrollY > 0 && T.q(".zz-item[id]").getBoundingClientRect().top >= window.innerHeight);
+			var y = window.scrollY, at = ta.getBoundingClientRect().top;
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("the comment box being typed in stays put", window.scrollY === y && Math.abs(ta.getBoundingClientRect().top - at) < 1 && document.activeElement === ta);`,
 	}}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {

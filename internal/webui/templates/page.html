@@ -542,21 +542,21 @@
         </div>
       </div>
       {{if and .ProjectsFiltered .SelectedProjects (lt .SelectedProjects (len .Projects))}}
-      <ul class="zz-selected-projects" aria-label="Selected projects">
+      <ul class="zz-selected-projects" aria-label="Selected projects" data-scoped>
         {{range .Projects}}{{if .Selected}}
         <li>{{with .PullsURL}}<a href="{{.}}" target="_blank" rel="noopener noreferrer" title="Open this project's pull requests on GitHub">{{end}}{{.Name}}{{if .PullsURL}}</a>{{end}}</li>
         {{end}}{{end}}
       </ul>
       {{end}}
       {{if and .LabelsFiltered .SelectedLabels (lt .SelectedLabels (len .Labels))}}
-      <ul class="zz-selected-projects zz-selected-labels" aria-label="Selected labels">
+      <ul class="zz-selected-projects zz-selected-labels" aria-label="Selected labels" data-scoped>
         {{range .Labels}}{{if .Selected}}
         <li>{{if .None}}<span class="zz-filter-none">{{.Name}}</span>{{else}}<span class="Label zz-ghlabel{{with .Class}} {{.}}{{end}}">{{.Name}}</span>{{end}}</li>
         {{end}}{{end}}
       </ul>
       {{end}}
       {{if and .AuthorsFiltered .SelectedAuthors (lt .SelectedAuthors (len .Authors))}}
-      <ul class="zz-selected-projects zz-selected-authors" aria-label="Selected authors">
+      <ul class="zz-selected-projects zz-selected-authors" aria-label="Selected authors" data-scoped>
         {{range .Authors}}{{if .Selected}}
         <li>{{if .None}}<span class="zz-filter-none">{{.Login}}</span>{{else}}<span class="zz-filter-author"{{with .Avatar}} data-avatar="{{.}}"{{end}}>{{.Login}}</span>{{end}}</li>
         {{end}}{{end}}

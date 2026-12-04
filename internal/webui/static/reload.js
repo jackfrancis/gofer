@@ -172,16 +172,27 @@
 
   // --- The radar's background swap. ---
 
-  // A press in progress (a click not yet released) holds a swap a moment, so the
-  // button under the pointer is not replaced between its mousedown and its click. A
-  // release outside the window may never arrive, so a press counts for a few seconds
-  // at most.
+  // A press in progress (a click or tap not yet released) holds a swap, so the
+  // element under the pointer is not replaced between its press and its click: a tap
+  // would land on whatever row moved under the finger. It is checked before the fetch
+  // and again right before the page changes. The click that follows a release comes
+  // after it (a touch's in a later task), so a press counts a moment past its release.
+  // A release outside the window may never arrive, so a press counts for a few
+  // seconds at most.
   var pressedAt = 0;
-  document.addEventListener("pointerdown", function () { pressedAt = Date.now(); }, true);
-  document.addEventListener("pointerup", function () { pressedAt = 0; }, true);
-  document.addEventListener("pointercancel", function () { pressedAt = 0; }, true);
+  var releasedAt = 0;
+  document.addEventListener("pointerdown", function () { pressedAt = Date.now(); releasedAt = 0; }, true);
+  function release() {
+    if (pressedAt) {
+      releasedAt = Date.now();
+    }
+    pressedAt = 0;
+  }
+  document.addEventListener("pointerup", release, true);
+  document.addEventListener("pointercancel", release, true);
   function pressing() {
-    return pressedAt > 0 && Date.now() - pressedAt < 3000;
+    var now = Date.now();
+    return (pressedAt > 0 && now - pressedAt < 3000) || (releasedAt > 0 && now - releasedAt < 400);
   }
 
   var swapping = false;
@@ -214,6 +225,7 @@
     }
     swapping = true;
     var fallback = false;
+    var pressed = false; // the swap was put off by a press: try again once it ends
     // X-Gofer-Swap marks the read as the page's own, not a visit: the server leaves
     // what only a visit should take (a comment kept through reconnecting) for one.
     fetch(window.location.pathname + window.location.search, {
@@ -248,9 +260,11 @@
           return null;
         }
         return labelsFor(doc).then(function (finish) {
-          // Checked again now: the user may have taken hold of a bulk form while the
-          // stylesheet loaded. A swap that must wait drops the stylesheet it loaded.
-          if (leaving || mustWait(doc)) {
+          // Checked again now: the user may have taken hold of a bulk form, or
+          // pressed on a row, while the fetch or the stylesheet was in flight. A swap
+          // that must wait drops the stylesheet it loaded.
+          if (leaving || mustWait(doc) || pressing()) {
+            pressed = !leaving && pressing();
             finish(false);
             return;
           }
@@ -267,6 +281,10 @@
         swapping = false;
         if (fallback) {
           reloadWhenFree();
+          return;
+        }
+        if (pressed && !leaving) {
+          timer = setTimeout(swap, 300); // swap() waits out the press itself
           return;
         }
         schedule();
@@ -304,9 +322,10 @@
     return d.body.getAttribute("data-scope") || "";
   }
   // scopedHeld reports whether the user holds what posts or shows the bulk selection
-  // (data-scoped): a bulk form (focused in it, or a menu of them open), or a filter
+  // (data-scoped): a bulk form (focused in it, or a menu of them open), a filter
   // menu (open, focused, or with a choice not yet applied), whose summary says what
-  // the bulk forms cover.
+  // the bulk forms cover, or a link in the list of selected projects, labels or
+  // authors, which names it.
   function scopedHeld() {
     return holds().some(function (h) {
       return !!(h.closest("[data-scoped]") || h.querySelector("[data-scoped]"));
@@ -715,7 +734,9 @@
   // ROWS are what the view anchors to: item rows, never the sections around them.
   var ROWS = ".zz-item[id], .zz-item[data-key]";
   // viewAnchor names the first item row on screen and where it sits, so the swap can
-  // keep it there however much changed above it.
+  // keep it there however much changed above it. Only a row in the viewport counts
+  // (one below it says nothing about what the user is looking at); with none on
+  // screen the swap leaves the scroll alone.
   function viewAnchor(root) {
     if (window.scrollY <= 0) {
       return null;
@@ -723,8 +744,11 @@
     var rows = root.querySelectorAll(ROWS);
     for (var i = 0; i < rows.length; i++) {
       var r = rows[i].getBoundingClientRect();
-      if (r.height > 0 && r.bottom > 0) {
+      if (r.height > 0 && r.bottom > 0 && r.top < window.innerHeight) {
         return { key: keyOf(rows[i]), top: r.top };
+      }
+      if (r.height > 0 && r.top >= window.innerHeight) {
+        return null; // rows are in page order: the rest are further down
       }
     }
     return null;
