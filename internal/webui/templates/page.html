@@ -15,7 +15,7 @@
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
 </head>
-<body data-view="{{.View}}"{{with .User}} data-account="{{.ID}}"{{end}}>
+<body data-view="{{.View}}"{{with .User}} data-account="{{.ID}}"{{end}}{{if eq .View "worklist"}} data-scope="{{template "scopeSig" .}}"{{end}}>
   <div class="zz-container">
     <header class="zz-header">
       <span class="zz-brand">gofer</span>
@@ -494,7 +494,7 @@
               <div class="zz-menu-list">
                 <div class="zz-menu-head">Review with&hellip;</div>
                 {{range .ReviewModelOptions}}
-                <form method="post" action="/items/review-all">
+                <form method="post" action="/items/review-all" data-scoped>
                   {{template "projectScope" $}}
                   <input type="hidden" name="choice" value="{{.Value}}">
                   <button class="zz-menu-item" type="submit">{{.Label}}</button>
@@ -503,7 +503,7 @@
               </div>
             </details>
             {{else}}
-            <form method="post" action="/items/review-all">
+            <form method="post" action="/items/review-all" data-scoped>
               {{template "projectScope" $}}
               <button class="btn btn-primary btn-sm" type="submit" title="Review every pull request{{template "filterScope" .}} that hasn't been reviewed yet">Review all PRs{{if gt .ReviewCount 1}} ({{.ReviewCount}}){{end}}</button>
             </form>
@@ -515,7 +515,7 @@
             <div class="zz-menu-list">
               <div class="zz-menu-head">2nd opinion from&hellip;</div>
               {{range .SecondOpinionMenuOptions}}
-              <form method="post" action="/items/second-opinion-all">
+              <form method="post" action="/items/second-opinion-all" data-scoped>
                 {{template "projectScope" $}}
                 <input type="hidden" name="choice" value="{{.Value}}">
                 <button class="zz-menu-item" type="submit">{{.Label}}</button>
@@ -524,13 +524,13 @@
             </div>
           </details>
           {{else if eq .SecondOpinionMode "auto"}}
-          <form method="post" action="/items/second-opinion-all">
+          <form method="post" action="/items/second-opinion-all" data-scoped>
             {{template "projectScope" $}}
             <button class="btn btn-sm" type="submit" title="An independent review by a model other than the first reviewer (auto-picked per PR, since the first reviews used different models), then a consensus check by the default model">Get 2nd Opinion ({{.SecondOpinionCount}})</button>
           </form>
           {{end}}
           {{if .ResetCount}}
-          <form method="post" action="/items/reset-conversations">
+          <form method="post" action="/items/reset-conversations" data-scoped>
             {{template "projectScope" $}}
             <button class="btn btn-sm btn-danger" type="submit" title="Clear every Discuss thread{{template "filterScope" .}}, including on hidden and completed items, so the review workflows can be run again from scratch. This cannot be undone; the work itself is untouched.">Reset Conversations ({{.ResetCount}})</button>
           </form>
@@ -690,6 +690,8 @@
   <pre class="zz-draft-text">{{.}}</pre>
   <button class="zz-iconbtn zz-copy" type="button" data-copy="{{.}}" title="Copy" aria-label="Copy the review summary" hidden>{{template "copyIcons"}}</button>
 </div>{{end}}{{end}}
+{{/* The selection every bulk form posts (projectScope), as one value on the body: a background swap (reload.js) never leaves a held bulk form posting another selection than the page shows. */}}
+{{define "scopeSig"}}{{if .ProjectsFiltered}}p:{{.ProjectScope}}{{end}}|{{if .LabelsFiltered}}l:{{.LabelScope}}{{end}}|{{if .AuthorsFiltered}}a:{{.AuthorScope}}{{end}}{{end}}
 {{define "projectScope"}}{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}{{end}}
 {{/* Words naming what a bulk action covers under the page's filters, for its tooltip. */}}
 {{define "filterScope"}}{{if .ProjectsFiltered}} in the selected projects{{end}}{{if .LabelsFiltered}} with the selected labels{{end}}{{if .AuthorsFiltered}} by the selected authors{{end}}{{end}}

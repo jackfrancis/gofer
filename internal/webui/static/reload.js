@@ -192,6 +192,9 @@
   var holding = []; // what the user holds, which one swap must not replace
   var islands = []; // data-swap-keep elements, which no swap replaces
   var moving = []; // held elements the new render places elsewhere (moveMarks)
+  // deferred: a swap was put off because the render's bulk selection differs from the
+  // page's while the user holds a bulk form (scopedHeld).
+  var deferred = false;
 
   function update() {
     if (radar) {
@@ -241,6 +244,15 @@
           fallback = true;
           return null;
         }
+        if (scopeOf(doc) !== scopeOf(document) && scopedHeld()) {
+          // The render's bulk actions cover another selection (a filtered project
+          // left the radar, a filter changed in another tab) while the user holds a
+          // bulk form: keeping that form would post the page's old selection beside
+          // filters showing the new one. The whole swap waits until they let go.
+          deferred = true;
+          return null;
+        }
+        deferred = false;
         return labelsFor(doc).then(function (finish) {
           if (leaving) {
             finish(false);
@@ -280,6 +292,17 @@
       return "reload";
     }
     return "swap";
+  }
+  // scopeOf is the selection the page's bulk forms post (body data-scope).
+  function scopeOf(d) {
+    return d.body.getAttribute("data-scope") || "";
+  }
+  // scopedHeld reports whether the user holds a bulk form (data-scoped): focused in
+  // it, or a menu of them open.
+  function scopedHeld() {
+    return holds().some(function (h) {
+      return !!(h.closest("[data-scoped]") || h.querySelector("[data-scoped]"));
+    });
   }
   function scripts(d) {
     return Array.prototype.map.call(d.querySelectorAll("head script[src]"), function (s) {
@@ -356,6 +379,9 @@
     kept = [];
     moveMarks(doc, next);
     syncChildren(root, next);
+    // The body names what the page shows (its account and bulk selection): it must
+    // describe the render now on screen, which the next swap compares with.
+    syncAttrs(document.body, doc.body);
     heldBack = kept.length ? kept : null;
     holding = [];
     islands = [];
@@ -396,7 +422,9 @@
   }
   // holds lists what the swap keeps as the user left it: the unit of the focused
   // element, every open <details>, the unit of every control whose value the user
-  // changed, and the row of every item checked for a bulk comment.
+  // changed, and the row of every item checked for a bulk comment. A row's comment
+  // checkbox holds it only while checked: one the user unchecked (rendered checked,
+  // as a comment offered back is) holds nothing, so its row catches up.
   function holds() {
     var out = [];
     var add = function (n) {
@@ -413,16 +441,18 @@
       add(heldUnit(c));
     });
     Array.prototype.forEach.call(document.querySelectorAll("input, textarea, select"), function (c) {
-      if (isChanged(c)) {
+      if (isChanged(c) && !c.matches("[data-comment-item]")) {
         add(heldUnit(c));
       }
     });
     return out;
   }
-  // released reports whether nothing the last swap kept as held is held any more.
+  // released reports whether anything the last swap kept as held is held no more: the
+  // catch-up swap then brings it up to date, and keeps (and goes on tracking) only
+  // what is still held.
   function released() {
     var now = holds();
-    return heldBack.every(function (h) {
+    return heldBack.some(function (h) {
       return !document.contains(h) || !within(h, now);
     });
   }
@@ -579,12 +609,27 @@
       if (o.nodeType !== 1 || o.parentNode !== oldP || result.indexOf(o) !== -1 || !within(o, holding)) {
         return; // an island the new render has no place for goes with it
       }
+      if (!isHeld(o)) {
+        prune(o);
+      }
       keep(o);
       var at = after ? result.indexOf(after) + 1 : 0;
       result.splice(at, 0, o);
       after = o;
     });
     place(oldP, result);
+  }
+  // prune strips an element the new render left out down to what is held in it and
+  // the wrappers that hold it: a section that went away keeps its checked row, never
+  // its other rows, which may now be elsewhere on the page or gone.
+  function prune(o) {
+    Array.prototype.slice.call(o.children).forEach(function (c) {
+      if (!within(c, holding)) {
+        o.removeChild(c);
+      } else if (!isHeld(c)) {
+        prune(c);
+      }
+    });
   }
   // place puts result in oldP in order. What is dropped goes first, so an element kept
   // in its old order is never moved (a move loses focus); only new ones are inserted.
@@ -705,7 +750,8 @@
         // unsaved input: a run that ended stops spinning and frees the buttons.
         active = !!s.active;
         showActive();
-        if (s.reload || (radar && heldBack && released())) {
+        var due = s.reload || (radar && heldBack && released());
+        if (due && !(deferred && scopedHeld())) {
           update();
           return;
         }

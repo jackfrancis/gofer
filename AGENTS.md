@@ -942,17 +942,26 @@ Wired on the web-tier side; they define what a runtime must respect:
   matches only one posting to the same action, so a form never takes another
   action's place. What the user holds is kept whole, its surroundings updated around
   it, in units (`heldUnit`): the item row of a focused, changed or checked control
-  (its checkbox carries the revision the row shows, which Approve PR approves), else
-  its enclosing form (a submitter's label, action and fields; a filter's options with
-  their labels), and every open `<details>`. A held row the new render places in
-  another section moves there, never leaving a copy behind. Once none of it is held,
-  a later poll swaps again. `data-swap-keep` islands (the title search, the bulk
+  (its checkbox carries the revision the row shows, which Approve PR approves; a
+  row's comment checkbox holds it only while checked), else its enclosing form (a
+  submitter's label, action and fields; a filter's options with their labels), and
+  every open `<details>`. A held row the new render places in another section moves
+  there, never leaving a copy behind; a section the render left out keeps only its
+  held rows and their wrappers (`prune`). Once anything held is released, a later poll
+  swaps again, and tracks only what is still held. The body carries the selection
+  every bulk form posts (`data-scope`, from `projectScope`'s values), and each bulk
+  form is marked `data-scoped`: when a render's selection differs while the user
+  holds a bulk form, the whole swap waits until they let go, so a kept bulk form
+  never posts another selection than the filters on screen. Body attributes follow
+  each swap. `data-swap-keep` islands (the title search, the bulk
   comment box, whose scripts hold references to them) are never replaced; a
   `data-swap-sync` field in one (the comment's one-time key, not on a comment
   offered back) takes the new render's value while the island holds nothing typed.
   The new label stylesheet replaces the old only once it loaded; one that failed is
   dropped. The read sends `X-Gofer-Swap` (`webui.swapRead`): it is not a visit, so
-  the render consumes nothing only a visit should take (`restoreDraft`). A swap fires
+  the render consumes nothing only a visit should take (`restoreDraft`) and checks
+  no row from a comment receipt (`refillRows`): the page's own checked rows are the
+  only recipients. A swap fires
   `gofer:swapped`, which search.js, projects.js and avatar.js handle: a script that
   binds to radar rows must too. The body names the account (`data-account`): another
   account's render reloads the page at once, and one of another view or with other

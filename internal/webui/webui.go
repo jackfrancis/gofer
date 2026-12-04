@@ -1815,10 +1815,12 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 					data.Comment, data.CommentKey = view, key
 				}
 			}
-			if data.Comment.Retry() {
+			if data.Comment.Retry() && !swapRead(r) {
 				// Nothing went to GitHub: offer the same comment and selection again. A
 				// row is checked again only while it names the destination it was
-				// checked for, and, for Approve PR, the revision it showed.
+				// checked for, and, for Approve PR, the revision it showed. Only on a
+				// visit: on the radar's background read the page's own checked rows are
+				// the only recipients, so a swap never checks a row the user did not.
 				data.CommentChecked, data.CommentUnchecked = refillRows(data.Comment, res.Items, res.Waiting)
 			}
 			if d, ok := h.commenter.(commentDetailer); ok {

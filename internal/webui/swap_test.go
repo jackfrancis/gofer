@@ -24,7 +24,7 @@ func TestRadarSwapMarkup(t *testing.T) {
 	}
 	out := renderPage(t, data)
 	for _, want := range []string{
-		`<body data-view="worklist">`,
+		`<body data-view="worklist" data-scope=`,
 		`data-key="filter-projects"`,
 		`<details class="zz-compose" data-compose data-swap-keep>`,
 		`<input type="hidden" name="key" value="k1" data-swap-sync>`,
@@ -45,8 +45,48 @@ func TestRadarSwapMarkup(t *testing.T) {
 	// The account the page belongs to, so a swap never morphs one account's radar
 	// (its search, checked rows, comment box) into another's.
 	data.User = &session.User{ID: "github:42"}
-	if out := renderPage(t, data); !strings.Contains(out, `<body data-view="worklist" data-account="github:42">`) {
+	if out := renderPage(t, data); !strings.Contains(out, `<body data-view="worklist" data-account="github:42" data-scope=`) {
 		t.Error("the radar does not name its account")
+	}
+}
+
+// The body carries the selection every bulk form posts, and each bulk form is marked,
+// so a swap never leaves a held bulk form posting another selection than the page
+// shows (reload.js defers the swap while one is held).
+func TestRadarSwapScope(t *testing.T) {
+	data := pageData{View: "worklist", ConvEnabled: true, ReviewCount: 2, ResetCount: 3, SecondOpinionMode: "auto", SecondOpinionCount: 1}
+	out := renderPage(t, data)
+	if !strings.Contains(out, `data-scope="||"`) {
+		t.Error("an unfiltered radar's scope is not every project, label and author")
+	}
+	for _, action := range []string{"/items/review-all", "/items/second-opinion-all", "/items/reset-conversations"} {
+		if !strings.Contains(out, `<form method="post" action="`+action+`" data-scoped>`) {
+			t.Errorf("the %s form is not marked as scoped", action)
+		}
+	}
+	data.ProjectsFiltered, data.ProjectScope = true, "a%2Fone"
+	data.LabelsFiltered, data.LabelScope = true, "bug"
+	if out := renderPage(t, data); !strings.Contains(out, `data-scope="p:a%2Fone|l:bug|"`) {
+		t.Error("the scope does not name the selection the bulk forms post")
+	}
+}
+
+// A comment offered back checks its rows again only on a visit: on the radar's
+// background read, the page's own checked rows are the only recipients.
+func TestRadarSwapReadChecksNoRows(t *testing.T) {
+	c := &fakeCommenter{enabled: true, connected: true, refuseAll: "Not posted: try again."}
+	h := commentFixture(t, c)
+	rec := post(h, commentForm(h, "/lgtm", "github:a/one#1"))
+	loc := rec.Header().Get("Location")
+	if page := radar(t, h, loc); !strings.Contains(page, `data-repo="a/one" checked`) {
+		t.Fatalf("the visit does not check the comment's row again:\n%s", page)
+	}
+	req := httptest.NewRequest(http.MethodGet, loc, nil)
+	req.Header.Set(swapHeader, "1")
+	w := httptest.NewRecorder()
+	h.Index(w, req)
+	if strings.Contains(w.Body.String(), `data-repo="a/one" checked`) {
+		t.Error("the background read checks a row the page did not")
 	}
 }
 
@@ -105,6 +145,16 @@ func TestRadarSwapScripts(t *testing.T) {
 		`var ROWS = ".zz-item[id], .zz-item[data-key]";`,
 		// A label stylesheet that failed to load is dropped; the working one stays.
 		`resolve(false);`, `link.remove();`,
+		// A bulk form held across a change of selection defers the whole swap.
+		`scopeOf(doc) !== scopeOf(document) && scopedHeld()`, `if (due && !(deferred && scopedHeld())) {`,
+		// A comment checkbox holds its row only while checked.
+		`isChanged(c) && !c.matches("[data-comment-item]")`,
+		// A section the render left out keeps only its held rows.
+		`prune(o);`,
+		// The body (account, bulk selection) describes the render on screen.
+		`syncAttrs(document.body, doc.body);`,
+		// Catch up as soon as anything held is released.
+		`return heldBack.some(function (h) {`,
 	} {
 		if !strings.Contains(reload, want) {
 			t.Errorf("reload.js lacks %s", want)

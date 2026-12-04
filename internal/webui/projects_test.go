@@ -471,7 +471,7 @@ func TestEveryBulkFormCarriesScope(t *testing.T) {
 		out := strings.ToLower(renderPage(t, d))
 		forms := 0
 		for _, action := range []string{"review-all", "second-opinion-all", "reset-conversations"} {
-			forms += strings.Count(out, `<form method="post" action="/items/`+action+`">`)
+			forms += strings.Count(out, `<form method="post" action="/items/`+action+`" data-scoped>`)
 		}
 		if got := strings.Count(out, field); got != tc.want || forms != tc.want {
 			t.Errorf("%s: %d of %d bulk forms carry the scope, want all %d", name, got, forms, tc.want)
