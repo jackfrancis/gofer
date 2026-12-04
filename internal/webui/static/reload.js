@@ -4,24 +4,43 @@
 // its items (data-done: every refresh up to it had ended) and whether one looked in
 // flight (data-active). This script polls /items/refresh-status with that version —
 // every data-poll-secs while a refresh runs, every data-idle-poll-secs otherwise —
-// and reloads the page once the server says a refresh has ended since, so new work
+// and updates the page once the server says a refresh has ended since, so new work
 // appears without a click: from a scheduled pass that started and ended between two
 // polls, or from one that ended while the next was already running. It shows
 // "refreshing from GitHub…" while one runs. The items' refresh buttons
 // (data-refresh-item) follow every poll: disabled while a run is in flight (one
 // started in another tab, say), since a click would start nothing, and back to idle
 // once none is, whoever disabled them (a run the render saw pending may have been
-// refused, which ends nothing and so reloads nothing); each answer's status (the
-// notice, the buttons) shows at once, even while a reload waits. It never reloads
-// while the user is mid-choice: a menu (<details>, such as the project filter or a
-// model picker) is open, a form control has focus, or items are checked for a bulk
-// comment (a reload would discard the selection), or any form control differs from
-// what the page rendered (unsent text, a draft review's unchecked box). Before
-// reloading it fires "gofer:reload" on the document (thread.js saves the scroll
-// position). Once the page starts leaving (a form posts, a link is followed; not a
-// submit a script cancelled) it stops, so it never cancels that navigation; a page
-// restored from the back-forward cache polls afresh. A failed poll keeps polling.
-// Without script, a <noscript> meta refresh reloads during a refresh shown at render.
+// refused, which ends nothing and so updates nothing); each answer's status (the
+// notice, the buttons) shows at once.
+//
+// On the radar (body data-view="worklist") the update is a background swap: the
+// script fetches the page again and morphs the new render into the one on screen
+// (swap, below), so the scroll position, focus, open menus, checked items, a search
+// and unsent text all stay as they are. Rows are matched by their id or data-key;
+// anything the user is in the middle of (the focused control, a control whose value
+// differs from what the page rendered, an open <details>, an item row checked for a
+// bulk comment) is kept as it is, its surroundings updated around it, and once the
+// user lets go of it (on a later poll) the page is swapped again so it catches up.
+// Islands marked data-swap-keep (the title search, the bulk comment box, whose
+// scripts hold references to them) are never replaced; inside one, a field marked
+// data-swap-sync takes the new render's value while the island holds nothing typed
+// (the bulk comment's one-time form key). After a swap it fires "gofer:swapped" on
+// the document, so the page's other scripts (search.js, projects.js, avatar.js) pick
+// up the new rows. A swap that cannot be done in place (the render is another view,
+// such as the sign-in page, or loads other scripts) falls back to a full reload.
+//
+// Elsewhere (a thread) the update is a full reload, held while the user is
+// mid-choice: a menu (<details>, such as a model picker) is open, a form control has
+// focus, or items are checked for a bulk comment (a reload would discard the
+// selection), or any form control differs from what the page rendered (unsent text, a
+// draft review's unchecked box). Before reloading it fires "gofer:reload" on the
+// document (thread.js saves the scroll position).
+//
+// Once the page starts leaving (a form posts, a link is followed; not a submit a
+// script cancelled) it stops, so it never cancels that navigation; a page restored
+// from the back-forward cache polls afresh. A failed poll keeps polling. Without
+// script, a <noscript> meta refresh reloads during a refresh shown at render.
 // With data-stop-idle (a submitted review's receipt, which watches only the refresh
 // that submission asked for), it stops polling once the server says no refresh is in
 // flight and none ended since: that refresh gave up, and a later, unrelated one must
@@ -37,8 +56,8 @@
   var poll = parseInt(el.getAttribute("data-poll-secs"), 10) || 3;
   var idle = parseInt(el.getAttribute("data-idle-poll-secs"), 10) || 30;
   var stopIdle = el.getAttribute("data-stop-idle") === "1";
+  var radar = !!window.DOMParser && !!document.body && document.body.getAttribute("data-view") === "worklist";
 
-  var url = "/items/refresh-status?done=" + encodeURIComponent(done);
   var BUSY_TITLE = "A refresh from GitHub is already running";
   var IDLE_TITLE = "Refresh this item from GitHub";
 
@@ -52,41 +71,41 @@
     }
     return changed();
   }
-  // changed reports whether a form control holds a choice made since the page
+  // isChanged reports whether a form control holds a choice made since the page
   // loaded (text typed, a box unchecked, another option picked): a reload would put
   // back what the page rendered, such as a draft review's Approval box. A form marked
   // data-reload-free (the title search, whose query search.js restores) is left out.
+  function isChanged(c) {
+    if (!c.form || c.form.hasAttribute("data-reload-free")) {
+      return false;
+    }
+    var t = c.type;
+    if (t === "hidden" || t === "submit" || t === "button" || t === "reset" || t === "image" || t === "file") {
+      return false;
+    }
+    if (t === "checkbox" || t === "radio") {
+      return c.checked !== c.defaultChecked;
+    }
+    if (c.tagName === "SELECT") {
+      // A single select with no option marked selected shows its first.
+      var d = 0;
+      for (var j = 0; j < c.options.length; j++) {
+        var o = c.options[j];
+        if (c.multiple && o.selected !== o.defaultSelected) {
+          return true;
+        }
+        if (o.defaultSelected) {
+          d = j;
+        }
+      }
+      return !c.multiple && c.options.length > 0 && c.selectedIndex !== d;
+    }
+    return c.value !== c.defaultValue;
+  }
   function changed() {
     var els = document.querySelectorAll("input, textarea, select");
     for (var i = 0; i < els.length; i++) {
-      var c = els[i];
-      if (!c.form || c.form.hasAttribute("data-reload-free")) {
-        continue;
-      }
-      var t = c.type;
-      if (t === "hidden" || t === "submit" || t === "button" || t === "reset" || t === "image" || t === "file") {
-        continue;
-      }
-      if (t === "checkbox" || t === "radio") {
-        if (c.checked !== c.defaultChecked) {
-          return true;
-        }
-      } else if (c.tagName === "SELECT") {
-        // A single select with no option marked selected shows its first.
-        var d = 0;
-        for (var j = 0; j < c.options.length; j++) {
-          var o = c.options[j];
-          if (c.multiple && o.selected !== o.defaultSelected) {
-            return true;
-          }
-          if (o.defaultSelected) {
-            d = j;
-          }
-        }
-        if (!c.multiple && c.options.length && c.selectedIndex !== d) {
-          return true;
-        }
-      } else if (c.value !== c.defaultValue) {
+      if (isChanged(els[i])) {
         return true;
       }
     }
@@ -150,6 +169,418 @@
     document.dispatchEvent(new Event("gofer:reload"));
     window.location.reload();
   }
+
+  // --- The radar's background swap. ---
+
+  // A press in progress (a click not yet released) holds a swap a moment, so the
+  // button under the pointer is not replaced between its mousedown and its click. A
+  // release outside the window may never arrive, so a press counts for a few seconds
+  // at most.
+  var pressedAt = 0;
+  document.addEventListener("pointerdown", function () { pressedAt = Date.now(); }, true);
+  document.addEventListener("pointerup", function () { pressedAt = 0; }, true);
+  document.addEventListener("pointercancel", function () { pressedAt = 0; }, true);
+  function pressing() {
+    return pressedAt > 0 && Date.now() - pressedAt < 3000;
+  }
+
+  var swapping = false;
+  // heldBack: the last swap kept something the user held, older than the render; the
+  // page swaps again once they let go.
+  var heldBack = false;
+  var held = false; // set during one swap
+  var holding = []; // what the user holds, which one swap must not replace
+  var islands = []; // data-swap-keep elements, which no swap replaces
+
+  function update() {
+    if (radar) {
+      swap();
+    } else {
+      reloadWhenFree();
+    }
+  }
+  function swap() {
+    if (leaving || swapping) {
+      return;
+    }
+    clearTimeout(timer);
+    if (pressing()) {
+      timer = setTimeout(swap, 300);
+      return;
+    }
+    swapping = true;
+    var fallback = false;
+    fetch(window.location.pathname + window.location.search, {
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { Accept: "text/html" },
+    })
+      .then(function (r) {
+        if (!r.ok) {
+          throw new Error("radar: " + r.status);
+        }
+        return r.text();
+      })
+      .then(function (html) {
+        if (leaving) {
+          return null;
+        }
+        var doc = new DOMParser().parseFromString(html, "text/html");
+        if (!sameShell(doc)) {
+          fallback = true;
+          return null;
+        }
+        return labelsFor(doc).then(function (finish) {
+          if (leaving) {
+            finish(false);
+            return;
+          }
+          try {
+            apply(doc);
+          } catch (e) {
+            fallback = true;
+          }
+          finish(!fallback);
+        });
+      })
+      .catch(function () { /* a failed fetch: the next poll asks again */ })
+      .then(function () {
+        swapping = false;
+        if (fallback) {
+          reloadWhenFree();
+          return;
+        }
+        schedule();
+      });
+  }
+  // sameShell reports whether doc is a render the radar on screen can morph into: the
+  // radar again, loading the same scripts (commenting connected or disconnected meanwhile
+  // changes them: a full reload starts the right ones).
+  function sameShell(doc) {
+    if (!doc.body || doc.body.getAttribute("data-view") !== "worklist") {
+      return false;
+    }
+    return scripts(doc) === scripts(document) && !!watcher(doc) && !!doc.querySelector(".zz-container");
+  }
+  function scripts(d) {
+    return Array.prototype.map.call(d.querySelectorAll("head script[src]"), function (s) {
+      return s.getAttribute("src");
+    }).join(" ");
+  }
+  function watcher(d) {
+    return d.querySelector('head script[src="/static/reload.js"]');
+  }
+  // labelsFor loads the new render's label stylesheet (its URL names the colors on the
+  // page) before the swap, so a new label never shows uncolored, and resolves to a
+  // function that drops the old one once the swap is done (or the new one, if not).
+  function labelsFor(doc) {
+    var sel = 'head link[rel="stylesheet"][href^="/labels.css"]';
+    var cur = document.querySelector(sel);
+    var next = doc.querySelector(sel);
+    var href = next ? next.getAttribute("href") : "";
+    if ((cur ? cur.getAttribute("href") : "") === href) {
+      return Promise.resolve(function () {});
+    }
+    if (!href) {
+      return Promise.resolve(function (ok) {
+        if (ok && cur) {
+          cur.remove();
+        }
+      });
+    }
+    var link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = href;
+    return new Promise(function (resolve) {
+      var t = setTimeout(resolve, 3000);
+      link.onload = link.onerror = function () {
+        clearTimeout(t);
+        resolve();
+      };
+      document.head.appendChild(link);
+    }).then(function () {
+      return function (ok) {
+        var drop = ok ? cur : link;
+        if (drop) {
+          drop.remove();
+        }
+      };
+    });
+  }
+  function apply(doc) {
+    var root = document.querySelector(".zz-container");
+    var next = doc.querySelector(".zz-container");
+    // A parsed document has no scripting, so its <noscript> holds live markup, which
+    // would show here: leave every <noscript> out of the swap.
+    Array.prototype.forEach.call(next.querySelectorAll("noscript"), function (n) {
+      n.remove();
+    });
+    var focus = document.activeElement;
+    var range = selection(focus);
+    var anchor = viewAnchor(root);
+    holding = holds();
+    islands = Array.prototype.slice.call(root.querySelectorAll("[data-swap-keep]"));
+    held = false;
+    syncChildren(root, next);
+    holding = [];
+    islands = [];
+    heldBack = held;
+    var w = watcher(doc);
+    done = w.getAttribute("data-done") || done;
+    active = w.getAttribute("data-active") === "1";
+    showActive();
+    document.dispatchEvent(new Event("gofer:swapped"));
+    // Moving a row that holds the focus drops it: put it back, with the caret.
+    if (focus && focus !== document.body && document.activeElement !== focus && document.contains(focus)) {
+      try {
+        focus.focus({ preventScroll: true });
+        if (range) {
+          focus.setSelectionRange(range[0], range[1], range[2]);
+        }
+      } catch (e) { /* not focusable any more */ }
+    }
+    restoreAnchor(anchor);
+  }
+  function selection(c) {
+    try {
+      if (c && typeof c.selectionStart === "number") {
+        return [c.selectionStart, c.selectionEnd, c.selectionDirection];
+      }
+    } catch (e) { /* an input type with no selection */ }
+    return null;
+  }
+  // holds lists what the swap keeps as the user left it: the focused element, every
+  // open <details>, every control whose value the user changed, and the whole row of
+  // every item checked for a bulk comment (the checkbox carries the revision the row
+  // shows, which Approve PR approves, so row and box stay together).
+  function holds() {
+    var out = [];
+    var a = document.activeElement;
+    if (a && a !== document.body && a !== document.documentElement) {
+      out.push(a);
+    }
+    Array.prototype.forEach.call(document.querySelectorAll("details[open]"), function (d) {
+      out.push(d);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-comment-item]:checked"), function (c) {
+      out.push(c.closest(".zz-item") || c);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("input, textarea, select"), function (c) {
+      if (isChanged(c)) {
+        out.push(c);
+      }
+    });
+    return out;
+  }
+  function isHeld(n) {
+    for (var i = 0; i < holding.length; i++) {
+      if (holding[i] === n) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function within(n, list) {
+    for (var i = 0; i < list.length; i++) {
+      if (n === list[i] || n.contains(list[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // holdsWithin reports whether n is or contains something the swap must keep: what
+  // the user holds, or an island. Such an element is updated around it, not replaced.
+  function holdsWithin(n) {
+    return within(n, holding) || within(n, islands);
+  }
+  function keyOf(n) {
+    if (n.id) {
+      return "#" + n.id;
+    }
+    var k = n.getAttribute("data-key");
+    return k ? "k:" + k : "";
+  }
+  // An element with no key matches one of the same tag and classes, in order.
+  function sigOf(n) {
+    return n.tagName + "." + n.className;
+  }
+  // syncChildren makes oldP's children those of newP, reusing old elements only where
+  // something in them is held, and keeping a held element the new render no longer has
+  // where it was.
+  function syncChildren(oldP, newP) {
+    var olds = Array.prototype.slice.call(oldP.childNodes);
+    var byKey = {};
+    var bySig = {};
+    olds.forEach(function (o) {
+      if (o.nodeType !== 1) {
+        return;
+      }
+      var k = keyOf(o);
+      if (k) {
+        if (!byKey[k]) {
+          byKey[k] = o;
+        }
+      } else {
+        (bySig[sigOf(o)] = bySig[sigOf(o)] || []).push(o);
+      }
+    });
+    var used = [];
+    var into = []; // parallel to used: what each matched old element became
+    var result = [];
+    Array.prototype.slice.call(newP.childNodes).forEach(function (n) {
+      if (n.nodeType !== 1) {
+        result.push(document.adoptNode(n));
+        return;
+      }
+      var k = keyOf(n);
+      var o = null;
+      if (k) {
+        o = byKey[k] || null;
+        delete byKey[k];
+      } else {
+        var q = bySig[sigOf(n)];
+        o = q && q.length ? q.shift() : null;
+      }
+      var r = o ? sync(o, n) : document.adoptNode(n);
+      if (o) {
+        used.push(o);
+        into.push(r);
+      }
+      result.push(r);
+    });
+    // A held element the new render left out stays, after what preceded it.
+    var after = null;
+    olds.forEach(function (o) {
+      var i = used.indexOf(o);
+      if (i !== -1) {
+        after = into[i];
+        return;
+      }
+      if (o.nodeType !== 1 || !within(o, holding)) {
+        return; // an island the new render has no place for goes with it
+      }
+      held = true;
+      var at = after ? result.indexOf(after) + 1 : 0;
+      result.splice(at, 0, o);
+      after = o;
+    });
+    place(oldP, result);
+  }
+  // place puts result in oldP in order. What is dropped goes first, so an element kept
+  // in its old order is never moved (a move loses focus); only new ones are inserted.
+  function place(parent, result) {
+    var keep = typeof Set === "function" ? new Set(result) : null;
+    Array.prototype.slice.call(parent.childNodes).forEach(function (n) {
+      if (keep ? !keep.has(n) : result.indexOf(n) === -1) {
+        parent.removeChild(n);
+      }
+    });
+    for (var i = 0; i < result.length; i++) {
+      var cur = parent.childNodes[i];
+      if (cur !== result[i]) {
+        parent.insertBefore(result[i], cur || null);
+      }
+    }
+  }
+  // sync returns what the old element o becomes for the new render's n: n itself,
+  // unless something in o is held.
+  function sync(o, n) {
+    if (o.tagName !== n.tagName) {
+      return document.adoptNode(n);
+    }
+    if (o.hasAttribute("data-swap-keep")) {
+      syncKept(o, n);
+      return o;
+    }
+    if (!holdsWithin(o)) {
+      return document.adoptNode(n);
+    }
+    if (isHeld(o)) {
+      // A row or menu the user holds catches up once they let go; a single control
+      // (the focused one, one they changed) is the user's own state.
+      if (!o.matches("input, textarea, select, button, a, summary")) {
+        held = true;
+      }
+      return o;
+    }
+    syncAttrs(o, n);
+    syncChildren(o, n);
+    return o;
+  }
+  function syncAttrs(o, n) {
+    Array.prototype.slice.call(o.attributes).forEach(function (a) {
+      if (!n.hasAttribute(a.name)) {
+        o.removeAttribute(a.name);
+      }
+    });
+    Array.prototype.forEach.call(n.attributes, function (a) {
+      if (o.getAttribute(a.name) !== a.value) {
+        o.setAttribute(a.name, a.value);
+      }
+    });
+  }
+  // syncKept updates a kept island's data-swap-sync fields from the new render, only
+  // while nothing in it was typed or changed.
+  function syncKept(o, n) {
+    var fields = o.querySelectorAll("input, textarea, select");
+    for (var i = 0; i < fields.length; i++) {
+      var c = fields[i];
+      if (isChanged(c) || (c.type !== "hidden" && c.type !== "checkbox" && c.type !== "radio" && c.value)) {
+        return;
+      }
+    }
+    Array.prototype.forEach.call(n.querySelectorAll("[data-swap-sync][name]"), function (s) {
+      var name = s.getAttribute("name");
+      Array.prototype.forEach.call(o.querySelectorAll("[data-swap-sync]"), function (t) {
+        if (t.getAttribute("name") === name) {
+          t.setAttribute("value", s.getAttribute("value") || "");
+          t.value = s.getAttribute("value") || "";
+        }
+      });
+    });
+  }
+  // viewAnchor names the first item row on screen and where it sits, so the swap can
+  // keep it there however much changed above it.
+  function viewAnchor(root) {
+    if (window.scrollY <= 0) {
+      return null;
+    }
+    var rows = root.querySelectorAll(".zz-item[id], [data-key]");
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i].getBoundingClientRect();
+      if (r.height > 0 && r.bottom > 0) {
+        return { key: keyOf(rows[i]), top: r.top };
+      }
+    }
+    return null;
+  }
+  function restoreAnchor(a) {
+    if (!a) {
+      return;
+    }
+    var n = null;
+    if (a.key.charAt(0) === "#") {
+      n = document.getElementById(a.key.slice(1));
+    } else {
+      var k = a.key.slice(2);
+      var all = document.querySelectorAll("[data-key]");
+      for (var i = 0; i < all.length && !n; i++) {
+        if (all[i].getAttribute("data-key") === k) {
+          n = all[i];
+        }
+      }
+    }
+    if (!n) {
+      return;
+    }
+    var r = n.getBoundingClientRect();
+    if (r.height > 0 && r.top !== a.top) {
+      window.scrollBy(0, r.top - a.top);
+    }
+  }
+
+  // --- Polling. ---
+
   function schedule() {
     if (leaving) {
       return;
@@ -158,18 +589,18 @@
     timer = setTimeout(check, (active ? poll : idle) * 1000);
   }
   function check() {
-    if (leaving) {
+    if (leaving || swapping) {
       return;
     }
-    fetch(url, { credentials: "same-origin", cache: "no-store" })
+    fetch("/items/refresh-status?done=" + encodeURIComponent(done), { credentials: "same-origin", cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (s) {
         // The status shows at once, even when the reload must wait for the user's
         // unsaved input: a run that ended stops spinning and frees the buttons.
         active = !!s.active;
         showActive();
-        if (s.reload) {
-          reloadWhenFree();
+        if (s.reload || (radar && heldBack && !busy())) {
+          update();
           return;
         }
         if (!active && stopIdle) {

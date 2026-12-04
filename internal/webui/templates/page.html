@@ -15,7 +15,7 @@
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
 </head>
-<body>
+<body data-view="{{.View}}">
   <div class="zz-container">
     <header class="zz-header">
       <span class="zz-brand">gofer</span>
@@ -412,7 +412,7 @@
       <div class="zz-toolbar">
         <div class="zz-toolbar-lead">
           {{if or (gt (len .Projects) 1) .ProjectsFiltered}}
-          <details class="zz-menu zz-filter" name="zz-filter">
+          <details class="zz-menu zz-filter" name="zz-filter" data-key="filter-projects">
             <summary class="btn btn-sm" title="Choose which projects to show">Projects: {{if .ProjectsFiltered}}{{.SelectedProjects}} of {{len .Projects}}{{else}}All{{end}} &#9662;</summary>
             <form class="zz-menu-list zz-filter-list" method="post" action="/items/projects">
               <input type="hidden" name="offered" value="{{.ProjectsOffered}}">
@@ -430,7 +430,7 @@
           </details>
           {{end}}
           {{if or (gt (len .Labels) 1) .LabelsFiltered}}
-          <details class="zz-menu zz-filter" name="zz-filter">
+          <details class="zz-menu zz-filter" name="zz-filter" data-key="filter-labels">
             <summary class="btn btn-sm" title="Choose which labels to show, within the selected projects">Labels: {{if .LabelsFiltered}}{{.SelectedLabels}} of {{len .Labels}}{{else}}All{{end}} &#9662;</summary>
             <form class="zz-menu-list zz-filter-list" method="post" action="/items/labels">
               <input type="hidden" name="offered" value="{{.LabelsOffered}}">
@@ -449,7 +449,7 @@
           </details>
           {{end}}
           {{if or (gt (len .Authors) 1) .AuthorsFiltered}}
-          <details class="zz-menu zz-filter" name="zz-filter">
+          <details class="zz-menu zz-filter" name="zz-filter" data-key="filter-authors">
             <summary class="btn btn-sm" title="Choose whose items to show, within the selected projects and labels">Authors: {{if .AuthorsFiltered}}{{.SelectedAuthors}} of {{len .Authors}}{{else}}All{{end}} &#9662;</summary>
             <form class="zz-menu-list zz-filter-list" method="post" action="/items/authors">
               <input type="hidden" name="offered" value="{{.AuthorsOffered}}">
@@ -469,7 +469,7 @@
           {{end}}
           {{if or .Items .Waiting .HiddenItems}}
           {{/* Filters the rows already on the page by title as you type (search.js, which reveals it); a view only, so bulk actions keep the project, label and author filters' scope. */}}
-          {{/* data-account binds the query kept for the tab to this account, as the filter cookies are bound. */}}<form class="zz-search" role="search" data-search data-reload-free{{with .User}} data-account="{{.ID}}"{{end}} hidden>
+          {{/* data-account binds the query kept for the tab to this account, as the filter cookies are bound. */}}<form class="zz-search" role="search" data-search data-reload-free data-swap-keep{{with .User}} data-account="{{.ID}}"{{end}} hidden>
             <input class="zz-search-input" type="search" placeholder="Search titles" aria-label="Search item titles" autocomplete="off" spellcheck="false" data-search-input title="Show only items whose title contains this text (press / to jump here). Bulk actions still cover every item the project, label and author filters select.">
           </form>
           {{end}}
@@ -489,7 +489,7 @@
           </form>
           {{if and .ConvEnabled .ReviewCount}}
             {{if .ReviewModelOptions}}
-            <details class="zz-menu">
+            <details class="zz-menu" data-key="review-all">
               <summary class="btn btn-primary btn-sm">Review all PRs ({{.ReviewCount}})</summary>
               <div class="zz-menu-list">
                 <div class="zz-menu-head">Review with&hellip;</div>
@@ -510,7 +510,7 @@
             {{end}}
           {{end}}
           {{if eq .SecondOpinionMode "menu"}}
-          <details class="zz-menu">
+          <details class="zz-menu" data-key="second-opinion-all">
             <summary class="btn btn-sm">Get 2nd Opinion ({{.SecondOpinionCount}})</summary>
             <div class="zz-menu-list">
               <div class="zz-menu-head">2nd opinion from&hellip;</div>
@@ -569,12 +569,12 @@
       {{/* A batch's results show whether or not commenting is still connected (a grant lost mid-batch); only a comment to post again goes back into the box. */}}
       {{if and .CommentEnabled .Comment}}{{if or (not .Comment.Retry) (not .CommentConnected)}}{{template "commentOutcome" .Comment}}{{end}}{{end}}
       {{if .CommentEnabled}}{{if .CommentConnected}}
-      <details class="zz-compose" data-compose{{if and .Comment .Comment.Retry}} open{{end}}>
+      <details class="zz-compose" data-compose{{if and .Comment .Comment.Retry}} open{{end}} data-swap-keep>
         <summary>Comment on selected items <span class="zz-compose-count" data-selected-count></span></summary>
         <form id="zz-bulk-comment" class="zz-compose-form" method="post" action="/items/comment">
           {{if and .Comment .Comment.Retry}}<p class="zz-stalled" role="alert">{{with .Comment.Error}}{{.}}{{else}}Nothing was posted.{{end}}</p>{{template "commentResults" .Comment.Results}}{{template "skipped" .Comment.Skipped}}{{with .CommentUnchecked}}<p class="zz-stalled">Not checked again, since each has a new commit or base branch since you checked it: {{range $i, $r := .}}{{if $i}}, {{end}}{{$r}}{{end}}. Look at the changes, then check it again to approve the revision its row now shows.</p>{{end}}{{end}}
           <p class="zz-compose-hint">Check the items to comment on, then write one comment. Post puts it on GitHub as you{{with userHandle .User}} ({{.}}){{end}}, on each checked item, one at a time; gofer cannot take it back once it is posted.</p>
-          {{/* The key makes this form post at most once (comment.go). */}}<input type="hidden" name="key" value="{{.CommentKey}}">
+          {{/* The key makes this form post at most once (comment.go). */}}<input type="hidden" name="key" value="{{.CommentKey}}"{{if not (and .Comment .Comment.Retry)}} data-swap-sync{{end}}>
           <div class="zz-mention-wrap">
             {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" required placeholder="e.g. /assign @someone" data-mentions aria-label="Comment">{{if and .Comment .Comment.Retry}}{{.Comment.Body}}{{end}}</textarea>
           </div>
@@ -641,7 +641,7 @@
       {{end}}
       <p class="zz-meta zz-search-empty" data-search-empty hidden>No items with that title.</p>
       {{with .Waiting}}
-      <section class="zz-waiting" aria-labelledby="zz-waiting-head" data-search-section>
+      <section class="zz-waiting" aria-labelledby="zz-waiting-head" data-search-section data-key="waiting">
         <h2 id="zz-waiting-head" class="zz-section-head">Waiting on others <span class="zz-section-count" data-search-section-count>{{len .}}</span></h2>
         <p class="zz-meta">Your last word is the latest, or a review left the next step to the author. These come back up when someone answers.</p>
         {{range .}}
@@ -650,7 +650,7 @@
       </section>
       {{end}}
       {{with .HiddenItems}}
-      <section class="zz-hidden-list" aria-labelledby="zz-hidden-head" data-search-section>
+      <section class="zz-hidden-list" aria-labelledby="zz-hidden-head" data-search-section data-key="hidden">
         <h2 class="zz-hidden-head" id="zz-hidden-head" data-search-section-count>Hidden ({{len .}})</h2>
         {{range .}}
           {{template "hiddenItem" (hiddenRow .)}}
@@ -702,7 +702,7 @@
               </form>{{end}}
 {{/* An item's row with the rows of the items it references attached below it, no gap between them (itemRow.Attachments): on the radar, and atop its thread (Thread). The title search matches the item's own title and shows or hides the whole group. */}}
 {{define "group"}}{{$refs := .Attachments}}
-        <div class="zz-group{{if $refs}} zz-group--refs{{end}}"{{if not .Thread}} data-search-title="{{.Item.GitHub.Title}}"{{end}}>
+        <div class="zz-group{{if $refs}} zz-group--refs{{end}}"{{if not .Thread}} data-search-title="{{.Item.GitHub.Title}}" data-key="group-{{.Item.ID}}"{{end}}>
           {{template "item" .}}{{if $refs}}
           <div class="zz-refs" role="group" aria-label="Issues and pull requests {{.Item.GitHub.Repo}} #{{.Item.GitHub.Number}} references">
             <div class="zz-refs-head">References</div>
@@ -770,7 +770,7 @@
 {{end}}{{end}}
 {{/* An open hidden item, in the radar's hidden section or atop its thread (Thread). No color, no score: a hidden item keeps only its GitHub fields (worklist.HideItem). Its labels carry no ghl- class. */}}
 {{define "hiddenItem"}}{{with .Item}}
-        <div class="zz-item zz-item--hidden"{{if not $.Thread}} data-search-title="{{.GitHub.Title}}"{{end}}>
+        <div class="zz-item zz-item--hidden"{{if not $.Thread}} data-search-title="{{.GitHub.Title}}" data-key="hidden-{{.ID}}"{{end}}>
           <div class="zz-item-head">
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a></div>
             <div class="zz-item-actions">

@@ -182,7 +182,7 @@ func TestApproveRefusals(t *testing.T) {
 			if fc, ok := c.(*fakeCommenter); ok && fc.postCount() != 0 {
 				t.Fatal("something was posted")
 			}
-			for _, want := range append(tc.want, `<details class="zz-compose" data-compose open>`) {
+			for _, want := range append(tc.want, `<details class="zz-compose" data-compose open data-swap-keep>`) {
 				if !strings.Contains(page, want) {
 					t.Errorf("radar lacks %q", want)
 				}

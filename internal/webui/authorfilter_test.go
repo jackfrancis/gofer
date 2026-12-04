@@ -419,7 +419,7 @@ func TestFilterMenusAreExclusive(t *testing.T) {
 			t.Fatalf("page lacks the %s menu", action)
 		}
 		open := strings.LastIndex(page[:i], "<details")
-		if !strings.HasPrefix(page[open:], `<details class="zz-menu zz-filter" name="zz-filter">`) {
+		if !strings.HasPrefix(page[open:], `<details class="zz-menu zz-filter" name="zz-filter" data-key=`) {
 			t.Errorf("the %s menu's <details> must carry name=\"zz-filter\"", action)
 		}
 	}

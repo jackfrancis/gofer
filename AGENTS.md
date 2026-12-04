@@ -929,11 +929,27 @@ Wired on the web-tier side; they define what a runtime must respect:
   owed, `RefreshFollowUp`). Since a run writes
   before it ends, the items hold everything up to that version. `static/reload.js`
   polls `GET /items/refresh-status?done=` (every 3s while a run is in flight, 30s
-  otherwise), which asks AEI within 5s (`Ingestor.RefreshState`), and reloads once
-  the version moves: a run that ended since the render, even one that started and
-  ended between polls, or one that ended while the next was already running. A
-  failed status read counts as still in flight until the run's deadline. The script
-  never reloads while a `<details>` menu is open or a form control has focus.
+  otherwise), which asks AEI within 5s (`Ingestor.RefreshState`), and updates the
+  page once the version moves: a run that ended since the render, even one that
+  started and ended between polls, or one that ended while the next was already
+  running. A failed status read counts as still in flight until the run's deadline.
+  On the radar (`<body data-view="worklist">`) the update is a background swap, never
+  a reload: the script fetches the page and morphs it into the one on screen, rows
+  matched by `id` or `data-key` (give any new repeated block on the radar a stable
+  key), keeping scroll (anchored to the first row on screen), focus and caret, search
+  and unsent text. What the user holds is kept as it is, its surroundings updated
+  around it: the focused control, a changed control, an open `<details>`, and the
+  whole row of an item checked for a bulk comment (its checkbox carries the revision
+  the row shows, which Approve PR approves); once they let go, a later poll swaps
+  again. `data-swap-keep` islands (the title search, the bulk comment box, whose
+  scripts hold references to them) are never replaced; a `data-swap-sync` field in
+  one (the comment's one-time key, not on a comment offered back) takes the new
+  render's value while the island holds nothing typed. The new label stylesheet loads
+  before the swap. A swap fires `gofer:swapped`, which search.js, projects.js and
+  avatar.js handle: a script that binds to radar rows must too. A render of another
+  view or with other head scripts falls back to a full reload. Elsewhere (a thread)
+  the update is still a full reload, held while a `<details>` menu is open, a form
+  control has focus, items are checked or a control was changed.
 - With persistent storage, each owner's ingest gate state (generation counter,
   refresh version, and the current run's generation, id, time and whether its
   acceptance is known) is kept in `ingest_runs` (`ingest.RunLedger`, implemented by

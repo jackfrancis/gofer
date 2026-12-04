@@ -64,7 +64,7 @@ func TestRadarAttachesReferences(t *testing.T) {
 	}
 	// The referenced item still has its own row, unchanged, and only that row carries
 	// its anchor: the attached copy repeats no id.
-	if !strings.Contains(out, `<div class="zz-group" data-search-title="Referenced PR">`) {
+	if !strings.Contains(out, `<div class="zz-group" data-search-title="Referenced PR" data-key="group-`+b.ID+`">`) {
 		t.Error("the referenced item lost its own row")
 	}
 	if n := strings.Count(out, `id="`+itemAnchor(b.ID)+`"`); n != 1 {

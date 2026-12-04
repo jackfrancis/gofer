@@ -320,7 +320,7 @@ func TestCommentStaleFormPostsNothing(t *testing.T) {
 		t.Errorf("posted %d times", c.postCount())
 	}
 	page := posted(t, expired, form)
-	if !strings.Contains(page, "<details class=\"zz-compose\" data-compose open>") || !strings.Contains(page, ">/lgtm</textarea>") ||
+	if !strings.Contains(page, "<details class=\"zz-compose\" data-compose open data-swap-keep>") || !strings.Contains(page, ">/lgtm</textarea>") ||
 		!strings.Contains(page, `data-repo="a/one" checked`) || strings.Contains(page, `data-repo="b/two" checked`) {
 		t.Errorf("the refused comment is not offered again:\n%s", page)
 	}
