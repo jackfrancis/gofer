@@ -80,12 +80,15 @@ in a file kept with your notes (`<settings.json>` below). Some come from `make d
 parameters, others were set by hand, such as `GITHUB_CLIENT_KIND`,
 `GITHUB_WRITE_TOKENS` or `AGENT_REQUIRE_ORIGIN`. The new generation's settings are
 checked against this file in step 4. The base is read from the checked-in file
-alone (`patch --local` contacts no cluster); `jq` fails if it is empty:
+alone (`patch --local` contacts no cluster). Each read must succeed before the saved
+copy is replaced, so a failed read never leaves you with an empty file:
 
 ```sh
-kubectl --kubeconfig $OLD -n gofer get configmap gofer-config -o json | jq --argjson base \
-  "$(kubectl patch --local -f deploy/k8s/base/configmap.yaml --type=merge -p '{}' -o json | jq .data)" \
-  '.data | with_entries(select($base[.key] != .value))' > <settings.json>
+live=$(kubectl --kubeconfig $OLD -n gofer get configmap gofer-config -o json) &&
+  base=$(kubectl patch --local -f deploy/k8s/base/configmap.yaml --type=merge -p '{}' -o json | jq -e .data) &&
+  jq -e --argjson base "$base" '.data | objects | with_entries(select($base[.key] != .value))' \
+    <<<"$live" > <settings.json>.new &&
+  mv <settings.json>.new <settings.json>
 ```
 
 Then the deploy parameters and settings that live elsewhere:
@@ -193,6 +196,18 @@ Not `make dev-secrets`: it prefers a `MINT_PUBLIC_KEY`, `GITHUB_CLIENT_ID` or
 `GITHUB_CLIENT_SECRET` exported in your shell, which may be the old generation's or
 production's, to the new cluster's key and the test app.
 
+Set the sign-in kind before anything starts gofer. The first `make deploy` creates the
+StatefulSet, and its pod opens the restored database before any later command can
+patch the config; without `GITHUB_CLIENT_KIND` it starts as an OAuth app, which would
+vend the legacy production credentials and finish any logout still pending. The base
+ConfigMap never names that key, and `make deploy` applies it with `kubectl apply`,
+which keeps keys the manifest does not name, so a ConfigMap created now is what the
+first pod reads:
+
+```sh
+kubectl --kubeconfig $KC -n gofer create configmap gofer-config --from-literal=GITHUB_CLIENT_KIND=github-app
+```
+
 Type the secret values in a way that keeps them out of your shell history, or create
 the Secret from files your secret manager writes.
 
@@ -281,15 +296,6 @@ kubectl --kubeconfig $KC -n gofer-runtime get pods   # after 15 minutes: no pods
 Delete the test app, or at least its callback: the temporary label goes when the
 real one moves, and a callback must never name a hostname you no longer control.
 
-Check whether the new gofer changes the database schema. A gofer refuses a database
-newer than it knows, so if the new commit adds a migration, the old image cannot run
-on data the new one has written, and only one of the two ways back below is open
-until the old cluster runs the new image. With `<old-commit>` the old image's tag:
-
-```sh
-git diff --name-only <old-commit> HEAD -- internal/storage/migrations/   # empty: either way back works
-```
-
 Stop the old gofer, wait for its pod to exit, and only then take the final snapshot.
 Scaling down does not wait: the pod finishes the requests in flight first, and a
 write it accepts after the snapshot would be lost. Stop if the wait times out:
@@ -301,22 +307,26 @@ kubectl --kubeconfig $OLD -n gofer scale statefulset gofer --replicas=0 &&
 ```
 
 Bring that snapshot into the new cluster as another pre-provisioned VolumeSnapshot
-(a new name, such as `gofer-cutover`, with its handle as in step 3). Give the new
-gofer production's GitHub apps (`GITHUB_CLIENT_ID` / `_SECRET`, and
-`GITHUB_WRITE_CLIENT_ID` / `_SECRET` if commenting is on), and production's sign-in
-kind: `make deploy` never writes `GITHUB_CLIENT_KIND`, so the rehearsal's stays
-unless removed. Then replace the rehearsal's data, which starts gofer on them:
+(a new name, such as `gofer-cutover`, with its handle as in step 3). While the new
+gofer is still at zero replicas, give it production's GitHub apps
+(`GITHUB_CLIENT_ID` / `_SECRET`, and `GITHUB_WRITE_CLIENT_ID` / `_SECRET` if
+commenting is on) and production's settings, including its sign-in kind exactly:
+the recorded `GITHUB_CLIENT_KIND`, or none if production has none (`make deploy` never
+writes that key, so the rehearsal's stays unless replaced). Then replace the
+rehearsal's data, which starts gofer on all of them. Each step must succeed before
+the next:
 
 ```sh
+kubectl --kubeconfig $KC -n gofer get statefulset gofer -o jsonpath='{.spec.replicas}{"\n"}'   # 0, since the drain
 kubectl --kubeconfig $KC -n gofer patch secret gofer-secrets --type=merge \
-    -p '{"stringData":{"GITHUB_CLIENT_ID":"...","GITHUB_CLIENT_SECRET":"...","GITHUB_WRITE_CLIENT_ID":"...","GITHUB_WRITE_CLIENT_SECRET":"..."}}'
-jq -e 'has("GITHUB_CLIENT_KIND")' <settings.json> >/dev/null ||
-  kubectl --kubeconfig $KC -n gofer patch configmap gofer-config --type=json \
-    -p '[{"op":"remove","path":"/data/GITHUB_CLIENT_KIND"}]'
-make restore KUBECONFIG=$KC SNAPSHOT=gofer-cutover CONFIRM=gofer-cutover
+    -p '{"stringData":{"GITHUB_CLIENT_ID":"...","GITHUB_CLIENT_SECRET":"...","GITHUB_WRITE_CLIENT_ID":"...","GITHUB_WRITE_CLIENT_SECRET":"..."}}' &&
+  kubectl --kubeconfig $KC -n gofer patch configmap gofer-config --type=merge -p "$(jq -c '{data: .}' <hand-set.json>)" &&
+  { jq -e 'has("GITHUB_CLIENT_KIND")' <hand-set.json> >/dev/null ||
+    kubectl --kubeconfig $KC -n gofer patch configmap gofer-config --type=json \
+      -p '[{"op":"remove","path":"/data/GITHUB_CLIENT_KIND"}]'; } &&
+  make restore KUBECONFIG=$KC SNAPSHOT=gofer-cutover CONFIRM=gofer-cutover
 ```
 
-(With a `GITHUB_CLIENT_KIND` in `<settings.json>`, the deploy below writes it.)
 `restore` keeps the rehearsal's volume and prints how to go back to it; delete it
 once the cutover is checked.
 
@@ -352,30 +362,40 @@ Schedule backups at once, with the old generation's schedule and retention:
 make backup-apply KUBECONFIG=$KC SNAPSHOT_CLASS=gofer-snapshots SNAPSHOT_SCHEDULE="<schedule>" SNAPSHOT_KEEP=<n>
 ```
 
-**Going back**, before the old generation is deleted: stop the new gofer and wait
-for its pod to exit before the old one starts, since clients holding the new address
-in their DNS cache could still write to it, and its scheduled refresh could still
-use the tokens. Move the label back only once it has, so stop at the first failure:
+**Going back**, before the old generation is deleted: first stop the new gofer and
+wait for its pod to exit, since clients holding the new address in their DNS cache
+could still write to it, and its scheduled refresh could still use the tokens. Stop
+at the first failure:
 
 ```sh
 kubectl --kubeconfig $KC -n gofer scale statefulset gofer --replicas=0 &&
-  kubectl --kubeconfig $KC -n gofer wait --for=delete pod/gofer-0 --timeout=5m &&
-  az network public-ip update --subscription <subscription> -g <new-group> -n <ip-name> --remove dnsSettings &&
-  az network public-ip update --subscription <subscription> -g <old-group> -n <ip-name> --dns-name <label>
+  kubectl --kubeconfig $KC -n gofer wait --for=delete pod/gofer-0 --timeout=5m
 ```
 
-Then choose what happens to what the new gofer wrote since the cutover:
+Then choose what happens to what the new gofer wrote since the cutover, and move the
+label back (`--remove dnsSettings` on the new address, then `--dns-name <label>` on
+the old one, as above) only when the old gofer serves the data you chose:
 
-- **Give it up:** scale the old gofer to one replica. Its data is as of the final
-  snapshot, which the new gofer never touched, so this works whatever the schema
-  check said. With a GitHub App for sign-in, a user whose token the new gofer
+- **Give it up:** move the label back and scale the old gofer to one replica. It runs
+  its own image on its own volume, as of the final snapshot, which the new gofer
+  never touched. With a GitHub App for sign-in, a user whose token the new gofer
   refreshed holds a spent refresh token in the old database, and signs in again.
-- **Bring it back:** only if the schema check printed nothing, or once the old
-  cluster runs the new images (pushed to its registry and deployed there with its
-  own settings). Take a snapshot in the new cluster (`make snapshot KUBECONFIG=$KC`),
-  bring it into the old cluster as a pre-provisioned VolumeSnapshot the same way,
-  and `make restore KUBECONFIG=$OLD` with it, which starts the old gofer on that
-  data.
+- **Bring it back:** the old cluster must run the new images, since only they are
+  sure to keep what they wrote: an older gofer refuses a newer schema, and drops the
+  fields it does not know when it rewrites an item, even with no migration between
+  them. Skip the first command if both generations run the same images. Push the new
+  images to the old registry and set them while the old gofer stays at zero replicas,
+  so nothing writes to its pre-cutover volume; take a snapshot in the new cluster,
+  bring it into the old one as a pre-provisioned VolumeSnapshot the same way (say
+  `gofer-back`), and restore it, which starts the old gofer on that data and waits
+  until it is ready. Then move the label back.
+
+  ```sh
+  kubectl --kubeconfig $OLD -n gofer set image statefulset/gofer server=<old-registry>/gofer:$TAG &&
+    kubectl --kubeconfig $OLD -n gofer patch agentapp gofer --type=merge -p "{\"spec\":{\"image\":\"<old-registry>/gofer-runtime:$TAG\"}}"
+  make snapshot KUBECONFIG=$KC
+  make restore KUBECONFIG=$OLD SNAPSHOT=gofer-back CONFIRM=gofer-back
+  ```
 
 ## 5. Check, then delete the old generation
 
@@ -418,23 +438,28 @@ Production's GitHub apps go to the new gofer only once the old one cannot run.
 
 1. Take every value from your notes and your secret manager, not from step 1's
    commands.
-2. Confirm the old gofer cannot run: its cluster is deleted (or its resource group
-   is gone), or stopped. `az aks stop --subscription <subscription> -g <old-group> -n
-   <old-cluster>` stops it, and `az aks show --subscription <subscription> -g
-   <old-group> -n <old-cluster> --query powerState.code -o tsv` then says `Stopped`.
-   Deleting it with `make delete-aks` also releases its address and label.
+2. Confirm the old gofer cannot run: stop its cluster if it still exists, rather
+   than deleting it, so its disk and address stay until the replacement is checked.
+   `az aks stop --subscription <subscription> -g <old-group> -n <old-cluster>` stops
+   it, and `az aks show --subscription <subscription> -g <old-group> -n
+   <old-cluster> --query powerState.code -o tsv` then says `Stopped`; or the cluster
+   or its resource group is gone.
 3. Build the new generation as in step 2. Once step 2 here is confirmed, give
-   `gofer-secrets` production's GitHub apps from the start, with no test app. Until
-   then, build on the test GitHub App as for a rehearsal.
+   `gofer-secrets` production's GitHub apps from the start, with no test app, and
+   create `gofer-config` before the first deploy with production's
+   `GITHUB_CLIENT_KIND` (or no ConfigMap, if `<settings.json>` has none). Until then,
+   build on the test GitHub App exactly as for a rehearsal.
 4. Find the newest snapshot with the `az snapshot list` lookup in step 3, bring it
    into the new cluster as described there, and deploy for the temporary hostname
    with `deploy_gofer`: `<hand-set.json>` with production's apps, `<rehearsal.json>`
    with the test app. Install the model gateway if it ran one. Check it as in step 3;
    with production's apps, signing in waits for the real hostname.
 5. If it ran on the test app, once step 2 here is confirmed: stop it and let its runs
-   drain as at the start of step 4, delete the test app, switch `gofer-secrets` and
-   `GITHUB_CLIENT_KIND` to production's as in step 4, and `make restore` the same
-   snapshot again, so nothing written on the test app is kept.
+   drain as at the start of step 4, and delete the test app. Then run the lookup
+   again: the old gofer may have taken backups while you rehearsed, and the newest
+   one is the restore point. Bring it in as a new VolumeSnapshot, switch the secrets
+   and settings, and `make restore` it, as in step 4's cutover. Nothing written on
+   the test app is kept.
 6. Resume step 4 at moving the hostname. If the old address still exists (only the
    cluster was lost), take the label off it as shown; if its resource group is gone,
    the label is free, so only give it to the new address. Then deploy for the real
