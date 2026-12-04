@@ -186,24 +186,40 @@ func report(endpoint, model string, rs []result) {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%.1f\t%d\t%s\t%s\n", effort, temp, status, r.secs, r.out, reasoning, r.err)
 	}
 	_ = w.Flush()
-	if honored(rs) {
-		fmt.Println("  Reasoning grows with the effort: the model honors it.")
-	} else {
-		fmt.Println("  NOTE: the reasoning tokens do not grow with the effort (or are not reported): the model may ignore it. Compare the times before mapping it.")
-	}
+	fmt.Println("  " + verdict(rs))
 }
 
-// honored reports whether the accepted efforts' reasoning tokens are reported and not
-// all the same, the sign the model reasons more at a higher effort.
-func honored(rs []result) bool {
-	seen := map[int]bool{}
+// verdict says whether the model honors the effort. Reasoning tokens that grow with
+// it say so outright. Where the usage does not report them (Copilot's chat
+// completions, whose output tokens include the thinking), output tokens that grow at
+// least growthFactor-fold from the lowest accepted effort to the highest say it
+// likely does; anything else is unclear.
+func verdict(rs []result) string {
+	var ok []result // accepted efforts, lowest first
 	for _, r := range rs {
-		if r.effort != "" && r.status == http.StatusOK && r.reasoning >= 0 {
-			seen[r.reasoning] = true
+		if r.effort != "" && r.status == http.StatusOK {
+			ok = append(ok, r)
 		}
 	}
-	return len(seen) > 1
+	if len(ok) < 2 {
+		return "NOTE: fewer than two effort values were accepted: nothing to compare."
+	}
+	lo, hi := ok[0], ok[len(ok)-1]
+	if lo.reasoning >= 0 && hi.reasoning >= 0 {
+		if hi.reasoning > lo.reasoning {
+			return fmt.Sprintf("Reasoning grows with the effort (%d tokens at %s, %d at %s): the model honors it.", lo.reasoning, lo.effort, hi.reasoning, hi.effort)
+		}
+		return fmt.Sprintf("NOTE: reasoning does not grow with the effort (%d tokens at %s, %d at %s): the model may ignore it.", lo.reasoning, lo.effort, hi.reasoning, hi.effort)
+	}
+	if lo.out > 0 && float64(hi.out) >= growthFactor*float64(lo.out) {
+		return fmt.Sprintf("Reasoning tokens are not reported, but output grows with the effort (%d tokens at %s, %d at %s): the model likely honors it. Check the middle values too.", lo.out, lo.effort, hi.out, hi.effort)
+	}
+	return fmt.Sprintf("NOTE: reasoning tokens are not reported and output barely grows (%d tokens at %s, %d at %s): unclear whether the model honors the effort; compare the times.", lo.out, lo.effort, hi.out, hi.effort)
 }
+
+// growthFactor is how much the output must grow, from the lowest accepted effort to
+// the highest, for verdict to read unreported reasoning as honored.
+const growthFactor = 2.0
 
 // suggest maps gofer's levels to the accepted values: medium to "medium", max to the
 // highest accepted candidate. Nil when nothing is accepted.

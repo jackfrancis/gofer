@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -50,6 +51,34 @@ func TestLoadConnectionsEffort(t *testing.T) {
 	} {
 		if _, err := load(tc.conns); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want one mentioning %q", name, err, tc.want)
+		}
+	}
+}
+
+// The shipped AI_CONNECTIONS (deploy/k8s/base/configmap.yaml) loads, with every model
+// mapped to the effort values hack/effortprobe found it accepts.
+func TestShippedConnectionsEffort(t *testing.T) {
+	b, err := os.ReadFile("../../deploy/k8s/base/configmap.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw string
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "  AI_CONNECTIONS: "); ok {
+			raw = strings.Trim(v, "'")
+		}
+	}
+	conns, err := LoadConnections(env(map[string]string{"AI_TOKEN": "t", "AI_CONNECTIONS": raw}))
+	if err != nil {
+		t.Fatalf("the shipped AI_CONNECTIONS does not load: %v", err)
+	}
+	want := map[string]string{"gpt-6.2-astra": "max", "gemini-4-neon": "xhigh", "claude-opus-5.5": "max"}
+	for _, c := range conns {
+		for _, m := range c.Models {
+			e := c.Efforts(m)
+			if e[EffortMedium] != "medium" || e[EffortMax] != want[m] {
+				t.Errorf("%s: efforts %v, want medium->medium, max->%s", m, e, want[m])
+			}
 		}
 	}
 }

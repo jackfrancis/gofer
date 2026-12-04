@@ -98,4 +98,6 @@ data:
   # Optional model gateway (docs/adr/0008-model-gateway.md): `make model-gateway-apply`
   # moves the key to agentgateway, sets AI_GATEWAY_URL here and rewrites these
   # endpoints to the gateway's. gofer then holds no model key.
-  AI_CONNECTIONS: '[{"endpoint":"https://api.githubcopilot.com/responses","models":["gpt-6.2-astra"]},{"endpoint":"https://api.githubcopilot.com/chat/completions","models":["gemini-4-neon","claude-opus-5.5"]}]'
+  # The effort values below are what hack/effortprobe found each model accepts and
+  # honors on Copilot (2026-12-04): gemini-4-neon refuses "max", so xhigh is its top.
+  AI_CONNECTIONS: '[{"endpoint":"https://api.githubcopilot.com/responses","models":["gpt-6.2-astra"],"effort":{"gpt-6.2-astra":{"medium":"medium","max":"max"}}},{"endpoint":"https://api.githubcopilot.com/chat/completions","models":["gemini-4-neon","claude-opus-5.5"],"effort":{"gemini-4-neon":{"medium":"medium","max":"xhigh"},"claude-opus-5.5":{"medium":"medium","max":"max"}}}]'

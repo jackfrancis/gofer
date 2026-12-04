@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -53,10 +54,29 @@ func TestProbe(t *testing.T) {
 	if got := suggest(rs); got["medium"] != "medium" || got["max"] != "xhigh" || len(got) != 2 {
 		t.Fatalf("suggest = %v, want medium->medium, max->xhigh", got)
 	}
-	if !honored(rs) {
-		t.Fatal("the probe missed that reasoning grows with the effort")
+	if v := verdict(rs); !strings.HasPrefix(v, "Reasoning grows") {
+		t.Fatalf("verdict = %q, want honored", v)
 	}
-	if honored([]result{{effort: "low", status: 200, reasoning: -1}, {effort: "high", status: 200, reasoning: -1}}) {
-		t.Fatal("unreported reasoning counted as honored")
+}
+
+// Without reported reasoning tokens, the verdict reads the output tokens: steep growth
+// (as Copilot's chat completions show for a model that thinks) is likely honored, a
+// flat line is unclear, and a flat reported reasoning count is not honored.
+func TestVerdict(t *testing.T) {
+	r := func(effort string, out, reasoning int) result {
+		return result{effort: effort, status: 200, out: out, reasoning: reasoning}
+	}
+	for name, tc := range map[string]struct {
+		rs   []result
+		want string
+	}{
+		"unreported, steep":  {[]result{r("", 508, -1), r("low", 298, -1), r("medium", 397, -1), r("xhigh", 1964, -1), {effort: "max", status: 400}}, "Reasoning tokens are not reported, but output grows"},
+		"unreported, flat":   {[]result{r("low", 119, -1), r("high", 129, -1), r("xhigh", 121, -1)}, "NOTE: reasoning tokens are not reported and output barely grows"},
+		"reported, flat":     {[]result{r("low", 20, 0), r("max", 25, 0)}, "NOTE: reasoning does not grow"},
+		"one value accepted": {[]result{r("medium", 20, -1), {effort: "max", status: 400}}, "NOTE: fewer than two"},
+	} {
+		if got := verdict(tc.rs); !strings.HasPrefix(got, tc.want) {
+			t.Errorf("%s: verdict = %q, want it to start %q", name, got, tc.want)
+		}
 	}
 }
