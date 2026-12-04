@@ -388,9 +388,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   or the API server refuses it. Both bootstrap paths (`deploy-apply`, `dev-secrets`)
   apply the namespace from `namespace.yaml` (`APPLY_NAMESPACE`), never a bare
   `kubectl create namespace`, whose client-side apply would drop the labels; they
-  first stop if an installed model gateway's template lacks `runAsNonRoot`
-  (`model-gateway.sh preflight` / `pod-security`: `make model-gateway-apply` updates
-  it). `install-ingress` applies `deploy/k8s/ingress/namespaces.yaml` before Helm. The
+  first refuse a `KUBE_NS` other than the manifests' (`NAMESPACE_CHECK`), then stop
+  if an installed model gateway's template does not require `runAsNonRoot`
+  (`model-gateway.sh preflight` / `pod-security`: `make model-gateway-apply ...
+  AI_TOKEN=` updates it, keeping its key). On namespaces gofer does not own
+  (`cert-manager`, `traefik`) set only the three labels (`INGRESS_POD_SECURITY`,
+  before Helm in `install-ingress`, and alone as `make ingress-pod-security`), never
+  apply a Namespace manifest, which would drop an administrator's labels and
+  annotations. The
   runtime's pods are AEI's (`<app>-runtime`); AEI labels that namespace `restricted`
   only when it creates it (agent-execution-interface#35), so an existing
   `gofer-runtime` needs a one-time label (README, "Pod Security"). Their size and

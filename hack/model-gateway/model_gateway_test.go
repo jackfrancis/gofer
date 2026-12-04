@@ -83,7 +83,11 @@ case "$1 $2" in
 	else case "$*" in *--ignore-not-found*) ;; *) exit 1;; esac; fi ;;
 "get statefulset") echo statefulset.apps/gofer ;;
 "apply -f")
-	if jq -e '.kind == "Secret"' "$3" >/dev/null 2>&1; then
+	# A Namespace manifest alone (dev-secrets and deploy-apply apply
+	# deploy/k8s/base/namespace.yaml) changes nothing the fake keeps.
+	if [ "$(grep -c '^kind: ' "$3")" = 1 ] && grep -q '^kind: Namespace$' "$3"; then
+		:
+	elif jq -e '.kind == "Secret"' "$3" >/dev/null 2>&1; then
 		jq '.data' "$3" >"$S/secret.$(jq -r .metadata.name "$3").json"
 	elif grep -q '^  name: gofer-config$' "$3"; then
 		grep -o 'image: .*' "$3" | head -1 >"$S/image" || true
@@ -973,6 +977,15 @@ func TestDevSecretsUsesCheckedGatewayDiscovery(t *testing.T) {
 			t.Fatalf("gofer-secrets was created with AI_TOKEN %q beside the gateway", k)
 		}
 	})
+	t.Run("another KUBE_NS", func(t *testing.T) {
+		c := newCluster(t, customConns, "")
+		if err, out := devSecrets(c, "KUBE_NS=staging"); err == nil || !strings.Contains(out, "KUBE_NS=staging") {
+			t.Fatalf("dev-secrets with KUBE_NS=staging = %v, %s; want a refusal naming it", err, out)
+		}
+		if calls := c.calls(); len(calls) != 1 || calls[0] != "" {
+			t.Fatalf("called kubectl before refusing another namespace: %q", calls)
+		}
+	})
 	t.Run("gateway installed before Pod Security", func(t *testing.T) {
 		c, _ := install(t)
 		if err := os.WriteFile(filepath.Join(c.state, "deployment.root"), nil, 0o600); err != nil {
@@ -1233,8 +1246,8 @@ func TestPreflightRefusesAGatewayTheNamespaceWouldRefuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, cmd := range []string{"preflight", "pod-security"} {
-		if err, out := c.run(cmd); err == nil || !strings.Contains(out, "make model-gateway-apply") {
-			t.Fatalf("%s with a gateway that does not set runAsNonRoot = %v, %s; want a refusal naming make model-gateway-apply", cmd, err, out)
+		if err, out := c.run(cmd); err == nil || !strings.Contains(out, "make model-gateway-apply KUBECONFIG=<file> AI_TOKEN=") {
+			t.Fatalf("%s with a gateway that does not set runAsNonRoot = %v, %s; want a refusal naming make model-gateway-apply ... AI_TOKEN=", cmd, err, out)
 		}
 	}
 	for _, call := range c.calls() {
@@ -1286,10 +1299,22 @@ func TestPodSecurityJudgesTheShippedGateway(t *testing.T) {
 	if err, out := c.run("pod-security"); err == nil {
 		t.Fatalf("pod-security accepted the gateway without runAsNonRoot:\n%s", out)
 	}
+	ctrSC := d["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["securityContext"].(map[string]any)
+	// With the pod's unset, every container setting it is enough.
+	ctrSC["runAsNonRoot"] = true
+	set(d)
+	if err, out := c.run("pod-security"); err != nil {
+		t.Fatalf("pod-security refused a gateway whose every container sets runAsNonRoot: %v\n%s", err, out)
+	}
+	// An explicit false at the pod refuses the pod, whatever the containers say.
+	podSC["runAsNonRoot"] = false
+	set(d)
+	if err, out := c.run("pod-security"); err == nil {
+		t.Fatalf("pod-security accepted a pod with runAsNonRoot: false:\n%s", out)
+	}
 	// A container that opts out undoes the pod's setting.
 	podSC["runAsNonRoot"] = true
-	ctr := d["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
-	ctr["securityContext"].(map[string]any)["runAsNonRoot"] = false
+	ctrSC["runAsNonRoot"] = false
 	set(d)
 	if err, out := c.run("pod-security"); err == nil {
 		t.Fatalf("pod-security accepted a container with runAsNonRoot: false:\n%s", out)

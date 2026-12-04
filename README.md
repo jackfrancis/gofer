@@ -300,20 +300,31 @@ The `gofer` namespace (and `gofer-monitoring`, for `make dev-monitoring`) enforc
 the Pod Security `restricted` profile: the API server refuses a pod there unless it
 runs non-root, with seccomp `RuntimeDefault`, no privilege escalation and every
 capability dropped. Every gofer workload meets it. `deploy` and `dev-secrets` apply
-the namespace from `deploy/k8s/base/namespace.yaml`, labels included, and
-`make install-ingress` applies `deploy/k8s/ingress/namespaces.yaml` (`cert-manager`
-and `traefik`, labelled the same) before either chart installs. Labelling a namespace
-never evicts a running pod; it applies to every pod created there afterwards. When
-upgrading an install made before this:
+the namespace from `deploy/k8s/base/namespace.yaml`, labels included, and refuse a
+`KUBE_NS` naming any other namespace before changing anything. Before either chart
+installs, `make install-ingress` creates `cert-manager` and `traefik` if missing and
+sets the same three labels on them, touching no other label or annotation. Labelling
+a namespace never evicts a running pod; it applies to every pod created there
+afterwards. When upgrading an install made before this:
 
 - **Model gateway.** A gateway installed by an earlier gofer has a pod template
   without `runAsNonRoot`. Its pod would keep serving, but the next one (a node drain,
   an eviction) would be refused, leaving the gateway with no endpoints. So `deploy`
-  and `dev-secrets` check it first and stop, changing nothing, until you run
-  `make model-gateway-apply KUBECONFIG=<file>`. It keeps the gateway's key; pass the
+  and `dev-secrets` check it first and stop, changing nothing, until you update it:
+
+  ```sh
+  make model-gateway-apply KUBECONFIG=<file> AI_TOKEN=
+  ```
+
+  The empty `AI_TOKEN=` keeps the gateway's own key: without it, a key your shell
+  exports (as the `dev-secrets` setup has you do) would replace it. Also pass the
   `MODEL_GATEWAY_BURST`, `MODEL_GATEWAY_REFILL` and `MODEL_GATEWAY_INTERVAL` you
   installed it with, if not the defaults.
-- **Ingress.** Re-run `make install-ingress` to label the existing namespaces.
+- **Ingress.** `make ingress-pod-security KUBECONFIG=<file>` labels the existing
+  `cert-manager` and `traefik` namespaces and changes nothing else. Don't re-run
+  `install-ingress` for this: it is a Helm upgrade, and without the original
+  `INGRESS_SERVICE_ANNOTATIONS` it would render Traefik's Service without the static
+  IP annotations, moving the public address.
 - **The runtime namespace.** AEI creates the namespace gofer's runs execute in
   (`gofer-runtime`, its `<app>-runtime`), and from agent-execution-interface#35 on
   labels it `restricted`, but only when it creates it: a `gofer-runtime` made by an

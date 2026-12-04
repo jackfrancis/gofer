@@ -395,20 +395,23 @@ do_down() {
 }
 
 # require_restricted_ready DEPLOYMENT_JSON fails unless the installed gateway's pod
-# template runs non-root (runAsNonRoot: true for the pod, or for every container),
-# the one Pod Security "restricted" rule a gateway installed before gofer enforced it
-# breaks. The gofer namespace enforces restricted once the base is applied; the old
-# pod keeps serving, but its replacement (a node drain, an eviction) would be refused
-# and leave the gateway with no endpoints. So nothing labels the namespace until
-# model-gateway-apply has updated the template.
+# template runs non-root as Pod Security "restricted" judges it: runAsNonRoot is
+# true for the pod and false for no container, or, with the pod's unset, true for
+# every container; an explicit false at the pod refuses the pod whatever the
+# containers say. It is the one restricted rule a gateway installed before gofer
+# enforced it breaks. The gofer namespace enforces restricted once the base is
+# applied; the old pod keeps serving, but its replacement (a node drain, an eviction)
+# would be refused and leave the gateway with no endpoints. So nothing labels the
+# namespace until model-gateway-apply has updated the template.
 require_restricted_ready() {
     jq -e '.spec.template.spec as $p |
         [($p.containers // [])[], ($p.initContainers // [])[]] as $c |
-        ($c | length) > 0 and
-        (if $p.securityContext.runAsNonRoot == true
+        $p.securityContext.runAsNonRoot as $pod |
+        ($c | length) > 0 and $pod != false and
+        (if $pod == true
          then all($c[]; .securityContext.runAsNonRoot != false)
          else all($c[]; .securityContext.runAsNonRoot == true) end)' <<<"$1" >/dev/null ||
-        fail "the installed model gateway's pod template does not set runAsNonRoot, and namespace $ns is about to enforce the Pod Security \"restricted\" profile, which would refuse its next pod. Run 'make model-gateway-apply' first (no AI_TOKEN needed: it keeps the gateway's key; pass the MODEL_GATEWAY_BURST, MODEL_GATEWAY_REFILL and MODEL_GATEWAY_INTERVAL you installed it with, if not the defaults), then re-run this. Nothing was changed."
+        fail "the installed model gateway's pod template does not require runAsNonRoot, and namespace $ns is about to enforce the Pod Security \"restricted\" profile, which would refuse its next pod. Update the gateway first with 'make model-gateway-apply KUBECONFIG=<file> AI_TOKEN=' (the empty AI_TOKEN keeps the gateway's own key, whatever your shell exports; pass the MODEL_GATEWAY_BURST, MODEL_GATEWAY_REFILL and MODEL_GATEWAY_INTERVAL you installed it with, if not the defaults), then re-run this. Nothing was changed."
 }
 
 # do_pod_security: the check above, on its own (make dev-secrets runs it before it
