@@ -43,7 +43,7 @@ func TestRadarAttachesReferences(t *testing.T) {
 		`value="` + strings.ReplaceAll(selectionOn(b, a.ID), "&", "&amp;") + `"`,
 		`data-item-id="github:o/r#2"`,
 		`/items/thread?id=github%3Ao%2Fr%232`,
-		`<div class="zz-item zz-item--attached zz-item--context">`,
+		`<div class="zz-item zz-item--attached zz-item--context" id="` + copyAnchor("github:o/r#9", a.ID) + `">`,
 		`href="https://github.com/o/r/issues/9"`,
 		`Context &lt;issue&gt;`,
 		`Not on your radar`,
@@ -64,7 +64,7 @@ func TestRadarAttachesReferences(t *testing.T) {
 	}
 	// The referenced item still has its own row, unchanged, and only that row carries
 	// its anchor: the attached copy repeats no id.
-	if !strings.Contains(out, `<div class="zz-group" data-search-title="Referenced PR">`) {
+	if !strings.Contains(out, `<div class="zz-group" data-search-title="Referenced PR" data-key="group-`+b.ID+`">`) {
 		t.Error("the referenced item lost its own row")
 	}
 	if n := strings.Count(out, `id="`+itemAnchor(b.ID)+`"`); n != 1 {

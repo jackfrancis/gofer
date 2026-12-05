@@ -6,7 +6,7 @@
 # imports NO provider and NO client-go: dispatch is an HTTP call to the pre-installed
 # aei-controller, and the runtime is gofer's own image, launched per run.
 
-.PHONY: build test vet tidy run runtime genkey clean \
+.PHONY: build test browser-test vet tidy run runtime genkey clean \
         engine kind-engine build-linux image image-runtime push-check push kind-load kind-load-runtime push-runtime \
         cluster-up cluster-down dev-up dev-down dev-forward dev-logs \
         deploy deploy-target deploy-apply deploy-public public-address public-down \
@@ -21,6 +21,11 @@ build:
 
 test:
 	go test ./...
+
+# browser-test runs the radar's swap scenarios in headless Chrome, failing (not
+# skipping, as go test does) when no Chrome or Chromium is found. GOFER_CHROME names one.
+browser-test:
+	GOFER_REQUIRE_BROWSER=1 go test ./internal/webui/ -run TestRadarSwapInBrowser -count=1 -v
 
 vet:
 	go vet ./...

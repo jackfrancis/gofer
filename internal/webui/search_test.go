@@ -31,18 +31,18 @@ func TestRadarSearchTagsEveryRow(t *testing.T) {
 
 	for _, want := range []string{
 		`<script src="/static/search.js" defer></script>`,
-		`<form class="zz-search" role="search" data-search data-reload-free data-account="u1" hidden>`,
+		`<form class="zz-search" role="search" data-search data-reload-free data-swap-keep data-account="u1" hidden>`,
 		`data-search-input`,
 		`<span data-search-total>1 item on your radar</span><span data-search-count hidden></span>`,
 		`data-search-empty hidden`,
 		// The title is attribute-escaped, never raw markup.
 		// A row on the radar is matched as a group: the item with its references.
-		`<div class="zz-group" data-search-title="Fix &#34;quotes&#34; &amp; &lt;tags&gt;">`,
-		`<div class="zz-group" data-search-title="Waiting PR">`,
+		`<div class="zz-group" data-search-title="Fix &#34;quotes&#34; &amp; &lt;tags&gt;" data-key="group-mine">`,
+		`<div class="zz-group" data-search-title="Waiting PR" data-key="group-waiting">`,
 		// The item's own row carries its anchor.
 		`<div class="zz-item" id="` + itemAnchor("mine") + `">`,
 		`<div class="zz-item zz-item--waiting" id="` + itemAnchor("waiting") + `">`,
-		`<div class="zz-item zz-item--hidden" data-search-title="Hidden PR">`,
+		`<div class="zz-item zz-item--hidden" data-search-title="Hidden PR" data-key="hidden-gone">`,
 		`<span class="zz-section-count" data-search-section-count>1</span>`,
 		`<h2 class="zz-hidden-head" id="zz-hidden-head" data-search-section-count>Hidden (1)</h2>`,
 	} {
@@ -50,7 +50,7 @@ func TestRadarSearchTagsEveryRow(t *testing.T) {
 			t.Errorf("radar lacks %q", want)
 		}
 	}
-	if n := strings.Count(out, "data-search-section>"); n != 2 {
+	if n := strings.Count(out, "data-search-section data-key="); n != 2 {
 		t.Errorf("%d searchable sections, want 2 (waiting, hidden)", n)
 	}
 }

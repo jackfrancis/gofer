@@ -929,11 +929,63 @@ Wired on the web-tier side; they define what a runtime must respect:
   owed, `RefreshFollowUp`). Since a run writes
   before it ends, the items hold everything up to that version. `static/reload.js`
   polls `GET /items/refresh-status?done=` (every 3s while a run is in flight, 30s
-  otherwise), which asks AEI within 5s (`Ingestor.RefreshState`), and reloads once
-  the version moves: a run that ended since the render, even one that started and
-  ended between polls, or one that ended while the next was already running. A
-  failed status read counts as still in flight until the run's deadline. The script
-  never reloads while a `<details>` menu is open or a form control has focus.
+  otherwise), which asks AEI within 5s (`Ingestor.RefreshState`), and updates the
+  page once the version moves: a run that ended since the render, even one that
+  started and ended between polls, or one that ended while the next was already
+  running. A failed status read counts as still in flight until the run's deadline.
+  On the radar (`<body data-view="worklist">`) the update is a background swap, never
+  a reload: the script fetches the page and morphs it into the one on screen, rows
+  matched by `id` or `data-key` (give any new repeated block on the radar a stable
+  key; read an element's key with `getAttribute("id")`, never `.id`, which on a form
+  names its field called `id`), keeping scroll (anchored to the first item row in the
+  viewport, never a section; with none on screen the scroll is left alone), focus
+  and caret, search and unsent text. A press holds the swap: each pointer from its
+  pointerdown until its own pointerup or pointercancel, however long (never a
+  timeout), and a moment after; a window blur or hidden tab ends every press. It is
+  checked before the fetch and again right before the page changes, so a tap or long
+  press never lands on a row that moved under it. A read-only reference row carries
+  the id its tracked copy would (`copyAnchor`, which ignores the case of the item's
+  ID), so a reference that joins the radar is matched with its tracked copy, never
+  shown twice. An unkeyed form
+  matches only one posting to the same action, so a form never takes another
+  action's place. What the user holds is kept whole, its surroundings updated around
+  it, in units (`heldUnit`): the item row of a focused, changed or checked control
+  (its checkbox carries the revision the row shows, which Approve PR approves; a
+  row's comment checkbox holds it only while checked), else its enclosing form (a
+  submitter's label, action and fields; a filter's options with their labels), and
+  every open `<details>`. A held row the new render places in another section moves
+  there, never leaving a copy behind; a section the render left out keeps only its
+  held rows and their wrappers (`prune`, which tracks each row it keeps). Once
+  anything held is released, a later poll swaps again, and tracks only what is still
+  held. The body carries the selection every bulk form posts (`data-scope`, from
+  `projectScope`'s values), and everything that posts or shows it is marked
+  `data-scoped`: each bulk form, each filter menu and each list of selected
+  projects, labels or authors. When a render's selection
+  differs while the user holds one of them, the whole swap waits until they let go
+  (`mustWait`, checked again right before the swap, after the label stylesheet
+  loads; a swap that waits drops that stylesheet), so a kept bulk form never posts,
+  and a kept filter menu never shows, another selection than the rest of the page.
+  Body attributes follow each swap. `internal/webui/swap_browser_test.go` holds the
+  swap to all of this in headless Chrome (no Go dependency: `--virtual-time-budget`
+  and `--dump-dom`): each scenario renders the radar before and after a refresh with
+  the real handler, an injected script acts as the user and records expectations,
+  and Go reads them back. Add a scenario there for any change to the swap or to what
+  the radar renders that the swap must keep consistent; reverting a fix should fail
+  one. `data-swap-keep` islands (the title search, the bulk
+  comment box, whose scripts hold references to them) are never replaced; a
+  `data-swap-sync` field in one (the comment's one-time key, not on a comment
+  offered back) takes the new render's value while the island holds nothing typed.
+  The new label stylesheet replaces the old only once it loaded; one that failed is
+  dropped. The read sends `X-Gofer-Swap` (`webui.swapRead`): it is not a visit, so
+  the render consumes nothing only a visit should take (`restoreDraft`) and checks
+  no row from a comment receipt (`refillRows`): the page's own checked rows are the
+  only recipients. A swap fires
+  `gofer:swapped`, which search.js, projects.js and avatar.js handle: a script that
+  binds to radar rows must too. The body names the account (`data-account`): another
+  account's render reloads the page at once, and one of another view or with other
+  head scripts falls back to a full reload. Elsewhere (a thread) the update is still
+  a full reload, held while a `<details>` menu is open, a form control has focus,
+  items are checked or a control was changed.
 - With persistent storage, each owner's ingest gate state (generation counter,
   refresh version, and the current run's generation, id, time and whether its
   acceptance is known) is kept in `ingest_runs` (`ingest.RunLedger`, implemented by
@@ -1731,7 +1783,8 @@ Wired on the web-tier side; they define what a runtime must respect:
 
 ```
 make build   # go build ./...
-make test    # go test ./...
+make test    # go test ./... (the radar swap's browser tests skip without Chrome)
+make browser-test  # those browser tests, required: fails without Chrome or Chromium (GOFER_CHROME)
 make run     # run the web tier alone (local UI/OAuth; dispatch needs an aei-controller)
 make genkey  # an Ed25519 keypair for local runs (in-cluster, AEI's public key is used)
 make dev-up  # deploy web + runtime images and the AgentApp to kind (AEI must be installed first)

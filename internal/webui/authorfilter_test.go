@@ -154,7 +154,7 @@ func TestAuthorFilterShowsSelectedAuthors(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Authors: 2 of 5", "Show all authors", "2 of 5 items on your radar",
-		`<ul class="zz-selected-projects zz-selected-authors" aria-label="Selected authors">`,
+		`<ul class="zz-selected-projects zz-selected-authors" aria-label="Selected authors" data-scoped>`,
 		`<span class="zz-filter-author" data-avatar="https://avatars.githubusercontent.com/u/3?s=40&amp;v=4">carol</span>`,
 	} {
 		if !strings.Contains(page, want) {
@@ -419,7 +419,7 @@ func TestFilterMenusAreExclusive(t *testing.T) {
 			t.Fatalf("page lacks the %s menu", action)
 		}
 		open := strings.LastIndex(page[:i], "<details")
-		if !strings.HasPrefix(page[open:], `<details class="zz-menu zz-filter" name="zz-filter">`) {
+		if !strings.HasPrefix(page[open:], `<details class="zz-menu zz-filter" name="zz-filter" data-key=`) {
 			t.Errorf("the %s menu's <details> must carry name=\"zz-filter\"", action)
 		}
 	}

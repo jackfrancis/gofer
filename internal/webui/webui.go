@@ -1062,9 +1062,13 @@ func itemAnchor(id string) string {
 }
 
 // copyAnchor is the HTML id of the copy of the item's row attached to the references
-// of item via: an item is attached at most once to each parent, so it is unique.
+// of item via: an item is attached at most once to each parent, so it is unique. A
+// reference shown read-only (not on the radar) carries the same id as its tracked
+// copy once it joins the radar, so a background swap (reload.js) takes one for the
+// other; the read-only one names the item as the reference wrote it, so the id
+// ignores case, as GitHub repository names do (worklist.RefIndexKey).
 func copyAnchor(id, via string) string {
-	return itemAnchor(id) + "-in-" + hex.EncodeToString([]byte(via))
+	return itemAnchor(worklist.RefIndexKey(id)) + "-in-" + hex.EncodeToString([]byte(via))
 }
 
 // refreshControl is an item's refresh button (the "refreshItem" template): the item,
@@ -1669,6 +1673,14 @@ func (h *Handler) view(r *http.Request) (pageData, int) {
 	return data, status
 }
 
+// swapHeader marks a request as the radar's background read (static/reload.js), which
+// morphs the new render into the page on screen: not a visit. A render must not
+// consume, for such a read, anything only a visit should take.
+const swapHeader = "X-Gofer-Swap"
+
+// swapRead reports whether r is the radar's background read.
+func swapRead(r *http.Request) bool { return r.Header.Get(swapHeader) != "" }
+
 // signedInView renders the views for a signed-in user.
 func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, int) {
 	// The refresh state is read BEFORE the items, from what gofer already knows (no
@@ -1798,17 +1810,21 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 				_, data.CommentApprove = h.approver()
 			}
 			data.Comment = h.commentOutcome(r, user, "")
-			if data.CommentConnected && data.Comment == nil {
+			if data.CommentConnected && data.Comment == nil && !swapRead(r) {
 				// An unsent comment kept through reconnecting comes back once, to post
-				// with an explicit Post. A page showing an outcome leaves it kept.
+				// with an explicit Post. A page showing an outcome leaves it kept, and so
+				// does the radar's own background read (swapRead), whose page keeps the
+				// composer it has: only a visit takes it.
 				if view, key, ok := h.restoreDraft(user.ID, h.now()); ok {
 					data.Comment, data.CommentKey = view, key
 				}
 			}
-			if data.Comment.Retry() {
+			if data.Comment.Retry() && !swapRead(r) {
 				// Nothing went to GitHub: offer the same comment and selection again. A
 				// row is checked again only while it names the destination it was
-				// checked for, and, for Approve PR, the revision it showed.
+				// checked for, and, for Approve PR, the revision it showed. Only on a
+				// visit: on the radar's background read the page's own checked rows are
+				// the only recipients, so a swap never checks a row the user did not.
 				data.CommentChecked, data.CommentUnchecked = refillRows(data.Comment, res.Items, res.Waiting)
 			}
 			if d, ok := h.commenter.(commentDetailer); ok {
