@@ -350,6 +350,7 @@ type pageData struct {
 	SecondOpinionMenuOptions []ModelOption             // menu-mode models (every model except the single first-review model)
 	ResetCount               int                       // stored items carrying a conversation (hidden and closed too: Reset clears them all); gates/labels "Reset Conversations"
 	RefreshSecs              int                       // when > 0, the page auto-refreshes after this many seconds
+	ReadThrough              string                    // thread: the key of the newest reply the page shows (the read receipt names it)
 	WatchRefresh             bool                      // worklist, or a thread awaiting its refresh: watch the refresh state (reload.js) and reload once a pass that started after this render has ended
 	RefreshDone              uint64                    // worklist: the refresh version read before the items were (every run up to it had ended)
 	Refreshing               bool                      // worklist: a refresh was in flight before the items were read
@@ -442,7 +443,8 @@ func (h *Handler) Index(w http.ResponseWriter, r *http.Request) {
 // assistive conversation for the signed-in owner. While a user turn awaits its reply,
 // the page auto-refreshes so the assistant's answer appears when the converse run
 // lands. A GET whose page is delivered marks the newest reply shown as read
-// (worklist.MarkThreadRead).
+// (worklist.MarkThreadRead), unless it is the page's own background read (swapRead):
+// that page says what it put on screen itself (ThreadRead).
 func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 	user := h.sessions.CurrentUser(r)
 	if user == nil {
@@ -624,12 +626,20 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			if h.threadReceipt(w, r, user, &data, now) {
 				return
 			}
-			// Delivering the thread is the read receipt (the UI has no script to send
-			// one). The key is the newest reply on this page, taken from the snapshot
+			// Delivering the thread is the read receipt (a page without script sends
+			// none). The key is the newest reply on this page, taken from the snapshot
 			// it was built from, so a reply that lands meanwhile stays unread.
 			seen := it.LatestReplyKey()
+			data.ReadThrough = seen
 			if err := h.render(w, http.StatusOK, data); err != nil || r.Method != http.MethodGet {
 				return // a HEAD, or a page that never reached the browser, shows nothing
+			}
+			if swapRead(r) {
+				// The page's own background read: it may keep this render off screen for a
+				// while (the user holds what it would replace) or drop it, so delivering it
+				// shows nothing. The page acknowledges the reply once it shows it
+				// (ThreadRead).
+				return
 			}
 			// Write only when the receipt can move the cursor: the page's auto-refresh
 			// re-renders an already-read thread every few seconds. The cursor only moves
@@ -1698,13 +1708,43 @@ func (h *Handler) view(r *http.Request) (pageData, int) {
 	return data, status
 }
 
-// swapHeader marks a request as the radar's background read (static/reload.js), which
-// morphs the new render into the page on screen: not a visit. A render must not
-// consume, for such a read, anything only a visit should take.
+// swapHeader marks a request as a page's background read (static/reload.js: the radar
+// and the Discuss thread), which morphs the new render into the page on screen: not a
+// visit. A render must not consume, for such a read, anything only a visit should take
+// (a comment kept through reconnecting), nor take it as shown (a thread's read
+// receipt).
 const swapHeader = "X-Gofer-Swap"
 
-// swapRead reports whether r is the radar's background read.
+// swapRead reports whether r is a page's background read.
 func swapRead(r *http.Request) bool { return r.Header.Get(swapHeader) != "" }
+
+// ThreadRead handles POST /items/thread/read (form id, seen): the Discuss thread's
+// read receipt for a reply its background swap put on screen (static/reload.js), whose
+// read marked nothing (swapRead). seen is the key of the newest reply the page shows;
+// MarkRead moves the cursor only forward and only to an agent turn the thread holds,
+// so a stale or forged key changes nothing. Same-origin only, URL-encoded only (the
+// script sends nothing else); it answers 204 whatever came of it, since the page has
+// nothing to show for it.
+func (h *Handler) ThreadRead(w http.ResponseWriter, r *http.Request) {
+	user := h.sessions.CurrentUser(r)
+	if user == nil || !sameOrigin(r) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); ct != "application/x-www-form-urlencoded" {
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if id, seen := r.PostForm.Get("id"), r.PostForm.Get("seen"); id != "" && seen != "" {
+		_ = worklist.MarkThreadRead(r.Context(), h.store, user.ID, id, seen)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
 
 // signedInView renders the views for a signed-in user.
 func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, int) {

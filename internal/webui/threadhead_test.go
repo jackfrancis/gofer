@@ -196,7 +196,7 @@ func TestThreadWatchesTheRefreshItAwaits(t *testing.T) {
 		t.Fatalf("the open thread must reload once the refresh ends: %+v", s)
 	}
 
-	if plain := thread(pr(2, "").ID); strings.Contains(plain, "reload.js") {
+	if plain := thread(pr(2, "").ID); strings.Contains(plain, watchingTag) {
 		t.Error("a thread whose item awaits no refresh does not watch")
 	}
 }

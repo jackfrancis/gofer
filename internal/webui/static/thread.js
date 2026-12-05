@@ -12,13 +12,18 @@
 // opens the thread at its bottom, where the newest turn and the composer are, and a
 // <noscript> meta refresh polls for a pending reply.
 //
-// With data-refresh-secs, this script is the poll: it reloads that many seconds after
-// the load event (when the meta refresh would have), but not while the user is
-// mid-input (a form control has focus, a menu is open, or a control differs from
-// what the page rendered: unsent text, a draft review's unchecked box); it checks
-// again a poll later, as reload.js does. It stops once the page starts navigating
-// away, so it never cancels a post or a followed link; a submission another script
-// cancelled is not leaving.
+// With data-refresh-secs, this script is the poll: that many seconds after the load
+// event (when the meta refresh would have), and every as many after, it asks
+// reload.js for a background swap (window.goferSwap), which brings in the reply
+// without a page load and keeps what the user is in the middle of (text typed, a
+// focused control, an open menu). A swap updates this script's attributes from the
+// new render, so the poll stops once the render has no reply pending, and starts
+// again if a swap shows one. Where no swap is offered it reloads instead, but not
+// while the user is mid-input (a form control has focus, a menu is open, or a control
+// differs from what the page rendered: unsent text, a draft review's unchecked box);
+// it checks again a poll later, as reload.js does. It stops once the page starts
+// navigating away, so it never cancels a post or a followed link; a submission
+// another script cancelled is not leaving.
 (function () {
   "use strict";
   var el = document.currentScript;
@@ -137,8 +142,11 @@
   // reload.js reloads the thread once a refresh it awaits has ended.
   document.addEventListener("gofer:reload", save);
 
-  var secs = el ? parseInt(el.getAttribute("data-refresh-secs"), 10) : 0;
-  if (secs > 0) {
+  // The poll's interval, read afresh each time: a swap updates the attribute.
+  var secsOf = function () {
+    return el ? parseInt(el.getAttribute("data-refresh-secs"), 10) || 0 : 0;
+  };
+  if (el) {
     // Once the page starts leaving (a form posts, a link is followed, Back), the poll
     // stops for good: a reload would cancel a navigation still waiting on the server,
     // so the user would never see where it went (a pending review created on GitHub
@@ -175,7 +183,13 @@
       return changed();
     };
     var reload = function () {
-      if (leaving) {
+      timer = 0;
+      if (leaving || secsOf() <= 0) {
+        return;
+      }
+      if (window.goferSwap) {
+        window.goferSwap(); // does nothing while a swap is already under way
+        start();
         return;
       }
       if (busy()) {
@@ -187,8 +201,19 @@
     };
     var start = function () {
       clearTimeout(timer);
-      timer = setTimeout(reload, secs * 1000);
+      timer = 0;
+      var secs = secsOf();
+      if (!leaving && secs > 0) {
+        timer = setTimeout(reload, secs * 1000);
+      }
     };
+    // A swap that shows a reply pending (a turn posted in another tab) starts the
+    // poll; one that shows none stops it at its next tick.
+    document.addEventListener("gofer:swapped", function () {
+      if (secsOf() > 0 && !timer) {
+        start();
+      }
+    });
     if (document.readyState === "complete") {
       start();
     } else {
