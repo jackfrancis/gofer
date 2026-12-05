@@ -125,7 +125,10 @@ func TestRadarSwapScripts(t *testing.T) {
 	}
 	reload := read("reload.js")
 	for _, want := range []string{
-		`getAttribute("data-view") === "worklist"`,
+		`(view === "worklist" || view === "thread")`,
+		// A render of another view (a thread whose item went redirects to the radar)
+		// is never morphed in.
+		`doc.body.getAttribute("data-view") !== view`,
 		`new DOMParser().parseFromString(html, "text/html")`,
 		`new Event("gofer:swapped")`,
 		`"[data-swap-keep]"`,
@@ -144,7 +147,7 @@ func TestRadarSwapScripts(t *testing.T) {
 		// A held row the render moved to another section moves with it.
 		`n.setAttribute("data-swap-held"`,
 		// The view anchors to item rows, never the sections around them.
-		`var ROWS = ".zz-item[id], .zz-item[data-key]";`,
+		`var ROWS = ".zz-item[id], .zz-item[data-key], .zz-chat > [data-key]";`,
 		// A label stylesheet that failed to load is dropped; the working one stays.
 		`resolve(false);`, `link.remove();`,
 		// A bulk form held across a change of selection defers the whole swap.
@@ -172,3 +175,8 @@ func TestRadarSwapScripts(t *testing.T) {
 		}
 	}
 }
+
+// watchingTag is the refresh watcher as a page that watches a refresh loads it. A
+// thread always loads reload.js, for its background swap, but watches a refresh only
+// with these attributes (data-watch="0" otherwise).
+const watchingTag = `src="/static/reload.js" data-done=`

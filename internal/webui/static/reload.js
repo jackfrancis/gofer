@@ -1,6 +1,9 @@
-// Worklist refresh watcher, also loaded on a Discuss thread whose item awaits its
-// refresh (after Unhide), so the header gets its score without a click, or while a
-// refresh runs (an item's own refresh), to show that item once it lands. The page is rendered with the refresh version read before
+// Worklist refresh watcher and the background swap of the radar and the Discuss
+// thread. On a thread it watches a refresh only while its item awaits one (after
+// Unhide), so the header gets its score without a click, or while a refresh runs (an
+// item's own refresh), to show that item once it lands; otherwise (data-watch="0") it
+// only holds the swap, which thread.js's poll for a pending reply asks for
+// (window.goferSwap). The page is rendered with the refresh version read before
 // its items (data-done: every refresh up to it had ended) and whether one looked in
 // flight (data-active). This script polls /items/refresh-status with that version —
 // every data-poll-secs while a refresh runs, every data-idle-poll-secs otherwise —
@@ -14,8 +17,9 @@
 // refused, which ends nothing and so updates nothing); each answer's status (the
 // notice, the buttons) shows at once.
 //
-// On the radar (body data-view="worklist") the update is a background swap: the
-// script fetches the page again and morphs the new render into the one on screen
+// On the radar and a thread (body data-view "worklist" or "thread") the update is a
+// background swap: the script fetches the page again and morphs the new render into
+// the one on screen
 // (swap, below), so the scroll position, focus, open menus, checked items, a search
 // and unsent text all stay as they are. Rows are matched by their id or data-key;
 // anything the user is in the middle of (the focused control, a control whose value
@@ -30,12 +34,19 @@
 // up the new rows. A swap that cannot be done in place (the render is another view,
 // such as the sign-in page, or loads other scripts) falls back to a full reload.
 //
-// Elsewhere (a thread) the update is a full reload, held while the user is
-// mid-choice: a menu (<details>, such as a model picker) is open, a form control has
-// focus, or items are checked for a bulk comment (a reload would discard the
-// selection), or any form control differs from what the page rendered (unsent text, a
-// draft review's unchecked box). Before reloading it fires "gofer:reload" on the
-// document (thread.js saves the scroll position).
+// On a thread, turns are keyed (data-key="turn-<key>") and the composer is an island
+// (comment.js holds it, and the user may be typing). The swap's read marks nothing
+// read (the server sees X-Gofer-Swap): once a swap has put the newest reply on screen
+// (the render's data-read-through names it), the page acknowledges it itself
+// (POST /items/thread/read).
+//
+// Where the page cannot be swapped (another view, a browser without DOMParser) the
+// update is a full reload, held while the user is mid-choice: a menu (<details>, such
+// as a model picker) is open, a form control has focus, or items are checked for a
+// bulk comment (a reload would discard the selection), or any form control differs
+// from what the page rendered (unsent text, a draft review's unchecked box). Before
+// reloading it fires "gofer:reload" on the document (thread.js saves the scroll
+// position).
 //
 // Once the page starts leaving (a form posts, a link is followed; not a submit a
 // script cancelled) it stops, so it never cancels that navigation; a page restored
@@ -51,12 +62,21 @@
   if (!el || !window.fetch) {
     return;
   }
-  var done = el.getAttribute("data-done") || "0";
-  var active = el.getAttribute("data-active") === "1";
-  var poll = parseInt(el.getAttribute("data-poll-secs"), 10) || 3;
-  var idle = parseInt(el.getAttribute("data-idle-poll-secs"), 10) || 30;
-  var stopIdle = el.getAttribute("data-stop-idle") === "1";
-  var radar = !!window.DOMParser && !!document.body && document.body.getAttribute("data-view") === "worklist";
+  // What the page watches, from this script's attributes: read at load and again
+  // after each swap, which updates them from the new render (a thread starts or stops
+  // watching a refresh as its item's state changes).
+  var done = "0", active = false, poll = 3, idle = 30, stopIdle = false, watching = true;
+  function readConfig() {
+    done = el.getAttribute("data-done") || done;
+    active = el.getAttribute("data-active") === "1";
+    poll = parseInt(el.getAttribute("data-poll-secs"), 10) || 3;
+    idle = parseInt(el.getAttribute("data-idle-poll-secs"), 10) || 30;
+    stopIdle = el.getAttribute("data-stop-idle") === "1";
+    watching = el.getAttribute("data-watch") !== "0";
+  }
+  readConfig();
+  var view = document.body ? document.body.getAttribute("data-view") : "";
+  var swappable = !!window.DOMParser && (view === "worklist" || view === "thread");
 
   var BUSY_TITLE = "A refresh from GitHub is already running";
   var IDLE_TITLE = "Refresh this item from GitHub";
@@ -170,7 +190,7 @@
     window.location.reload();
   }
 
-  // --- The radar's background swap. ---
+  // --- The background swap (the radar, a thread). ---
 
   // A press in progress (a click or tap not yet released) holds a swap, so the
   // element under the pointer is not replaced between its press and its click: a tap
@@ -221,11 +241,15 @@
   var deferred = false;
 
   function update() {
-    if (radar) {
+    if (swappable) {
       swap();
     } else {
       reloadWhenFree();
     }
+  }
+  if (swappable) {
+    // thread.js's poll for a pending reply asks for a swap through this.
+    window.goferSwap = swap;
   }
   function swap() {
     if (leaving || swapping) {
@@ -248,7 +272,7 @@
     })
       .then(function (r) {
         if (!r.ok) {
-          throw new Error("radar: " + r.status);
+          throw new Error("swap: " + r.status);
         }
         return r.text();
       })
@@ -303,13 +327,13 @@
         schedule();
       });
   }
-  // shellOf says what the page on screen can do with doc: "swap" into it (the radar
-  // again, for the same account, loading the same scripts), "account" (another
-  // account's radar: reload now), or "reload" (another view, or other scripts:
-  // commenting connected or disconnected meanwhile; a full reload starts the right
-  // ones).
+  // shellOf says what the page on screen can do with doc: "swap" into it (the same
+  // view again, for the same account, loading the same scripts), "account" (another
+  // account's page: reload now), or "reload" (another view, such as the radar a thread
+  // whose item went redirects to, or other scripts: commenting connected or
+  // disconnected meanwhile; a full reload starts the right ones).
   function shellOf(doc) {
-    if (!doc.body || doc.body.getAttribute("data-view") !== "worklist") {
+    if (!doc.body || doc.body.getAttribute("data-view") !== view) {
       return "reload";
     }
     if ((doc.body.getAttribute("data-account") || "") !== (document.body.getAttribute("data-account") || "")) {
@@ -422,16 +446,25 @@
     // The body names what the page shows (its account and bulk selection): it must
     // describe the render now on screen, which the next swap compares with.
     syncAttrs(document.body, doc.body);
+    // So do the scripts' attributes (the same scripts, or the swap would not run):
+    // what this one watches, and whether thread.js polls for a pending reply.
+    Array.prototype.forEach.call(doc.querySelectorAll("head script[src]"), function (s) {
+      var cur = document.querySelector('head script[src="' + s.getAttribute("src") + '"]');
+      if (cur) {
+        syncAttrs(cur, s);
+      }
+    });
     heldBack = kept.length ? kept : null;
     holding = [];
     islands = [];
     moving = [];
     kept = [];
-    var w = watcher(doc);
-    done = w.getAttribute("data-done") || done;
-    active = w.getAttribute("data-active") === "1";
-    showActive();
+    readConfig();
+    if (watching) {
+      showActive();
+    }
     document.dispatchEvent(new Event("gofer:swapped"));
+    receipt();
     // Moving a row that holds the focus drops it: put it back, with the caret.
     if (focus && focus !== document.body && document.activeElement !== focus && document.contains(focus)) {
       try {
@@ -725,12 +758,15 @@
     });
   }
   // syncKept updates a kept island's data-swap-sync fields from the new render, only
-  // while nothing in it was typed or changed.
+  // while nothing in it was typed or changed: no control differs from what the page
+  // rendered, and no text field holds text (a comment offered back is text the user
+  // has not sent). A menu's value is its rendered choice, not something typed.
   function syncKept(o, n) {
     var fields = o.querySelectorAll("input, textarea, select");
     for (var i = 0; i < fields.length; i++) {
       var c = fields[i];
-      if (isChanged(c) || (c.type !== "hidden" && c.type !== "checkbox" && c.type !== "radio" && c.value)) {
+      var text = c.tagName === "TEXTAREA" || (c.tagName === "INPUT" && !/^(hidden|checkbox|radio|submit|button|reset|image|file)$/.test(c.type));
+      if (isChanged(c) || (text && c.value)) {
         return;
       }
     }
@@ -744,8 +780,9 @@
       });
     });
   }
-  // ROWS are what the view anchors to: item rows, never the sections around them.
-  var ROWS = ".zz-item[id], .zz-item[data-key]";
+  // ROWS are what the view anchors to: item rows and a thread's turns, never the
+  // sections around them.
+  var ROWS = ".zz-item[id], .zz-item[data-key], .zz-chat > [data-key]";
   // viewAnchor names the first item row on screen and where it sits, so the swap can
   // keep it there however much changed above it. Only a row in the viewport counts
   // (one below it says nothing about what the user is looking at); with none on
@@ -780,14 +817,66 @@
     }
   }
 
+  // --- The thread's read receipt. ---
+
+  // acked is the newest reply the server knows this page showed: the one the page was
+  // delivered with (that read marked it), then each one a swap put on screen.
+  var acked = readThrough();
+  function readThrough() {
+    var c = document.querySelector(".zz-chat[data-read-through]");
+    return c ? c.getAttribute("data-read-through") : "";
+  }
+  // receipt acknowledges the newest reply once a swap shows it: the render names it,
+  // and its turn is on the page (not only named by a render kept off screen). A
+  // receipt that fails is sent again after a later swap.
+  function receipt() {
+    var seen = readThrough();
+    var id = view === "thread" ? new URLSearchParams(window.location.search).get("id") : "";
+    if (!id || !seen || seen === acked || !byDataKey(document, "turn-" + seen)) {
+      return;
+    }
+    acked = seen;
+    fetch("/items/thread/read", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ id: id, seen: seen }).toString(),
+    }).then(function (r) {
+      if (!r.ok && acked === seen) {
+        acked = "";
+      }
+    }, function () {
+      if (acked === seen) {
+        acked = "";
+      }
+    });
+  }
+
   // --- Polling. ---
 
+  // schedule polls the refresh status while the page watches a refresh; otherwise
+  // (a thread watching none) it only checks, locally, whether the user let go of what
+  // the last swap kept, to swap again once they have.
   function schedule() {
     if (leaving) {
       return;
     }
     clearTimeout(timer);
-    timer = setTimeout(check, (active ? poll : idle) * 1000);
+    if (watching) {
+      timer = setTimeout(check, (active ? poll : idle) * 1000);
+    } else if (heldBack) {
+      timer = setTimeout(catchUp, 1000);
+    }
+  }
+  function catchUp() {
+    if (leaving || swapping) {
+      return;
+    }
+    if (heldBack && released() && !(deferred && scopedHeld())) {
+      update();
+      return;
+    }
+    schedule();
   }
   function check() {
     if (leaving || swapping) {
@@ -800,7 +889,7 @@
         // unsaved input: a run that ended stops spinning and frees the buttons.
         active = !!s.active;
         showActive();
-        var due = s.reload || (radar && heldBack && released());
+        var due = s.reload || (swappable && heldBack && released());
         if (due && !(deferred && scopedHeld())) {
           update();
           return;

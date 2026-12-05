@@ -1,0 +1,157 @@
+package webui
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/jackfrancis/gofer/internal/worklist"
+)
+
+// The Discuss thread's background read (reload.js's swap, X-Gofer-Swap) marks nothing
+// read: the page may keep that render off screen for a while, or drop it. It names the
+// newest reply it holds instead, for the page to acknowledge once it shows it.
+func TestThreadSwapReadMarksNothing(t *testing.T) {
+	high, low := readFixture()
+	store := worklist.NewMemoryStore()
+	store.Seed("u1", high, low)
+	h := readHandler(store)
+
+	req := httptest.NewRequest(http.MethodGet, "/items/thread?id="+low.ID, nil)
+	req.Header.Set(swapHeader, "1")
+	rec := httptest.NewRecorder()
+	h.Thread(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("swap read = %d", rec.Code)
+	}
+	if got := stored(t, store, low.ID); got.ThreadReadThrough != "" {
+		t.Fatalf("the background read acknowledged %q", got.ThreadReadThrough)
+	}
+	if !strings.Contains(rec.Body.String(), `<div class="zz-chat" data-read-through="r1">`) {
+		t.Errorf("the render does not name the reply it shows:\n%s", rec.Body.String())
+	}
+
+	// A visit still marks it: without script, delivering the page is the receipt.
+	openThread(t, h, low.ID)
+	if got := stored(t, store, low.ID); got.ThreadReadThrough != "r1" {
+		t.Fatalf("the visit did not acknowledge the reply, cursor = %q", got.ThreadReadThrough)
+	}
+}
+
+// POST /items/thread/read is the page's own receipt after a swap: same-origin and
+// URL-encoded only, and it moves the cursor only to an agent turn the thread holds.
+func TestThreadReadReceipt(t *testing.T) {
+	post := func(h *Handler, body, site, ctype string) int {
+		req := httptest.NewRequest(http.MethodPost, "/items/thread/read", strings.NewReader(body))
+		req.Header.Set("Content-Type", ctype)
+		if site != "" {
+			req.Header.Set("Sec-Fetch-Site", site)
+		}
+		rec := httptest.NewRecorder()
+		h.ThreadRead(rec, req)
+		return rec.Code
+	}
+	form := func(id, seen string) string { return url.Values{"id": {id}, "seen": {seen}}.Encode() }
+	const urlenc = "application/x-www-form-urlencoded"
+
+	for name, tc := range map[string]struct {
+		body, site, ctype string
+		code              int
+	}{
+		"cross-site":      {form("github:o/r#2", "r1"), "cross-site", urlenc, http.StatusForbidden},
+		"not URL-encoded": {`{"id":"github:o/r#2","seen":"r1"}`, "same-origin", "application/json", http.StatusUnsupportedMediaType},
+		"a user turn":     {form("github:o/r#2", "u1"), "same-origin", urlenc, http.StatusNoContent},
+		"an unknown turn": {form("github:o/r#2", "nope"), "same-origin", urlenc, http.StatusNoContent},
+		"another item":    {form("github:o/r#1", "r1"), "same-origin", urlenc, http.StatusNoContent},
+		"no turn named":   {form("github:o/r#2", ""), "same-origin", urlenc, http.StatusNoContent},
+	} {
+		high, low := readFixture()
+		store := worklist.NewMemoryStore()
+		store.Seed("u1", high, low)
+		if code := post(readHandler(store), tc.body, tc.site, tc.ctype); code != tc.code {
+			t.Errorf("%s: status %d, want %d", name, code, tc.code)
+		}
+		if got := stored(t, store, low.ID); got.ThreadReadThrough != "" {
+			t.Errorf("%s: the receipt moved the cursor to %q", name, got.ThreadReadThrough)
+		}
+	}
+
+	high, low := readFixture()
+	store := worklist.NewMemoryStore()
+	store.Seed("u1", high, low)
+	h := readHandler(store)
+	if code := post(h, form(low.ID, "r1"), "same-origin", urlenc); code != http.StatusNoContent {
+		t.Fatalf("receipt = %d", code)
+	}
+	if got := stored(t, store, low.ID); got.ThreadReadThrough != "r1" || got.HasUnreadReply() {
+		t.Fatalf("the receipt did not acknowledge the reply, cursor = %q", got.ThreadReadThrough)
+	}
+
+	signedOut := New(fakeSessions{nil}, store, &recordPipeline{}, nil, true, nil)
+	if code := post(signedOut, form(low.ID, "r1"), "same-origin", urlenc); code != http.StatusForbidden {
+		t.Errorf("signed out: status %d", code)
+	}
+}
+
+// The thread is swapped like the radar: reload.js is on every thread (watching a
+// refresh only when one concerns it), each turn is keyed, the pending cue too, and
+// the composer is an island no swap replaces, whose comment key follows the render
+// only while no comment is offered back.
+func TestThreadSwapMarkup(t *testing.T) {
+	_, low := readFixture()
+	data := pageData{View: "thread", Item: low, ConvEnabled: true, ReplyPending: true, RefreshSecs: 3, ReadThrough: "r1",
+		ThreadComment: &threadCommentData{Offered: true, Key: "k1", Repo: "o/r"}}
+	out := renderPage(t, data)
+	for _, want := range []string{
+		`<script src="/static/reload.js" data-watch="0" defer></script>`,
+		`<script src="/static/thread.js" data-refresh-secs="3" defer></script>`,
+		`<div class="zz-chat" data-read-through="r1">`,
+		`<div class="zz-msg zz-msg--user" data-key="turn-u1">`,
+		`<div class="zz-msg zz-msg--agent" data-key="turn-r1">`,
+		`data-key="pending" role="status"`,
+		`id="zz-thread-comment" data-repo="o/r" data-swap-keep>`,
+		`<input type="hidden" name="key" value="k1" data-swap-sync>`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("thread lacks %q", want)
+		}
+	}
+	data.ThreadComment.Body = "/lgtm"
+	if out := renderPage(t, data); !strings.Contains(out, `<input type="hidden" name="key" value="k1">`) {
+		t.Error("a comment offered back must keep its key through a swap")
+	}
+	// A hidden turn keeps its key, so hiding or unhiding it updates it in place.
+	low.Thread[1].Hidden = true
+	data.Item = low
+	if out := renderPage(t, data); !strings.Contains(out, `<div class="zz-hidden" data-key="turn-r1">`) {
+		t.Error("a hidden turn is not keyed")
+	}
+}
+
+// The scripts the thread's swap relies on: thread.js asks for a swap rather than
+// reloading, reload.js sends the receipt, and copy.js wires a swap's new buttons.
+func TestThreadSwapScripts(t *testing.T) {
+	read := func(name string) string {
+		b, err := staticFS.ReadFile("static/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	for name, wants := range map[string][]string{
+		"thread.js": {`window.goferSwap()`, `addEventListener("gofer:swapped"`},
+		"reload.js": {`window.goferSwap = swap;`, `fetch("/items/thread/read"`, `!byDataKey(document, "turn-" + seen)`,
+			// What the page watches follows the render.
+			`syncAttrs(cur, s);`, `readConfig();`},
+		"copy.js": {`addEventListener("gofer:swapped", wireCopyButtons)`, `btn.goferCopyWired`},
+	} {
+		src := read(name)
+		for _, want := range wants {
+			if !strings.Contains(src, want) {
+				t.Errorf("%s lacks %s", name, want)
+			}
+		}
+	}
+}

@@ -1,7 +1,8 @@
 package webui
 
-// Browser tests for the radar's background swap (static/reload.js). Each scenario
-// renders a radar before and after a refresh with the real handler, serves them
+// Browser tests for the background swap (static/reload.js) of the radar and the
+// Discuss thread. Each scenario renders a radar (or a thread, swapScenario.thread)
+// before and after a refresh (or a reply landing) with the real handler, serves them
 // with the page's real scripts, and runs headless Chrome on it. A scenario script,
 // injected into the page, acts as the user would (focus, check, open a menu), asks
 // for the refresh, and records what it finds; Go reads that back from the page Chrome
@@ -19,6 +20,7 @@ import (
 	"html"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -70,6 +72,9 @@ type swapScenario struct {
 	js            string
 	onReload      string
 	window        string // Chrome's window size, "1280,900" if empty
+	// thread, when set, is the item whose Discuss thread the scenario renders (before
+	// and after a reply lands, say) instead of the radar.
+	thread string
 }
 
 // swapHarness is the scenario script's prologue. Results go on <html>, which no
@@ -109,6 +114,8 @@ const swapHarness = `(function () {
       var s = f && f.querySelector("input[name=scope]");
       return f ? (s ? s.value : "*") : null;
     },
+    turn: function (key) { return document.querySelector('[data-key="turn-' + key + '"]'); },
+    receipts: function () { return fetch("/test/receipts").then(function (r) { return r.json(); }); },
     expect: function (name, ok) { results[name] = !!ok; },
   };
   var started = sessionStorage.getItem("gofer-test-started");
@@ -154,10 +161,17 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		h.now = func() time.Time { return now }
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		if sc.thread != "" {
+			req = httptest.NewRequest(http.MethodGet, threadPath(sc.thread), nil)
+		}
 		if p.cookie != nil {
 			req.AddCookie(p.cookie)
 		}
-		h.Index(rec, req)
+		if sc.thread != "" {
+			h.Thread(rec, req)
+		} else {
+			h.Index(rec, req)
+		}
 		if rec.Code != http.StatusOK {
 			t.Fatalf("render: %d", rec.Code)
 		}
@@ -175,9 +189,28 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 
 	var mu sync.Mutex
 	version := 1
+	var receipts []string // each read receipt the page sent, "id seen"
 	assets := New(fakeSessions{nil}, worklist.NewMemoryStore(), &recordPipeline{}, reconnectProviders{}, false, nil)
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+	page := "GET /{$}"
+	if sc.thread != "" {
+		page = "GET /items/thread"
+	}
+	mux.HandleFunc("POST /items/thread/read", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		receipts = append(receipts, r.PostForm.Get("id")+" "+r.PostForm.Get("seen"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /test/receipts", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(append([]string{}, receipts...))
+	})
+	mux.HandleFunc(page, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		page := pages[version-1]
 		mu.Unlock()
@@ -218,6 +251,10 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
+	start := "/"
+	if sc.thread != "" {
+		start = threadPath(sc.thread)
+	}
 	window := sc.window
 	if window == "" {
 		window = "1280,900"
@@ -226,7 +263,7 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, chrome, "--headless", "--disable-gpu", "--no-first-run",
 		"--no-default-browser-check", "--disable-extensions", "--window-size="+window,
-		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=60000", "--dump-dom", srv.URL+"/")
+		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=60000", "--dump-dom", srv.URL+start)
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("chrome: %v", err)
@@ -248,6 +285,9 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		}
 	}
 }
+
+// threadPath is the address of an item's Discuss thread.
+func threadPath(id string) string { return "/items/thread?id=" + url.QueryEscape(id) }
 
 // failingLabel and slowLabel are label colors whose stylesheet, in these tests,
 // fails to load or loads slowly.
@@ -619,6 +659,88 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("no id repeats", T.noDupIds());`,
 	}}
 	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+			runSwapScenario(t, chrome, sc)
+		})
+	}
+}
+
+// The Discuss thread is swapped like the radar: its poll for a pending reply brings the
+// reply in without a page load, keeping the composer and anything held, stops once
+// nothing is pending, and acknowledges the reply it put on screen.
+func TestThreadSwapInBrowser(t *testing.T) {
+	chrome := chromePath()
+	if chrome == "" {
+		if os.Getenv("GOFER_REQUIRE_BROWSER") != "" {
+			t.Fatal("no Chrome or Chromium found (set GOFER_CHROME)")
+		}
+		t.Skip("no Chrome or Chromium found (set GOFER_CHROME to run the browser tests)")
+	}
+	now := time.Now()
+	const id = "github:o/r#7"
+	item := func(answered bool) []worklist.WorkItem {
+		it := worklist.WorkItem{
+			ID: id, Source: "github", Type: worklist.TypePullRequest,
+			GitHub: worklist.GitHubRef{Repo: "o/r", Number: 7, Title: "Seven", State: "open", URL: "https://github.com/o/r/pull/7"},
+			Meta:   worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.5, Rationale: "r"},
+			Thread: []worklist.Message{
+				{ID: "u1", Role: worklist.RoleUser, Content: "What does it change?", At: now.Add(-time.Hour)},
+				{ID: "r1", ReplyTo: "u1", Role: worklist.RoleAgent, Content: "The scheduler.", At: now.Add(-time.Hour)},
+				// Asked moments ago: a reply is pending, so the page polls for it.
+				{ID: "u2", Role: worklist.RoleUser, Content: "Is it safe?", At: now.Add(-10 * time.Second)},
+			},
+		}
+		if answered {
+			it.Thread = append(it.Thread, worklist.Message{ID: "r2", ReplyTo: "u2", Role: worklist.RoleAgent, Content: "Yes.", At: now})
+		}
+		return []worklist.WorkItem{it}
+	}
+	pending, answered := browserPage{items: item(false)}, browserPage{items: item(true)}
+	scenarios := []swapScenario{{
+		name: "a reply lands in place, the composer as the user left it",
+		js: `
+var box = T.q("textarea[name=content]");
+var key = T.q("#zz-thread-comment input[name=key]");
+var key0 = key.value;
+box.focus();
+box.value = "half a thought";
+box.setSelectionRange(4, 4);
+T.expect("a reply is pending at first", !!T.q('[data-key="pending"]') && !T.turn("r2"));
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r2"));
+T.expect("the pending cue is gone", !T.q('[data-key="pending"]'));
+T.expect("the composer keeps its text, focus and caret", box.isConnected && box.value === "half a thought" && document.activeElement === box && box.selectionStart === 4);
+T.expect("a composer holding text keeps its comment key", key.isConnected && key.value === key0);
+T.expect("the poll stops once nothing is pending", !T.q('script[src="/static/thread.js"]').hasAttribute("data-refresh-secs"));
+await T.wait(500);
+var rs = await T.receipts();
+T.expect("the page acknowledges the reply it shows", rs.length === 1 && rs[0] === "` + id + ` r2");
+var n = T.swaps();
+await T.wait(10000);
+T.expect("nothing polls once the reply landed", T.swaps() === n);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
+		name: "a focused Hide keeps its place; an empty composer takes the new key",
+		js: `
+var key = T.q("#zz-thread-comment input[name=key]");
+var key0 = key.value;
+var hide = T.turn("r1").querySelector('form[action="/items/thread/hide"] button');
+hide.focus();
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r2"));
+T.expect("the focused Hide keeps its focus", hide.isConnected && document.activeElement === hide);
+T.expect("an empty composer takes the render's comment key", key.isConnected && key.value !== "" && key.value !== key0);
+var copy = T.turn("r2").querySelector(".zz-copy");
+T.expect("the new reply's copy button is offered", !!copy && !copy.hidden);
+T.expect("the page is never loaded again", T.same());
+`,
+	}}
+	for _, sc := range scenarios {
+		sc.before, sc.after, sc.thread = pending, answered, id
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
 			runSwapScenario(t, chrome, sc)
