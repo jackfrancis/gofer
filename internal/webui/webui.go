@@ -149,6 +149,9 @@ type ModelOption struct {
 	Label    string // display text (bare model id, or "id (connection)" on collision)
 	Endpoint string // the connection endpoint this choice routes to
 	Model    string // the model id this choice selects
+	// Effort reports that the model accepts a max reasoning effort (its connection maps
+	// one), so the composer's Max effort applies to it.
+	Effort bool
 }
 
 // Handler renders the landing page and serves its static assets.
@@ -786,11 +789,33 @@ func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 	// Append the user's turn first, so the spawned converse runtime reads it from the
 	// stored thread; the message never rides the run's environment. The append is
 	// atomic, so a run's reply landing at the same moment is not lost.
-	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleUser, Content: content, At: h.now().UTC()}
+	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleUser, Content: content, At: h.now().UTC(), Effort: turnEffort(opt, r.FormValue("effort"))}
 	if h.appendTurn(r.Context(), user.ID, id, msg) {
 		_ = h.pipeline.Converse(r.Context(), user.ID, worklist.TurnRef{Item: id, Turn: msg.ID}, opt.Endpoint, opt.Model)
 	}
 	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
+}
+
+// turnEffort is the effort a Discuss turn records (worklist.Message.Effort): max when
+// the composer asked for it and the chosen model accepts one (ModelOption.Effort), so
+// the turn never claims an effort its model was not sent; otherwise none, which a run
+// answers at medium (worklist.Message.EffortLevel).
+func turnEffort(opt ModelOption, asked string) string {
+	if asked == worklist.EffortMax && opt.Effort {
+		return worklist.EffortMax
+	}
+	return ""
+}
+
+// effortOffered reports whether any model the composer offers accepts an effort
+// level, which is when it shows the Effort picker.
+func effortOffered(opts []ModelOption) bool {
+	for _, o := range opts {
+		if o.Effort {
+			return true
+		}
+	}
+	return false
 }
 
 // ThreadRetry handles POST /items/thread/retry, the thread view's Retry. It
@@ -1969,6 +1994,7 @@ var funcs = template.FuncMap{
 	"isSecondOpinionRequest": isSecondOpinionRequest,
 	"isSynthesisRequest":     isSynthesisRequest,
 	"isDraftReviewRequest":   isDraftReviewRequest,
+	"effortOffered":          effortOffered,
 	"unhideTurn":             newUnhideTurn,
 	"itemIdentity":           worklist.Identity,
 	"commentPosting":         commentPosting,

@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -151,6 +152,7 @@ type ModelChoice struct {
 	Endpoint string
 	Model    string
 	Label    string
+	Effort   bool // the model has a reasoning-effort mapping (AIConnection.Effort)
 }
 
 // ModelChoices flattens every connection's models into one ordered list of selectable
@@ -172,7 +174,7 @@ func (c *Config) ModelChoices() []ModelChoice {
 			if connsPerModel[m] > 1 {
 				label = m + " (" + conn.Label() + ")"
 			}
-			out = append(out, ModelChoice{ConnID: conn.ID, Endpoint: conn.Endpoint, Model: m, Label: label})
+			out = append(out, ModelChoice{ConnID: conn.ID, Endpoint: conn.Endpoint, Model: m, Label: label, Effort: conn.Efforts(m)[EffortMax] != ""})
 		}
 	}
 	return out
@@ -180,7 +182,7 @@ func (c *Config) ModelChoices() []ModelChoice {
 
 // AIConnection is a configured connection to one chat-model API: an endpoint and the
 // model ids reachable over it, plus a bearer token. The structured config
-// (AI_CONNECTIONS) carries only endpoint+models per connection; the token is the
+// (AI_CONNECTIONS) carries endpoint+models (and an optional effort mapping) per connection; the token is the
 // shared AI_TOKEN, fanned out to every connection at load, so Token is never part of
 // the wire format (json:"-"). Models[0] is the default model (used when a run names
 // none); the rest are selectable alternatives (e.g. a "second opinion" review). The
@@ -188,12 +190,86 @@ func (c *Config) ModelChoices() []ModelChoice {
 type AIConnection struct {
 	Endpoint string   `json:"endpoint"` // OpenAI-compatible chat-completions endpoint
 	Models   []string `json:"models"`   // model ids in order; Models[0] is the default
-	Token    string   `json:"-"`        // shared AI_TOKEN, fanned out at load; not wire data
-	ID       string   `json:"-"`        // stable, non-positional id (hash of Endpoint); set at load
+	// Effort maps a model of this connection to the reasoning effort its API accepts
+	// for each of gofer's levels (EffortMedium, EffortMax): the value sent as
+	// reasoning_effort (chat completions) or reasoning.effort (Responses). A model it
+	// does not name is sent no effort, as before: some models refuse the parameter, and
+	// what the highest level is called differs by model. Optional. Read by
+	// LoadConnections from the LAST field named "effort" in any case (lastField), as
+	// the model-gateway script's field() reads it: encoding/json would merge the maps
+	// of repeated fields, so the gateway rewrite and gofer would disagree.
+	Effort map[string]map[string]string `json:"-"`
+	Token  string                       `json:"-"` // shared AI_TOKEN, fanned out at load; not wire data
+	ID     string                       `json:"-"` // stable, non-positional id (hash of Endpoint); set at load
 	// Gateway marks a connection served by gofer's model gateway (AI_GATEWAY_URL):
 	// the gateway holds the upstream key, so Token is empty and a runtime presents
 	// its run credential instead of vending a model token. Set at load.
 	Gateway bool `json:"-"`
+}
+
+// gofer's reasoning-effort levels (worklist.EffortMedium, worklist.EffortMax, whose
+// values these must equal): the keys of an AIConnection.Effort entry.
+const (
+	EffortMedium = "medium"
+	EffortMax    = "max"
+)
+
+// maxEffortValue bounds an effort value; validEffortValue admits the lowercase words
+// providers use (low, medium, high, xhigh, max, ...), which travel as run parameters
+// and into the model request.
+const maxEffortValue = 32
+
+func validEffortValue(v string) bool {
+	if v == "" || len(v) > maxEffortValue {
+		return false
+	}
+	for _, r := range v {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// Efforts returns the effort values model accepts on this connection, by gofer
+// level, or nil when none is configured. The map is a copy.
+func (c AIConnection) Efforts(model string) map[string]string {
+	e := c.Effort[model]
+	if len(e) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(e))
+	for k, v := range e {
+		out[k] = v
+	}
+	return out
+}
+
+// checkEffort validates an AIConnection's Effort against its (cleaned) models: each
+// key a model of the connection, each level EffortMedium or EffortMax, each value a
+// lowercase word (validEffortValue). An entry that is null or {} configures nothing.
+func checkEffort(i int, c AIConnection) error {
+	for model, levels := range c.Effort {
+		known := false
+		for _, m := range c.Models {
+			if m == model {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return fmt.Errorf("AI_CONNECTIONS[%d] (%s): effort names %q, which is not one of its models", i, c.Endpoint, model)
+		}
+		for level, v := range levels {
+			if level != EffortMedium && level != EffortMax {
+				return fmt.Errorf("AI_CONNECTIONS[%d] (%s): effort for %q names level %q (want %q or %q)", i, c.Endpoint, model, level, EffortMedium, EffortMax)
+			}
+			if !validEffortValue(v) {
+				return fmt.Errorf("AI_CONNECTIONS[%d] (%s): effort for %q at %q is not a lowercase word of at most %d letters, digits, _ or -", i, c.Endpoint, model, level, maxEffortValue)
+			}
+		}
+	}
+	return nil
 }
 
 // Enabled reports whether any chat model is configured.
@@ -257,6 +333,9 @@ func (c AIConnection) Label() string {
 //   - AI_CONNECTIONS is a JSON array of {endpoint, models} objects in priority order —
 //     element 0 is the default connection, and each connection's models[0] is its
 //     default model. The connections carry no token (that is AI_TOKEN, shared).
+//     A connection may add "effort": {model: {"medium": v, "max": v}}, the reasoning
+//     effort that model accepts for each of gofer's levels (checkEffort); a Discuss
+//     turn runs at medium unless the user asks for max, and a review at max.
 //
 // AI_CONNECTIONS (with at least one valid {endpoint, models}) is required whenever
 // AI_TOKEN is set, so a half-configured deployment fails fast.
@@ -289,6 +368,28 @@ func LoadConnections(getenv func(string) string) ([]AIConnection, error) {
 	if err := json.Unmarshal([]byte(raw), &conns); err != nil {
 		return nil, fmt.Errorf("AI_CONNECTIONS is not valid JSON (want an array of {endpoint, models}): %w", err)
 	}
+	var elems []json.RawMessage
+	_ = json.Unmarshal([]byte(raw), &elems) // it decoded as a list above
+	for i := range conns {
+		if i >= len(elems) {
+			break
+		}
+		v, ok := lastField(elems[i], "effort")
+		if !ok {
+			continue
+		}
+		// Inside the effort object a repeated key keeps its last value, as jq reads
+		// it: decoded untyped first (a later value replaces an earlier one, whatever
+		// its type), so a value jq never sees cannot fail the typed decode.
+		var untyped any
+		if err := json.Unmarshal(v, &untyped); err != nil {
+			return nil, fmt.Errorf("AI_CONNECTIONS[%d]: effort: %w", i, err)
+		}
+		v, _ = json.Marshal(untyped)
+		if err := json.Unmarshal(v, &conns[i].Effort); err != nil {
+			return nil, fmt.Errorf("AI_CONNECTIONS[%d]: effort is not an object of models, each an object of levels to strings: %w", i, err)
+		}
+	}
 	if len(conns) == 0 {
 		return nil, fmt.Errorf("AI_CONNECTIONS has no connections (provide at least one {endpoint, models})")
 	}
@@ -301,6 +402,9 @@ func LoadConnections(getenv func(string) string) ([]AIConnection, error) {
 		if len(conns[i].Models) == 0 {
 			return nil, fmt.Errorf("AI_CONNECTIONS[%d] (%s): at least one model is required", i, conns[i].Endpoint)
 		}
+		if err := checkEffort(i, conns[i]); err != nil {
+			return nil, err
+		}
 		if gateway != "" {
 			if o, err := gatewayOrigin(conns[i].Endpoint); err != nil || o != gateway {
 				return nil, fmt.Errorf("AI_CONNECTIONS[%d] (%s): with AI_GATEWAY_URL set, every endpoint must be served by the gateway (%s)", i, conns[i].Endpoint, gateway)
@@ -311,6 +415,41 @@ func LoadConnections(getenv func(string) string) ([]AIConnection, error) {
 		conns[i].ID = connID(conns[i].Endpoint) // stable, non-positional id for UI selection
 	}
 	return conns, nil
+}
+
+// lastField returns the value the model-gateway script's field(name) reads from obj,
+// and whether there is one; a non-object has none. It follows jq's object model, so
+// the two always agree: a repeated identical key keeps its first position and takes
+// its last value, and field() then takes the last key, in that order, that matches
+// name in any case.
+func lastField(obj json.RawMessage, name string) (json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(obj))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+	var keys []string // distinct keys, in first-seen order
+	vals := map[string]json.RawMessage{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, _ := t.(string)
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, false
+		}
+		if _, seen := vals[key]; !seen {
+			keys = append(keys, key)
+		}
+		vals[key] = v
+	}
+	for i := len(keys) - 1; i >= 0; i-- {
+		if strings.EqualFold(keys[i], name) {
+			return vals[keys[i]], true
+		}
+	}
+	return nil, false
 }
 
 // gatewayOrigin returns raw's scheme://host, lowercased, or "" when raw is blank. It

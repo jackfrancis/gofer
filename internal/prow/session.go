@@ -166,6 +166,17 @@ func withBudget(ctx context.Context, d time.Duration) (context.Context, context.
 	return context.WithTimeout(ctx, d)
 }
 
+// noReserveKey marks a context whose deadline already leaves the answer's time
+// (WithoutReserve).
+type noReserveKey struct{}
+
+// WithoutReserve marks ctx as one whose deadline already leaves the time the answer
+// needs (the converser's tool deadline): a fetch under it may spend up to that
+// deadline, and the session's TimeReserve is not taken off it again.
+func WithoutReserve(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noReserveKey{}, true)
+}
+
 // timeout returns how long the next network call may take, or an error when the run
 // has no time left to spend on one. The reserve comes off the run's deadline; an
 // operation's own budget (withBudget) caps the call but is not reserved against.
@@ -176,7 +187,11 @@ func (s *Session) timeout(ctx context.Context) (time.Duration, error) {
 		run.at, run.ok = ctx.Deadline()
 	}
 	if run.ok {
-		if left := time.Until(run.at) - s.lim.TimeReserve; left < t {
+		reserve := s.lim.TimeReserve
+		if noReserve, _ := ctx.Value(noReserveKey{}).(bool); noReserve {
+			reserve = 0
+		}
+		if left := time.Until(run.at) - reserve; left < t {
 			t = left
 		}
 	}

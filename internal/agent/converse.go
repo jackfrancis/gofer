@@ -52,6 +52,11 @@ func runConverse(ctx context.Context, p Params, vendor Vendor, sink Sink) error 
 	// The turn's kind tells us whether this reply is a consensus synthesis, whose
 	// leading verdict token we record as structured metadata.
 	triggerKind := trigger.Kind
+	// The model calls that answer the turn run at its effort level (a review at max, a
+	// Discuss turn at medium unless the user asked for max): turnCtx carries it to the
+	// converser and the drafter, which map it to their model's value, if any. The
+	// research that follows a reply keeps ctx, and its model's default.
+	turnCtx := worklist.WithEffort(ctx, trigger.EffortLevel())
 	// A notice this run posts ends only the attempt it was dispatched as (run
 	// parameter "attempt", Message.Attempt), never whatever the stored turn says when
 	// it starts: a run queued before a retry reads the retry's attempt, and must not
@@ -120,7 +125,7 @@ func runConverse(ctx context.Context, p Params, vendor Vendor, sink Sink) error 
 			if holder.Reconnect() != nil {
 				return postReconnect(ctx, sink, item.ID, triggerKey, attempt)
 			}
-			return runDraftReview(ctx, p, sink, item, triggerKey, gh, holder, viewerLogin)
+			return runDraftReview(turnCtx, p, sink, item, triggerKey, gh, holder, viewerLogin)
 		}
 		isPR := item.Type == worklist.TypePullRequest
 		// A review records the revision it read, whole diff included, so an approval
@@ -189,7 +194,7 @@ func runConverse(ctx context.Context, p Params, vendor Vendor, sink Sink) error 
 			model.Thread = append(slices.Clip(reviews), item.Thread[i])
 		}
 	}
-	reply, err := p.Converser.Reply(ctx, model, viewerLogin, sourceContext, history, userText, tools)
+	reply, err := p.Converser.Reply(turnCtx, model, viewerLogin, sourceContext, history, userText, tools)
 	if isSignInRequired(err) || (holder != nil && holder.Reconnect() != nil) {
 		// A tool call found the access gone: whatever the model produced is
 		// discarded, never saved as a reply or review.

@@ -93,6 +93,11 @@ type Message struct {
 	// empty for ordinary Discuss turns and agent replies. It lets gofer count review
 	// state deterministically instead of matching prompt text.
 	Kind string `json:"kind,omitempty"`
+	// Effort is the reasoning effort the user asked for on a Discuss turn
+	// (EffortMedium or EffortMax), set by the composer when the chosen model has an
+	// effort mapping; empty otherwise. Read it through EffortLevel, which gives every
+	// other turn its kind's level. A run never sets it (AppendReply clears it).
+	Effort string `json:"effort,omitempty"`
 	// Verdict is the consensus outcome (VerdictAgree / VerdictDisagree) carried on a
 	// synthesis agent reply, parsed from the model's leading verdict token; empty on
 	// every other message.

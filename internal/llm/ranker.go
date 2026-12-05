@@ -54,6 +54,12 @@ type Config struct {
 	Model    string       // model identifier (required; no default)
 	Token    string       // bearer token
 	Client   *http.Client // shared HTTP client; nil gets a default
+	// Efforts maps gofer's effort levels (worklist.EffortMedium, worklist.EffortMax) to
+	// the reasoning effort this model accepts (config.AIConnection's Effort). The
+	// converser and the review drafter send the value for the level their context
+	// carries (worklist.WithEffort, reasoningEffort); a level it does not map, and
+	// every other model call, sends none. Nil for a model with no mapping.
+	Efforts map[string]string
 	// Logger, when set, records the converser's tool-call loop (one line per
 	// model turn and tool call); nil disables that logging. Only the Converser
 	// consults it.
@@ -104,6 +110,12 @@ type chatMessage struct {
 	// raw is the unparsed response body, retained for diagnostics when a tool-call
 	// turn does not parse as expected (unexported -> never serialized).
 	raw []byte
+	// items are a Responses API reply's output items, verbatim and in order
+	// (reasoning, message, function_call, ...). When this turn is replayed on the next
+	// round, the Responses translation sends them as they came instead of rebuilding
+	// the function calls: a reasoning model's reasoning item must accompany its
+	// function calls on the follow-up, or the provider refuses it. Never serialized.
+	items []json.RawMessage
 }
 
 // chatToolCall is one tool invocation the model requested.
@@ -139,6 +151,36 @@ type chatRequest struct {
 	ResponseFormat *responseFormat `json:"response_format,omitempty"`
 	Tools          []chatTool      `json:"tools,omitempty"`
 	ToolChoice     string          `json:"tool_choice,omitempty"`
+	// ReasoningEffort is the model's reasoning effort (chat completions'
+	// reasoning_effort; the Responses translation sends it as reasoning.effort). Empty
+	// sends none, so a model that refuses the parameter never sees it.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+}
+
+// MarshalJSON leaves the temperature out of a request that carries a reasoning
+// effort: a model reasoning at an effort (thinking) commonly refuses any temperature
+// but its default, and the model's default is what reasoning runs at anyway. Every
+// other request sends its temperature as before.
+func (r chatRequest) MarshalJSON() ([]byte, error) {
+	type wire chatRequest // no MarshalJSON: no recursion
+	if r.ReasoningEffort == "" {
+		return json.Marshal(wire(r))
+	}
+	return json.Marshal(struct {
+		wire
+		// Shallower than wire's Temperature, so it is the field encoded: nil, omitted.
+		Temperature *float64 `json:"temperature,omitempty"`
+	}{wire: wire(r)})
+}
+
+// reasoningEffort is the effort value to send for the level ctx carries
+// (worklist.EffortFrom), from a model's mapping (Config.Efforts), or "" for none.
+func reasoningEffort(ctx context.Context, efforts map[string]string) string {
+	level := worklist.EffortFrom(ctx)
+	if level == "" {
+		return ""
+	}
+	return efforts[level]
 }
 
 type chatResponse struct {

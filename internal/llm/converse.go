@@ -43,6 +43,58 @@ const budgetExhaustedReply = "I reached my research limit for this item before I
 // own gets no note.
 const partialResearchNote = "\n\n*(Answered at my research limit for this item, so this may rest on incomplete investigation.)*"
 
+// timeShortNote is appended instead of partialResearchNote to an answer the model was
+// forced to give early because the run's time was running out (timeRunsShort).
+const timeShortNote = "\n\n*(Answered early because my time for this item was running out, so this may rest on incomplete investigation.)*"
+
+// answerReserveMin and replyReserve size the time a forced answer needs before the
+// run's deadline (timeRunsShort): the answer round itself, at least
+// answerReserveMin or twice the slowest model call so far, plus replyReserve to post
+// the reply. Variables so tests can shrink them.
+var (
+	answerReserveMin = 90 * time.Second
+	replyReserve     = 30 * time.Second
+)
+
+// timeRunsShort reports whether ctx's deadline leaves too little time for another
+// tool round and then an answer: the next round would risk the run ending mid-call,
+// which loses the whole turn (nothing is posted, and a retry starts over). A
+// reasoning model at a high effort makes each call slower, so the loop answers from
+// what it has instead. A context without a deadline never runs short.
+func timeRunsShort(ctx context.Context, slowest time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return false
+	}
+	return time.Until(deadline) < answerNeed(slowest)
+}
+
+// answerNeed is the time a forced answer needs before the run's deadline: the answer
+// round (at least answerReserveMin, or twice the slowest model call so far) and
+// posting the reply.
+func answerNeed(slowest time.Duration) time.Duration {
+	return max(2*slowest, answerReserveMin) + replyReserve
+}
+
+// toolContext bounds a round's tool calls so they end while the answer still fits:
+// its deadline is the run's less answerNeed. Tools run one after another under it,
+// and once it passes the rest are skipped (toolSkippedResult), so one slow tool (a CI
+// search, a checkout) cannot spend the time the answer and its posting need. It is
+// marked worklist.WithAnswerReserved, so a tool that keeps a reserve of its own for
+// the answer (a checkout, a CI log fetch) spends up to this deadline instead of
+// reserving again. With no run deadline it is ctx, uncancelled and unmarked.
+func toolContext(ctx context.Context, slowest time.Duration) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(worklist.WithAnswerReserved(ctx), deadline.Add(-answerNeed(slowest)))
+}
+
+// toolSkippedResult is the result of a tool call left unrun because the round's time
+// for tools was spent: every call still gets a result, which the APIs require.
+const toolSkippedResult = "tool skipped: no time was left for it before the answer is due. Answer from what you have, and say what you could not verify."
+
 // toolBudgetNote tells the model its tool-round budget up front, so it plans its
 // lookups instead of discovering the ceiling by hitting it. Appended to the system
 // prompt only when tools are offered.
@@ -80,6 +132,7 @@ type Converser struct {
 	endpoint string
 	model    string
 	token    string
+	efforts  map[string]string // Config.Efforts
 	client   *http.Client
 	log      *slog.Logger
 }
@@ -89,7 +142,7 @@ var _ worklist.Conversationalist = (*Converser)(nil)
 // NewConverser builds a Converser from an explicit endpoint + model (no defaults;
 // the caller validates them). A nil Client gets a default.
 func NewConverser(cfg Config) *Converser {
-	return &Converser{endpoint: cfg.Endpoint, model: cfg.Model, token: cfg.Token, client: modelClient(cfg), log: cfg.Logger}
+	return &Converser{endpoint: cfg.Endpoint, model: cfg.Model, token: cfg.Token, efforts: cfg.Efforts, client: modelClient(cfg), log: cfg.Logger}
 }
 
 // newMessageLead marks the user's new message when it is joined to an earlier user
@@ -152,13 +205,25 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 	// Everything from here on is the tool transcript of THIS turn; the prefix is the
 	// conversation proper (system, history, the user's question).
 	base := len(msgs)
+	var slowest time.Duration // the slowest model call of this turn so far
 	for i := 0; i <= maxToolIterations; i++ {
 		// The final round forces a text answer: keep the tool schema in the request
 		// (so the tool_calls already in the history stay valid — dropping it makes
 		// some backends return an empty message) but set tool_choice="none" to forbid
 		// new calls, so the model must summarize what it has gathered.
 		final := i == maxToolIterations
-		req := chatRequest{Model: c.model, Messages: msgs, Temperature: 0.3}
+		// After a tool round, answer now if the run's time would not cover another
+		// round and the answer: a turn cut off by the deadline posts nothing at all.
+		short := !final && i > 0 && timeRunsShort(ctx, slowest)
+		if short {
+			final = true
+			msgs[len(msgs)-1].Content += lastRoundNote
+		}
+		note := partialResearchNote
+		if short {
+			note = timeShortNote
+		}
+		req := chatRequest{Model: c.model, Messages: msgs, Temperature: 0.3, ReasoningEffort: reasoningEffort(ctx, c.efforts)}
 		if len(chatTools) > 0 {
 			req.Tools = chatTools
 			req.ToolChoice = "auto"
@@ -166,13 +231,17 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 				req.ToolChoice = "none"
 			}
 		}
+		start := time.Now()
 		msg, err := chat(ctx, c.client, c.endpoint, c.token, req)
+		elapsed := time.Since(start)
+		slowest = max(slowest, elapsed)
 		if err != nil {
 			return "", err
 		}
 		if c.log != nil {
 			c.log.Info("converse model turn",
-				"iteration", i, "final", final, "finish_reason", msg.FinishReason,
+				"iteration", i, "final", final, "time_short", short, "effort", req.ReasoningEffort,
+				"elapsed", elapsed.Round(time.Millisecond).String(), "finish_reason", msg.FinishReason,
 				"tool_calls", len(msg.ToolCalls), "content_len", len(strings.TrimSpace(msg.Content)))
 		}
 		// Return when the model answers on its own (no tool calls), or on the final
@@ -188,27 +257,38 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 				// tool_choice="none" and asked for more tools. Ask once more in a shape
 				// that cannot yield a tool call; only if that is empty too, say so plainly.
 				if fallback := c.answerFromTranscript(ctx, msgs, base); fallback != "" {
-					return fallback + partialResearchNote, nil
+					return fallback + note, nil
 				}
 				return budgetExhaustedReply, nil
 			default:
-				// Forced to answer at the tool-call ceiling, so the investigation may
-				// be incomplete; mark the answer as partial.
-				return answer + partialResearchNote, nil
+				// Forced to answer at the tool-call ceiling (or early, as time ran
+				// short), so the investigation may be incomplete; mark the answer as
+				// partial.
+				return answer + note, nil
 			}
 		}
 		// Record the assistant's tool-call turn, then execute each call and feed
 		// the results back as tool messages for the next round.
 		msgs = append(msgs, msg)
+		toolCtx, cancelTools := toolContext(ctx, slowest)
 		for _, tc := range msg.ToolCalls {
+			if toolCtx.Err() != nil {
+				// The time for tools is spent: the next round answers (timeRunsShort).
+				if c.log != nil {
+					c.log.Info("converse tool call skipped: out of time", "name", tc.Function.Name)
+				}
+				msgs = append(msgs, chatMessage{Role: "tool", ToolCallID: tc.ID, Content: toolSkippedResult})
+				continue
+			}
 			if c.log != nil {
 				c.log.Info("converse tool call", "name", tc.Function.Name)
 			}
 			recordToolCall(ctx)
-			result, err := tools.Invoke(ctx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
+			result, err := tools.Invoke(toolCtx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 			if errors.Is(err, worklist.ErrSignInRequired) {
 				// The user's GitHub access is gone: that ends the turn, it is not a
 				// result for the model. The run posts a reconnect notice instead.
+				cancelTools()
 				return "", err
 			}
 			if err != nil {
@@ -216,6 +296,7 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 			}
 			msgs = append(msgs, chatMessage{Role: "tool", ToolCallID: tc.ID, Content: clampResult(result)})
 		}
+		cancelTools()
 		if i == maxToolIterations-1 {
 			// The next request is the forced final round: say so where the model will
 			// read it, right after the results it just asked for.
@@ -253,7 +334,7 @@ func (c *Converser) answerFromTranscript(ctx context.Context, msgs []chatMessage
 	// Fold the research into the user's own (last) message rather than adding a second
 	// consecutive user turn, which some backends reject.
 	flat[base-1].Content += "\n\n" + transcriptAnswerPrompt + "\n<<<\n" + research.String() + ">>>"
-	msg, err := chat(ctx, c.client, c.endpoint, c.token, chatRequest{Model: c.model, Messages: flat, Temperature: 0.3})
+	msg, err := chat(ctx, c.client, c.endpoint, c.token, chatRequest{Model: c.model, Messages: flat, Temperature: 0.3, ReasoningEffort: reasoningEffort(ctx, c.efforts)})
 	if err != nil {
 		if c.log != nil {
 			c.log.Warn("converse fallback failed", "err", err)

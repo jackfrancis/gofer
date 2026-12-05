@@ -87,7 +87,21 @@ data:
   # endpoint that does not serve it fails at call time, not at startup. Model ids go
   # stale; list the current ones with GET https://api.githubcopilot.com/models.
   #
+  # A connection may add "effort": {"<model>": {"medium": "<value>", "max": "<value>"}},
+  # the reasoning effort each model accepts for gofer's two levels (sent as
+  # reasoning_effort, or reasoning.effort on .../responses). Reviews run at max; a
+  # Discuss message at medium unless the user picks Max. A model it does not name is
+  # sent no effort, so leave out any model that refuses the parameter, e.g.
+  #   {"endpoint":".../responses","models":["m"],"effort":{"m":{"medium":"medium","max":"high"}}}
+  # To find what each model accepts: AI_TOKEN=... go run ./hack/effortprobe
+  # Behind the model gateway, `make deploy` routes the provider connections it saved
+  # at install (AI_CONNECTIONS_BEFORE_GATEWAY), not this value: if they predate the
+  # effort mappings, pass the provider AI_CONNECTIONS to make deploy once, e.g.
+  #   make deploy ... AI_CONNECTIONS="$(the value below)"
+  #
   # Optional model gateway (docs/adr/0008-model-gateway.md): `make model-gateway-apply`
   # moves the key to agentgateway, sets AI_GATEWAY_URL here and rewrites these
   # endpoints to the gateway's. gofer then holds no model key.
-  AI_CONNECTIONS: '[{"endpoint":"https://api.githubcopilot.com/responses","models":["gpt-6.2-astra"]},{"endpoint":"https://api.githubcopilot.com/chat/completions","models":["gemini-4-neon","claude-opus-5.5"]}]'
+  # The effort values below are what hack/effortprobe found each model accepts and
+  # honors on Copilot (2026-12-04): gemini-4-neon refuses "max", so xhigh is its top.
+  AI_CONNECTIONS: '[{"endpoint":"https://api.githubcopilot.com/responses","models":["gpt-6.2-astra"],"effort":{"gpt-6.2-astra":{"medium":"medium","max":"max"}}},{"endpoint":"https://api.githubcopilot.com/chat/completions","models":["gemini-4-neon","claude-opus-5.5"],"effort":{"gemini-4-neon":{"medium":"medium","max":"xhigh"},"claude-opus-5.5":{"medium":"medium","max":"max"}}}]'

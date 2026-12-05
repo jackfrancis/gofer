@@ -1685,6 +1685,47 @@ Wired on the web-tier side; they define what a runtime must respect:
 - To ship a workload-only change (`internal/agent`, `internal/llm`,
   `internal/github`) to the kind cluster without restarting the web pod, use
   `make kind-load-runtime`.
+- Reasoning effort (`internal/worklist/effort.go`): a turn is answered at a level,
+  `worklist.EffortMax` or `EffortMedium`, read only through `Message.EffortLevel`:
+  the level the user asked for (`Message.Effort`, set by the composer's Effort picker
+  only when the chosen model accepts one, `webui.turnEffort`; a run's reply never
+  carries it, `AppendReply`), else the kind's: a review request (a 2nd opinion
+  included) and a draft-review request at max, a Discuss turn and a synthesis at
+  medium. A connection maps each level to its models' own word
+  (`AIConnection.Effort`, `"effort": {model: {"medium": v, "max": v}}`, checked by
+  `config.checkEffort` and mirrored in the gateway script's jq validator, which
+  `TestValidatorMatchesLoadConnections` holds together; the gateway rewrite carries
+  it), and a model it does not name is sent no effort, since some refuse the
+  parameter. Dispatch carries the answering model's mapping on converse runs only
+  (`ingest.EffortMediumParam`/`EffortMaxParam`); the run puts the turn's level on
+  the context (`worklist.WithEffort`) of the converser and drafter calls alone, which
+  send it as `reasoning_effort` (chat completions) or `reasoning.effort`
+  (Responses), with no temperature (`chatRequest.MarshalJSON`: reasoning models
+  refuse a non-default one); ranking, research and the turn reading never send one.
+  An older runtime ignores all of it and answers at the model's default. Before
+  mapping a model, run `AI_TOKEN=... go run ./hack/effortprobe`: it sends what gofer
+  sends at each candidate value and reports which the provider accepts and whether
+  the reasoning grows; `internal/modelgateway`'s test checks the gateway passes the
+  field through. A repeated `effort` field (any case) is read as the gateway
+  script's `field()` reads it, the last one in jq's object order
+  (`config.lastField`), never merged, and inside it a repeated key keeps its last
+  value (decoded untyped first), so direct and gateway mode agree. Behind an
+  installed gateway, `make deploy` routes the saved `AI_CONNECTIONS_BEFORE_GATEWAY`:
+  mappings added to the base after the install need the provider `AI_CONNECTIONS`
+  passed to `make deploy` once. On the Responses API a reply's output items
+  (reasoning included) are replayed verbatim on the next tool round
+  (`chatMessage.items`), since a function call sent back without its reasoning item
+  is refused.
+- The conversation's tool loop also answers early (`timeRunsShort`, `timeShortNote`)
+  when the run's deadline would not cover another round and the answer (at least
+  `answerReserveMin` or twice its slowest call, plus `replyReserve`): a turn the
+  deadline cuts off posts nothing, and a retry starts over. A round's tool calls run
+  under a deadline that leaves the same reserve (`toolContext`); once it passes the
+  rest are skipped (`toolSkippedResult`, each call still answered) and the next round
+  answers. That context is marked `worklist.WithAnswerReserved`, so a tool with a
+  reserve of its own (a checkout, `checkoutBudget`; a CI log fetch, through
+  `prow.WithoutReserve`) spends up to it rather than reserving the answer's time
+  twice. Each model call's duration and effort are logged ("converse model turn").
 - The conversation's tool loop is capped at `maxToolIterations` rounds
   (`internal/llm/converse.go`); the model's GitHub tools are in `internal/agent/tools.go`,
   and the whole-repository tools (`repo_checkout`/`repo_search`/`repo_list`/`repo_read`)

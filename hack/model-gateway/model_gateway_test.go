@@ -1079,6 +1079,46 @@ func TestValidatorMatchesLoadConnections(t *testing.T) {
 		`42`,
 		`[] []`,
 		`[{"endpoint":"https://x/responses","models":["a"]}] x`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"medium":"medium","max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a","b"],"effort":{"b":{"max":"xhigh"}}}]`,
+		`[{"endpoint":"https://x/responses","models":[" a "],"effort":{"a":{"max":"max"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"EFFORT":{"a":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":null}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":null}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high_1-x"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"abcdefghijklmnopqrstuvwxyz012345"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"abcdefghijklmnopqrstuvwxyz0123456"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"b":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{" a ":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"," "],"effort":{"":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"low":"low"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"Max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"High"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":""}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":null}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":3}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"hi gh"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high\n"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":"high"}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":["high"]}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":["a"]}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":"high"}]`,
+		`[{"endpoint":"https://x/responses","models":["a","b"],"effort":{"a":{"max":"high"}},"Effort":{"b":{"max":"xhigh"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high"}},"Effort":{"b":{"max":"xhigh"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":5,"Effort":{"a":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high"}},"Effort":5}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high"}},"effort":{"b":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"b":{"max":"high"}},"effort":{"a":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high"}},"Effort":{"b":{"max":"high"}},"effort":{"a":{"max":"low"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"Effort":{"b":{"max":"high"}},"effort":{"a":{"max":"high"}},"Effort":{"a":{"max":"low"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":5,"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high","max":5}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":"high","a":{"max":"high"}}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"max":"high"},"a":"high"}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"b":{"max":"high"},"b":null}}]`,
+		`[{"endpoint":"https://x/responses","models":["a"],"effort":{"a":{"low":"x","max":"high"},"a":{"max":"high"}}}]`,
 		`[{"endpoint":"https://x/responses","models":["a"]`,
 		`  `,
 	} {
@@ -1089,6 +1129,46 @@ func TestValidatorMatchesLoadConnections(t *testing.T) {
 		if (goErr == nil) != (err == nil) {
 			t.Errorf("AI_CONNECTIONS=%s: gofer error %v, script accepted=%v\n%s", conns, goErr, err == nil, out)
 		}
+	}
+}
+
+// A connection's effort mapping rides through the rewrite (keyed by model, which the
+// rewrite does not change), so the gateway profile keeps the effort levels: every
+// model's mapping behind the gateway is exactly what gofer reads in direct mode, also
+// when the effort field is repeated in other cases (both read the last one).
+func TestRoutingKeepsEffort(t *testing.T) {
+	for name, conns := range map[string]string{
+		"one field":               `[{"endpoint":"https://models.example/v1/responses","models":["a","b"],"Effort":{"a":{"medium":"medium","max":"high"}}}]`,
+		"repeated field":          `[{"endpoint":"https://models.example/v1/responses","models":["a","b"],"effort":{"a":{"max":"high"}},"Effort":{"b":{"max":"xhigh"}}}]`,
+		"repeat around a variant": `[{"endpoint":"https://models.example/v1/responses","models":["a","b"],"effort":{"a":{"max":"high"}},"Effort":{"b":{"max":"xhigh"}},"effort":{"a":{"max":"low"}}}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			direct, err := config.LoadConnections(func(k string) string {
+				return map[string]string{"AI_TOKEN": "t", "AI_CONNECTIONS": conns}[k]
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := newCluster(t, conns, webKey)
+			if err, out := c.run("apply", "MODEL_GATEWAY_UPSTREAM="+customUp); err != nil {
+				t.Fatalf("apply: %v\n%s", err, out)
+			}
+			got := c.goferStarts()
+			if len(got) != 1 || !got[0].Gateway {
+				t.Fatalf("gofer reads %+v, want one gateway connection", got)
+			}
+			mapped := 0
+			for _, m := range direct[0].Models {
+				want, have := direct[0].Efforts(m), got[0].Efforts(m)
+				if fmt.Sprint(want) != fmt.Sprint(have) {
+					t.Errorf("model %s: effort %v behind the gateway, %v direct", m, have, want)
+				}
+				mapped += len(want)
+			}
+			if mapped == 0 {
+				t.Fatal("the config maps no effort: nothing was compared")
+			}
+		})
 	}
 }
 

@@ -49,6 +49,7 @@ type ReviewDrafter struct {
 	endpoint string
 	model    string
 	token    string
+	efforts  map[string]string // Config.Efforts
 	client   *http.Client
 }
 
@@ -56,7 +57,7 @@ var _ worklist.ReviewDrafter = (*ReviewDrafter)(nil)
 
 // NewReviewDrafter builds a ReviewDrafter from an explicit endpoint + model.
 func NewReviewDrafter(cfg Config) *ReviewDrafter {
-	return &ReviewDrafter{endpoint: cfg.Endpoint, model: cfg.Model, token: cfg.Token, client: modelClient(cfg)}
+	return &ReviewDrafter{endpoint: cfg.Endpoint, model: cfg.Model, token: cfg.Token, efforts: cfg.Efforts, client: modelClient(cfg)}
 }
 
 type draftDoc struct {
@@ -81,8 +82,9 @@ func (d *ReviewDrafter) DraftReview(ctx context.Context, in worklist.DraftInput)
 			{Role: "system", Content: draftSystem},
 			{Role: "user", Content: draftPrompt(in)},
 		},
-		Temperature:    0,
-		ResponseFormat: &responseFormat{Type: "json_object"},
+		Temperature:     0,
+		ResponseFormat:  &responseFormat{Type: "json_object"},
+		ReasoningEffort: reasoningEffort(ctx, d.efforts),
 	})
 	if err != nil {
 		return worklist.DraftProposal{}, err

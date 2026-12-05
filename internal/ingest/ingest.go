@@ -29,7 +29,7 @@ import (
 // runtime consumes this; NoopDispatcher discards it.
 type RunSpec struct {
 	TaskRef    string            // github-ingest | github-converse | github-research
-	Parameters map[string]string // owner, gofer_url, ai_endpoint, ai_model, ai_auth, bots, item (converse, research, a one-item ingest), independent
+	Parameters map[string]string // owner, gofer_url, ai_endpoint, ai_model, ai_auth, bots, item (converse, research, a one-item ingest), independent, ai_effort_medium/ai_effort_max (converse)
 	Subject    string            // the acting user id
 	Scopes     []string          // capability scopes the run is authorized for
 	Audience   string            // binds the run credential to gofer's agent plane
@@ -211,9 +211,13 @@ type Ingestor struct {
 	sinkURL    string
 	aiEndpoint string
 	aiModel    string
-	aiGateway  bool   // the model is reached through gofer's model gateway (run parameter ai_auth)
-	bots       string // BOT_REVIEWERS, comma-separated (run parameter bots)
-	log        *slog.Logger
+	aiGateway  bool // the model is reached through gofer's model gateway (run parameter ai_auth)
+	// efforts names, per connection endpoint and model, the reasoning effort each of
+	// gofer's levels maps to (UseEfforts); a converse run carries its model's as the
+	// run parameters ai_effort_medium and ai_effort_max.
+	efforts map[effortModel]map[string]string
+	bots    string // BOT_REVIEWERS, comma-separated (run parameter bots)
+	log     *slog.Logger
 
 	mu   sync.Mutex
 	runs map[runKey]*run // the most recent run per key: the in-flight gate (gate.go)
@@ -257,6 +261,32 @@ func New(d Dispatcher, audience, sinkURL string, log *slog.Logger, aiEndpoint, a
 // instead of vending a model token, which the web tier does not hold in that profile.
 // Call it once, before the first dispatch.
 func (i *Ingestor) UseModelGateway() { i.aiGateway = true }
+
+// effortModel names one model of one connection.
+type effortModel struct{ endpoint, model string }
+
+// Effort run parameters: on a github-converse run, the reasoning effort its model
+// accepts for each of gofer's levels (worklist.EffortMedium, worklist.EffortMax). The
+// runtime answers the turn at the turn's level (worklist.Message.EffortLevel) and
+// sends the matching value; a level with no parameter sends none, and so does a
+// runtime that does not know them.
+const (
+	EffortMediumParam = "ai_effort_medium"
+	EffortMaxParam    = "ai_effort_max"
+)
+
+// UseEfforts records the reasoning-effort mapping of model on the connection at
+// endpoint (config.AIConnection's Effort, by gofer level). Call it before the first
+// dispatch, once per model that has one.
+func (i *Ingestor) UseEfforts(endpoint, model string, levels map[string]string) {
+	if len(levels) == 0 {
+		return
+	}
+	if i.efforts == nil {
+		i.efforts = map[effortModel]map[string]string{}
+	}
+	i.efforts[effortModel{endpoint, model}] = levels
+}
 
 // UseBots names the logins whose comments are automated (BOT_REVIEWERS) to every run
 // this Ingestor dispatches (run parameter bots): enrich never takes one's comment for
@@ -928,6 +958,15 @@ func (i *Ingestor) dispatchConverse(ctx context.Context, ownerID string, ref wor
 	}
 	if ref.Attempt != "" {
 		params["attempt"] = ref.Attempt // the run's notices name it
+	}
+	// The run's model (this turn's choice, or the default the run parameters name)
+	// decides which effort values the run may send.
+	levels := i.efforts[effortModel{params["ai_endpoint"], params["ai_model"]}]
+	if v := levels[worklist.EffortMedium]; v != "" {
+		params[EffortMediumParam] = v
+	}
+	if v := levels[worklist.EffortMax]; v != "" {
+		params[EffortMaxParam] = v
 	}
 	key := runKey{owner: ownerID, task: taskConverse, item: ref.Item, turn: ref.Turn}
 	mine, ok := i.reserve(ctx, key, converseGate, nil)
