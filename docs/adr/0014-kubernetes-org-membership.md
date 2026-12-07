@@ -51,10 +51,11 @@ subproject repositories.
    member who is not a kubernetes one (`helm-sigs.svg`), shown only once the
    kubernetes list has been read, since before then a sigs listing may belong to a
    kubernetes member. `avatar.js` puts the avatar inside it; without script or an
-   avatar the helm shows alone. Its label is the tooltip and the accessible name, and
-   says "Listed as a Kubernetes org member" (or admin): peribolos lists a person once
-   Kubernetes admits them, possibly before they accept GitHub's invitation, so gofer
-   claims the listing, not an active GitHub membership. The mark is
+   avatar the helm shows alone. Its label is the tooltip and the accessible name:
+   "Kubernetes org member" or "kubernetes-sigs org member" (or admin), kept short.
+   Peribolos lists a person once Kubernetes admits them, possibly before they accept
+   GitHub's invitation, so the label can run ahead of GitHub for a while; the Discuss
+   tool, where conclusions are drawn, says "listed". The mark is
    computed at render from the roster (`Handler.helm`), never stored on an item, so a
    roster change shows on the next render, the radar's background swap included.
 4. **Discuss gets the facts.** The item context names who opened the item; the
