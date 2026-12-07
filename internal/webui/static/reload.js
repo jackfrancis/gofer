@@ -21,15 +21,17 @@
 // background swap: the script fetches the page again and morphs the new render into
 // the one on screen
 // (swap, below), so the scroll position, focus, open menus, checked items, a search
-// and unsent text all stay as they are. Rows are matched by their id or data-key;
+// and unsent text all stay as they are. Rows are matched by their data-key or id;
 // anything the user is in the middle of (the focused control, a control whose value
 // differs from what the page rendered, an open <details>, an item row checked for a
 // bulk comment) is kept as it is, its surroundings updated around it, and once the
 // user lets go of it (on a later poll) the page is swapped again so it catches up.
 // Islands marked data-swap-keep (the title search, the bulk comment box, whose
 // scripts hold references to them) are never replaced; inside one, a field marked
-// data-swap-sync takes the new render's value while the island holds nothing typed
-// (the bulk comment's one-time form key). After a swap it fires "gofer:swapped" on
+// data-swap-sync takes the new render's value, and an element marked data-swap-slot is
+// replaced by the render's, while the island holds nothing typed (the bulk comment's
+// one-time form key; the thread composer's key, the revision Approve PR approves, and
+// that button and its hint). After a swap it fires "gofer:swapped" on
 // the document, so the page's other scripts (search.js, projects.js, avatar.js) pick
 // up the new rows. A swap that cannot be done in place (the render is another view,
 // such as the sign-in page, or loads other scripts) falls back to a full reload.
@@ -38,7 +40,10 @@
 // (comment.js holds it, and the user may be typing). The swap's read marks nothing
 // read (the server sees X-Gofer-Swap): once a swap has put the newest reply on screen
 // (the render's data-read-through names it), the page acknowledges it itself
-// (POST /items/thread/read).
+// (POST /items/thread/read), sending it again with backoff while the server fails it.
+//
+// The refresh-status poll keeps its own timer: a swap (one thread.js's reply poll
+// asks for every few seconds) never puts off a status check already due.
 //
 // Where the page cannot be swapped (another view, a browser without DOMParser) the
 // update is a full reload, held while the user is mid-choice: a menu (<details>, such
@@ -132,10 +137,20 @@
     return false;
   }
   var leaving = false;
-  var timer = 0;
+  var timer = 0; // the catch-up check, a held reload
+  var swapTimer = 0; // a swap put off by a press, which nothing else cancels
+  // The refresh-status poll's own timer and when it is due, so a swap never puts off
+  // a status check: thread.js asks for one every few seconds while a reply is pending,
+  // which would otherwise keep a check (and so a finished refresh's buttons) waiting
+  // until the reply landed.
+  var statusTimer = 0, statusDue = 0;
+  var stopped = false; // data-stop-idle: the refresh this page watched for gave up
   function leave() {
     leaving = true;
     clearTimeout(timer);
+    clearTimeout(swapTimer);
+    clearTimeout(statusTimer);
+    statusTimer = 0;
   }
   // A submit a form's own script cancels (the title search's Enter, a refused bulk
   // comment) leaves nothing: those listeners run on the form, before this one.
@@ -148,6 +163,7 @@
   window.addEventListener("pageshow", function (e) {
     if (e.persisted) {
       leaving = false;
+      statusTimer = 0;
       schedule();
     }
   });
@@ -256,8 +272,9 @@
       return;
     }
     clearTimeout(timer);
+    clearTimeout(swapTimer);
     if (pressing()) {
-      timer = setTimeout(swap, 300);
+      swapTimer = setTimeout(swap, 300);
       return;
     }
     swapping = true;
@@ -321,7 +338,7 @@
           return;
         }
         if (pressed && !leaving) {
-          timer = setTimeout(swap, 300); // swap() waits out the press itself
+          swapTimer = setTimeout(swap, 300); // swap() waits out the press itself
           return;
         }
         schedule();
@@ -545,15 +562,19 @@
   function holdsWithin(n) {
     return within(n, holding) || within(n, islands);
   }
-  // keyOf is an element's identity across renders. The id attribute, never .id: on a
-  // form with a field named "id" (every per-item form) .id is that field.
+  // keyOf is an element's identity across renders: its data-key, else its id. A
+  // data-key comes first: an element whose id is an anchor that whatever it is takes
+  // (#draft-review, on the offered draft's form) names what it is with a data-key
+  // (that draft's turn and digest), so a held form of one draft is never put in
+  // another's place. The id attribute, never .id: on a form with a field named "id"
+  // (every per-item form) .id is that field.
   function keyOf(n) {
-    var id = n.getAttribute("id");
-    if (id) {
-      return "#" + id;
-    }
     var k = n.getAttribute("data-key");
-    return k ? "k:" + k : "";
+    if (k) {
+      return "k:" + k;
+    }
+    var id = n.getAttribute("id");
+    return id ? "#" + id : "";
   }
   // An element with no key matches one of the same tag and classes, in order; a form
   // only one posting to the same action, so a kept or updated form never takes another
@@ -757,10 +778,15 @@
       }
     });
   }
-  // syncKept updates a kept island's data-swap-sync fields from the new render, only
-  // while nothing in it was typed or changed: no control differs from what the page
-  // rendered, and no text field holds text (a comment offered back is text the user
-  // has not sent). A menu's value is its rendered choice, not something typed.
+  // syncKept updates a kept island from the new render, only while nothing in it was
+  // typed or changed: no control differs from what the page rendered, and no text
+  // field holds text (a comment offered back is text the user has not sent). A menu's
+  // value is its rendered choice, not something typed. Its data-swap-sync fields take
+  // the render's values, and each data-swap-slot element is replaced by the render's
+  // (the thread composer's Approve PR and its hint, which name the revision the
+  // composer's item field approves, or are gone when gofer vouches for none). Once
+  // the user has typed, the island keeps all of it: an approval in progress stays
+  // pinned to the revision they saw.
   function syncKept(o, n) {
     var fields = o.querySelectorAll("input, textarea, select");
     for (var i = 0; i < fields.length; i++) {
@@ -778,6 +804,18 @@
           t.value = s.getAttribute("value") || "";
         }
       });
+    });
+    Array.prototype.forEach.call(o.querySelectorAll("[data-swap-slot]"), function (t) {
+      var slot = t.getAttribute("data-swap-slot");
+      var from = null;
+      Array.prototype.forEach.call(n.querySelectorAll("[data-swap-slot]"), function (c) {
+        if (!from && c.getAttribute("data-swap-slot") === slot) {
+          from = c;
+        }
+      });
+      if (from && !t.contains(document.activeElement)) {
+        t.parentNode.replaceChild(document.adoptNode(from), t);
+      }
     });
   }
   // ROWS are what the view anchors to: item rows and a thread's turns, never the
@@ -827,8 +865,7 @@
     return c ? c.getAttribute("data-read-through") : "";
   }
   // receipt acknowledges the newest reply once a swap shows it: the render names it,
-  // and its turn is on the page (not only named by a render kept off screen). A
-  // receipt that fails is sent again after a later swap.
+  // and its turn is on the page (not only named by a render kept off screen).
   function receipt() {
     var seen = readThrough();
     var id = view === "thread" ? new URLSearchParams(window.location.search).get("id") : "";
@@ -836,36 +873,69 @@
       return;
     }
     acked = seen;
+    clearTimeout(receiptTimer);
+    sendReceipt(id, seen, 0);
+  }
+  // sendReceipt posts the receipt, and sends it again while it fails for a reason that
+  // may pass (no answer, a 5xx such as a store write that failed, a 429), backing off
+  // from 1s to RECEIPT_TRIES tries in all, on its own timer: the render that
+  // delivered the last reply also stopped the reply poll, so on an idle thread no
+  // later swap would send it. Any other refusal (signed out, a stale page) would only
+  // repeat. A newer receipt replaces it (the cursor only moves forward); one that
+  // gave up leaves acked clear, so a later swap tries again.
+  var receiptTimer = 0;
+  var RECEIPT_TRIES = 6;
+  function sendReceipt(id, seen, tries) {
+    var retry = function () {
+      if (acked !== seen || leaving) {
+        return;
+      }
+      if (tries + 1 >= RECEIPT_TRIES) {
+        acked = "";
+        return;
+      }
+      receiptTimer = setTimeout(function () {
+        sendReceipt(id, seen, tries + 1);
+      }, 1000 * Math.pow(2, tries));
+    };
     fetch("/items/thread/read", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ id: id, seen: seen }).toString(),
     }).then(function (r) {
-      if (!r.ok && acked === seen) {
-        acked = "";
+      if (!r.ok && (r.status >= 500 || r.status === 429)) {
+        retry();
       }
-    }, function () {
-      if (acked === seen) {
-        acked = "";
-      }
-    });
+    }, retry);
   }
 
   // --- Polling. ---
 
   // schedule polls the refresh status while the page watches a refresh; otherwise
   // (a thread watching none) it only checks, locally, whether the user let go of what
-  // the last swap kept, to swap again once they have.
+  // the last swap kept, to swap again once they have. A status check already due
+  // keeps its time, so the swaps a pending reply asks for never put it off; one the
+  // render now wants sooner (a refresh started) moves up.
   function schedule() {
     if (leaving) {
       return;
     }
     clearTimeout(timer);
-    if (watching) {
-      timer = setTimeout(check, (active ? poll : idle) * 1000);
-    } else if (heldBack) {
-      timer = setTimeout(catchUp, 1000);
+    timer = 0;
+    if (watching && !stopped) {
+      var due = Date.now() + (active ? poll : idle) * 1000;
+      if (!statusTimer || due < statusDue) {
+        clearTimeout(statusTimer);
+        statusDue = due;
+        statusTimer = setTimeout(check, Math.max(0, due - Date.now()));
+      }
+    } else {
+      clearTimeout(statusTimer);
+      statusTimer = 0;
+      if (heldBack) {
+        timer = setTimeout(catchUp, 1000);
+      }
     }
   }
   function catchUp() {
@@ -879,7 +949,15 @@
     schedule();
   }
   function check() {
-    if (leaving || swapping) {
+    statusTimer = 0;
+    if (leaving) {
+      return;
+    }
+    if (swapping) {
+      // Right after the swap: what it brings may already answer, and the status then
+      // describes the page as it is.
+      statusDue = Date.now() + 250;
+      statusTimer = setTimeout(check, 250);
       return;
     }
     fetch("/items/refresh-status?done=" + encodeURIComponent(done), { credentials: "same-origin", cache: "no-store" })
@@ -895,7 +973,8 @@
           return;
         }
         if (!active && stopIdle) {
-          return; // the refresh this page watched for gave up: stop
+          stopped = true; // the refresh this page watched for gave up: stop
+          return;
         }
         schedule();
       })

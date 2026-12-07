@@ -93,6 +93,16 @@ func TestThreadReadReceipt(t *testing.T) {
 	if code := post(signedOut, form(low.ID, "r1"), "same-origin", urlenc); code != http.StatusForbidden {
 		t.Errorf("signed out: status %d", code)
 	}
+
+	// A write that failed says so, so the page sends the receipt again: on an idle
+	// thread nothing else would.
+	high, low = readFixture()
+	mem := worklist.NewMemoryStore()
+	mem.Seed("u1", high, low)
+	failing := readHandler(failingStore{mem})
+	if code := post(failing, form(low.ID, "r1"), "same-origin", urlenc); code != http.StatusServiceUnavailable {
+		t.Errorf("failed write: status %d, want 503", code)
+	}
 }
 
 // The thread is swapped like the radar: reload.js is on every thread (watching a
@@ -113,14 +123,20 @@ func TestThreadSwapMarkup(t *testing.T) {
 		`data-key="pending" role="status"`,
 		`id="zz-thread-comment" data-repo="o/r" data-swap-keep>`,
 		`<input type="hidden" name="key" value="k1" data-swap-sync>`,
+		// The revision Approve PR approves, the button and its hint follow the render
+		// while the composer is untouched.
+		`<input type="hidden" name="item" value="" data-swap-sync>`,
+		`<span class="zz-swap-slot" data-swap-slot="approve"></span>`,
+		`<div class="zz-swap-slot" data-swap-slot="approve-hint"></div>`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("thread lacks %q", want)
 		}
 	}
 	data.ThreadComment.Body = "/lgtm"
-	if out := renderPage(t, data); !strings.Contains(out, `<input type="hidden" name="key" value="k1">`) {
-		t.Error("a comment offered back must keep its key through a swap")
+	if out := renderPage(t, data); !strings.Contains(out, `<input type="hidden" name="key" value="k1">`) ||
+		!strings.Contains(out, `<input type="hidden" name="item" value="">`) {
+		t.Error("a comment offered back must keep its key and revision through a swap")
 	}
 	// A hidden turn keeps its key, so hiding or unhiding it updates it in place.
 	low.Thread[1].Hidden = true
@@ -144,8 +160,12 @@ func TestThreadSwapScripts(t *testing.T) {
 		"thread.js": {`window.goferSwap()`, `addEventListener("gofer:swapped"`},
 		"reload.js": {`window.goferSwap = swap;`, `fetch("/items/thread/read"`, `!byDataKey(document, "turn-" + seen)`,
 			// What the page watches follows the render.
-			`syncAttrs(cur, s);`, `readConfig();`},
-		"copy.js": {`addEventListener("gofer:swapped", wireCopyButtons)`, `btn.goferCopyWired`},
+			`syncAttrs(cur, s);`, `readConfig();`,
+			// A failed receipt is sent again on its own timer; the status poll keeps
+			// its time through swaps; an untouched island's slots follow the render.
+			`sendReceipt(id, seen, tries + 1)`, `if (!statusTimer || due < statusDue)`, `[data-swap-slot]`},
+		"copy.js":    {`addEventListener("gofer:swapped", wireCopyButtons)`, `btn.goferCopyWired`},
+		"comment.js": {`function approveButton()`, `addEventListener("gofer:swapped", updateApprove)`},
 	} {
 		src := read(name)
 		for _, want := range wants {

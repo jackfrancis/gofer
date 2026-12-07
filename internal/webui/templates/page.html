@@ -171,7 +171,7 @@
             </div>
             {{else}}{{if $.Draft.Editing}}
             {{/* The offered draft's text, to edit. Saving stores it as the draft (worklist.EditDraft) and sends nothing; the selection then shows exactly what Create sends. Only the text is editable: anchors, the pinned revision and the approval are not. */}}
-            <form class="zz-draft-form" id="draft-review" method="post" action="/items/draft-review/edit">
+            {{/* data-key names this draft (its turn and digest), so a background swap never puts a held selection of one draft under another draft's reply: both take the anchor id. */}}<form class="zz-draft-form" id="draft-review" data-key="draft-edit-{{$.Item.TurnKey $i}}-{{$.Draft.Digest}}" method="post" action="/items/draft-review/edit">
               <input type="hidden" name="id" value="{{$.Item.ID}}">
               <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
               <input type="hidden" name="digest" value="{{$.Draft.Digest}}">
@@ -205,7 +205,7 @@
             </form>
             {{else}}
             {{/* The offered draft: choose what goes into the pending review. Each checkbox shows the exact text it sends. The server reads the draft itself from the store; the form only names it (msg, digest) and what to leave out. */}}
-            <form class="zz-draft-form" id="draft-review" method="post" action="/items/draft-review/create">
+            <form class="zz-draft-form" id="draft-review" data-key="draft-{{$.Item.TurnKey $i}}-{{$.Draft.Digest}}" method="post" action="/items/draft-review/create">
               <input type="hidden" name="id" value="{{$.Item.ID}}">
               <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
               <input type="hidden" name="digest" value="{{$.Draft.Digest}}">
@@ -358,8 +358,8 @@
       <form class="zz-chat-form" method="post" action="/items/thread"{{with .ThreadComment}}{{if .Offered}} id="zz-thread-comment" data-repo="{{.Repo}}"{{end}}{{end}} data-swap-keep>
         <input type="hidden" name="id" value="{{.Item.ID}}">
         {{with .ThreadComment}}{{if .Offered}}
-        {{/* The key makes this comment post at most once (comment.go); the item names its destination and the revision Approve PR approves. A swap may refresh it while nothing is typed, never on a comment offered back (its key binds that batch). */}}<input type="hidden" name="key" value="{{.Key}}"{{if not .Body}} data-swap-sync{{end}}>
-        <input type="hidden" name="item" value="{{.Item}}">
+        {{/* The key makes this comment post at most once (comment.go); the item names its destination and the revision Approve PR approves. A swap refreshes both, with the Approve PR button and its hint (data-swap-slot), while nothing is typed, so an untouched composer approves the revision the page shows; never on a comment offered back (its key binds that batch, its revision what the user saw). */}}<input type="hidden" name="key" value="{{.Key}}"{{if not .Body}} data-swap-sync{{end}}>
+        <input type="hidden" name="item" value="{{.Item}}"{{if not .Body}} data-swap-sync{{end}}>
         {{end}}{{end}}
         <div class="zz-mention-wrap">
           {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" placeholder="e.g. draft a review request for this PR" aria-label="Message"{{with .ThreadComment}}{{if .Offered}} data-mentions data-review-placeholder="e.g. draft a review request for this PR" data-comment-placeholder="Your comment, posted on GitHub as you"{{end}}{{end}}>{{with .ThreadComment}}{{.Body}}{{end}}</textarea>
@@ -391,11 +391,11 @@
           </label>
           {{end}}
           <button class="btn btn-primary" type="submit" data-comment-post>Send</button>
-          {{with .ThreadComment}}{{if and .Offered .Approve}}{{/* Approve PR (ADR 0012): shown in comment mode while the comment asks for an approval (comment.ApprovalWords; comment.js mirrors it as the user types). */}}<button class="btn" type="submit" name="action" value="approve" data-comment-approve{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}} title="Posts this comment on the pull request, then approves it as you">Approve PR</button>{{end}}{{end}}
+          {{with .ThreadComment}}{{if .Offered}}<span class="zz-swap-slot" data-swap-slot="approve">{{if .Approve}}{{/* Approve PR (ADR 0012): shown in comment mode while the comment asks for an approval (comment.ApprovalWords; comment.js mirrors it as the user types). */}}<button class="btn" type="submit" name="action" value="approve" data-comment-approve{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}} title="Posts this comment on the pull request, then approves it as you">Approve PR</button>{{end}}</span>{{end}}{{end}}
         </div>
         {{with .ThreadComment}}{{if .Offered}}
         <p class="zz-compose-hint" data-comment-only{{if ne .Mode "comment"}} hidden{{end}}>Send posts this on GitHub as you{{with userHandle $.User}} ({{.}}){{end}}, as a comment on this {{if eq $.Item.Type "pull_request"}}pull request{{else}}issue{{end}}, and records it in this conversation; no model is asked. gofer cannot take it back once it is posted.</p>
-        {{if .Approve}}<p class="zz-compose-hint" data-approve-hint{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}}>Approve PR posts this comment, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code> (what gofer last read). Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since; one found pushed to right before the approval keeps the comment and skips the approval. Neither can be taken back from gofer.</p>{{end}}
+        <div class="zz-swap-slot" data-swap-slot="approve-hint">{{if .Approve}}<p class="zz-compose-hint" data-approve-hint{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}}>Approve PR posts this comment, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code> (what gofer last read). Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since; one found pushed to right before the approval keeps the comment and skips the approval. Neither can be taken back from gofer.</p>{{end}}</div>
         {{/* Without script the hints above never show and the hidden Approve PR never appears: say what Comment does, and offer Approve PR outright (it posts as a comment whatever the picker says; the server checks the words). */}}
         <noscript>
           <p class="zz-compose-hint">With Send to {{if eq $.Item.Type "pull_request"}}PR{{else}}Issue{{end}} as Comment chosen, Send posts the box on GitHub as you{{with userHandle $.User}} ({{.}}){{end}}, as a comment on this {{if eq $.Item.Type "pull_request"}}pull request{{else}}issue{{end}}, and records it in this conversation; no model is asked. gofer cannot take it back once it is posted.</p>

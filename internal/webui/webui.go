@@ -1722,9 +1722,10 @@ func swapRead(r *http.Request) bool { return r.Header.Get(swapHeader) != "" }
 // read receipt for a reply its background swap put on screen (static/reload.js), whose
 // read marked nothing (swapRead). seen is the key of the newest reply the page shows;
 // MarkRead moves the cursor only forward and only to an agent turn the thread holds,
-// so a stale or forged key changes nothing. Same-origin only, URL-encoded only (the
-// script sends nothing else); it answers 204 whatever came of it, since the page has
-// nothing to show for it.
+// so a stale or forged key changes nothing (204, as for a receipt that moved it).
+// Same-origin only, URL-encoded only (the script sends nothing else). A store write
+// that failed answers 503, so the page sends the receipt again: nothing else would,
+// since the render that delivered the last reply also stopped the reply poll.
 func (h *Handler) ThreadRead(w http.ResponseWriter, r *http.Request) {
 	user := h.sessions.CurrentUser(r)
 	if user == nil || !sameOrigin(r) {
@@ -1741,7 +1742,11 @@ func (h *Handler) ThreadRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if id, seen := r.PostForm.Get("id"), r.PostForm.Get("seen"); id != "" && seen != "" {
-		_ = worklist.MarkThreadRead(r.Context(), h.store, user.ID, id, seen)
+		if err := worklist.MarkThreadRead(r.Context(), h.store, user.ID, id, seen); err != nil {
+			slog.WarnContext(r.Context(), "thread read receipt not recorded", "user", user.ID, "item", id, "err", err)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
