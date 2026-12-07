@@ -84,7 +84,7 @@ func (t *githubToolBox) k8sMembership(ctx context.Context, args json.RawMessage)
 		login := strings.TrimPrefix(strings.TrimSpace(raw), "@")
 		// A GitHub App's bot account (dependabot[bot]) is a real author login, but
 		// an App is no org member and the roster never lists one.
-		name, bot := strings.CutSuffix(login, "[bot]")
+		name, bot := appBot(login)
 		if !k8sorg.IsLogin(name) {
 			fmt.Fprintf(&b, "- %q: not a GitHub login\n", raw)
 			continue
@@ -124,4 +124,14 @@ func (t *githubToolBox) readK8sOrg(ctx context.Context, org string) (map[string]
 		return nil, fmt.Errorf("file is over %d bytes", k8sorg.MaxConfigBytes)
 	}
 	return k8sorg.Parse(raw)
+}
+
+// appBot reports whether login names a GitHub App's bot account (the "[bot]" suffix,
+// in any case, as GitHub's activity reader matches it), and the login without it.
+func appBot(login string) (name string, bot bool) {
+	const suffix = "[bot]"
+	if len(login) > len(suffix) && strings.EqualFold(login[len(login)-len(suffix):], suffix) {
+		return login[:len(login)-len(suffix)], true
+	}
+	return login, false
 }

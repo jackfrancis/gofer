@@ -1086,8 +1086,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`config/<org>/org.yaml`, peribolos's config, which lists hidden members too) at
   startup and every 24h, conditionally, no redirects, in memory only. `k8sorg.Parse`
   reads only the top-level `admins`/`members` block lists, its keys plain or quoted
-  (`topLevelKey`), and refuses a key syntax it cannot read for certain, a repeated
-  key, either list missing, or anything but a login there; a failed read or parse
+  (`topLevelKey`), in one YAML document, and refuses a key syntax it cannot read for
+  certain, a second document, a repeated key, either list missing or not a sequence
+  of logins (a bare key is null), an empty members list, or anything but a login
+  there; a failed read or parse
   keeps the list held (never publish a partial roster: everyone left out would read
   as a nonmember), and nothing is marked before a first read. Never judge membership
   from `author_association` or the org members API: both hide a private membership
@@ -1105,8 +1107,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   only values GitHub defines, `github.association`), and the `k8s_org_membership`
   tool (`internal/agent/k8stools.go`), which reads the same files through the
   public-only client once per run (`github.Client.FileBytes`), calls an unreadable
-  org unknown, never "not listed", and names a GitHub App bot login (`name[bot]`) as
-  one, never listed.
+  org unknown, never "not listed", and names a GitHub App bot login (`name[bot]`,
+  the suffix in any case) as one, never listed.
 - GitHub labels render in their own colors on the radar. The CSP allows no inline
   style, so a label carries a `ghl-<hex>` class and the page links `/labels.css?c=…`
   (`internal/webui/labels.go`), a stylesheet generated from the query alone. Colors

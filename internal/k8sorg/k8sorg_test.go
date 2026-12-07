@@ -73,6 +73,13 @@ func TestParseRefusesAChangedFormat(t *testing.T) {
 		"alias value":        "admins: []\nmembers: *all\n",
 		"second document":    "admins: []\nmembers:\n- a\n---\nmembers:\n- b\n",
 		"empty lists":        "admins: []\nmembers: []\n",
+		"empty members":      "admins:\n- boss\nmembers: []\n",
+		"bare members":       "admins:\n- boss\nmembers:\n",
+		"bare members, then": "admins:\n- boss\nmembers:\nname: Kubernetes\n",
+		"bare admins":        "admins:\nmembers:\n- dev\n",
+		"items after []":     "admins: []\nmembers: []\n- dev\n",
+		"documents combined": "admins:\n- boss\nteams: {}\n---\nmembers:\n- dev\n",
+		"document end":       "admins: []\nmembers:\n- dev\n...\n",
 	} {
 		if got, err := Parse([]byte(in)); err == nil {
 			t.Errorf("%s: parsed %v, want an error", name, got)
@@ -82,6 +89,36 @@ func TestParseRefusesAChangedFormat(t *testing.T) {
 
 // A quoted key names the same list as a plain one, so quoting "members" never drops
 // the members (it once returned only the admins, with no error).
+// A file's own leading document marker is fine; admins may be an empty list.
+func TestParseAcceptsALeadingMarkerAndNoAdmins(t *testing.T) {
+	got, err := Parse([]byte("---\nadmins: []\nmembers:\n- dev\n"))
+	if err != nil || len(got) != 1 {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}
+
+// A refresh that reads a malformed file keeps the roster it had: a bare members key
+// after the admins once replaced it with the admins alone, reported complete.
+func TestRosterKeepsListsOnAMalformedFile(t *testing.T) {
+	var body atomic.Value
+	body.Store("admins:\n- boss\nmembers:\n- dev\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body.Load().(string)))
+	}))
+	defer srv.Close()
+	r := NewRoster(srv.URL, nil, nil)
+	if err := r.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	body.Store("admins:\n- boss\nmembers:\n")
+	if err := r.Refresh(context.Background()); err == nil {
+		t.Fatal("a malformed file refreshed without error")
+	}
+	if got := r.Lookup("dev"); got != (Membership{Org: Kubernetes, Complete: true}) {
+		t.Errorf("a listed member after a malformed refresh: %+v", got)
+	}
+}
+
 func TestParseReadsQuotedKeys(t *testing.T) {
 	for _, in := range []string{
 		"admins:\n- boss\n\"members\":\n- dev\n",

@@ -42,7 +42,7 @@ func TestK8sMembershipTool(t *testing.T) {
 
 	box := newGitHubToolBox(github.NewClient(srv.Client(), srv.URL), "tok", "o/r")
 	ctx := context.Background()
-	got, err := box.Invoke(ctx, k8sMembershipTool, json.RawMessage(`{"logins":["k8sdev","@SigsDev","both","owner","newcomer","not a login","dependabot[bot]","both[bot]","[bot]"]}`))
+	got, err := box.Invoke(ctx, k8sMembershipTool, json.RawMessage(`{"logins":["k8sdev","@SigsDev","both","owner","newcomer","not a login","dependabot[bot]","@Dependabot[BOT]","both[bot]","[bot]"]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,6 +54,8 @@ func TestK8sMembershipTool(t *testing.T) {
 		"- @newcomer: kubernetes: not listed; kubernetes-sigs: not listed\n",
 		`- "not a login": not a GitHub login`,
 		"- @dependabot[bot] (a GitHub App bot account, not a user): kubernetes: not listed; kubernetes-sigs: not listed\n",
+		// The suffix in any case, the login shown as written.
+		"- @Dependabot[BOT] (a GitHub App bot account, not a user): kubernetes: not listed; kubernetes-sigs: not listed\n",
 		// An App's bot is never the user whose login it shares a prefix with.
 		"- @both[bot] (a GitHub App bot account, not a user): kubernetes: not listed; kubernetes-sigs: not listed\n",
 		`- "[bot]": not a GitHub login`,

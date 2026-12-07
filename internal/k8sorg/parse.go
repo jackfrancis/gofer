@@ -53,17 +53,30 @@ func IsLogin(s string) bool { return loginRE.MatchString(s) }
 // logins are case-insensitive), true for an org admin. Only the top-level admins and
 // members lists count; teams repeat names from them.
 //
-// It reads the file's own layout (top-level keys at column 0, each list item a
-// "- login" line, a login optionally quoted) rather than general YAML, and refuses
-// what it cannot read for certain: a top-level key in another syntax (a complex or
-// merge key, a quoted key with escapes), a repeated key, either list missing or not
-// a block list, or anything but a login in them. A changed format fails loudly, and
-// the caller keeps the roster it had, rather than publishing a partial one in which
-// everyone left out reads as a nonmember.
+// It reads the file's own layout (one YAML document, top-level keys at column 0,
+// each list item a "- login" line, a login optionally quoted) rather than general
+// YAML, and refuses what it cannot read for certain: a second document, a top-level
+// key in another syntax (a complex or merge key, a quoted key with escapes), a
+// repeated key, either list missing or anything but a sequence of logins (a bare
+// "members:" with no items is null, not a list), or an empty members list, which
+// would drop everyone. A changed format fails loudly, and the caller keeps the roster
+// it had, rather than publishing a partial one in which everyone left out reads as a
+// nonmember.
 func Parse(data []byte) (map[string]bool, error) {
 	out := map[string]bool{}
 	seen := map[string]bool{}
+	items := map[string]int{} // per list
 	section := ""
+	open := false // section is a block list that may still take items
+	// closeSection checks the list being left: a block list's key with no items under
+	// it holds null.
+	closeSection := func() error {
+		if open && items[section] == 0 {
+			return fmt.Errorf("%s is empty (null), not a list of logins", section)
+		}
+		open = false
+		return nil
+	}
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 64*1024), MaxConfigBytes)
 	line := 0
@@ -71,12 +84,21 @@ func Parse(data []byte) (map[string]bool, error) {
 		line++
 		raw := strings.TrimRight(sc.Text(), " \t\r")
 		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || (line == 1 && trimmed == "---") {
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
+		}
+		if strings.HasPrefix(raw, "---") || strings.HasPrefix(raw, "...") {
+			if line == 1 && raw == "---" {
+				continue // the document's own start marker
+			}
+			return nil, fmt.Errorf("line %d: a second YAML document (or a document marker) is not supported", line)
 		}
 		if raw[0] != ' ' && raw[0] != '\t' && raw[0] != '-' {
 			key, value, err := topLevelKey(raw)
 			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", line, err)
+			}
+			if err := closeSection(); err != nil {
 				return nil, fmt.Errorf("line %d: %w", line, err)
 			}
 			if seen[key] {
@@ -88,7 +110,9 @@ func Parse(data []byte) (map[string]bool, error) {
 				continue
 			}
 			switch v := strings.TrimSpace(stripComment(value)); v {
-			case "", "[]":
+			case "":
+				open = true
+			case "[]":
 			default:
 				return nil, fmt.Errorf("line %d: %s must be a block list, got %q", line, section, v)
 			}
@@ -96,6 +120,9 @@ func Parse(data []byte) (map[string]bool, error) {
 		}
 		if section != "admins" && section != "members" {
 			continue // nested content of another key (teams, repos, ...)
+		}
+		if !open {
+			return nil, fmt.Errorf("line %d: a list item after %s: []", line, section)
 		}
 		item, ok := strings.CutPrefix(trimmed, "- ")
 		if !ok {
@@ -107,8 +134,12 @@ func Parse(data []byte) (map[string]bool, error) {
 		}
 		key := strings.ToLower(login)
 		out[key] = out[key] || section == "admins"
+		items[section]++
 	}
 	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if err := closeSection(); err != nil {
 		return nil, err
 	}
 	for _, k := range []string{"admins", "members"} {
@@ -116,8 +147,8 @@ func Parse(data []byte) (map[string]bool, error) {
 			return nil, fmt.Errorf("no top-level %s list", k)
 		}
 	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no admins or members listed")
+	if items["members"] == 0 {
+		return nil, fmt.Errorf("the members list is empty")
 	}
 	return out, nil
 }

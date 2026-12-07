@@ -36,8 +36,9 @@ subproject repositories.
    `members` block lists count (teams repeat them). Top-level keys are read as keys,
    plain or quoted (`"members":` is the members list); a key syntax the parser
    cannot read for certain (complex `?` keys, merge keys, flow mappings, a quoted key
-   with escapes), a repeated key, either list missing, or anything but a login in
-   them fails the parse. A failed read or parse keeps the list the roster had, so a
+   with escapes), a second YAML document, a repeated key, either list missing or not a
+   sequence of logins (a bare `members:` is null), an empty members list, or anything
+   but a login in them fails the parse. A failed read or parse keeps the list the roster had, so a
    changed format fails loudly instead of publishing a partial roster in which
    everyone left out reads as a nonmember; until a first read succeeds, nobody is
    marked.
@@ -60,7 +61,8 @@ subproject repositories.
    defines); and a tool, `k8s_org_membership`, checks up to 20 logins against the
    same files, read through the workload's public-only GitHub client once per run,
    in the same "listed" terms. An unreadable file is "unknown", never "not listed".
-   A GitHub App bot login (`dependabot[bot]`) is named as one and never listed.
+   A GitHub App bot login (`dependabot[bot]`, the suffix in any case) is named as one
+   and never listed.
 5. **`K8S_MEMBERSHIP=false`** turns the roster off: no request is made and nothing
    is marked. It is on by default. The Discuss tool is unaffected.
 
