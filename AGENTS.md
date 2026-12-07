@@ -1144,9 +1144,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   as a nonmember), and nothing is marked before a first read. Never judge membership
   from `author_association` or the org members API: both hide a private membership
   from a reader outside the org. The roster says who is LISTED (peribolos lists a
-  person before they accept GitHub's invitation): every label and tool answer says
-  "listed", never that GitHub shows them a member. A listed login (an item's author,
-  the header, the author filter) starts with a `zz-helm` span (the `helm` template
+  person before they accept GitHub's invitation): the helm's tooltip says the short
+  "Kubernetes org member" / "kubernetes-sigs org member" (or admin), while every
+  tool answer says "listed", never that GitHub shows them a member. A listed login
+  (an item's author, the header, the author filter) starts with a `zz-helm` span (the `helm` template
   over `Handler.helm`, a per-handler template function; `funcs` holds a nil stand-in
   for templates parsed without a handler), kubernetes over kubernetes-sigs (lighter,
   shown only once the kubernetes list is read, `Membership.Complete`); `avatar.js`
