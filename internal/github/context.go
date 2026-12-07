@@ -41,28 +41,36 @@ const (
 // the description, recent comments, and — for a PR — reviews, inline review
 // comments, changed file paths, and the head commit SHA.
 type Discussion struct {
-	Body           string
-	Comments       []Comment
-	Reviews        []Review
-	ReviewComments []Comment
-	ChangedFiles   []string
-	HeadSHA        string
-	BaseRef        string // the pull request's base branch
+	// Author is the login that opened the issue or pull request, and
+	// AuthorAssociation GitHub's author_association for it on this repository
+	// (OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR,
+	// FIRST_TIMER, NONE), as the reading token sees it.
+	Author            string
+	AuthorAssociation string
+	Body              string
+	Comments          []Comment
+	Reviews           []Review
+	ReviewComments    []Comment
+	ChangedFiles      []string
+	HeadSHA           string
+	BaseRef           string // the pull request's base branch
 }
 
 // Comment is one discussion or inline review comment.
 type Comment struct {
-	Author string
-	Body   string
-	At     time.Time
+	Author      string
+	Association string // GitHub's author_association, where the API gives one
+	Body        string
+	At          time.Time
 }
 
 // Review is one PR review submission (state + optional summary body).
 type Review struct {
-	Author string
-	State  string
-	Body   string
-	At     time.Time
+	Author      string
+	Association string // GitHub's author_association, where the API gives one
+	State       string
+	Body        string
+	At          time.Time
 }
 
 // Discussion fetches a bounded snapshot of an item's discussion. The description
@@ -83,11 +91,19 @@ func (c *Client) Discussion(ctx context.Context, token, repo string, number int,
 	}
 	var issue struct {
 		Body string `json:"body"`
+		User *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		AuthorAssociation string `json:"author_association"`
 	}
 	if err := json.Unmarshal(issueBody, &issue); err != nil {
 		return Discussion{}, err
 	}
 	d.Body = truncateRunes(issue.Body, maxDiscussionBody)
+	if issue.User != nil {
+		d.Author = issue.User.Login
+	}
+	d.AuthorAssociation = association(issue.AuthorAssociation)
 
 	// Comments are best-effort: a missing discussion is not fatal.
 	if body, err := c.get(ctx, token, fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=100", repo, number)); err == nil {
@@ -96,14 +112,15 @@ func (c *Client) Discussion(ctx context.Context, token, repo string, number int,
 			User *struct {
 				Login string `json:"login"`
 			} `json:"user"`
-			CreatedAt time.Time `json:"created_at"`
+			AuthorAssociation string    `json:"author_association"`
+			CreatedAt         time.Time `json:"created_at"`
 		}
 		if err := json.Unmarshal(body, &raw); err == nil {
 			if len(raw) > maxDiscussionComments {
 				raw = raw[len(raw)-maxDiscussionComments:] // keep the most recent
 			}
 			for _, cm := range raw {
-				cc := Comment{Body: truncateRunes(cm.Body, maxCommentBody), At: cm.CreatedAt}
+				cc := Comment{Body: truncateRunes(cm.Body, maxCommentBody), At: cm.CreatedAt, Association: association(cm.AuthorAssociation)}
 				if cm.User != nil {
 					cc.Author = cm.User.Login
 				}
@@ -148,7 +165,8 @@ func (c *Client) Discussion(ctx context.Context, token, repo string, number int,
 			User  *struct {
 				Login string `json:"login"`
 			} `json:"user"`
-			SubmittedAt time.Time `json:"submitted_at"`
+			AuthorAssociation string    `json:"author_association"`
+			SubmittedAt       time.Time `json:"submitted_at"`
 		}
 		if err := json.Unmarshal(body, &raw); err == nil {
 			if len(raw) > maxDiscussionComments {
@@ -160,7 +178,7 @@ func (c *Client) Discussion(ctx context.Context, token, repo string, number int,
 				if strings.TrimSpace(rv.Body) == "" && strings.EqualFold(rv.State, "commented") {
 					continue
 				}
-				r := Review{State: strings.ToLower(rv.State), Body: truncateRunes(rv.Body, maxCommentBody), At: rv.SubmittedAt}
+				r := Review{State: strings.ToLower(rv.State), Body: truncateRunes(rv.Body, maxCommentBody), At: rv.SubmittedAt, Association: association(rv.AuthorAssociation)}
 				if rv.User != nil {
 					r.Author = rv.User.Login
 				}
@@ -177,7 +195,8 @@ func (c *Client) Discussion(ctx context.Context, token, repo string, number int,
 			User *struct {
 				Login string `json:"login"`
 			} `json:"user"`
-			CreatedAt time.Time `json:"created_at"`
+			AuthorAssociation string    `json:"author_association"`
+			CreatedAt         time.Time `json:"created_at"`
 		}
 		if err := json.Unmarshal(body, &raw); err == nil {
 			if len(raw) > maxDiscussionComments {
@@ -188,7 +207,7 @@ func (c *Client) Discussion(ctx context.Context, token, repo string, number int,
 				if cm.Path != "" {
 					text = "[" + cm.Path + "] " + cm.Body
 				}
-				cc := Comment{Body: truncateRunes(text, maxCommentBody), At: cm.CreatedAt}
+				cc := Comment{Body: truncateRunes(text, maxCommentBody), At: cm.CreatedAt, Association: association(cm.AuthorAssociation)}
 				if cm.User != nil {
 					cc.Author = cm.User.Login
 				}
@@ -235,16 +254,41 @@ func truncateRunes(s string, max int) string {
 // an unreadable object returns a short explanatory note rather than an error, so
 // the assistant can react.
 func (c *Client) FileContents(ctx context.Context, token, repo, path, ref string, offset int) (string, error) {
+	raw, err := c.FileBytes(ctx, token, repo, path, ref)
+	switch {
+	case errors.Is(err, errNotAFile):
+		return "(path is a directory, not a file)", nil
+	case errors.Is(err, errNotText):
+		return "(not a readable text file)", nil
+	case err != nil:
+		return "", err
+	}
+	if !utf8.Valid(raw) {
+		return "(binary file omitted)", nil
+	}
+	return fileWindow(string(raw), offset), nil
+}
+
+// FileBytes errors: the path names a directory, or something GitHub does not serve
+// as base64 file content (a submodule, a symlink, a file too large for the API).
+var (
+	errNotAFile = errors.New("path is a directory, not a file")
+	errNotText  = errors.New("not a readable file")
+)
+
+// FileBytes reads one file's whole contents from a public repository at ref (the
+// default branch when empty), through the public-only gate.
+func (c *Client) FileBytes(ctx context.Context, token, repo, path, ref string) ([]byte, error) {
 	repo, err := c.gate(ctx, token, repo)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	// The path comes from the model: each segment is escaped on its own, and a "." or
 	// ".." segment is refused, so the request names exactly the gated repository.
 	var segs []string
 	for _, seg := range strings.Split(strings.Trim(path, "/"), "/") {
 		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "\\\x00") {
-			return "", fmt.Errorf("invalid path %q: use a path within the repository, without . or .. segments", path)
+			return nil, fmt.Errorf("invalid path %q: use a path within the repository, without . or .. segments", path)
 		}
 		segs = append(segs, url.PathEscape(seg))
 	}
@@ -254,7 +298,7 @@ func (c *Client) FileContents(ctx context.Context, token, repo, path, ref string
 	}
 	body, err := c.get(ctx, token, p)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	// A file responds with an object; a directory responds with a JSON array.
 	var file struct {
@@ -263,19 +307,16 @@ func (c *Client) FileContents(ctx context.Context, token, repo, path, ref string
 		Content  string `json:"content"`
 	}
 	if err := json.Unmarshal(body, &file); err != nil {
-		return "(path is a directory, not a file)", nil
+		return nil, errNotAFile
 	}
 	if file.Type != "file" || file.Encoding != "base64" {
-		return "(not a readable text file)", nil
+		return nil, errNotText
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(file.Content, "\n", ""))
 	if err != nil {
-		return "", fmt.Errorf("decode file contents: %w", err)
+		return nil, fmt.Errorf("decode file contents: %w", err)
 	}
-	if !utf8.Valid(raw) {
-		return "(binary file omitted)", nil
-	}
-	return fileWindow(string(raw), offset), nil
+	return raw, nil
 }
 
 // fileWindow returns the maxFileBytes-sized slice of text beginning at offset,
@@ -553,4 +594,15 @@ func (c *Client) followArchive(ctx context.Context, token, u string) (io.ReadClo
 		}
 		return resp.Body, nil
 	}
+}
+
+// association keeps a GitHub author_association only when it is one GitHub
+// defines: it reaches the model as a fact about the author, so a payload's other
+// text never does.
+func association(a string) string {
+	switch a {
+	case "OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN", "NONE":
+		return a
+	}
+	return ""
 }

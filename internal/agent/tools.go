@@ -2,8 +2,8 @@
 // these behind the neutral worklist.ToolBox seam so the model can look up live
 // data — a file at a ref, a PR/issue's state and discussion, a search, a whole
 // repository checked out at a ref (repotools.go), a PR's CI results and the
-// public logs of its Prow jobs (citools.go), and its GitHub Actions job logs
-// (ghatools.go) — while gofer core imports
+// public logs of its Prow jobs (citools.go), its GitHub Actions job logs
+// (ghatools.go), and Kubernetes org membership (k8stools.go) — while gofer core imports
 // no provider client. Every tool only ever reads, with the user's vended
 // credential; access is bounded by that token's own scopes, and reach spans any
 // repository the token can see.
@@ -28,6 +28,7 @@ type githubToolBox struct {
 	repos       *repoCheckouts // this run's repository checkouts (repotools.go)
 	ci          *prow.Session  // this run's CI job artifacts and Actions job logs (citools.go)
 	gha         ghaLogs        // this run's Actions job logs, by job (ghatools.go)
+	k8s         k8sRosters     // this run's Kubernetes org membership lists (k8stools.go)
 }
 
 var _ worklist.ToolBox = (*githubToolBox)(nil)
@@ -98,7 +99,7 @@ func (t *githubToolBox) Definitions() []worklist.ToolDef {
 			Description: "Search GitHub issues and pull requests (not code — use repo_search for code) with the GitHub search syntax. Use to find whether another PR or commit already addressed something (e.g. a dependency bump or a CVE). Searches public repositories only; a query that does not say is:issue or is:pr returns both. Returns the top matches as titles and states only — to read a match's description or comments, follow up with github_get_issue or github_get_pull_request.",
 			Parameters:  schemaSearch,
 		},
-	}, append(repoToolDefs(), ciToolDefs()...)...)
+	}, append(append(repoToolDefs(), ciToolDefs()...), k8sToolDefs()...)...)
 }
 
 // Invoke executes a named tool with JSON arguments and returns a text result for
@@ -116,6 +117,9 @@ func (t *githubToolBox) Invoke(ctx context.Context, name string, args json.RawMe
 	}
 	if out, ok, err := t.invokeCITool(ctx, name, args); ok {
 		return out, err
+	}
+	if name == k8sMembershipTool {
+		return t.k8sMembership(ctx, args)
 	}
 	switch name {
 	case "github_read_file":

@@ -19,6 +19,7 @@ import (
 	"github.com/jackfrancis/gofer/internal/ghcomment"
 	"github.com/jackfrancis/gofer/internal/identity"
 	"github.com/jackfrancis/gofer/internal/ingest"
+	"github.com/jackfrancis/gofer/internal/k8sorg"
 	"github.com/jackfrancis/gofer/internal/metrics"
 	"github.com/jackfrancis/gofer/internal/principal"
 	"github.com/jackfrancis/gofer/internal/session"
@@ -137,6 +138,14 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 	// runtime (not the web tier) runs the model, vending the token from the broker.
 	convEnabled := cfg.ConversationEnabled
 	webHandler := webui.New(sessions, readStore, ingestor, authH, convEnabled, options)
+	// Kubernetes org membership (ADR 0014): a roster of kubernetes and kubernetes-sigs
+	// members, read anonymously from kubernetes/org once a day, marks members'
+	// avatars. It starts below, once nothing else can fail.
+	var roster *k8sorg.Roster
+	if cfg.K8sMembership {
+		roster = k8sorg.NewRoster(k8sorg.DefaultSource, nil, log)
+		webHandler.UseMemberships(roster)
+	}
 	// The bulk comment (ADR 0009), when the separate write client is configured: the
 	// web tier posts the user's own comment with their write grant, which the broker
 	// never vends to a run.
@@ -319,7 +328,13 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 		log.Info("scheduled refresh disabled (set REFRESH_INTERVAL to turn it on)")
 	}
 
-	return h, stopRefresh, nil
+	if roster != nil {
+		roster.Start()
+		log.Info("kubernetes org membership marks enabled (K8S_MEMBERSHIP)", "source", k8sorg.DefaultSource, "every", k8sorg.RefreshEvery)
+	} else {
+		log.Info("kubernetes org membership marks disabled (K8S_MEMBERSHIP=false)")
+	}
+	return h, func() { stopRefresh(); roster.Stop() }, nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

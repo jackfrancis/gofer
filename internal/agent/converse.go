@@ -359,6 +359,13 @@ func turnToAnswer(item worklist.WorkItem, key string) (worklist.Message, string,
 // frame; the github client has already bounded its size.
 func formatDiscussion(d github.Discussion) string {
 	var b strings.Builder
+	if d.Author != "" {
+		fmt.Fprintf(&b, "Opened by: %s", d.Author)
+		if d.AuthorAssociation != "" {
+			fmt.Fprintf(&b, " (GitHub author_association on this repository: %s)", d.AuthorAssociation)
+		}
+		b.WriteString("\n\n")
+	}
 	if d.Body != "" {
 		fmt.Fprintf(&b, "Description:\n%s\n", d.Body)
 	}
@@ -379,25 +386,34 @@ func formatDiscussion(d github.Discussion) string {
 				state = "reviewed"
 			}
 			if r.Body != "" {
-				fmt.Fprintf(&b, "- %s [%s]: %s\n", commentAuthor(r.Author), state, r.Body)
+				fmt.Fprintf(&b, "- %s [%s]: %s\n", commentWho(r.Author, r.Association), state, r.Body)
 			} else {
-				fmt.Fprintf(&b, "- %s [%s]\n", commentAuthor(r.Author), state)
+				fmt.Fprintf(&b, "- %s [%s]\n", commentWho(r.Author, r.Association), state)
 			}
 		}
 	}
 	if len(d.ReviewComments) > 0 {
 		fmt.Fprintf(&b, "\nReview comments (%d most recent):\n", len(d.ReviewComments))
 		for _, c := range d.ReviewComments {
-			fmt.Fprintf(&b, "- %s: %s\n", commentAuthor(c.Author), c.Body)
+			fmt.Fprintf(&b, "- %s: %s\n", commentWho(c.Author, c.Association), c.Body)
 		}
 	}
 	if len(d.Comments) > 0 {
 		fmt.Fprintf(&b, "\nDiscussion (%d most recent comments):\n", len(d.Comments))
 		for _, c := range d.Comments {
-			fmt.Fprintf(&b, "- %s: %s\n", commentAuthor(c.Author), c.Body)
+			fmt.Fprintf(&b, "- %s: %s\n", commentWho(c.Author, c.Association), c.Body)
 		}
 	}
 	return b.String()
+}
+
+// commentWho names a comment's or review's author with GitHub's author_association
+// for them, when the API gave one.
+func commentWho(author, association string) string {
+	if association == "" {
+		return commentAuthor(author)
+	}
+	return commentAuthor(author) + " (" + association + ")"
 }
 
 // commentAuthor falls back to a neutral label when GitHub omits the author (e.g.

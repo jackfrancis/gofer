@@ -14,10 +14,13 @@ package webui
 // GOFER_REQUIRE_BROWSER is set (make browser-test), when they fail.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"html"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -30,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackfrancis/gofer/internal/k8sorg"
 	"github.com/jackfrancis/gofer/internal/session"
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
@@ -58,9 +62,10 @@ func chromePath() string {
 // browserPage is one render of the radar: its items, its project filter cookie
 // (none for every project) and its owner.
 type browserPage struct {
-	items  []worklist.WorkItem
-	cookie *http.Cookie
-	user   string
+	items   []worklist.WorkItem
+	cookie  *http.Cookie
+	user    string
+	members fakeMembers // the Kubernetes org roster this render reads; nil: the mark is off
 }
 
 // swapScenario is a radar before and after a refresh, and what a user does across
@@ -200,6 +205,9 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		} else {
 			h.UseCommenter(&fakeCommenter{enabled: true, connected: true})
 		}
+		if p.members != nil {
+			h.UseMemberships(p.members)
+		}
 		h.now = func() time.Time { return now }
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -224,6 +232,9 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 			idle = "1"
 		}
 		out := strings.Replace(rec.Body.String(), `data-idle-poll-secs="30"`, `data-idle-poll-secs="`+idle+`"`, 1)
+		// Avatars come from this server (a fixture image), never GitHub's host, so a
+		// scenario can count them without the network.
+		out = strings.ReplaceAll(out, AvatarOrigin+"/", "/test/avatars/")
 		return []byte(strings.Replace(out, "</body>", `<script src="/test/scenario.js"></script></body>`, 1))
 	}
 	pages := [][]byte{render(sc.before, 1), render(sc.after, 2)}
@@ -307,6 +318,10 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		fmt.Fprintf(w, `{"active":false,"reload":%t}`, v > done)
 	})
 	mux.Handle("GET /static/", assets.Static())
+	mux.HandleFunc("GET /test/avatars/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(avatarPNG)
+	})
 	mux.HandleFunc("GET "+LabelStylesheetPath, func(w http.ResponseWriter, r *http.Request) {
 		c := r.URL.Query().Get("c")
 		switch {
@@ -733,6 +748,33 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the reference is now its tracked copy, once", rows.length === 1 && !rows[0].classList.contains("zz-item--context") && !!rows[0].querySelector(".zz-discuss"));
 			T.expect("and has its own row on the radar", !!T.q('[data-key="group-github:o/r#9"]'));
 			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name: "membership helms follow the roster",
+		// o/b#1's author stays a member, o/b#2's leaves, o/b#3's joins kubernetes-sigs.
+		before: browserPage{items: authored(pr, "member", "leaver", "joiner"),
+			members: fakeMembers{"member": {Org: k8sorg.Kubernetes, Complete: true}, "leaver": {Org: k8sorg.Kubernetes, Complete: true}}},
+		after: browserPage{items: authored(pr, "member", "leaver", "joiner"),
+			members: fakeMembers{"member": {Org: k8sorg.Kubernetes, Complete: true}, "joiner": {Org: k8sorg.Sigs, Complete: true}}},
+		js: `
+			var helm = function (n) { return T.all(".zz-author .zz-helm").filter(function (h) { return h.closest(".zz-item") === T.row("o/b", n); }); };
+			var whole = function () {
+				var helms = T.all(".zz-author > .zz-helm");
+				return helms.length > 0 && helms.every(function (h) {
+					return !h.parentNode.querySelector(":scope > .zz-avatar") && h.querySelectorAll(".zz-avatar").length === 1;
+				}) && !T.q(".zz-helm .zz-helm");
+			};
+			await T.wait(200); // avatar.js adds the avatars after the load event
+			T.expect("members show one helm each", helm(1).length === 1 && helm(2).length === 1 && helm(3).length === 0);
+			T.expect("a member's avatar goes inside the helm, exactly once", whole());
+			T.box("o/b", 1).click();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("the held member row keeps one helm", helm(1).length === 1);
+			T.expect("a member who left loses the helm", helm(2).length === 0);
+			T.expect("a new kubernetes-sigs member gets the lighter helm", helm(3).length === 1 && helm(3)[0].classList.contains("zz-helm--sigs"));
+			await T.wait(500);
+			T.expect("every member's avatar is inside its helm, exactly once", whole());
+			T.expect("no id repeats", T.noDupIds());`,
 	}}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
@@ -1140,3 +1182,23 @@ T.expect("the page is never loaded again", T.same());
 		})
 	}
 }
+
+// authored is o/b#1, #2, ... by each login in turn, each with an avatar.
+func authored(pr func(string, int, string, float64, ...string) worklist.WorkItem, logins ...string) []worklist.WorkItem {
+	var out []worklist.WorkItem
+	for i, login := range logins {
+		it := pr("o/b", i+1, "By "+login, 0.9-float64(i)/10)
+		it.GitHub.Author, it.GitHub.AuthorAvatar = login, fmt.Sprintf("u/%d", i+1)
+		out = append(out, it)
+	}
+	return out
+}
+
+// avatarPNG is the scenarios' avatar: a 1x1 PNG.
+var avatarPNG = func() []byte {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}()

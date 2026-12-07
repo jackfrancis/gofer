@@ -19,7 +19,7 @@
   <div class="zz-container">
     <header class="zz-header">
       <span class="zz-brand">gofer</span>
-      {{if .User}}<span class="zz-user"{{with avatarURL .User}} data-avatar="{{.}}"{{end}}>{{with .User.Name}}{{.}}{{else}}{{.User.Email}}{{end}}</span>{{end}}
+      {{if .User}}<span class="zz-user"{{with avatarURL .User}} data-avatar="{{.}}"{{end}}>{{if avatarURL .User}}{{template "helm" (helm .User.Login)}}{{end}}{{with .User.Name}}{{.}}{{else}}{{.User.Email}}{{end}}</span>{{end}}
     </header>
     {{if and .User .SignInRequired}}
     <div class="zz-reconnect" role="alert">
@@ -472,7 +472,7 @@
               <div class="zz-filter-options">
                 {{range .Authors}}
                 {{if .None}}<label class="zz-filter-opt"><input type="checkbox" name="noauthor" value="1" data-filter-author{{if .Selected}} checked{{end}}> <span class="zz-filter-name zz-filter-none">{{.Login}}</span> <span class="zz-filter-count">{{.Count}}</span></label>
-                {{else}}<label class="zz-filter-opt"><input type="checkbox" name="author" value="{{.Key}}" data-filter-author{{if .Selected}} checked{{end}}> <span class="zz-filter-name zz-filter-author"{{with .Avatar}} data-avatar="{{.}}"{{end}}>{{.Login}}</span> <span class="zz-filter-count">{{.Count}}</span></label>{{end}}
+                {{else}}<label class="zz-filter-opt"><input type="checkbox" name="author" value="{{.Key}}" data-filter-author{{if .Selected}} checked{{end}}> <span class="zz-filter-name zz-filter-author"{{with .Avatar}} data-avatar="{{.}}"{{end}}>{{template "helm" (helm .Login)}}{{.Login}}</span> <span class="zz-filter-count">{{.Count}}</span></label>{{end}}
                 {{end}}
               </div>
               <div class="zz-filter-actions">
@@ -573,7 +573,7 @@
       {{if and .AuthorsFiltered .SelectedAuthors (lt .SelectedAuthors (len .Authors))}}
       <ul class="zz-selected-projects zz-selected-authors" aria-label="Selected authors" data-scoped>
         {{range .Authors}}{{if .Selected}}
-        <li>{{if .None}}<span class="zz-filter-none">{{.Login}}</span>{{else}}<span class="zz-filter-author"{{with .Avatar}} data-avatar="{{.}}"{{end}}>{{.Login}}</span>{{end}}</li>
+        <li>{{if .None}}<span class="zz-filter-none">{{.Login}}</span>{{else}}<span class="zz-filter-author"{{with .Avatar}} data-avatar="{{.}}"{{end}}>{{template "helm" (helm .Login)}}{{.Login}}</span>{{end}}</li>
         {{end}}{{end}}
       </ul>
       {{end}}
@@ -808,8 +808,11 @@
           {{template "ci" ciSummary .}}
         </div>
 {{end}}{{end}}
-{{/* Who opened the item, with their avatar's URL for avatar.js (no <img> in the markup), or nothing when the author is unknown. */}}
-{{define "author"}}{{with .GitHub.Author}}<span class="zz-author" title="Opened by {{.}}"{{with authorAvatar $}} data-avatar="{{.}}"{{end}}>{{.}}</span>{{end}}{{end}}
+{{/* Who opened the item, with their avatar's URL for avatar.js (no <img> in the markup), or nothing when the author is unknown. A Kubernetes org member's avatar sits in a helm ("helm"). */}}
+{{define "author"}}{{with .GitHub.Author}}{{$helm := helm .}}<span class="zz-author" title="Opened by {{.}}{{with $helm}} · {{.Label}}{{end}}"{{with authorAvatar $}} data-avatar="{{.}}"{{end}}>{{template "helm" $helm}}{{.}}</span>{{end}}{{end}}
+
+{{/* A Kubernetes org membership mark (internal/k8sorg, ADR 0014): a helm that avatar.js puts the avatar inside, or the helm alone without script or an avatar. Nothing for a login no Kubernetes org lists. */}}
+{{define "helm"}}{{with .}}<span class="zz-helm {{.Class}}" role="img" aria-label="{{.Label}}" title="{{.Label}}"></span>{{end}}{{end}}
 {{/* The user's own review of a pull request (reviewView), beside its title: green with a check at the current head, yellow with an empty box once the author pushed since; nothing when the user has not reviewed it. */}}
 {{define "reviewed"}}{{with reviewBadge .}}<a class="btn btn-sm zz-reviewed{{if .Stale}} zz-reviewed--stale{{end}}"{{with .URL}} href="{{.}}" target="_blank" rel="noopener noreferrer"{{end}} title="{{.Title}}" aria-label="{{.Label}}: {{.Title}}">{{if .Stale}}<svg class="zz-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="2.75" y="2.75" width="10.5" height="10.5" rx="2"/></svg>{{else}}<svg class="zz-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 8.5l3.25 3.25L13 5"/></svg>{{end}}{{.Label}}</a>{{end}}{{end}}
 {{/* A pull request's CI summary (ciView), or nothing for nil. */}}

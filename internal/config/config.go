@@ -103,6 +103,12 @@ type Config struct {
 	// control plane that contains provider failures (AEI archive-plan item 11): the
 	// scheduled runs dispatch with nobody watching.
 	RefreshInterval time.Duration
+
+	// K8sMembership marks the avatars of Kubernetes GitHub org members on the radar
+	// (K8S_MEMBERSHIP, on unless "false"): the web tier reads kubernetes/org's
+	// membership files anonymously once a day (internal/k8sorg, ADR 0014). The zero
+	// value, as tests build a Config, is off, so nothing fetches.
+	K8sMembership bool
 }
 
 // MinRefreshInterval is the shortest REFRESH_INTERVAL gofer accepts. Each refresh is
@@ -673,6 +679,14 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	k8sMembership := true
+	if v := strings.TrimSpace(os.Getenv("K8S_MEMBERSHIP")); v != "" {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("K8S_MEMBERSHIP must be true or false, got %q", v)
+		}
+		k8sMembership = on
+	}
 	baseURL := strings.TrimRight(getEnv("BASE_URL", "http://localhost:8080"), "/")
 	if providers.GitHubWriteTokens && !SecureOrLoopback(baseURL) {
 		return nil, fmt.Errorf("GITHUB_WRITE_TOKENS needs an https BASE_URL (or a loopback one for local development): a personal access token pasted over plain HTTP crosses the network in cleartext, and gofer cannot revoke it (ADR 0011)")
@@ -698,6 +712,7 @@ func Load() (*Config, error) {
 		AIConnections:   conns,
 		MintPublicKey:   mintPub,
 		RefreshInterval: refreshInterval,
+		K8sMembership:   k8sMembership,
 	}, nil
 }
 

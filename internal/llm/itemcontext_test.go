@@ -328,3 +328,16 @@ func TestItemContextWithheldNoteClaimsOnlyWhatGoferKnows(t *testing.T) {
 		}
 	}
 }
+
+// The item context names who opened the item, so the model answers a question
+// about the author from the login, never from a signature in the description.
+func TestItemContextNamesTheOpener(t *testing.T) {
+	item := worklist.WorkItem{Type: worklist.TypeIssue, GitHub: worklist.GitHubRef{Repo: "o/r", Number: 3, Title: "t", State: "open", URL: "u", Author: "dheerajdwivedi"}}
+	if ctx := itemContext(item, ctxNow); !strings.Contains(ctx, "url: u\nopened by: @dheerajdwivedi\n") {
+		t.Fatalf("no opener:\n%s", ctx)
+	}
+	item.GitHub.Author = ""
+	if ctx := itemContext(item, ctxNow); strings.Contains(ctx, "opened by") {
+		t.Fatalf("an unknown opener was named:\n%s", ctx)
+	}
+}
