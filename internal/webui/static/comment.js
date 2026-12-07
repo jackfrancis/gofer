@@ -66,8 +66,13 @@
 
   var post = form.querySelector("[data-comment-post]");
   var postLabel = post ? post.textContent : "Post";
-  var approve = form.querySelector("[data-comment-approve]");
-  var approveHint = form.querySelector("[data-approve-hint]");
+  // Approve PR and its hint are looked up when used: on a thread a background swap
+  // replaces them (reload.js, data-swap-slot) while the composer is untouched, so
+  // they follow the revision the page shows, or go when gofer no longer vouches for
+  // one.
+  function approveButton() {
+    return form.querySelector("[data-comment-approve]");
+  }
   var postNote = null;
 
   // approvalWords mirrors comment.ApprovalWords: "lgtm", "approve" or "/hold cancel"
@@ -92,18 +97,21 @@
     return true;
   }
   function updateApprove() {
+    var approve = approveButton();
     if (!approve) {
       return;
     }
     var show = commenting() && !!box && approvalWords(box.value);
     approve.hidden = !show;
-    if (approveHint) {
-      approveHint.hidden = !show;
+    var hint = form.querySelector("[data-approve-hint]");
+    if (hint) {
+      hint.hidden = !show;
     }
   }
   if (box) {
     box.addEventListener("input", updateApprove);
   }
+  document.addEventListener("gofer:swapped", updateApprove);
   // applyMode shows what the thread composer's mode uses and hides the rest.
   function applyMode() {
     if (!thread) {
@@ -159,6 +167,7 @@
       say("Check at least one item to comment on.");
       return;
     }
+    var approve = approveButton();
     var approving = !!approve && e.submitter === approve;
     if (approving && !approvalWords(box ? box.value : "")) {
       e.preventDefault();
@@ -190,6 +199,7 @@
       post.disabled = false;
       post.textContent = postLabel;
     }
+    var approve = approveButton();
     if (approve) {
       approve.disabled = false;
       approve.textContent = "Approve PR";

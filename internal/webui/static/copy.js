@@ -66,9 +66,15 @@
   // The button is icon-only: copy.js shows the outcome by class (is-copied swaps in
   // the check; is-failed swaps in an alert glyph and the visible words "Copy
   // failed") and in the tooltip, then restores both.
+  // Wired once each: a background swap (reload.js) brings in new replies' buttons and
+  // keeps the ones already shown.
   function wireCopyButtons() {
     var buttons = document.querySelectorAll(".zz-copy[data-copy]");
     Array.prototype.forEach.call(buttons, function (btn) {
+      if (btn.goferCopyWired) {
+        return;
+      }
+      btn.goferCopyWired = true;
       var title = btn.getAttribute("title");
       var timer = 0;
       function show(cls, text, ms) {
@@ -97,4 +103,5 @@
   } else {
     wireCopyButtons();
   }
+  document.addEventListener("gofer:swapped", wireCopyButtons);
 })();

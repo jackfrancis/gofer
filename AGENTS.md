@@ -690,11 +690,19 @@ Wired on the web-tier side; they define what a runtime must respect:
   pending state by the turn's age alone.
 - The read cursor (`WorkItem.ThreadReadThrough`) is the key of the newest agent
   turn the owner has seen, never a time: reply times are stamped by the run and
-  replies land out of order. Delivering the thread page is the read receipt (the UI
-  has no script): after a GET renders and flushes to the client without error,
-  `webui.Thread` acknowledges the newest reply in the snapshot it rendered
+  replies land out of order. Delivering the thread page is the read receipt (a page
+  without script sends none): after a GET renders and flushes to the client without
+  error, `webui.Thread` acknowledges the newest reply in the snapshot it rendered
   (`worklist.MarkThreadRead`), so a reply landing mid-request stays unread, and a
-  HEAD or failed write marks nothing. A middleware that wraps the
+  HEAD or failed write marks nothing. The page's own background read (the swap,
+  `X-Gofer-Swap`, `webui.swapRead`) marks nothing, since the page may keep that
+  render off screen or drop it: the render names its newest reply
+  (`data-read-through`, `pageData.ReadThrough`), and once a swap has put that turn
+  on the page, reload.js acknowledges it (`POST /items/thread/read`,
+  `webui.ThreadRead`: same-origin, URL-encoded, `MarkRead`'s rules; a failed write
+  answers 503, and the page sends it again with backoff, a bounded number of times,
+  on its own timer, since the render that delivered the last reply stopped the reply
+  poll and no later swap would). A middleware that wraps the
   `http.ResponseWriter` must implement `Unwrap` (as `statusRecorder` does), or the
   flush fails and no thread is ever marked read. The
   cursor only moves forward; a re-render of an already-read thread skips the store.
@@ -707,21 +715,28 @@ Wired on the web-tier side; they define what a runtime must respect:
   row detail to that template, never to the thread page alone. A retired item's
   thread shows no priority, waiting badge or score (`itemRow.Ranked`: the radar
   leaves it out, though `Rescore` would score it). The waiting look is on the row
-  (`zz-item--waiting`, `itemRow.Waiting`), never on the radar's section. While the
-  item awaits its refresh (after Unhide) the thread loads `reload.js`, its version
-  read before the item; it fires `gofer:reload` first (thread.js saves the scroll).
-  Without script the header links a reload. Neither reload.js nor thread.js's poll
-  reloads while any form control differs from what the page rendered (`changed`:
+  (`zz-item--waiting`, `itemRow.Waiting`), never on the radar's section. Every thread
+  loads `reload.js`, which holds its background swap (below, with the radar's), and
+  watches a refresh only while the item awaits one (after Unhide) or one runs, its
+  version read before the item (`data-watch="0"` otherwise; a swap updates the
+  script's attributes, so the watch starts and stops with the render). Without script
+  the header links a reload. Where no swap can be done, the full reload fires
+  `gofer:reload` first (thread.js saves the scroll), and neither reload.js nor
+  thread.js's poll reloads while any form control differs from what the page rendered (`changed`:
   unsent text, a draft review's unchecked Approval box), outside a form marked
   `data-reload-free` (the title search, whose query search.js restores); both stop
   once the page starts leaving, but not on a submit a form's script cancelled
   (`defaultPrevented`).
 - The Discuss thread keeps its scroll position across its own reloads
-  (`static/thread.js`): before a form on the page submits, and before its poll for a
-  pending reply reloads, it saves the offset per item in `sessionStorage` (briefly)
-  and restores it once on the next load. With script it is the poll (its meta refresh
-  is only in `<noscript>`), and it waits while the composer holds unsent text or a
-  control has focus. The poll stops for good once the page starts leaving
+  (`static/thread.js`): before a form on the page submits, and before a full reload,
+  it saves the offset per item in `sessionStorage` (briefly) and restores it once on
+  the next load. With script it is the poll for a pending reply (its meta refresh is
+  only in `<noscript>`): each tick asks reload.js for a background swap
+  (`window.goferSwap`), which keeps the composer (a `data-swap-keep` island), focus
+  and anything held, and the poll runs while the script's `data-refresh-secs` (which
+  each swap updates) says a reply is pending. Without a swap it reloads instead, and
+  waits while the composer holds unsent text or a control has focus. The poll stops
+  for good once the page starts leaving
   (`beforeunload`, `submit`): a reload would cancel a post or link still waiting on
   the server. Every redirect back to a thread ends in `threadEnd` (`#end`, the page's
   bottom anchor), the fallback without script or a saved offset; the `<noscript>`
@@ -936,9 +951,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   running. A failed status read counts as still in flight until the run's deadline.
   On the radar (`<body data-view="worklist">`) the update is a background swap, never
   a reload: the script fetches the page and morphs it into the one on screen, rows
-  matched by `id` or `data-key` (give any new repeated block on the radar a stable
-  key; read an element's key with `getAttribute("id")`, never `.id`, which on a form
-  names its field called `id`), keeping scroll (anchored to the first item row in the
+  matched by `data-key`, else `id` (give any new repeated block on the radar a stable
+  key; an element whose id is an anchor whatever it holds takes, such as the offered
+  draft's `#draft-review`, names what it is with a `data-key`, its turn and digest, so
+  a held form of one draft never takes another's place; read an element's key with
+  `getAttribute("id")`, never `.id`, which on a form names its field called `id`),
+  keeping scroll (anchored to the first item row in the
   viewport, never a section; with none on screen the scroll is left alone), focus
   and caret, search and unsent text. A press holds the swap: each pointer from its
   pointerdown until its own pointerup or pointercancel, however long (never a
@@ -975,7 +993,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   one. `data-swap-keep` islands (the title search, the bulk
   comment box, whose scripts hold references to them) are never replaced; a
   `data-swap-sync` field in one (the comment's one-time key, not on a comment
-  offered back) takes the new render's value while the island holds nothing typed.
+  offered back) takes the new render's value, and a `data-swap-slot` element in one
+  is replaced by the render's, while the island holds nothing typed or changed.
   The new label stylesheet replaces the old only once it loaded; one that failed is
   dropped. The read sends `X-Gofer-Swap` (`webui.swapRead`): it is not a visit, so
   the render consumes nothing only a visit should take (`restoreDraft`) and checks
@@ -984,9 +1003,41 @@ Wired on the web-tier side; they define what a runtime must respect:
   `gofer:swapped`, which search.js, projects.js and avatar.js handle: a script that
   binds to radar rows must too. The body names the account (`data-account`): another
   account's render reloads the page at once, and one of another view or with other
-  head scripts falls back to a full reload. Elsewhere (a thread) the update is still
-  a full reload, held while a `<details>` menu is open, a form control has focus,
-  items are checked or a control was changed.
+  head scripts falls back to a full reload. The Discuss thread is swapped the same
+  way (`data-view="thread"`; reload.js on every thread): each turn is keyed
+  (`data-key="turn-<key>"`, the pending cue `pending`), the view anchors to turns too,
+  the composer is an island (its comment key and its `item` field, the revision
+  Approve PR approves, `data-swap-sync`, and Approve PR and its hint
+  `data-swap-slot`, so an untouched composer approves the revision the page shows,
+  or offers no approval once gofer vouches for none, even while its empty box has
+  the focus (`keepFor`); none of it on a comment offered back, and once the user
+  typed the composer keeps the revision they saw; comment.js looks the button up
+  when it uses it). A render whose item is another GitHub item, or names another
+  destination (body `data-thread-item`: `worklist.Identity` and repository#number),
+  is never morphed in: it reloads once nothing is held, and a question the old page
+  sends meanwhile is refused (the composer's `item_key`, checked by `ThreadPost`
+  inside the append, before the read-only check, so a hidden replacement refuses it
+  the same way: 409 with the text offered back to copy), never added to the other
+  item's conversation. Another signed-in account's render is checked before any of
+  this and reloads at once, whatever is held; a render naming no account (signed
+  out) is only another view. A held element the render no longer has that is marked
+  `data-swap-retire` (the offered draft's forms: the draft was edited or replaced
+  since) is kept to read, but loses its id and its buttons are disabled under the
+  attribute's note, so only the current draft's form is `#draft-review` and can be
+  sent; once the render offers that same form again (the same key: a confirmation in
+  another tab released its claim), it is put back in service with what the user
+  chose (`unretire`). A swap's read marks no reply read (the read cursor, above), and
+  copy.js wires a swap's new Copy buttons; a thread whose item went renders the
+  radar, another view, so it reloads. With no refresh watched, a thread checks
+  locally each second whether what a swap kept was let go (`catchUp`). The
+  refresh-status poll keeps its own timer (`statusTimer`): a swap, which the reply
+  poll asks for every few seconds, never puts off a status check already due, and a
+  status answer asked for under a render a swap has since replaced is dropped
+  (`renders`), so a late answer cannot disable buttons the newer render freed. A thread
+  scenario in `swap_browser_test.go` (`swapScenario.thread`) renders it with the
+  real handler. Elsewhere (no DOMParser) the update is a full reload, held while a
+  `<details>` menu is open, a form control has focus, items are checked or a control
+  was changed.
 - With persistent storage, each owner's ingest gate state (generation counter,
   refresh version, and the current run's generation, id, time and whether its
   acceptance is known) is kept in `ingest_runs` (`ingest.RunLedger`, implemented by
@@ -1060,8 +1111,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   a thread. On the thread the button sits in the item's row atop the page
   (`webui.threadRow`, `pageData.ThreadRefresh`), with a note while a refresh runs.
   The thread page reads the refresh state BEFORE its item, as the radar does
-  (`webui.readRefresh`), loads `reload.js` while a refresh runs (or its item awaits
-  one), and without script falls back to the thread with `refreshCheck`: one
+  (`webui.readRefresh`), watches with `reload.js` while a refresh runs (or its item
+  awaits one), and without script falls back to the thread with `refreshCheck`: one
   `<noscript>` refresh, the reply poll's when a reply is pending (which it covers).
   Neither poller reloads over a control the user changed without submitting it, and
   `reload.js` shows each poll's status at once (it frees and stops the buttons) even

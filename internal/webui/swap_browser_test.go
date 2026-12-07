@@ -1,7 +1,8 @@
 package webui
 
-// Browser tests for the radar's background swap (static/reload.js). Each scenario
-// renders a radar before and after a refresh with the real handler, serves them
+// Browser tests for the background swap (static/reload.js) of the radar and the
+// Discuss thread. Each scenario renders a radar (or a thread, swapScenario.thread)
+// before and after a refresh (or a reply landing) with the real handler, serves them
 // with the page's real scripts, and runs headless Chrome on it. A scenario script,
 // injected into the page, acts as the user would (focus, check, open a menu), asks
 // for the refresh, and records what it finds; Go reads that back from the page Chrome
@@ -22,6 +23,7 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -75,12 +77,48 @@ type swapScenario struct {
 	js            string
 	onReload      string
 	window        string // Chrome's window size, "1280,900" if empty
+	// thread, when set, is the item whose Discuss thread the scenario renders (before
+	// and after a reply lands, say) instead of the radar.
+	thread string
+	// commenter renders the pages (commenting connected, without Approve PR or
+	// drafts, when nil).
+	commenter Commenter
+	// idlePoll is the refresh-status poll's idle interval in seconds ("1" if empty).
+	idlePoll string
+	// receiptFailures is how many read receipts the server fails (503) before it
+	// takes one.
+	receiptFailures int
+	// status, when set, is a JS object {delay, body}: the page's refresh-status
+	// answers arrive delay ms (page time) late, reading body. It is applied in the
+	// page, since Chrome's virtual clock may not run while a request is pending.
+	status string
+	// itemRefresh offers each item's own refresh button (ItemRefresher).
+	itemRefresh bool
+	// then, when set, is a third render, served after a second T.next().
+	then *browserPage
 }
 
 // swapHarness is the scenario script's prologue. Results go on <html>, which no
 // swap touches (a swap follows the body's attributes).
 const swapHarness = `(function () {
   var results = {};
+  var status = %STATUS%;
+  if (status) {
+    var realFetch = window.fetch;
+    window.fetch = function (u, o) {
+      var p = realFetch.call(window, u, o);
+      if (String(u).indexOf("/items/refresh-status") !== 0) {
+        return p;
+      }
+      return p.then(function () {
+        return new Promise(function (r) {
+          setTimeout(function () {
+            r(new Response(JSON.stringify(status.body), { headers: { "Content-Type": "application/json" } }));
+          }, status.delay);
+        });
+      });
+    };
+  }
   var swaps = 0, waiters = [];
   document.addEventListener("gofer:swapped", function () {
     swaps++;
@@ -114,6 +152,9 @@ const swapHarness = `(function () {
       var s = f && f.querySelector("input[name=scope]");
       return f ? (s ? s.value : "*") : null;
     },
+    turn: function (key) { return document.querySelector('[data-key="turn-' + key + '"]'); },
+    receipts: function () { return fetch("/test/receipts").then(function (r) { return r.json(); }); },
+    statusChecks: function () { return fetch("/test/status-checks").then(function (r) { return r.json(); }); },
     expect: function (name, ok) { results[name] = !!ok; },
   };
   var started = sessionStorage.getItem("gofer-test-started");
@@ -153,42 +194,101 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		}
 		store := worklist.NewMemoryStore()
 		store.Seed(user, p.items...)
+		var pipe Pipeline = browserPipe{&recordPipeline{}, done}
+		if sc.itemRefresh {
+			pipe = browserItemPipe{browserPipe{&recordPipeline{}, done}}
+		}
 		h := New(fakeSessions{&session.User{ID: user, Provider: "github", Login: "octocat"}}, store,
-			browserPipe{&recordPipeline{}, done}, reconnectProviders{}, true, nil)
-		h.UseCommenter(&fakeCommenter{enabled: true, connected: true})
+			pipe, reconnectProviders{}, true, nil)
+		if sc.commenter != nil {
+			h.UseCommenter(sc.commenter)
+		} else {
+			h.UseCommenter(&fakeCommenter{enabled: true, connected: true})
+		}
 		if p.members != nil {
 			h.UseMemberships(p.members)
 		}
 		h.now = func() time.Time { return now }
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		if sc.thread != "" {
+			req = httptest.NewRequest(http.MethodGet, threadPath(sc.thread), nil)
+		}
 		if p.cookie != nil {
 			req.AddCookie(p.cookie)
 		}
-		h.Index(rec, req)
+		if sc.thread != "" {
+			h.Thread(rec, req)
+		} else {
+			h.Index(rec, req)
+		}
 		if rec.Code != http.StatusOK {
 			t.Fatalf("render: %d", rec.Code)
 		}
 		// Polls every second (virtual time), and the scenario script at the end of the
 		// body, outside what a swap changes.
-		out := strings.Replace(rec.Body.String(), `data-idle-poll-secs="30"`, `data-idle-poll-secs="1"`, 1)
+		idle := sc.idlePoll
+		if idle == "" {
+			idle = "1"
+		}
+		out := strings.Replace(rec.Body.String(), `data-idle-poll-secs="30"`, `data-idle-poll-secs="`+idle+`"`, 1)
 		// Avatars come from this server (a fixture image), never GitHub's host, so a
 		// scenario can count them without the network.
 		out = strings.ReplaceAll(out, AvatarOrigin+"/", "/test/avatars/")
 		return []byte(strings.Replace(out, "</body>", `<script src="/test/scenario.js"></script></body>`, 1))
 	}
-	pages := [2][]byte{render(sc.before, 1), render(sc.after, 2)}
+	pages := [][]byte{render(sc.before, 1), render(sc.after, 2)}
+	if sc.then != nil {
+		pages = append(pages, render(*sc.then, 3))
+	}
 	onReload := sc.onReload
 	if onReload == "" {
 		onReload = noReload
 	}
+	status := sc.status
+	if status == "" {
+		status = "null"
+	}
 	script := strings.Replace(strings.Replace(swapHarness, "%SCENARIO%", sc.js, 1), "%ONRELOAD%", onReload, 1)
+	script = strings.Replace(script, "%STATUS%", status, 1)
 
 	var mu sync.Mutex
 	version := 1
+	var receipts []string // each read receipt the page sent, "id seen", failed or not
+	statusChecks := 0
 	assets := New(fakeSessions{nil}, worklist.NewMemoryStore(), &recordPipeline{}, reconnectProviders{}, false, nil)
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+	page := "GET /{$}"
+	if sc.thread != "" {
+		page = "GET /items/thread"
+	}
+	mux.HandleFunc("POST /items/thread/read", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		receipts = append(receipts, r.PostForm.Get("id")+" "+r.PostForm.Get("seen"))
+		fail := len(receipts) <= sc.receiptFailures
+		mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /test/receipts", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(append([]string{}, receipts...))
+	})
+	mux.HandleFunc("GET /test/status-checks", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		fmt.Fprint(w, statusChecks)
+	})
+	mux.HandleFunc(page, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		page := pages[version-1]
 		mu.Unlock()
@@ -198,7 +298,9 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	})
 	mux.HandleFunc("GET /test/next", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		version = 2
+		if version < len(pages) {
+			version++
+		}
 		mu.Unlock()
 	})
 	mux.HandleFunc("GET /test/scenario.js", func(w http.ResponseWriter, r *http.Request) {
@@ -208,6 +310,7 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	mux.HandleFunc("GET /items/refresh-status", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		v := version
+		statusChecks++
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -233,6 +336,10 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
+	start := "/"
+	if sc.thread != "" {
+		start = threadPath(sc.thread)
+	}
 	window := sc.window
 	if window == "" {
 		window = "1280,900"
@@ -241,7 +348,7 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, chrome, "--headless", "--disable-gpu", "--no-first-run",
 		"--no-default-browser-check", "--disable-extensions", "--window-size="+window,
-		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=60000", "--dump-dom", srv.URL+"/")
+		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=60000", "--dump-dom", srv.URL+start)
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("chrome: %v", err)
@@ -264,6 +371,9 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	}
 }
 
+// threadPath is the address of an item's Discuss thread.
+func threadPath(id string) string { return "/items/thread?id=" + url.QueryEscape(id) }
+
 // failingLabel and slowLabel are label colors whose stylesheet, in these tests,
 // fails to load or loads slowly.
 const (
@@ -277,6 +387,12 @@ type browserPipe struct {
 }
 
 func (p browserPipe) LocalRefreshState(string) (uint64, bool) { return p.done, false }
+
+// browserItemPipe offers each item's own refresh, none of them running.
+type browserItemPipe struct{ browserPipe }
+
+func (browserItemPipe) RefreshItem(context.Context, string, string) error { return nil }
+func (browserItemPipe) LocalItemRefresh(string) string                    { return "" }
 func (p browserPipe) RefreshState(context.Context, string) (uint64, bool, error) {
 	return p.done, false, nil
 }
@@ -661,6 +777,405 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("no id repeats", T.noDupIds());`,
 	}}
 	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+			runSwapScenario(t, chrome, sc)
+		})
+	}
+}
+
+// The Discuss thread is swapped like the radar: its poll for a pending reply brings the
+// reply in without a page load, keeping the composer and anything held, stops once
+// nothing is pending, and acknowledges the reply it put on screen.
+func TestThreadSwapInBrowser(t *testing.T) {
+	chrome := chromePath()
+	if chrome == "" {
+		if os.Getenv("GOFER_REQUIRE_BROWSER") != "" {
+			t.Fatal("no Chrome or Chromium found (set GOFER_CHROME)")
+		}
+		t.Skip("no Chrome or Chromium found (set GOFER_CHROME to run the browser tests)")
+	}
+	now := time.Now()
+	const id = "github:o/r#7"
+	item := func(answered bool) []worklist.WorkItem {
+		it := worklist.WorkItem{
+			ID: id, Source: "github", Type: worklist.TypePullRequest,
+			GitHub: worklist.GitHubRef{Repo: "o/r", Number: 7, Title: "Seven", State: "open", URL: "https://github.com/o/r/pull/7", IssueID: 100},
+			Meta:   worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.5, Rationale: "r"},
+			Thread: []worklist.Message{
+				{ID: "u1", Role: worklist.RoleUser, Content: "What does it change?", At: now.Add(-time.Hour)},
+				{ID: "r1", ReplyTo: "u1", Role: worklist.RoleAgent, Content: "The scheduler.", At: now.Add(-time.Hour)},
+				// Asked moments ago: a reply is pending, so the page polls for it.
+				{ID: "u2", Role: worklist.RoleUser, Content: "Is it safe?", At: now.Add(-10 * time.Second)},
+			},
+		}
+		if answered {
+			it.Thread = append(it.Thread, worklist.Message{ID: "r2", ReplyTo: "u2", Role: worklist.RoleAgent, Content: "Yes.", At: now})
+		}
+		return []worklist.WorkItem{it}
+	}
+	pending, answered := browserPage{items: item(false)}, browserPage{items: item(true)}
+
+	// A pull request whose CI gofer read at head (none: gofer vouches for no revision),
+	// for a GitHub account with Approve PR, its reply pending.
+	const headA, headB = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	atHead := func(head string, answered bool) browserPage {
+		items := item(answered)
+		if head != "" {
+			items[0].GitHub.CI = &worklist.CISummary{SHA: head, Base: "main", Passed: 1}
+		}
+		return browserPage{items: items, user: "github:42"}
+	}
+	approver := func() Commenter {
+		return &approvingCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	}
+
+	// A drafted pull request (draftedThread: draft "a" offered) with a question
+	// pending; once answered, a second draft ("a2") replaces it.
+	drafted := func(redrafted, edited bool) browserPage {
+		th := append(draftedThread(now.Add(-time.Hour)), worklist.Message{ID: "u3", Role: worklist.RoleUser, Content: "And the tests?", At: now.Add(-10 * time.Second)})
+		if edited {
+			// Edited in another tab: the same turn, another digest.
+			e := *th[3].Draft
+			e.Body, e.Edited = "- Add a test, please.", 1
+			th[3].Draft = &e
+			th = append(th, worklist.Message{ID: "r3", ReplyTo: "u3", Role: worklist.RoleAgent, Content: "Two are missing.", At: now})
+		}
+		if redrafted {
+			b := *th[3].Draft
+			b.Body = "- Add two tests."
+			th = append(th,
+				worklist.Message{ID: "r3", ReplyTo: "u3", Role: worklist.RoleAgent, Content: "Two are missing.", At: now},
+				worklist.Message{ID: "d2", Role: worklist.RoleUser, Content: draftReviewPrompt, Kind: worklist.KindDraftReviewRequest, At: now, ReadRevKnown: true},
+				worklist.Message{ID: "a2", ReplyTo: "d2", Role: worklist.RoleAgent, Content: "Drafted 2.", At: now, Draft: &b})
+		}
+		return browserPage{user: "github:42", items: []worklist.WorkItem{{
+			ID: draftItemID, Source: "github", Type: worklist.TypePullRequest,
+			GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Title: "fix", URL: "https://github.com/o/r/pull/1", State: "open"},
+			Meta:   worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.5, Rationale: "r"},
+			Thread: th,
+		}}}
+	}
+
+	// The first draft, claimed by a confirmation in another tab (its receipt shows in
+	// place of the selection), then released when that confirmation sent nothing.
+	claimed := drafted(false, false)
+	claimed.items[0].Thread[3].DraftReceipt = &worklist.DraftReceipt{State: worklist.DraftCreating, At: now}
+	released := drafted(false, false)
+
+	// The item awaits a refresh (after Unhide), so the thread watches one, while its
+	// reply poll swaps every few seconds.
+	awaiting := item(false)
+	awaiting[0].Meta.AwaitingRefresh = true
+
+	// Another GitHub item (an issue GitHub put at a reused path) now holds the ID.
+	other := []worklist.WorkItem{{
+		ID: id, Source: "github", Type: worklist.TypeIssue,
+		GitHub: worklist.GitHubRef{Repo: "o/r", Number: 7, Title: "Another", State: "open", URL: "https://github.com/o/r/issues/7", IssueID: 200},
+		Meta:   worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.5, Rationale: "r"},
+	}}
+
+	custom := []swapScenario{{
+		name:      "an untouched composer approves the revision the page shows",
+		before:    atHead(headA, false),
+		after:     atHead(headB, true),
+		thread:    id,
+		commenter: approver(),
+		js: `
+var item = T.q("#zz-thread-comment input[name=item]");
+T.expect("the composer approves the head shown at first", item.value.indexOf("head=` + headA + `") >= 0);
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r2"));
+item = T.q("#zz-thread-comment input[name=item]");
+T.expect("an untouched composer approves the head the page shows now", item.value.indexOf("head=` + headB + `") >= 0);
+var hint = T.q("[data-approve-hint]");
+T.expect("Approve PR's hint names that head", !!hint && hint.textContent.indexOf("bbbbbbb") >= 0 && hint.textContent.indexOf("aaaaaaa") < 0);
+var mode = T.q("[data-compose-mode]");
+mode.value = "comment";
+mode.dispatchEvent(new Event("change", { bubbles: true }));
+var box = T.q("textarea[name=content]");
+box.value = "lgtm";
+box.dispatchEvent(new Event("input", { bubbles: true }));
+var btn = T.q("[data-comment-approve]");
+T.expect("Approve PR still shows as the comment asks for an approval", !!btn && !btn.hidden && !T.q("[data-approve-hint]").hidden);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
+		name:      "an empty composer with the focus still takes the revision the page shows",
+		before:    atHead(headA, false),
+		after:     atHead(headB, true),
+		thread:    id,
+		commenter: approver(),
+		js: `
+var box = T.q("textarea[name=content]");
+box.focus();
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r2"));
+T.expect("the box keeps the focus", box.isConnected && document.activeElement === box);
+var item = T.q("#zz-thread-comment input[name=item]");
+T.expect("the composer approves the head the page shows now", item.value.indexOf("head=` + headB + `") >= 0);
+var hint = T.q("[data-approve-hint]");
+T.expect("Approve PR's hint names that head", !!hint && hint.textContent.indexOf("bbbbbbb") >= 0);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
+		name:      "a composer holding an approval keeps the revision the user saw",
+		before:    atHead(headA, false),
+		after:     atHead(headB, true),
+		thread:    id,
+		commenter: approver(),
+		js: `
+var mode = T.q("[data-compose-mode]");
+mode.value = "comment";
+mode.dispatchEvent(new Event("change", { bubbles: true }));
+var box = T.q("textarea[name=content]");
+box.value = "/lgtm";
+box.dispatchEvent(new Event("input", { bubbles: true }));
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r2"));
+var item = T.q("#zz-thread-comment input[name=item]");
+T.expect("the composer still approves the head the user saw", item.value.indexOf("head=` + headA + `") >= 0 && item.value.indexOf("` + headB + `") < 0);
+var hint = T.q("[data-approve-hint]");
+T.expect("and its hint still names it", !!hint && !hint.hidden && hint.textContent.indexOf("aaaaaaa") >= 0);
+T.expect("Approve PR is still offered", !!T.q("[data-comment-approve]") && !T.q("[data-comment-approve]").hidden);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
+		name:      "an untouched composer drops Approve PR once gofer vouches for no revision",
+		before:    atHead(headA, false),
+		after:     atHead("", true),
+		thread:    id,
+		commenter: approver(),
+		js: `
+T.expect("Approve PR is offered at first", !!T.q("[data-comment-approve]") && !!T.q("[data-approve-hint]"));
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r2"));
+T.expect("Approve PR and its hint are gone", !T.q("[data-comment-approve]") && !T.q("[data-approve-hint]"));
+T.expect("the composer names no revision", T.q("#zz-thread-comment input[name=item]").value.indexOf("head=") < 0);
+`,
+	}, {
+		name:      "a held draft selection stays with its own draft",
+		before:    drafted(false, false),
+		after:     drafted(true, false),
+		thread:    draftItemID,
+		commenter: &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}},
+		js: `
+var formA = T.q('form[action="/items/draft-review/create"]');
+T.expect("the first draft is offered under its reply", !!formA && T.turn("a").contains(formA));
+var cb = formA.querySelector("input[type=checkbox]");
+cb.checked = !cb.checked;
+cb.dispatchEvent(new Event("change", { bubbles: true }));
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the second draft is swapped in", ok && !!T.turn("a2"));
+T.expect("the held selection stays under the first draft's reply", formA.isConnected && T.turn("a").contains(formA) && formA.querySelector("input[name=msg]").value === "a");
+var formB = T.turn("a2").querySelector('form[action="/items/draft-review/create"]');
+T.expect("the second draft's reply offers its own selection", !!formB && formB !== formA && formB.querySelector("input[name=msg]").value === "a2");
+T.expect("the first draft's selection can no longer be sent", formA.hasAttribute("data-swap-retired") && formA.querySelector("button[type=submit]").disabled);
+T.expect("only the current draft's form is the anchor", T.all('[id="draft-review"]').length === 1 && T.all('[id="draft-review"]')[0] === formB);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
+		name:      "a held selection of a draft offered again is put back in service",
+		before:    drafted(false, false),
+		after:     claimed,
+		then:      &released,
+		thread:    draftItemID,
+		commenter: &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}},
+		js: `
+var formA = T.q('form[action="/items/draft-review/create"]');
+var cb = formA.querySelector("input[type=checkbox]");
+cb.checked = !cb.checked;
+cb.dispatchEvent(new Event("change", { bubbles: true }));
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the claim's receipt is swapped in", ok && !!T.q(".zz-draft-receipt"));
+T.expect("meanwhile the held selection is retired", formA.isConnected && formA.hasAttribute("data-swap-retired") && !formA.hasAttribute("id"));
+await T.next();
+var n = T.swaps();
+for (var i = 0; i < 10 && (T.swaps() === n || T.q(".zz-draft-receipt")); i++) {
+  await T.swapped(5000);
+}
+T.expect("the receipt is gone once the claim is released", !T.q(".zz-draft-receipt"));
+T.expect("the selection is back in service", formA.isConnected && !formA.hasAttribute("data-swap-retired") && formA.getAttribute("id") === "draft-review" && !formA.querySelector("[data-swap-note]"));
+T.expect("its buttons can be used again", Array.prototype.every.call(formA.querySelectorAll("button[type=submit]"), function (b) { return !b.disabled; }));
+T.expect("it keeps what the user chose", cb.isConnected && formA.contains(cb) && cb.checked !== cb.defaultChecked);
+T.expect("exactly one selection is offered", T.all('form[action="/items/draft-review/create"]').length === 1 && T.all('[id="draft-review"]').length === 1);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
+		name:      "a held selection of a draft edited since is kept to see, not to send",
+		before:    drafted(false, false),
+		after:     drafted(false, true),
+		thread:    draftItemID,
+		commenter: &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}},
+		js: `
+var formA = T.q('form[action="/items/draft-review/create"]');
+var cb = formA.querySelector("input[type=checkbox]");
+cb.checked = !cb.checked;
+cb.dispatchEvent(new Event("change", { bubbles: true }));
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r3"));
+var forms = T.all('form[action="/items/draft-review/create"]');
+var live = forms.filter(function (f) { return !f.hasAttribute("data-swap-retired"); });
+T.expect("the held selection stays, as the user left it", formA.isConnected && cb.isConnected && cb.checked !== cb.defaultChecked);
+T.expect("it is marked as out of date, its buttons disabled", formA.hasAttribute("data-swap-retired") && !!formA.querySelector(".zz-stalled") &&
+  Array.prototype.every.call(formA.querySelectorAll("button"), function (b) { return b.disabled; }));
+T.expect("exactly one form can be sent: the edited draft's", live.length === 1 && live[0] !== formA && Array.prototype.every.call(live[0].querySelectorAll("button[type=submit]"), function (b) { return !b.disabled; }));
+T.expect("only that form is the anchor", T.all('[id="draft-review"]').length === 1 && T.all('[id="draft-review"]')[0] === live[0]);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
+		name:   "another item at the thread's address is never morphed under unsent text",
+		before: pending,
+		after:  browserPage{items: other},
+		thread: id,
+		js: `
+var title0 = T.q(".zz-title").textContent;
+var box = T.q("textarea[name=content]");
+box.value = "about the pull request";
+box.dispatchEvent(new Event("input", { bubbles: true }));
+await T.next();
+await T.wait(12000);
+T.expect("nothing of the other item's render is swapped in", T.swaps() === 0 && T.q(".zz-title").textContent === title0);
+T.expect("the unsent text stays where it was written", box.isConnected && box.value === "about the pull request");
+T.expect("the composer still names the item it was written about", T.q("input[name=item_key]").value === "` + worklist.Identity(item(false)[0]) + `");
+`,
+	}, {
+		name:   "another account's render loads at once, even over unsent text",
+		before: pending,
+		after:  browserPage{items: other, user: "u2"},
+		thread: id,
+		js: `
+var box = T.q("textarea[name=content]");
+box.value = "about the pull request";
+box.dispatchEvent(new Event("input", { bubbles: true }));
+await T.next();
+await T.wait(12000);
+T.expect("the page reloads at once", false);
+`,
+		onReload: `T.expect("the reloaded page is the other account's", document.body.getAttribute("data-account") === "u2");`,
+	}, {
+		name:   "another item at the thread's address loads in full once nothing is held",
+		before: pending,
+		after:  browserPage{items: other},
+		thread: id,
+		js: `
+await T.next();
+await T.wait(12000);
+T.expect("the page reloads instead of morphing", false);
+`,
+		onReload: `T.expect("the reloaded thread is the item there now", T.q(".zz-title").textContent.indexOf("Another") >= 0);`,
+	}, {
+		name:   "a status answer from a watch a later render ended changes nothing",
+		before: browserPage{items: awaiting},
+		after:  answered,
+		thread: id,
+		// The first check (at 1s) answers "a refresh is running" 6s late, after the
+		// reply's render stopped watching.
+		status:      `{delay: 6000, body: {active: true, reload: false}}`,
+		itemRefresh: true,
+		js: `
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r2"));
+T.expect("the render watches no refresh", T.q('script[src="/static/reload.js"]').getAttribute("data-watch") === "0");
+await T.wait(8000);
+var b = T.q("button[data-refresh-item]");
+T.expect("the thread offers the item's refresh", !!b);
+T.expect("the item's refresh button stays enabled", !!b && !b.disabled);
+`,
+	}, {
+		name:     "the refresh-status poll keeps its own time while the reply poll swaps",
+		before:   browserPage{items: awaiting},
+		after:    browserPage{items: awaiting},
+		thread:   id,
+		idlePoll: "5", // longer than the reply poll's 3s
+		js: `
+T.expect("the thread watches a refresh", T.q('script[src="/static/reload.js"]').getAttribute("data-watch") !== "0");
+var n0 = await T.statusChecks();
+await T.wait(16000);
+var n = await T.statusChecks();
+T.expect("the reply poll swapped meanwhile", T.swaps() >= 3);
+T.expect("the status was still checked every 5s", n - n0 >= 2);
+T.expect("the page is never loaded again", T.same());
+`,
+	}}
+	scenarios := []swapScenario{{
+		name:            "a receipt the server failed is sent again without another swap",
+		receiptFailures: 1,
+		js: `
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r2"));
+await T.wait(5000);
+var rs = await T.receipts();
+T.expect("the receipt is sent again after the failure", rs.length === 2 && rs[0] === "` + id + ` r2" && rs[1] === "` + id + ` r2");
+await T.wait(10000);
+T.expect("and not again once taken", (await T.receipts()).length === 2);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
+		name:            "a receipt the server keeps failing is tried a bounded number of times",
+		receiptFailures: 1000,
+		js: `
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r2"));
+await T.wait(45000);
+T.expect("six tries, then it gives up", (await T.receipts()).length === 6);
+`,
+	}, {
+		name: "a reply lands in place, the composer as the user left it",
+		js: `
+var box = T.q("textarea[name=content]");
+var key = T.q("#zz-thread-comment input[name=key]");
+var key0 = key.value;
+box.focus();
+box.value = "half a thought";
+box.setSelectionRange(4, 4);
+T.expect("a reply is pending at first", !!T.q('[data-key="pending"]') && !T.turn("r2"));
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r2"));
+T.expect("the pending cue is gone", !T.q('[data-key="pending"]'));
+T.expect("the composer keeps its text, focus and caret", box.isConnected && box.value === "half a thought" && document.activeElement === box && box.selectionStart === 4);
+T.expect("a composer holding text keeps its comment key", key.isConnected && key.value === key0);
+T.expect("the poll stops once nothing is pending", !T.q('script[src="/static/thread.js"]').hasAttribute("data-refresh-secs"));
+await T.wait(500);
+var rs = await T.receipts();
+T.expect("the page acknowledges the reply it shows", rs.length === 1 && rs[0] === "` + id + ` r2");
+var n = T.swaps();
+await T.wait(10000);
+T.expect("nothing polls once the reply landed", T.swaps() === n);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
+		name: "a focused Hide keeps its place; an empty composer takes the new key",
+		js: `
+var key = T.q("#zz-thread-comment input[name=key]");
+var key0 = key.value;
+var hide = T.turn("r1").querySelector('form[action="/items/thread/hide"] button');
+hide.focus();
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r2"));
+T.expect("the focused Hide keeps its focus", hide.isConnected && document.activeElement === hide);
+T.expect("an empty composer takes the render's comment key", key.isConnected && key.value !== "" && key.value !== key0);
+var copy = T.turn("r2").querySelector(".zz-copy");
+T.expect("the new reply's copy button is offered", !!copy && !copy.hidden);
+T.expect("the page is never loaded again", T.same());
+`,
+	}}
+	for i := range scenarios {
+		scenarios[i].before, scenarios[i].after, scenarios[i].thread = pending, answered, id
+	}
+	for _, sc := range append(scenarios, custom...) {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
 			runSwapScenario(t, chrome, sc)

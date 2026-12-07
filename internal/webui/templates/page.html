@@ -10,12 +10,12 @@
   {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script><script src="/static/search.js" defer></script>{{end}}
   {{if and (eq .View "worklist") .CommentConnected}}<script src="/static/comment.js" defer></script>{{end}}
   {{if and (eq .View "thread") .ThreadComment}}{{if .ThreadComment.Offered}}<script src="/static/comment.js" defer></script>{{end}}{{end}}
-  {{if .WatchRefresh}}{{if and .Refreshing (or (eq .View "worklist") (and (eq .View "thread") (not .RefreshSecs) (not .HoldRefresh) .FallbackURL))}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}"{{if .WatchStopIdle}} data-stop-idle="1"{{end}} defer></script>{{end}}
+  {{if .WatchRefresh}}{{if and .Refreshing (or (eq .View "worklist") (and (eq .View "thread") (not .RefreshSecs) (not .HoldRefresh) .FallbackURL))}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}"{{if .WatchStopIdle}} data-stop-idle="1"{{end}} defer></script>{{else if eq .View "thread"}}{{/* The thread's background swap lives in reload.js: loaded on every thread, watching no refresh here. */}}<script src="/static/reload.js" data-watch="0" defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
 </head>
-<body data-view="{{.View}}"{{with .User}} data-account="{{.ID}}"{{end}}{{if eq .View "worklist"}} data-scope="{{template "scopeSig" .}}"{{end}}>
+<body data-view="{{.View}}"{{with .User}} data-account="{{.ID}}"{{end}}{{if eq .View "worklist"}} data-scope="{{template "scopeSig" .}}"{{end}}{{if eq .View "thread"}} data-thread-item="{{itemIdentity .Item}} {{.Item.GitHub.Repo}}#{{.Item.GitHub.Number}}"{{end}}>
   <div class="zz-container">
     <header class="zz-header">
       <span class="zz-brand">gofer</span>
@@ -61,6 +61,8 @@
         <h1>Something went wrong</h1>
         {{if .Failure}}
         <p>{{.Failure}}</p>
+        {{with .Unsent}}<p>Your message, not sent:</p>
+        <pre class="zz-error-detail">{{.}}</pre>{{end}}
         {{else if .Message}}
         <p>We couldn't finish discovering your work:</p>
         <p class="zz-error-detail">{{.Message}}</p>
@@ -113,27 +115,28 @@
         {{/* Only while the turn's draft names the pull request: never a guess from the item. */}}
         {{with $.ReceiptNoteURL}}<div class="zz-actions"><a class="btn btn-sm" href="{{.}}/files" target="_blank" rel="noopener noreferrer">Check pull request on GitHub</a></div>{{end}}
       </div>{{end}}
-      <div class="zz-chat">
+      {{/* data-read-through: the newest reply this render shows, which the page acknowledges once a background swap puts it on screen (reload.js, ThreadRead). */}}
+      <div class="zz-chat"{{with .ReadThrough}} data-read-through="{{.}}"{{end}}>
         {{range $i, $m := .Item.Thread}}
           {{/* A marker keeps its look when hidden (Hide all hides them too), and offers its Unhide: a hidden request leaves its draft or verdict unused until unhidden. */}}
           {{if isSynthesisRequest $m}}{{if $m.Hidden}}
-          <div class="zz-hidden"><span>Hidden consensus request</span>{{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}</div>
+          <div class="zz-hidden" data-key="turn-{{$.Item.TurnKey $i}}"><span>Hidden consensus request</span>{{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}</div>
           {{end}}{{else if isSecondOpinionRequest $m}}
-          <div class="zz-notice">{{userHandle $.User}} has requested a 2nd review{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
+          <div class="zz-notice" data-key="turn-{{$.Item.TurnKey $i}}">{{userHandle $.User}} has requested a 2nd review{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if isDraftReviewRequest $m}}
-          <div class="zz-notice">{{userHandle $.User}} asked for draft review comments{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
+          <div class="zz-notice" data-key="turn-{{$.Item.TurnKey $i}}">{{userHandle $.User}} asked for draft review comments{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if eq $m.Notice "reconnect"}}
-          <div class="zz-notice zz-notice--reconnect">{{$m.Content}} <a href="/auth/{{$.User.Provider}}/login">Sign in again</a>{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
+          <div class="zz-notice zz-notice--reconnect" data-key="turn-{{$.Item.TurnKey $i}}">{{$m.Content}} <a href="/auth/{{$.User.Provider}}/login">Sign in again</a>{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if eq $m.Notice "panel_inputs"}}
-          <div class="zz-notice">{{$m.Content}}{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
+          <div class="zz-notice" data-key="turn-{{$.Item.TurnKey $i}}">{{$m.Content}}{{if $m.Hidden}} (hidden){{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}{{end}}</div>
           {{else if $m.Hidden}}
-          <div class="zz-hidden">
+          <div class="zz-hidden" data-key="turn-{{$.Item.TurnKey $i}}">
             {{/* A comment's GitHub delivery may be unknown: say only what gofer did. */}}
             <span>{{if eq $m.Role "comment"}}Comment hidden in gofer{{else}}Hidden {{if eq $m.Role "agent"}}reply{{else}}message{{end}}{{end}}</span>
             {{template "unhideTurn" (unhideTurn $.Item $i $.ReadOnly)}}
           </div>
           {{else}}
-          <div class="zz-msg zz-msg--{{$m.Role}}">
+          <div class="zz-msg zz-msg--{{$m.Role}}" data-key="turn-{{$.Item.TurnKey $i}}">
             {{if eq $m.Role "agent"}}{{markdown $m.Content}}{{else if eq $m.Role "comment"}}{{template "postedComment" (postedTurn $.Item $m)}}{{else}}{{$m.Content}}{{end}}
             {{if and $.Draft $m.Draft (eq $i $.Draft.Index)}}
             {{with $.Draft.Receipt}}
@@ -170,7 +173,7 @@
             </div>
             {{else}}{{if $.Draft.Editing}}
             {{/* The offered draft's text, to edit. Saving stores it as the draft (worklist.EditDraft) and sends nothing; the selection then shows exactly what Create sends. Only the text is editable: anchors, the pinned revision and the approval are not. */}}
-            <form class="zz-draft-form" id="draft-review" method="post" action="/items/draft-review/edit">
+            {{/* data-key names this draft (its turn and digest), so a background swap never puts a held selection of one draft under another draft's reply: both take the anchor id. A held form the render no longer has (the draft was edited or replaced since) is kept to read, without its id and with its buttons disabled (data-swap-retire, reload.js). */}}<form class="zz-draft-form" id="draft-review" data-key="draft-edit-{{$.Item.TurnKey $i}}-{{$.Draft.Digest}}" data-swap-retire="This draft has changed since this page showed it. Your text stays here to copy, but it cannot be saved: reload to edit the current draft." method="post" action="/items/draft-review/edit">
               <input type="hidden" name="id" value="{{$.Item.ID}}">
               <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
               <input type="hidden" name="digest" value="{{$.Draft.Digest}}">
@@ -204,7 +207,7 @@
             </form>
             {{else}}
             {{/* The offered draft: choose what goes into the pending review. Each checkbox shows the exact text it sends. The server reads the draft itself from the store; the form only names it (msg, digest) and what to leave out. */}}
-            <form class="zz-draft-form" id="draft-review" method="post" action="/items/draft-review/create">
+            <form class="zz-draft-form" id="draft-review" data-key="draft-{{$.Item.TurnKey $i}}-{{$.Draft.Digest}}" data-swap-retire="This draft has changed since you began choosing. Your choices stay here to see, but this copy cannot be sent: use the current draft." method="post" action="/items/draft-review/create">
               <input type="hidden" name="id" value="{{$.Item.ID}}">
               <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
               <input type="hidden" name="digest" value="{{$.Draft.Digest}}">
@@ -261,7 +264,7 @@
           <p class="zz-meta">Ask the assistant about this item &mdash; it can summarize the discussion, draft a review request, or suggest reviewers. It is read-only and never posts to GitHub.{{with .ThreadComment}}{{if .Offered}} To post your own comment on GitHub, choose Send to {{if eq $.Item.Type "pull_request"}}PR{{else}}Issue{{end}} as Comment below the box.{{end}}{{end}}</p>
         {{end}}
         {{if .ReplyPending}}
-        <div class="zz-msg zz-msg--agent zz-pending" role="status"><span class="zz-pending-dot" aria-hidden="true"></span>Working on a reply &mdash; this page updates when it lands.</div>
+        <div class="zz-msg zz-msg--agent zz-pending" data-key="pending" role="status"><span class="zz-pending-dot" aria-hidden="true"></span>Working on a reply &mdash; this page updates when it lands.</div>
         {{end}}
         {{if .HideAllOffered}}
         {{/* The form names the GitHub item shown: the handler hides nothing if another item took this path since. */}}
@@ -353,11 +356,13 @@
       <p class="zz-meta">This item is hidden.{{if .Assistant}} Unhide it to discuss it.{{end}}</p>
       {{else if .ConvEnabled}}
       {{/* Comment mode (threadcomment.go): the mode picker (below the box) sends the box as the owner's comment on GitHub instead of a question for the assistant. The server reads the mode, so it works without script; comment.js hides what the other mode does not use. */}}
-      <form class="zz-chat-form" method="post" action="/items/thread"{{with .ThreadComment}}{{if .Offered}} id="zz-thread-comment" data-repo="{{.Repo}}"{{end}}{{end}}>
+      {{/* data-swap-keep: no background swap replaces the composer (comment.js holds it; the user may be typing). */}}
+      <form class="zz-chat-form" method="post" action="/items/thread"{{with .ThreadComment}}{{if .Offered}} id="zz-thread-comment" data-repo="{{.Repo}}"{{end}}{{end}} data-swap-keep>
         <input type="hidden" name="id" value="{{.Item.ID}}">
+        {{/* The GitHub item this message is written about: a question sent once another item holds this ID is refused (ThreadPost), never added to that item's conversation. */}}<input type="hidden" name="item_key" value="{{itemIdentity .Item}}">
         {{with .ThreadComment}}{{if .Offered}}
-        {{/* The key makes this comment post at most once (comment.go); the item names its destination and the revision Approve PR approves. */}}<input type="hidden" name="key" value="{{.Key}}">
-        <input type="hidden" name="item" value="{{.Item}}">
+        {{/* The key makes this comment post at most once (comment.go); the item names its destination and the revision Approve PR approves. A swap refreshes both, with the Approve PR button and its hint (data-swap-slot), while nothing is typed, so an untouched composer approves the revision the page shows; never on a comment offered back (its key binds that batch, its revision what the user saw). */}}<input type="hidden" name="key" value="{{.Key}}"{{if not .Body}} data-swap-sync{{end}}>
+        <input type="hidden" name="item" value="{{.Item}}"{{if not .Body}} data-swap-sync{{end}}>
         {{end}}{{end}}
         <div class="zz-mention-wrap">
           {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" placeholder="e.g. draft a review request for this PR" aria-label="Message"{{with .ThreadComment}}{{if .Offered}} data-mentions data-review-placeholder="e.g. draft a review request for this PR" data-comment-placeholder="Your comment, posted on GitHub as you"{{end}}{{end}}>{{with .ThreadComment}}{{.Body}}{{end}}</textarea>
@@ -389,11 +394,11 @@
           </label>
           {{end}}
           <button class="btn btn-primary" type="submit" data-comment-post>Send</button>
-          {{with .ThreadComment}}{{if and .Offered .Approve}}{{/* Approve PR (ADR 0012): shown in comment mode while the comment asks for an approval (comment.ApprovalWords; comment.js mirrors it as the user types). */}}<button class="btn" type="submit" name="action" value="approve" data-comment-approve{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}} title="Posts this comment on the pull request, then approves it as you">Approve PR</button>{{end}}{{end}}
+          {{with .ThreadComment}}{{if .Offered}}<span class="zz-swap-slot" data-swap-slot="approve">{{if .Approve}}{{/* Approve PR (ADR 0012): shown in comment mode while the comment asks for an approval (comment.ApprovalWords; comment.js mirrors it as the user types). */}}<button class="btn" type="submit" name="action" value="approve" data-comment-approve{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}} title="Posts this comment on the pull request, then approves it as you">Approve PR</button>{{end}}</span>{{end}}{{end}}
         </div>
         {{with .ThreadComment}}{{if .Offered}}
         <p class="zz-compose-hint" data-comment-only{{if ne .Mode "comment"}} hidden{{end}}>Send posts this on GitHub as you{{with userHandle $.User}} ({{.}}){{end}}, as a comment on this {{if eq $.Item.Type "pull_request"}}pull request{{else}}issue{{end}}, and records it in this conversation; no model is asked. gofer cannot take it back once it is posted.</p>
-        {{if .Approve}}<p class="zz-compose-hint" data-approve-hint{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}}>Approve PR posts this comment, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code> (what gofer last read). Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since; one found pushed to right before the approval keeps the comment and skips the approval. Neither can be taken back from gofer.</p>{{end}}
+        <div class="zz-swap-slot" data-swap-slot="approve-hint">{{if .Approve}}<p class="zz-compose-hint" data-approve-hint{{if not (and (eq .Mode "comment") (approvalWords .Body))}} hidden{{end}}>Approve PR posts this comment, and once it has posted, submits a review approving the pull request as you, at commit <code>{{.Revision.Short}}</code> against <code>{{.Revision.Base}}</code> (what gofer last read). Nothing is posted if it is your own pull request, is no longer open, or has a new commit or base branch since; one found pushed to right before the approval keeps the comment and skips the approval. Neither can be taken back from gofer.</p>{{end}}</div>
         {{/* Without script the hints above never show and the hidden Approve PR never appears: say what Comment does, and offer Approve PR outright (it posts as a comment whatever the picker says; the server checks the words). */}}
         <noscript>
           <p class="zz-compose-hint">With Send to {{if eq $.Item.Type "pull_request"}}PR{{else}}Issue{{end}} as Comment chosen, Send posts the box on GitHub as you{{with userHandle $.User}} ({{.}}){{end}}, as a comment on this {{if eq $.Item.Type "pull_request"}}pull request{{else}}issue{{end}}, and records it in this conversation; no model is asked. gofer cannot take it back once it is posted.</p>
