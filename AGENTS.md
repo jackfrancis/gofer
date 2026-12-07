@@ -64,6 +64,7 @@ internal/llm/        LLM ranking / converse (workload-only)
 internal/markdown/   render + sanitize assistant Markdown
 internal/comment/    bulk comment (from the radar, or one item's thread): post the user's comment with the write grant, and approve after it (Approve PR); @ suggestions; create a pending review from a confirmed draft (web tier, ADR 0009, ADR 0010, ADR 0012, ADR 0013); Add Work's read of one item (Finder)
 internal/ghcomment/  the web tier's only GitHub client: public check, post a comment, list assignees, read one issue (Add Work), create a pending review, approve a pull request
+internal/k8sorg/     Kubernetes org membership: parse kubernetes/org's org.yaml; the web tier's daily roster (ADR 0014)
 internal/metrics/    Prometheus metrics
 Dockerfile           web-tier image
 Dockerfile.runtime   agent-runtime image (AEI launches it per run)
@@ -1078,6 +1079,27 @@ Wired on the web-tier side; they define what a runtime must respect:
   writes back (projection does not bound the field). The worklist and Discuss pages
   load `avatar.js` whatever the viewer's provider; other views only for a header
   avatar.
+- Kubernetes org membership (ADR 0014, `internal/k8sorg`): with `K8S_MEMBERSHIP` on
+  (the default; `false` turns it off, and a `Config` built in a test has it off) the
+  web tier keeps a roster of the `kubernetes` and `kubernetes-sigs` members
+  (`k8sorg.Roster`), read anonymously from `raw.githubusercontent.com/kubernetes/org`
+  (`config/<org>/org.yaml`, peribolos's config, which lists hidden members too) at
+  startup and every 24h, conditionally, no redirects, in memory only. `k8sorg.Parse`
+  reads only the top-level `admins`/`members` block lists and refuses anything else
+  there; a failed read or parse keeps the list held, and nothing is marked before a
+  first read. Never judge membership from `author_association` or the org members
+  API: both hide a private membership from a reader outside the org. A member's
+  login (an item's author, the header, the author filter) starts with a `zz-helm`
+  span (the `helm` template over `Handler.helm`, a per-handler template function;
+  `funcs` holds a nil stand-in for templates parsed without a handler), kubernetes
+  over kubernetes-sigs (lighter); `avatar.js` puts the avatar inside it, and without
+  an avatar it shows alone. The mark is computed at render, never stored. Discuss
+  gets the opener in the item context (`opened by:`) and the discussion (with
+  GitHub's `author_association` for the opener and each commenter, only values GitHub
+  defines, `github.association`), and the `k8s_org_membership` tool
+  (`internal/agent/k8stools.go`), which reads the same files through the public-only
+  client once per run (`github.Client.FileBytes`) and calls an unreadable org
+  unknown, never "not a member".
 - GitHub labels render in their own colors on the radar. The CSP allows no inline
   style, so a label carries a `ghl-<hex>` class and the page links `/labels.css?c=…`
   (`internal/webui/labels.go`), a stylesheet generated from the query alone. Colors

@@ -359,6 +359,13 @@ func turnToAnswer(item worklist.WorkItem, key string) (worklist.Message, string,
 // frame; the github client has already bounded its size.
 func formatDiscussion(d github.Discussion) string {
 	var b strings.Builder
+	if d.Author != "" {
+		fmt.Fprintf(&b, "Opened by: %s", d.Author)
+		if d.AuthorAssociation != "" {
+			fmt.Fprintf(&b, " (GitHub author_association on this repository: %s)", d.AuthorAssociation)
+		}
+		b.WriteString("\n\n")
+	}
 	if d.Body != "" {
 		fmt.Fprintf(&b, "Description:\n%s\n", d.Body)
 	}
@@ -394,7 +401,11 @@ func formatDiscussion(d github.Discussion) string {
 	if len(d.Comments) > 0 {
 		fmt.Fprintf(&b, "\nDiscussion (%d most recent comments):\n", len(d.Comments))
 		for _, c := range d.Comments {
-			fmt.Fprintf(&b, "- %s: %s\n", commentAuthor(c.Author), c.Body)
+			who := commentAuthor(c.Author)
+			if c.Association != "" {
+				who += " (" + c.Association + ")"
+			}
+			fmt.Fprintf(&b, "- %s: %s\n", who, c.Body)
 		}
 	}
 	return b.String()

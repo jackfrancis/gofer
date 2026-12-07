@@ -389,6 +389,11 @@ func itemContext(item worklist.WorkItem, now time.Time) string {
 	}
 	fmt.Fprintf(&b, "type: %s\ntitle: %s\nstate: %s\nurl: %s",
 		item.Type, item.GitHub.Title, item.GitHub.State, item.GitHub.URL)
+	if a := item.GitHub.Author; a != "" {
+		// Who opened it, so a question about the author (are they a Kubernetes org
+		// member?) names a login without the model inferring one from the text.
+		fmt.Fprintf(&b, "\nopened by: @%s", dataLine(a))
+	}
 	b.WriteString("\n\n" + rankingPreamble + "\n<<<\n" + rankingContext(item, now) + ">>>")
 	return b.String()
 }

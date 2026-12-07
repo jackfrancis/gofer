@@ -171,6 +171,7 @@ type Handler struct {
 	keySecret   [32]byte      // binds a comment form key to its account (comment.go)
 	now         func() time.Time
 	background  func(func()) // runs work off the request (refreshAfterPost); tests run it inline
+	members     Memberships  // nil: no Kubernetes membership mark (membership.go)
 }
 
 // New builds the UI handler. The embedded templates are parsed once; a parse
@@ -180,9 +181,7 @@ type Handler struct {
 // default first (options[0]); the thread offers a picker over them and, for any
 // non-default option, a "2nd opinion" review.
 func New(sessions Sessions, store worklist.Store, pipeline Pipeline, providers Providers, convEnabled bool, options []ModelOption) *Handler {
-	tmpl := template.Must(template.New("webui").Funcs(funcs).ParseFS(templatesFS, "templates/*.html"))
 	h := &Handler{
-		tmpl:        tmpl,
 		sessions:    sessions,
 		store:       store,
 		pipeline:    pipeline,
@@ -194,6 +193,8 @@ func New(sessions Sessions, store worklist.Store, pipeline Pipeline, providers P
 		now:         time.Now,
 		background:  func(f func()) { go f() },
 	}
+	// The membership mark reads the roster this handler is given (UseMemberships).
+	h.tmpl = template.Must(template.New("webui").Funcs(funcs).Funcs(template.FuncMap{"helm": h.helm}).ParseFS(templatesFS, "templates/*.html"))
 	if rc, ok := providers.(Reconnector); ok {
 		h.reconnect = rc
 	}
@@ -2017,6 +2018,9 @@ var funcs = template.FuncMap{
 	"userHandle":   userHandle,
 	"avatarURL":    avatarURL,
 	"authorAvatar": authorAvatarURL,
+	// helm is per handler (Handler.helm, over its roster); this stands in where the
+	// templates are parsed without one.
+	"helm": func(string) *helmView { return nil },
 }
 
 // AvatarOrigin serves GitHub avatars. It is the one third-party origin the page

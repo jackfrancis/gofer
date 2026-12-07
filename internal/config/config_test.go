@@ -405,3 +405,28 @@ func TestLoadAgentOrigin(t *testing.T) {
 		})
 	}
 }
+
+// K8S_MEMBERSHIP is on unless set false; a bad value fails startup.
+func TestLoadK8sMembership(t *testing.T) {
+	base := func(t *testing.T) {
+		t.Setenv("SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+		t.Setenv("DATA_DIR", "")
+		t.Setenv("MINT_PUBLIC_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	}
+	for v, want := range map[string]bool{"": true, "true": true, "false": false, "0": false} {
+		base(t)
+		t.Setenv("K8S_MEMBERSHIP", v)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("%q: %v", v, err)
+		}
+		if cfg.K8sMembership != want {
+			t.Errorf("%q: K8sMembership = %v, want %v", v, cfg.K8sMembership, want)
+		}
+	}
+	base(t)
+	t.Setenv("K8S_MEMBERSHIP", "sometimes")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "K8S_MEMBERSHIP must be true or false") {
+		t.Fatalf("bad value: %v", err)
+	}
+}

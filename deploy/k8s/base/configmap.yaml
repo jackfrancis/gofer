@@ -44,6 +44,11 @@ data:
   # on the live ConfigMap and restart gofer-0, and only once the cluster's AEI
   # contains provider failures (AEI archive-plan item 11), since scheduled runs
   # dispatch with nobody watching.
+  # K8S_MEMBERSHIP (on unless "false") puts a helm around the avatar of every
+  # kubernetes / kubernetes-sigs org member on the radar: the web tier reads
+  # kubernetes/org's config/<org>/org.yaml anonymously from
+  # raw.githubusercontent.com once a day (ADR 0014). Set "false" on the live
+  # ConfigMap, then restart gofer-0, to make no such request.
   # false because the dev port-forward is plain http; set true behind TLS.
   COOKIE_SECURE: "false"
   # Binds a run credential to gofer's agent plane; a runtime's token must carry this
