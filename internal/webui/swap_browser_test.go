@@ -89,6 +89,8 @@ type swapScenario struct {
 	status string
 	// itemRefresh offers each item's own refresh button (ItemRefresher).
 	itemRefresh bool
+	// then, when set, is a third render, served after a second T.next().
+	then *browserPage
 }
 
 // swapHarness is the scenario script's prologue. Results go on <html>, which no
@@ -224,7 +226,10 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		out := strings.Replace(rec.Body.String(), `data-idle-poll-secs="30"`, `data-idle-poll-secs="`+idle+`"`, 1)
 		return []byte(strings.Replace(out, "</body>", `<script src="/test/scenario.js"></script></body>`, 1))
 	}
-	pages := [2][]byte{render(sc.before, 1), render(sc.after, 2)}
+	pages := [][]byte{render(sc.before, 1), render(sc.after, 2)}
+	if sc.then != nil {
+		pages = append(pages, render(*sc.then, 3))
+	}
 	onReload := sc.onReload
 	if onReload == "" {
 		onReload = noReload
@@ -282,7 +287,9 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	})
 	mux.HandleFunc("GET /test/next", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		version = 2
+		if version < len(pages) {
+			version++
+		}
 		mu.Unlock()
 	})
 	mux.HandleFunc("GET /test/scenario.js", func(w http.ResponseWriter, r *http.Request) {
@@ -808,6 +815,12 @@ func TestThreadSwapInBrowser(t *testing.T) {
 		}}}
 	}
 
+	// The first draft, claimed by a confirmation in another tab (its receipt shows in
+	// place of the selection), then released when that confirmation sent nothing.
+	claimed := drafted(false, false)
+	claimed.items[0].Thread[3].DraftReceipt = &worklist.DraftReceipt{State: worklist.DraftCreating, At: now}
+	released := drafted(false, false)
+
 	// The item awaits a refresh (after Unhide), so the thread watches one, while its
 	// reply poll swaps every few seconds.
 	awaiting := item(false)
@@ -925,6 +938,34 @@ T.expect("only the current draft's form is the anchor", T.all('[id="draft-review
 T.expect("the page is never loaded again", T.same());
 `,
 	}, {
+		name:      "a held selection of a draft offered again is put back in service",
+		before:    drafted(false, false),
+		after:     claimed,
+		then:      &released,
+		thread:    draftItemID,
+		commenter: &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}},
+		js: `
+var formA = T.q('form[action="/items/draft-review/create"]');
+var cb = formA.querySelector("input[type=checkbox]");
+cb.checked = !cb.checked;
+cb.dispatchEvent(new Event("change", { bubbles: true }));
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the claim's receipt is swapped in", ok && !!T.q(".zz-draft-receipt"));
+T.expect("meanwhile the held selection is retired", formA.isConnected && formA.hasAttribute("data-swap-retired") && !formA.hasAttribute("id"));
+await T.next();
+var n = T.swaps();
+for (var i = 0; i < 10 && (T.swaps() === n || T.q(".zz-draft-receipt")); i++) {
+  await T.swapped(5000);
+}
+T.expect("the receipt is gone once the claim is released", !T.q(".zz-draft-receipt"));
+T.expect("the selection is back in service", formA.isConnected && !formA.hasAttribute("data-swap-retired") && formA.getAttribute("id") === "draft-review" && !formA.querySelector("[data-swap-note]"));
+T.expect("its buttons can be used again", Array.prototype.every.call(formA.querySelectorAll("button[type=submit]"), function (b) { return !b.disabled; }));
+T.expect("it keeps what the user chose", cb.isConnected && formA.contains(cb) && cb.checked !== cb.defaultChecked);
+T.expect("exactly one selection is offered", T.all('form[action="/items/draft-review/create"]').length === 1 && T.all('[id="draft-review"]').length === 1);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
 		name:      "a held selection of a draft edited since is kept to see, not to send",
 		before:    drafted(false, false),
 		after:     drafted(false, true),
@@ -963,6 +1004,20 @@ T.expect("nothing of the other item's render is swapped in", T.swaps() === 0 && 
 T.expect("the unsent text stays where it was written", box.isConnected && box.value === "about the pull request");
 T.expect("the composer still names the item it was written about", T.q("input[name=item_key]").value === "` + worklist.Identity(item(false)[0]) + `");
 `,
+	}, {
+		name:   "another account's render loads at once, even over unsent text",
+		before: pending,
+		after:  browserPage{items: other, user: "u2"},
+		thread: id,
+		js: `
+var box = T.q("textarea[name=content]");
+box.value = "about the pull request";
+box.dispatchEvent(new Event("input", { bubbles: true }));
+await T.next();
+await T.wait(12000);
+T.expect("the page reloads at once", false);
+`,
+		onReload: `T.expect("the reloaded page is the other account's", document.body.getAttribute("data-account") === "u2");`,
 	}, {
 		name:   "another item at the thread's address loads in full once nothing is held",
 		before: pending,

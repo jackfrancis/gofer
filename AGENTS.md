@@ -1015,12 +1015,17 @@ Wired on the web-tier side; they define what a runtime must respect:
   destination (body `data-thread-item`: `worklist.Identity` and repository#number),
   is never morphed in: it reloads once nothing is held, and a question the old page
   sends meanwhile is refused (the composer's `item_key`, checked by `ThreadPost`
-  inside the append, 409 with the text offered back to copy), never added to the
-  other item's conversation. A held element the render no longer has that is marked
+  inside the append, before the read-only check, so a hidden replacement refuses it
+  the same way: 409 with the text offered back to copy), never added to the other
+  item's conversation. Another signed-in account's render is checked before any of
+  this and reloads at once, whatever is held; a render naming no account (signed
+  out) is only another view. A held element the render no longer has that is marked
   `data-swap-retire` (the offered draft's forms: the draft was edited or replaced
   since) is kept to read, but loses its id and its buttons are disabled under the
   attribute's note, so only the current draft's form is `#draft-review` and can be
-  sent. A swap's read marks no reply read (the read cursor, above), and
+  sent; once the render offers that same form again (the same key: a confirmation in
+  another tab released its claim), it is put back in service with what the user
+  chose (`unretire`). A swap's read marks no reply read (the read cursor, above), and
   copy.js wires a swap's new Copy buttons; a thread whose item went renders the
   radar, another view, so it reloads. With no refresh watched, a thread checks
   locally each second whether what a swap kept was let go (`catchUp`). The

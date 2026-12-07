@@ -1693,14 +1693,16 @@ func threadReadOnly(it worklist.WorkItem) bool {
 }
 
 // appendTurnIf is appendTurn, appending only if ok (when set) accepts the item as
-// stored, inside the same update.
+// stored, inside the same update. ok sees the stored item before the read-only check,
+// so it learns what is at the ID even when nothing may be added (ThreadPost tells a
+// replacement item, hidden or not, from the one its message was written about).
 func (h *Handler) appendTurnIf(ctx context.Context, ownerID, id string, msg worklist.Message, ok func(worklist.WorkItem) bool) bool {
 	found := false
 	err := h.store.Update(ctx, ownerID, func(current []worklist.WorkItem) ([]worklist.WorkItem, error) {
 		found = false
 		for i := range current {
 			if current[i].ID == id {
-				if threadReadOnly(current[i]) || (ok != nil && !ok(current[i])) {
+				if (ok != nil && !ok(current[i])) || threadReadOnly(current[i]) {
 					return nil, nil
 				}
 				current[i].Thread = append(current[i].Thread, msg)

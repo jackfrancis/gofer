@@ -359,6 +359,14 @@
   // reload waits while the user holds anything, and the server refuses a question sent
   // meanwhile (ThreadPost's item_key).
   function shellOf(doc) {
+    // Another signed-in account first: whatever else changed, nothing on this page is
+    // theirs, so no held reload may keep it on screen under their session. A render
+    // naming no account (signed out, the sign-in page) is only another view, whose
+    // reload waits for the user to let go of what they wrote.
+    var account = doc.body ? doc.body.getAttribute("data-account") || "" : "";
+    if (account && account !== (document.body.getAttribute("data-account") || "")) {
+      return "account";
+    }
     if (!doc.body || doc.body.getAttribute("data-view") !== view) {
       return "reload";
     }
@@ -667,7 +675,7 @@
     if (h.hasAttribute("data-swap-keep")) {
       syncKept(h, n);
     }
-    return keep(h);
+    return keep(unretire(h, n));
   }
   // syncChildren makes oldP's children those of newP, reusing old elements only where
   // something in them is held, and keeping a held element the new render no longer has
@@ -771,8 +779,32 @@
     var note = document.createElement("p");
     note.className = "zz-stalled";
     note.setAttribute("role", "status");
+    note.setAttribute("data-swap-note", "");
     note.textContent = why;
     h.insertBefore(note, h.firstChild);
+    return h;
+  }
+  // unretire puts a retired element back in service once the render has it again (n,
+  // the same key: a draft whose confirmation in another tab was released, say, is
+  // offered again): its id comes back and its buttons take the render's state, the
+  // note goes, and what the user chose in it stays.
+  function unretire(h, n) {
+    if (!h.hasAttribute("data-swap-retired")) {
+      return h;
+    }
+    h.removeAttribute("data-swap-retired");
+    var id = n.getAttribute("id");
+    if (id) {
+      h.setAttribute("id", id);
+    }
+    Array.prototype.forEach.call(h.querySelectorAll("[data-swap-note]"), function (x) {
+      x.remove();
+    });
+    var sel = 'button, input[type="submit"]';
+    var from = n.querySelectorAll(sel);
+    Array.prototype.forEach.call(h.querySelectorAll(sel), function (b, i) {
+      b.disabled = i < from.length ? from[i].hasAttribute("disabled") : false;
+    });
     return h;
   }
   // place puts result in oldP in order. What is dropped goes first, so an element kept
@@ -802,7 +834,7 @@
       return isHeld(o) ? keep(o) : o;
     }
     if (isHeld(o)) {
-      return keep(o);
+      return keep(unretire(o, n));
     }
     if (!holdsWithin(o)) {
       return adopt(n);

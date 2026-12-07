@@ -201,6 +201,17 @@ func TestThreadPostRefusesAnotherItem(t *testing.T) {
 		t.Fatalf("the question was added to the other item's conversation: %d turns", len(got.Thread))
 	}
 
+	// A replacement the owner hid is still another item: the message comes back too,
+	// not a redirect that drops it.
+	hiddenStore := worklist.NewMemoryStore()
+	hiddenLow := low
+	hiddenLow.Meta.HiddenAt = readNow
+	hiddenStore.Seed("u1", high, hiddenLow)
+	rec = postThread(readHandler(hiddenStore), url.Values{"id": {low.ID}, "content": {"Is it safe?"}, "item_key": {worklist.Identity(written)}})
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "Is it safe?") {
+		t.Fatalf("hidden replacement: status %d, body:\n%s", rec.Code, rec.Body.String())
+	}
+
 	for i, key := range []string{worklist.Identity(low), ""} {
 		if rec := postThread(h, url.Values{"id": {low.ID}, "content": {"Is it safe?"}, "item_key": {key}}); rec.Code != http.StatusSeeOther {
 			t.Fatalf("item_key %q: status %d", key, rec.Code)
