@@ -127,6 +127,10 @@ func TestThreadSwapMarkup(t *testing.T) {
 		// while the composer is untouched.
 		`<input type="hidden" name="item" value="" data-swap-sync>`,
 		`<span class="zz-swap-slot" data-swap-slot="approve"></span>`,
+		// The item the page is about: a swap never morphs another item's thread into
+		// it, and a question sent once another holds the ID is refused.
+		`data-thread-item="` + worklist.Identity(low) + ` o/r#2"`,
+		`<input type="hidden" name="item_key" value="` + worklist.Identity(low) + `">`,
 		`<div class="zz-swap-slot" data-swap-slot="approve-hint"></div>`,
 	} {
 		if !strings.Contains(out, want) {
@@ -172,6 +176,37 @@ func TestThreadSwapScripts(t *testing.T) {
 			if !strings.Contains(src, want) {
 				t.Errorf("%s lacks %s", name, want)
 			}
+		}
+	}
+}
+
+// A question names the GitHub item it was written about (item_key): sent once another
+// item holds the thread's ID, it is refused and offered back to copy, never added to
+// the other item's conversation. The same item, or a page from before the field, posts.
+func TestThreadPostRefusesAnotherItem(t *testing.T) {
+	high, low := readFixture()
+	low.GitHub.IssueID = 200
+	store := worklist.NewMemoryStore()
+	store.Seed("u1", high, low)
+	h := readHandler(store)
+	before := len(low.Thread)
+
+	written := low
+	written.GitHub.IssueID = 100 // the item on screen when the message was written
+	rec := postThread(h, url.Values{"id": {low.ID}, "content": {"Is it safe?"}, "item_key": {worklist.Identity(written)}})
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "Is it safe?") || !strings.Contains(rec.Body.String(), "did not send it") {
+		t.Fatalf("another item: status %d, body:\n%s", rec.Code, rec.Body.String())
+	}
+	if got := stored(t, store, low.ID); len(got.Thread) != before {
+		t.Fatalf("the question was added to the other item's conversation: %d turns", len(got.Thread))
+	}
+
+	for i, key := range []string{worklist.Identity(low), ""} {
+		if rec := postThread(h, url.Values{"id": {low.ID}, "content": {"Is it safe?"}, "item_key": {key}}); rec.Code != http.StatusSeeOther {
+			t.Fatalf("item_key %q: status %d", key, rec.Code)
+		}
+		if got := stored(t, store, low.ID); len(got.Thread) != before+i+1 {
+			t.Fatalf("item_key %q: %d turns, want %d", key, len(got.Thread), before+i+1)
 		}
 	}
 }

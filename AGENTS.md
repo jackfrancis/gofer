@@ -1008,14 +1008,26 @@ Wired on the web-tier side; they define what a runtime must respect:
   the composer is an island (its comment key and its `item` field, the revision
   Approve PR approves, `data-swap-sync`, and Approve PR and its hint
   `data-swap-slot`, so an untouched composer approves the revision the page shows,
-  or offers no approval once gofer vouches for none; none of it on a comment offered
-  back, and once the user typed the composer keeps the revision they saw; comment.js
-  looks the button up when it uses it), a swap's read marks no reply read (the read cursor, above), and
+  or offers no approval once gofer vouches for none, even while its empty box has
+  the focus (`keepFor`); none of it on a comment offered back, and once the user
+  typed the composer keeps the revision they saw; comment.js looks the button up
+  when it uses it). A render whose item is another GitHub item, or names another
+  destination (body `data-thread-item`: `worklist.Identity` and repository#number),
+  is never morphed in: it reloads once nothing is held, and a question the old page
+  sends meanwhile is refused (the composer's `item_key`, checked by `ThreadPost`
+  inside the append, 409 with the text offered back to copy), never added to the
+  other item's conversation. A held element the render no longer has that is marked
+  `data-swap-retire` (the offered draft's forms: the draft was edited or replaced
+  since) is kept to read, but loses its id and its buttons are disabled under the
+  attribute's note, so only the current draft's form is `#draft-review` and can be
+  sent. A swap's read marks no reply read (the read cursor, above), and
   copy.js wires a swap's new Copy buttons; a thread whose item went renders the
   radar, another view, so it reloads. With no refresh watched, a thread checks
   locally each second whether what a swap kept was let go (`catchUp`). The
   refresh-status poll keeps its own timer (`statusTimer`): a swap, which the reply
-  poll asks for every few seconds, never puts off a status check already due. A thread
+  poll asks for every few seconds, never puts off a status check already due, and a
+  status answer asked for under a render a swap has since replaced is dropped
+  (`renders`), so a late answer cannot disable buttons the newer render freed. A thread
   scenario in `swap_browser_test.go` (`swapScenario.thread`) renders it with the
   real handler. Elsewhere (no DOMParser) the update is a full reload, held while a
   `<details>` menu is open, a form control has focus, items are checked or a control

@@ -159,7 +159,7 @@ func TestRadarSwapScripts(t *testing.T) {
 		// A section the render left out keeps only its held rows.
 		`prune(o);`,
 		// Each row a pruned section keeps is tracked on its own.
-		"} else if (isHeld(c)) {\n        keep(c);",
+		"} else if (isHeld(c)) {\n        retire(keep(c));",
 		// The body (account, bulk selection) describes the render on screen.
 		`syncAttrs(document.body, doc.body);`,
 		// Catch up as soon as anything held is released.

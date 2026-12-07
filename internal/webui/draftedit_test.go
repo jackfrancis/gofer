@@ -52,13 +52,13 @@ func TestThreadOffersDraftEditing(t *testing.T) {
 	page, _ := threadPage(t, h)
 	// The anchor id, and a key naming this draft (its turn and digest), so a background
 	// swap never puts a held selection of one draft under another's reply.
-	if !strings.Contains(page, `id="draft-review" data-key="draft-a-`+th[3].Draft.Digest()+`" method="post" action="/items/draft-review/create"`) || !strings.Contains(page, `<input type="hidden" name="sel" value="1">`) ||
+	if !strings.Contains(page, `id="draft-review" data-key="draft-a-`+th[3].Draft.Digest()+`" data-swap-retire=`) || !strings.Contains(page, `method="post" action="/items/draft-review/create"`) || !strings.Contains(page, `<input type="hidden" name="sel" value="1">`) ||
 		!strings.Contains(page, `formmethod="get" formaction="/items/thread#draft-review" name="edit_draft" value="1"`) {
 		t.Fatalf("the selection offers no edit:\n%s", page)
 	}
 	page = threadWith(t, h, url.Values{"msg": {"a"}, "digest": {th[3].Draft.Digest()}, "edit_draft": {"1"}})
 	for _, want := range []string{
-		`data-key="draft-edit-a-` + th[3].Draft.Digest() + `" method="post" action="/items/draft-review/edit"`, `name="msg" value="a"`, `name="digest" value="` + th[3].Draft.Digest() + `"`,
+		`data-key="draft-edit-a-` + th[3].Draft.Digest() + `" data-swap-retire=`, `method="post" action="/items/draft-review/edit"`, `name="msg" value="a"`, `name="digest" value="` + th[3].Draft.Digest() + `"`,
 		`name="body-0" rows="4" maxlength="4096">Rename x.</textarea>`, `name="body-1" rows="4" maxlength="4096">Why remove this?</textarea>`,
 		`name="summary-text" rows="4" maxlength="8192">- Add a test.</textarea>`, "Save edits", "not edited",
 	} {

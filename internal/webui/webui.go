@@ -374,6 +374,7 @@ type pageData struct {
 	NotGitHubAccount         bool                      // the error view's user signed in with another provider: gofer has no GitHub work to fetch for them
 	GitHubSignIn             string                    // with NotGitHubAccount: GitHub's sign-in link when that provider is enabled, else empty
 	RetryURL                 string                    // where the error view's "Try again" goes; empty = the radar
+	Unsent                   string                    // the error view: a message the user wrote that was not sent, to copy
 	SignInRequired           bool                      // gofer holds no usable credential: prompt the user to sign in again
 	Projects                 []ProjectOption           // the project filter's checklist, by name (worklist view)
 	ProjectsFiltered         bool                      // some project is deselected: Items is a subset of the radar
@@ -800,8 +801,22 @@ func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 	// stored thread; the message never rides the run's environment. The append is
 	// atomic, so a run's reply landing at the same moment is not lost.
 	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleUser, Content: content, At: h.now().UTC(), Effort: turnEffort(opt, r.FormValue("effort"))}
-	if h.appendTurn(r.Context(), user.ID, id, msg) {
+	// The composer names the GitHub item it was written about (item_key): once another
+	// item holds this ID (a path GitHub reused, say), the question is about an item no
+	// longer here, so it is refused, never added to the other item's conversation. A
+	// page from before the field sends none.
+	want, other := r.FormValue("item_key"), false
+	sameItem := func(it worklist.WorkItem) bool {
+		other = want != "" && worklist.Identity(it) != want
+		return !other
+	}
+	if h.appendTurnIf(r.Context(), user.ID, id, msg, sameItem) {
 		_ = h.pipeline.Converse(r.Context(), user.ID, worklist.TurnRef{Item: id, Turn: msg.ID}, opt.Endpoint, opt.Model)
+	} else if other {
+		h.render(w, http.StatusConflict, pageData{View: "error", User: user, Unsent: content,
+			Failure: "This address now holds another GitHub item than the one your message was about, so gofer did not send it. Open the thread again to see what is here now.",
+			RetryURL: "/items/thread?id=" + url.QueryEscape(id) + threadEnd})
+		return
 	}
 	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 }

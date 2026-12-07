@@ -145,6 +145,10 @@
   // until the reply landed.
   var statusTimer = 0, statusDue = 0;
   var stopped = false; // data-stop-idle: the refresh this page watched for gave up
+  // renders counts the renders swapped in: a status answer asked for under an earlier
+  // one is dropped, since the render now on screen (and what it watches) is newer
+  // than the question, and a late answer must not disable the buttons it freed.
+  var renders = 0;
   function leave() {
     leaving = true;
     clearTimeout(timer);
@@ -348,9 +352,17 @@
   // view again, for the same account, loading the same scripts), "account" (another
   // account's page: reload now), or "reload" (another view, such as the radar a thread
   // whose item went redirects to, or other scripts: commenting connected or
-  // disconnected meanwhile; a full reload starts the right ones).
+  // disconnected meanwhile; a full reload starts the right ones). A thread whose
+  // address now holds another GitHub item, or names another destination
+  // (data-thread-item), is never morphed into: the composer's unsent text was written
+  // about the item on screen, and would appear under the other one's header. The
+  // reload waits while the user holds anything, and the server refuses a question sent
+  // meanwhile (ThreadPost's item_key).
   function shellOf(doc) {
     if (!doc.body || doc.body.getAttribute("data-view") !== view) {
+      return "reload";
+    }
+    if ((doc.body.getAttribute("data-thread-item") || "") !== (document.body.getAttribute("data-thread-item") || "")) {
       return "reload";
     }
     if ((doc.body.getAttribute("data-account") || "") !== (document.body.getAttribute("data-account") || "")) {
@@ -472,6 +484,7 @@
       }
     });
     heldBack = kept.length ? kept : null;
+    renders++;
     holding = [];
     islands = [];
     moving = [];
@@ -636,16 +649,25 @@
   function adopt(n) {
     var h = heldFor(n);
     if (h) {
-      return keep(h);
+      return keepFor(h, n);
     }
     var a = document.adoptNode(n);
     Array.prototype.forEach.call(a.querySelectorAll("[data-swap-held]"), function (m) {
       var held = heldFor(m);
       if (held) {
-        m.parentNode.replaceChild(keep(held), m);
+        m.parentNode.replaceChild(keepFor(held, m), m);
       }
     });
     return a;
+  }
+  // keepFor keeps the held element h in place of the render's n. A held island (the
+  // composer, held because its empty box has the focus) still takes what an untouched
+  // island takes from the render (syncKept).
+  function keepFor(h, n) {
+    if (h.hasAttribute("data-swap-keep")) {
+      syncKept(h, n);
+    }
+    return keep(h);
   }
   // syncChildren makes oldP's children those of newP, reusing old elements only where
   // something in them is held, and keeping a held element the new render no longer has
@@ -704,7 +726,7 @@
         return; // an island the new render has no place for goes with it
       }
       if (isHeld(o)) {
-        keep(o);
+        retire(keep(o));
       } else {
         prune(o); // keeps (and tracks) each held element inside, not o itself
       }
@@ -724,11 +746,34 @@
       if (!within(c, holding)) {
         o.removeChild(c);
       } else if (isHeld(c)) {
-        keep(c);
+        retire(keep(c));
       } else {
         prune(c);
       }
     });
+  }
+  // retire marks a held element the new render no longer has, if it says it must be
+  // (data-swap-retire, the offered draft's forms): what the user chose stays to see,
+  // but it loses its anchor id and its submit buttons are disabled, under a note (the
+  // attribute's text), so only the current draft's form can be sent, or reached by
+  // #draft-review. A selection of a draft edited or replaced since would only be
+  // refused.
+  function retire(h) {
+    var why = h.getAttribute("data-swap-retire");
+    if (why === null || h.hasAttribute("data-swap-retired")) {
+      return h;
+    }
+    h.setAttribute("data-swap-retired", "");
+    h.removeAttribute("id");
+    Array.prototype.forEach.call(h.querySelectorAll('button, input[type="submit"]'), function (b) {
+      b.disabled = true;
+    });
+    var note = document.createElement("p");
+    note.className = "zz-stalled";
+    note.setAttribute("role", "status");
+    note.textContent = why;
+    h.insertBefore(note, h.firstChild);
+    return h;
   }
   // place puts result in oldP in order. What is dropped goes first, so an element kept
   // in its old order is never moved (a move loses focus); only new ones are inserted.
@@ -754,7 +799,7 @@
     }
     if (o.hasAttribute("data-swap-keep")) {
       syncKept(o, n);
-      return o;
+      return isHeld(o) ? keep(o) : o;
     }
     if (isHeld(o)) {
       return keep(o);
@@ -960,9 +1005,14 @@
       statusTimer = setTimeout(check, 250);
       return;
     }
+    var asked = renders;
     fetch("/items/refresh-status?done=" + encodeURIComponent(done), { credentials: "same-origin", cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (s) {
+        if (asked !== renders || leaving) {
+          schedule(); // asked under a render since replaced: its answer is stale
+          return;
+        }
         // The status shows at once, even when the reload must wait for the user's
         // unsaved input: a run that ended stops spinning and frees the buttons.
         active = !!s.active;

@@ -15,7 +15,7 @@
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
 </head>
-<body data-view="{{.View}}"{{with .User}} data-account="{{.ID}}"{{end}}{{if eq .View "worklist"}} data-scope="{{template "scopeSig" .}}"{{end}}>
+<body data-view="{{.View}}"{{with .User}} data-account="{{.ID}}"{{end}}{{if eq .View "worklist"}} data-scope="{{template "scopeSig" .}}"{{end}}{{if eq .View "thread"}} data-thread-item="{{itemIdentity .Item}} {{.Item.GitHub.Repo}}#{{.Item.GitHub.Number}}"{{end}}>
   <div class="zz-container">
     <header class="zz-header">
       <span class="zz-brand">gofer</span>
@@ -61,6 +61,8 @@
         <h1>Something went wrong</h1>
         {{if .Failure}}
         <p>{{.Failure}}</p>
+        {{with .Unsent}}<p>Your message, not sent:</p>
+        <pre class="zz-error-detail">{{.}}</pre>{{end}}
         {{else if .Message}}
         <p>We couldn't finish discovering your work:</p>
         <p class="zz-error-detail">{{.Message}}</p>
@@ -171,7 +173,7 @@
             </div>
             {{else}}{{if $.Draft.Editing}}
             {{/* The offered draft's text, to edit. Saving stores it as the draft (worklist.EditDraft) and sends nothing; the selection then shows exactly what Create sends. Only the text is editable: anchors, the pinned revision and the approval are not. */}}
-            {{/* data-key names this draft (its turn and digest), so a background swap never puts a held selection of one draft under another draft's reply: both take the anchor id. */}}<form class="zz-draft-form" id="draft-review" data-key="draft-edit-{{$.Item.TurnKey $i}}-{{$.Draft.Digest}}" method="post" action="/items/draft-review/edit">
+            {{/* data-key names this draft (its turn and digest), so a background swap never puts a held selection of one draft under another draft's reply: both take the anchor id. A held form the render no longer has (the draft was edited or replaced since) is kept to read, without its id and with its buttons disabled (data-swap-retire, reload.js). */}}<form class="zz-draft-form" id="draft-review" data-key="draft-edit-{{$.Item.TurnKey $i}}-{{$.Draft.Digest}}" data-swap-retire="This draft has changed since this page showed it. Your text stays here to copy, but it cannot be saved: reload to edit the current draft." method="post" action="/items/draft-review/edit">
               <input type="hidden" name="id" value="{{$.Item.ID}}">
               <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
               <input type="hidden" name="digest" value="{{$.Draft.Digest}}">
@@ -205,7 +207,7 @@
             </form>
             {{else}}
             {{/* The offered draft: choose what goes into the pending review. Each checkbox shows the exact text it sends. The server reads the draft itself from the store; the form only names it (msg, digest) and what to leave out. */}}
-            <form class="zz-draft-form" id="draft-review" data-key="draft-{{$.Item.TurnKey $i}}-{{$.Draft.Digest}}" method="post" action="/items/draft-review/create">
+            <form class="zz-draft-form" id="draft-review" data-key="draft-{{$.Item.TurnKey $i}}-{{$.Draft.Digest}}" data-swap-retire="This draft has changed since you began choosing. Your choices stay here to see, but this copy cannot be sent: use the current draft." method="post" action="/items/draft-review/create">
               <input type="hidden" name="id" value="{{$.Item.ID}}">
               <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
               <input type="hidden" name="digest" value="{{$.Draft.Digest}}">
@@ -357,6 +359,7 @@
       {{/* data-swap-keep: no background swap replaces the composer (comment.js holds it; the user may be typing). */}}
       <form class="zz-chat-form" method="post" action="/items/thread"{{with .ThreadComment}}{{if .Offered}} id="zz-thread-comment" data-repo="{{.Repo}}"{{end}}{{end}} data-swap-keep>
         <input type="hidden" name="id" value="{{.Item.ID}}">
+        {{/* The GitHub item this message is written about: a question sent once another item holds this ID is refused (ThreadPost), never added to that item's conversation. */}}<input type="hidden" name="item_key" value="{{itemIdentity .Item}}">
         {{with .ThreadComment}}{{if .Offered}}
         {{/* The key makes this comment post at most once (comment.go); the item names its destination and the revision Approve PR approves. A swap refreshes both, with the Approve PR button and its hint (data-swap-slot), while nothing is typed, so an untouched composer approves the revision the page shows; never on a comment offered back (its key binds that batch, its revision what the user saw). */}}<input type="hidden" name="key" value="{{.Key}}"{{if not .Body}} data-swap-sync{{end}}>
         <input type="hidden" name="item" value="{{.Item}}"{{if not .Body}} data-swap-sync{{end}}>
