@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#86a8ef" stroke-linecap="round">
+<!-- kubernetes-sigs org member: a seven-spoked helm drawn for gofer (internal/k8sorg, ADR 0014). The avatar covers its hub. -->
+<circle cx="12" cy="12" r="9.3" stroke-width="1.5"/>
+<circle cx="12" cy="12" r="2.3" stroke-width="1.4"/>
+<path stroke-width="1.3" d="M12.00 9.70L12.00 1.20M13.80 10.57L20.44 5.27M14.24 12.51L22.53 14.40M13.00 14.07L16.69 21.73M11.00 14.07L7.31 21.73M9.76 12.51L1.47 14.40M10.20 10.57L3.56 5.27"/>
+<g fill="#86a8ef" stroke="none"><circle cx="12.00" cy="1.20" r="1.15"/><circle cx="20.44" cy="5.27" r="1.15"/><circle cx="22.53" cy="14.40" r="1.15"/><circle cx="16.69" cy="21.73" r="1.15"/><circle cx="7.31" cy="21.73" r="1.15"/><circle cx="1.47" cy="14.40" r="1.15"/><circle cx="3.56" cy="5.27" r="1.15"/></g>
+</svg>

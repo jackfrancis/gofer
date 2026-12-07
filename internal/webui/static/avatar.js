@@ -6,12 +6,19 @@
 // that event, so a slow avatar host would delay the page noticing finished work.
 // A background swap of the radar (reload.js, "gofer:swapped") brings new rows: they
 // get theirs then, and a name that already shows its avatar is left alone.
-// Without this script the page shows the names alone.
+// Without this script the page shows the names alone (a member's with its empty helm).
 (function () {
   "use strict";
 
   function addTo(el) {
+    // A Kubernetes org member's name starts with a helm (the "helm" template): the
+    // avatar goes inside it, framed by the wheel.
+    var host = el;
     var first = el.firstElementChild;
+    if (first && first.classList.contains("zz-helm")) {
+      host = first;
+      first = host.firstElementChild;
+    }
     if (first && first.classList.contains("zz-avatar")) {
       return; // kept by a swap with its avatar
     }
@@ -28,7 +35,7 @@
       img.remove();
     });
     img.src = el.getAttribute("data-avatar");
-    el.insertBefore(img, el.firstChild);
+    host.insertBefore(img, host.firstChild);
   }
 
   function add() {
