@@ -32,16 +32,18 @@ subproject repositories.
    following no redirect, at most 4 MiB a file. A master list is simpler and more
    complete than looking up each login gofer meets. It is held in memory only: after
    a restart the marks return with the first read, seconds later.
-2. **The file is read strictly** (`k8sorg.Parse`): only the top-level `admins` and
-   `members` block lists count (teams repeat them). Top-level keys are read as keys,
-   plain or quoted (`"members":` is the members list); a key syntax the parser
-   cannot read for certain (complex `?` keys, merge keys, flow mappings, a quoted key
-   with escapes), a second YAML document, a repeated key, either list missing or not a
-   sequence of logins (a bare `members:` is null), an empty members list, or anything
-   but a login in them fails the parse. A failed read or parse keeps the list the roster had, so a
-   changed format fails loudly instead of publishing a partial roster in which
-   everyone left out reads as a nonmember; until a first read succeeds, nobody is
-   marked.
+2. **The file is decoded as YAML, strictly** (`k8sorg.Parse`, over `gopkg.in/yaml.v3`,
+   already a dependency): only the top-level `admins` and `members` lists count
+   (teams repeat them), and each item is the whole scalar YAML reads, so a layout
+   slip such as an over-indented `- bob` (YAML's one string `alice - bob`) is no
+   login rather than two members. Every spelling YAML reads the same way (quoted or
+   escaped keys, flow collections, comments before the `---`) is the same roster.
+   More than one document, a top-level value that is not a mapping, a repeated or
+   merge key, either list missing or not a sequence of string logins (a bare
+   `members:` is null; an alias, number or boolean is refused), or an empty members
+   list fails the parse. A failed read or parse keeps the list the roster had, so a
+   changed or broken file fails loudly instead of publishing a partial or wrong
+   roster; until a first read succeeds, nobody is marked.
 3. **Members' avatars sit in a helm.** Wherever gofer shows a GitHub login with an
    avatar (each item's author on the radar and its thread, the header, the author
    filter), a member's name starts with a `zz-helm` span: a seven-spoked wheel drawn

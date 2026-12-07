@@ -27,7 +27,7 @@ a reference for the seam with nothing plugged in.
 ## Tech & layout
 
 - Go 1.26.0. gofer imports its own packages, a few libraries (goldmark, bluemonday,
-  prometheus, oauth2, modernc.org/sqlite — pure Go, so `CGO_ENABLED=0` holds), and AEI's two stdlib-only SDK modules (the app SDK
+  prometheus, oauth2, yaml.v3, modernc.org/sqlite — pure Go, so `CGO_ENABLED=0` holds), and AEI's two stdlib-only SDK modules (the app SDK
   `sdks/go/aeiapp` to dispatch, the runtime SDK `aeiruntime` for the agent binary).
   Those are consumed through `replace` directives in `go.mod` pointing at a SIBLING
   checkout (`../agent-execution-interface`), so the build needs that checkout present
@@ -1085,11 +1085,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`k8sorg.Roster`), read anonymously from `raw.githubusercontent.com/kubernetes/org`
   (`config/<org>/org.yaml`, peribolos's config, which lists hidden members too) at
   startup and every 24h, conditionally, no redirects, in memory only. `k8sorg.Parse`
-  reads only the top-level `admins`/`members` block lists, its keys plain or quoted
-  (`topLevelKey`), in one YAML document, and refuses a key syntax it cannot read for
-  certain, a second document, a repeated key, either list missing or not a sequence
-  of logins (a bare key is null), an empty members list, or anything but a login
-  there; a failed read or parse
+  decodes it with yaml.v3 (one document, never line by line, so each item is the
+  whole scalar YAML reads) and takes only the top-level `admins`/`members` lists,
+  refusing a repeated or merge key, either list missing or not a sequence of string
+  logins (a bare key is null), and an empty members list; a failed read or parse
   keeps the list held (never publish a partial roster: everyone left out would read
   as a nonmember), and nothing is marked before a first read. Never judge membership
   from `author_association` or the org members API: both hide a private membership

@@ -58,19 +58,19 @@ func TestParseRefusesAChangedFormat(t *testing.T) {
 		"empty":              "name: Kubernetes\n",
 		"no members list":    "admins:\n- a\n",
 		"no admins list":     "members:\n- a\n",
-		"inline list":        "admins: []\nmembers: [a, b]\n",
 		"mapping in list":    "admins: []\nmembers:\n  login: a\n",
 		"not a login":        "admins: []\nmembers:\n- not a login\n",
 		"leading hyphen":     "admins: []\nmembers:\n- -bad\n",
 		"too long":           "admins: []\nmembers:\n- " + strings.Repeat("a", 40) + "\n",
 		"key without colon":  "admins: []\nmembers\n- a\n",
 		"repeated key":       "admins: []\nmembers:\n- a\nmembers:\n- b\n",
-		"complex key":        "admins: []\n? members\n: - a\n",
-		"merge key":          "admins: []\nmembers: []\n<<: *more\n",
-		"escaped quoted key": "admins: []\n\"m\\x65mbers\":\n- a\n",
+		"merge key":          "base: &b\n  members: [a]\nadmins: []\n<<: *b\n",
 		"unterminated key":   "admins: []\n\"members:\n- a\n",
-		"flow mapping":       "{admins: [], members: [a]}\n",
-		"alias value":        "admins: []\nmembers: *all\n",
+		"undefined alias":    "admins: []\nmembers: *all\n",
+		"alias item":         "admins:\n- &x boss\nmembers:\n- *x\n",
+		"unquoted number":    "admins: []\nmembers:\n- 249043822\n",
+		"boolean":            "admins: []\nmembers:\n- true\n",
+		"not a mapping":      "- admins\n- members\n",
 		"second document":    "admins: []\nmembers:\n- a\n---\nmembers:\n- b\n",
 		"empty lists":        "admins: []\nmembers: []\n",
 		"empty members":      "admins:\n- boss\nmembers: []\n",
@@ -79,7 +79,10 @@ func TestParseRefusesAChangedFormat(t *testing.T) {
 		"bare admins":        "admins:\nmembers:\n- dev\n",
 		"items after []":     "admins: []\nmembers: []\n- dev\n",
 		"documents combined": "admins:\n- boss\nteams: {}\n---\nmembers:\n- dev\n",
-		"document end":       "admins: []\nmembers:\n- dev\n...\n",
+		// YAML reads an over-indented item as a continuation of the one above: the
+		// single string "alice - bob", which is no login, not two members.
+		"over-indented member": "admins: []\nmembers:\n- alice\n  - bob\n",
+		"over-indented admin":  "admins:\n- alice\n  - bob\nmembers:\n- dev\n",
 	} {
 		if got, err := Parse([]byte(in)); err == nil {
 			t.Errorf("%s: parsed %v, want an error", name, got)
@@ -87,13 +90,34 @@ func TestParseRefusesAChangedFormat(t *testing.T) {
 	}
 }
 
-// A quoted key names the same list as a plain one, so quoting "members" never drops
-// the members (it once returned only the admins, with no error).
-// A file's own leading document marker is fine; admins may be an empty list.
-func TestParseAcceptsALeadingMarkerAndNoAdmins(t *testing.T) {
-	got, err := Parse([]byte("---\nadmins: []\nmembers:\n- dev\n"))
-	if err != nil || len(got) != 1 {
-		t.Fatalf("got %v, %v", got, err)
+// Parse reads the file as YAML does, so every spelling YAML gives the same lists is
+// the same roster: quoted or escaped keys, flow collections, an explicit key, comments
+// before the document marker, an end marker, an empty admins list.
+func TestParseReadsWhatYAMLReads(t *testing.T) {
+	want := map[string]bool{"boss": true, "dev": false}
+	for name, in := range map[string]string{
+		"plain":                    "admins:\n- boss\nmembers:\n- dev\n",
+		"double-quoted key":        "admins:\n- boss\n\"members\":\n- dev\n",
+		"single-quoted, commented": "'admins' :\n- boss\n'members': # comment\n- dev\n",
+		"escaped key":              "admins:\n- boss\n\"m\\x65mbers\":\n- dev\n",
+		"flow lists":               "admins: [boss]\nmembers: [dev]\n",
+		"flow mapping":             "{admins: [boss], members: [dev]}\n",
+		"explicit key":             "admins:\n- boss\n? members\n: - dev\n",
+		"indented items":           "admins:\n  - boss\nmembers:\n  - \"dev\"\n",
+		"comment before marker":    "# membership\n---\nadmins:\n- boss\nmembers:\n- dev\n",
+		"end marker":               "admins:\n- boss\nmembers:\n- dev\n...\n",
+	} {
+		got, err := Parse([]byte(in))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if len(got) != len(want) || got["boss"] != true || got["dev"] != false {
+			t.Errorf("%s: got %v, want %v", name, got, want)
+		}
+	}
+	if got, err := Parse([]byte("admins: []\nmembers:\n- dev\n")); err != nil || len(got) != 1 {
+		t.Errorf("empty admins: got %v, %v", got, err)
 	}
 }
 
@@ -116,21 +140,6 @@ func TestRosterKeepsListsOnAMalformedFile(t *testing.T) {
 	}
 	if got := r.Lookup("dev"); got != (Membership{Org: Kubernetes, Complete: true}) {
 		t.Errorf("a listed member after a malformed refresh: %+v", got)
-	}
-}
-
-func TestParseReadsQuotedKeys(t *testing.T) {
-	for _, in := range []string{
-		"admins:\n- boss\n\"members\":\n- dev\n",
-		"'admins' :\n- boss\n'members': # comment\n- dev\n",
-	} {
-		got, err := Parse([]byte(in))
-		if err != nil {
-			t.Fatalf("%q: %v", in, err)
-		}
-		if a, ok := got["dev"]; !ok || a || !got["boss"] || len(got) != 2 {
-			t.Errorf("%q: got %v", in, got)
-		}
 	}
 }
 
@@ -228,14 +237,14 @@ func TestRosterRefusesRedirectsAndBadFiles(t *testing.T) {
 			http.Redirect(w, r, "https://example.com/org.yaml", http.StatusFound)
 			return
 		}
-		_, _ = w.Write([]byte("admins: []\nmembers: [inline]\n"))
+		_, _ = w.Write([]byte("admins: []\nmembers:\n- alice\n  - inline\n"))
 	}))
 	defer srv.Close()
 	r := NewRoster(srv.URL, nil, nil)
 	if err := r.Refresh(context.Background()); err == nil {
 		t.Fatal("refresh succeeded")
 	}
-	if got := r.Lookup("inline"); got != (Membership{}) {
+	if got := r.Lookup("alice"); got != (Membership{}) {
 		t.Errorf("a refused file was read: %+v", got)
 	}
 }
