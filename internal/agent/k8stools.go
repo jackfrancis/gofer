@@ -30,10 +30,11 @@ var schemaK8sMembership = json.RawMessage(`{"type":"object","properties":{` +
 func k8sToolDefs() []worklist.ToolDef {
 	return []worklist.ToolDef{{
 		Name: k8sMembershipTool,
-		Description: "Check whether GitHub users are members of the Kubernetes GitHub organizations, kubernetes and kubernetes-sigs. " +
-			"It reads kubernetes/org's membership config (config/<org>/org.yaml), the list Kubernetes' own membership process maintains and applies to GitHub, which includes members who hide their membership on GitHub. " +
+		Description: "Check whether GitHub users are listed as members of the Kubernetes GitHub organizations, kubernetes and kubernetes-sigs. " +
+			"It reads kubernetes/org's membership config (config/<org>/org.yaml), the roster Kubernetes' own membership process maintains and applies to GitHub, which includes members who hide their membership on GitHub. " +
+			"A listed person has been admitted by that process, though their GitHub invitation may still be pending, so say they are listed in the Kubernetes roster rather than that GitHub shows them as a member. " +
 			"Use it whenever a question turns on whether an author, reviewer or commenter is a Kubernetes (org) member, instead of guessing from the text or from author_association. " +
-			"kubernetes is the broader membership; kubernetes-sigs covers the SIG subproject repositories. Several logins can be checked in one call.",
+			"kubernetes is the broader membership; kubernetes-sigs covers the SIG subproject repositories. GitHub App bot accounts (login ending in [bot]) are never listed. Several logins can be checked in one call.",
 		Parameters: schemaK8sMembership,
 	}}
 }
@@ -78,10 +79,13 @@ func (t *githubToolBox) k8sMembership(ctx context.Context, args json.RawMessage)
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "Kubernetes GitHub org membership, from %s config/<org>/org.yaml:\n", k8sorg.ConfigRepo)
+	fmt.Fprintf(&b, "Kubernetes GitHub org roster, from %s config/<org>/org.yaml (\"listed\" means admitted by Kubernetes' membership process; the GitHub invitation may still be pending):\n", k8sorg.ConfigRepo)
 	for _, raw := range a.Logins {
 		login := strings.TrimPrefix(strings.TrimSpace(raw), "@")
-		if !k8sorg.IsLogin(login) {
+		// A GitHub App's bot account (dependabot[bot]) is a real author login, but
+		// an App is no org member and the roster never lists one.
+		name, bot := strings.CutSuffix(login, "[bot]")
+		if !k8sorg.IsLogin(name) {
 			fmt.Fprintf(&b, "- %q: not a GitHub login\n", raw)
 			continue
 		}
@@ -93,15 +97,19 @@ func (t *githubToolBox) k8sMembership(ctx context.Context, args json.RawMessage)
 			}
 			admin, in := t.k8s.lists[org][strings.ToLower(login)]
 			switch {
-			case !in:
-				parts = append(parts, org+": not a member")
+			case bot || !in:
+				parts = append(parts, org+": not listed")
 			case admin:
-				parts = append(parts, org+": member (org admin)")
+				parts = append(parts, org+": listed as an admin")
 			default:
-				parts = append(parts, org+": member")
+				parts = append(parts, org+": listed as a member")
 			}
 		}
-		fmt.Fprintf(&b, "- @%s: %s\n", login, strings.Join(parts, "; "))
+		who := "@" + login
+		if bot {
+			who += " (a GitHub App bot account, not a user)"
+		}
+		fmt.Fprintf(&b, "- %s: %s\n", who, strings.Join(parts, "; "))
 	}
 	return b.String(), nil
 }

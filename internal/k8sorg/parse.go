@@ -55,10 +55,14 @@ func IsLogin(s string) bool { return loginRE.MatchString(s) }
 //
 // It reads the file's own layout (top-level keys at column 0, each list item a
 // "- login" line, a login optionally quoted) rather than general YAML, and refuses
-// anything else in those two lists: a changed format fails loudly, and the caller
-// keeps the roster it had, instead of reading a wrong one.
+// what it cannot read for certain: a top-level key in another syntax (a complex or
+// merge key, a quoted key with escapes), a repeated key, either list missing or not
+// a block list, or anything but a login in them. A changed format fails loudly, and
+// the caller keeps the roster it had, rather than publishing a partial one in which
+// everyone left out reads as a nonmember.
 func Parse(data []byte) (map[string]bool, error) {
 	out := map[string]bool{}
+	seen := map[string]bool{}
 	section := ""
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 64*1024), MaxConfigBytes)
@@ -67,16 +71,19 @@ func Parse(data []byte) (map[string]bool, error) {
 		line++
 		raw := strings.TrimRight(sc.Text(), " \t\r")
 		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || trimmed == "---" {
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || (line == 1 && trimmed == "---") {
 			continue
 		}
 		if raw[0] != ' ' && raw[0] != '\t' && raw[0] != '-' {
-			// A top-level key.
-			key, value, ok := strings.Cut(raw, ":")
-			if !ok {
-				return nil, fmt.Errorf("line %d: expected a top-level key", line)
+			key, value, err := topLevelKey(raw)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", line, err)
 			}
-			section = strings.TrimSpace(key)
+			if seen[key] {
+				return nil, fmt.Errorf("line %d: top-level key %q repeated", line, key)
+			}
+			seen[key] = true
+			section = key
 			if section != "admins" && section != "members" {
 				continue
 			}
@@ -104,10 +111,49 @@ func Parse(data []byte) (map[string]bool, error) {
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
+	for _, k := range []string{"admins", "members"} {
+		if !seen[k] {
+			return nil, fmt.Errorf("no top-level %s list", k)
+		}
+	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no admins or members listed")
 	}
 	return out, nil
+}
+
+// topLevelKey splits a column-0 line into its mapping key, plain or quoted as YAML
+// allows ("members": and 'members': name the members list too), and the rest of the
+// line. It refuses the key syntaxes it cannot read for certain, so a membership list
+// written in one of them is never passed over as another key.
+func topLevelKey(raw string) (key, value string, err error) {
+	switch raw[0] {
+	case '"', '\'':
+		end := strings.IndexByte(raw[1:], raw[0])
+		if end < 0 {
+			return "", "", fmt.Errorf("unterminated quoted key")
+		}
+		key, rest := raw[1:1+end], raw[2+end:]
+		if strings.ContainsAny(key, "\\\"'") {
+			return "", "", fmt.Errorf("quoted key %q holds an escape or quote", key)
+		}
+		value, ok := strings.CutPrefix(strings.TrimLeft(rest, " "), ":")
+		if !ok {
+			return "", "", fmt.Errorf("expected ':' after quoted key %q", key)
+		}
+		return key, value, nil
+	case '?', '{', '[', '&', '*', '!', '|', '>', '%', '@', '`':
+		return "", "", fmt.Errorf("unsupported top-level syntax %q", raw)
+	}
+	key, value, ok := strings.Cut(raw, ":")
+	if !ok {
+		return "", "", fmt.Errorf("expected a top-level key")
+	}
+	key = strings.TrimSpace(key)
+	if key == "<<" {
+		return "", "", fmt.Errorf("merge keys are not supported")
+	}
+	return key, value, nil
 }
 
 // stripComment drops a trailing YAML comment (" #..."). Logins hold no '#'.

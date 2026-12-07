@@ -170,9 +170,9 @@ func TestDiscussionPullRequest(t *testing.T) {
 		case "/repos/o/r/pulls/7":
 			_, _ = w.Write([]byte(`{"head":{"sha":"deadbeef"}}`))
 		case "/repos/o/r/pulls/7/reviews":
-			_, _ = w.Write([]byte(`[{"body":"needs work","state":"CHANGES_REQUESTED","user":{"login":"carol"},"submitted_at":"2026-01-01T01:00:00Z"},{"body":"","state":"COMMENTED","user":{"login":"dan"}}]`))
+			_, _ = w.Write([]byte(`[{"body":"needs work","state":"CHANGES_REQUESTED","user":{"login":"carol"},"author_association":"MEMBER","submitted_at":"2026-01-01T01:00:00Z"},{"body":"","state":"COMMENTED","user":{"login":"dan"}}]`))
 		case "/repos/o/r/pulls/7/comments":
-			_, _ = w.Write([]byte(`[{"body":"nit","path":"main.go","user":{"login":"carol"},"created_at":"2026-01-01T02:00:00Z"}]`))
+			_, _ = w.Write([]byte(`[{"body":"nit","path":"main.go","user":{"login":"carol"},"author_association":"MEMBER","created_at":"2026-01-01T02:00:00Z"}]`))
 		case "/repos/o/r/pulls/7/files":
 			_, _ = w.Write([]byte(`[{"filename":"main.go"},{"filename":"go.mod"}]`))
 		default:
@@ -199,10 +199,10 @@ func TestDiscussionPullRequest(t *testing.T) {
 		t.Fatalf("head sha = %q", d.HeadSHA)
 	}
 	// The empty "commented" review is dropped; only the substantive one remains.
-	if len(d.Reviews) != 1 || d.Reviews[0].State != "changes_requested" {
+	if len(d.Reviews) != 1 || d.Reviews[0].State != "changes_requested" || d.Reviews[0].Association != "MEMBER" {
 		t.Fatalf("reviews = %+v", d.Reviews)
 	}
-	if len(d.ReviewComments) != 1 || !strings.HasPrefix(d.ReviewComments[0].Body, "[main.go]") {
+	if len(d.ReviewComments) != 1 || !strings.HasPrefix(d.ReviewComments[0].Body, "[main.go]") || d.ReviewComments[0].Association != "MEMBER" {
 		t.Fatalf("review comments = %+v", d.ReviewComments)
 	}
 	if len(d.ChangedFiles) != 2 || d.ChangedFiles[0] != "main.go" {

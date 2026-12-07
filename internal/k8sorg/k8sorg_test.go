@@ -55,16 +55,44 @@ func TestParseReadsTopLevelListsOnly(t *testing.T) {
 
 func TestParseRefusesAChangedFormat(t *testing.T) {
 	for name, in := range map[string]string{
-		"empty":             "name: Kubernetes\n",
-		"inline list":       "members: [a, b]\n",
-		"mapping in list":   "members:\n  login: a\n",
-		"not a login":       "members:\n- not a login\n",
-		"leading hyphen":    "members:\n- -bad\n",
-		"too long":          "members:\n- " + strings.Repeat("a", 40) + "\n",
-		"key without colon": "members\n- a\n",
+		"empty":              "name: Kubernetes\n",
+		"no members list":    "admins:\n- a\n",
+		"no admins list":     "members:\n- a\n",
+		"inline list":        "admins: []\nmembers: [a, b]\n",
+		"mapping in list":    "admins: []\nmembers:\n  login: a\n",
+		"not a login":        "admins: []\nmembers:\n- not a login\n",
+		"leading hyphen":     "admins: []\nmembers:\n- -bad\n",
+		"too long":           "admins: []\nmembers:\n- " + strings.Repeat("a", 40) + "\n",
+		"key without colon":  "admins: []\nmembers\n- a\n",
+		"repeated key":       "admins: []\nmembers:\n- a\nmembers:\n- b\n",
+		"complex key":        "admins: []\n? members\n: - a\n",
+		"merge key":          "admins: []\nmembers: []\n<<: *more\n",
+		"escaped quoted key": "admins: []\n\"m\\x65mbers\":\n- a\n",
+		"unterminated key":   "admins: []\n\"members:\n- a\n",
+		"flow mapping":       "{admins: [], members: [a]}\n",
+		"alias value":        "admins: []\nmembers: *all\n",
+		"second document":    "admins: []\nmembers:\n- a\n---\nmembers:\n- b\n",
+		"empty lists":        "admins: []\nmembers: []\n",
 	} {
 		if got, err := Parse([]byte(in)); err == nil {
 			t.Errorf("%s: parsed %v, want an error", name, got)
+		}
+	}
+}
+
+// A quoted key names the same list as a plain one, so quoting "members" never drops
+// the members (it once returned only the admins, with no error).
+func TestParseReadsQuotedKeys(t *testing.T) {
+	for _, in := range []string{
+		"admins:\n- boss\n\"members\":\n- dev\n",
+		"'admins' :\n- boss\n'members': # comment\n- dev\n",
+	} {
+		got, err := Parse([]byte(in))
+		if err != nil {
+			t.Fatalf("%q: %v", in, err)
+		}
+		if a, ok := got["dev"]; !ok || a || !got["boss"] || len(got) != 2 {
+			t.Errorf("%q: got %v", in, got)
 		}
 	}
 }
@@ -107,7 +135,7 @@ func TestRosterRefreshKeepsListsOnFailure(t *testing.T) {
 		var body string
 		switch r.URL.Path {
 		case "/config/kubernetes/org.yaml":
-			body = "members:\n- k8smember\n"
+			body = "admins: []\nmembers:\n- k8smember\n"
 		case "/config/kubernetes-sigs/org.yaml":
 			body = "admins:\n- sigsadmin\nmembers:\n- k8smember\n"
 		default:
@@ -163,7 +191,7 @@ func TestRosterRefusesRedirectsAndBadFiles(t *testing.T) {
 			http.Redirect(w, r, "https://example.com/org.yaml", http.StatusFound)
 			return
 		}
-		_, _ = w.Write([]byte("members: [inline]\n"))
+		_, _ = w.Write([]byte("admins: []\nmembers: [inline]\n"))
 	}))
 	defer srv.Close()
 	r := NewRoster(srv.URL, nil, nil)

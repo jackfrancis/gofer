@@ -66,10 +66,11 @@ type Comment struct {
 
 // Review is one PR review submission (state + optional summary body).
 type Review struct {
-	Author string
-	State  string
-	Body   string
-	At     time.Time
+	Author      string
+	Association string // GitHub's author_association, where the API gives one
+	State       string
+	Body        string
+	At          time.Time
 }
 
 // Discussion fetches a bounded snapshot of an item's discussion. The description
@@ -164,7 +165,8 @@ func (c *Client) Discussion(ctx context.Context, token, repo string, number int,
 			User  *struct {
 				Login string `json:"login"`
 			} `json:"user"`
-			SubmittedAt time.Time `json:"submitted_at"`
+			AuthorAssociation string    `json:"author_association"`
+			SubmittedAt       time.Time `json:"submitted_at"`
 		}
 		if err := json.Unmarshal(body, &raw); err == nil {
 			if len(raw) > maxDiscussionComments {
@@ -176,7 +178,7 @@ func (c *Client) Discussion(ctx context.Context, token, repo string, number int,
 				if strings.TrimSpace(rv.Body) == "" && strings.EqualFold(rv.State, "commented") {
 					continue
 				}
-				r := Review{State: strings.ToLower(rv.State), Body: truncateRunes(rv.Body, maxCommentBody), At: rv.SubmittedAt}
+				r := Review{State: strings.ToLower(rv.State), Body: truncateRunes(rv.Body, maxCommentBody), At: rv.SubmittedAt, Association: association(rv.AuthorAssociation)}
 				if rv.User != nil {
 					r.Author = rv.User.Login
 				}
@@ -193,7 +195,8 @@ func (c *Client) Discussion(ctx context.Context, token, repo string, number int,
 			User *struct {
 				Login string `json:"login"`
 			} `json:"user"`
-			CreatedAt time.Time `json:"created_at"`
+			AuthorAssociation string    `json:"author_association"`
+			CreatedAt         time.Time `json:"created_at"`
 		}
 		if err := json.Unmarshal(body, &raw); err == nil {
 			if len(raw) > maxDiscussionComments {
@@ -204,7 +207,7 @@ func (c *Client) Discussion(ctx context.Context, token, repo string, number int,
 				if cm.Path != "" {
 					text = "[" + cm.Path + "] " + cm.Body
 				}
-				cc := Comment{Body: truncateRunes(text, maxCommentBody), At: cm.CreatedAt}
+				cc := Comment{Body: truncateRunes(text, maxCommentBody), At: cm.CreatedAt, Association: association(cm.AuthorAssociation)}
 				if cm.User != nil {
 					cc.Author = cm.User.Login
 				}

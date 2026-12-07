@@ -13,10 +13,13 @@ package webui
 // GOFER_REQUIRE_BROWSER is set (make browser-test), when they fail.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"html"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -169,6 +172,9 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		// Polls every second (virtual time), and the scenario script at the end of the
 		// body, outside what a swap changes.
 		out := strings.Replace(rec.Body.String(), `data-idle-poll-secs="30"`, `data-idle-poll-secs="1"`, 1)
+		// Avatars come from this server (a fixture image), never GitHub's host, so a
+		// scenario can count them without the network.
+		out = strings.ReplaceAll(out, AvatarOrigin+"/", "/test/avatars/")
 		return []byte(strings.Replace(out, "</body>", `<script src="/test/scenario.js"></script></body>`, 1))
 	}
 	pages := [2][]byte{render(sc.before, 1), render(sc.after, 2)}
@@ -209,6 +215,10 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		fmt.Fprintf(w, `{"active":false,"reload":%t}`, v > done)
 	})
 	mux.Handle("GET /static/", assets.Static())
+	mux.HandleFunc("GET /test/avatars/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(avatarPNG)
+	})
 	mux.HandleFunc("GET "+LabelStylesheetPath, func(w http.ResponseWriter, r *http.Request) {
 		c := r.URL.Query().Get("c")
 		switch {
@@ -626,18 +636,20 @@ func TestRadarSwapInBrowser(t *testing.T) {
 		name: "membership helms follow the roster",
 		// o/b#1's author stays a member, o/b#2's leaves, o/b#3's joins kubernetes-sigs.
 		before: browserPage{items: authored(pr, "member", "leaver", "joiner"),
-			members: fakeMembers{"member": {Org: k8sorg.Kubernetes}, "leaver": {Org: k8sorg.Kubernetes}}},
+			members: fakeMembers{"member": {Org: k8sorg.Kubernetes, Complete: true}, "leaver": {Org: k8sorg.Kubernetes, Complete: true}}},
 		after: browserPage{items: authored(pr, "member", "leaver", "joiner"),
-			members: fakeMembers{"member": {Org: k8sorg.Kubernetes}, "joiner": {Org: k8sorg.Sigs}}},
+			members: fakeMembers{"member": {Org: k8sorg.Kubernetes, Complete: true}, "joiner": {Org: k8sorg.Sigs, Complete: true}}},
 		js: `
 			var helm = function (n) { return T.all(".zz-author .zz-helm").filter(function (h) { return h.closest(".zz-item") === T.row("o/b", n); }); };
 			var whole = function () {
-				return T.all(".zz-author > .zz-helm").every(function (h) {
-					return !h.parentNode.querySelector(":scope > .zz-avatar") && h.querySelectorAll(".zz-avatar").length <= 1;
+				var helms = T.all(".zz-author > .zz-helm");
+				return helms.length > 0 && helms.every(function (h) {
+					return !h.parentNode.querySelector(":scope > .zz-avatar") && h.querySelectorAll(".zz-avatar").length === 1;
 				}) && !T.q(".zz-helm .zz-helm");
 			};
+			await T.wait(200); // avatar.js adds the avatars after the load event
 			T.expect("members show one helm each", helm(1).length === 1 && helm(2).length === 1 && helm(3).length === 0);
-			T.expect("a member's avatar goes inside the helm", whole());
+			T.expect("a member's avatar goes inside the helm, exactly once", whole());
 			T.box("o/b", 1).click();
 			await T.next();
 			T.expect("a refresh swaps the radar", await T.swapped(8000));
@@ -645,7 +657,7 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("a member who left loses the helm", helm(2).length === 0);
 			T.expect("a new kubernetes-sigs member gets the lighter helm", helm(3).length === 1 && helm(3)[0].classList.contains("zz-helm--sigs"));
 			await T.wait(500);
-			T.expect("every avatar stays inside its helm, once", whole());
+			T.expect("every member's avatar is inside its helm, exactly once", whole());
 			T.expect("no id repeats", T.noDupIds());`,
 	}}
 	for _, sc := range scenarios {
@@ -666,3 +678,12 @@ func authored(pr func(string, int, string, float64, ...string) worklist.WorkItem
 	}
 	return out
 }
+
+// avatarPNG is the scenarios' avatar: a 1x1 PNG.
+var avatarPNG = func() []byte {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}()

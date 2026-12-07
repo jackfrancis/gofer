@@ -33,24 +33,34 @@ subproject repositories.
    complete than looking up each login gofer meets. It is held in memory only: after
    a restart the marks return with the first read, seconds later.
 2. **The file is read strictly** (`k8sorg.Parse`): only the top-level `admins` and
-   `members` block lists count (teams repeat them), each item must look like a GitHub
-   login, and anything else in those lists fails the parse. A failed read or parse
-   keeps the list the roster had, so a changed format fails loudly instead of
-   marking the wrong people; until a first read succeeds, nobody is marked.
+   `members` block lists count (teams repeat them). Top-level keys are read as keys,
+   plain or quoted (`"members":` is the members list); a key syntax the parser
+   cannot read for certain (complex `?` keys, merge keys, flow mappings, a quoted key
+   with escapes), a repeated key, either list missing, or anything but a login in
+   them fails the parse. A failed read or parse keeps the list the roster had, so a
+   changed format fails loudly instead of publishing a partial roster in which
+   everyone left out reads as a nonmember; until a first read succeeds, nobody is
+   marked.
 3. **Members' avatars sit in a helm.** Wherever gofer shows a GitHub login with an
    avatar (each item's author on the radar and its thread, the header, the author
    filter), a member's name starts with a `zz-helm` span: a seven-spoked wheel drawn
    for gofer (`static/helm-k8s.svg`, Kubernetes blue), lighter for a kubernetes-sigs
-   member who is not a kubernetes one (`helm-sigs.svg`). `avatar.js` puts the avatar
-   inside it; without script or an avatar the helm shows alone. Its label ("Kubernetes
-   org member", "... admin") is the tooltip and the accessible name. The mark is
+   member who is not a kubernetes one (`helm-sigs.svg`), shown only once the
+   kubernetes list has been read, since before then a sigs listing may belong to a
+   kubernetes member. `avatar.js` puts the avatar inside it; without script or an
+   avatar the helm shows alone. Its label is the tooltip and the accessible name, and
+   says "Listed as a Kubernetes org member" (or admin): peribolos lists a person once
+   Kubernetes admits them, possibly before they accept GitHub's invitation, so gofer
+   claims the listing, not an active GitHub membership. The mark is
    computed at render from the roster (`Handler.helm`), never stored on an item, so a
    roster change shows on the next render, the radar's background swap included.
 4. **Discuss gets the facts.** The item context names who opened the item; the
-   discussion names the opener and each commenter with GitHub's `author_association`
-   (only values GitHub defines); and a tool, `k8s_org_membership`, checks up to 20
-   logins against the same files, read through the workload's public-only GitHub
-   client once per run. An unreadable file is "unknown", never "not a member".
+   discussion names the opener and the author of each comment, review summary and
+   inline review comment with GitHub's `author_association` (only values GitHub
+   defines); and a tool, `k8s_org_membership`, checks up to 20 logins against the
+   same files, read through the workload's public-only GitHub client once per run,
+   in the same "listed" terms. An unreadable file is "unknown", never "not listed".
+   A GitHub App bot login (`dependabot[bot]`) is named as one and never listed.
 5. **`K8S_MEMBERSHIP=false`** turns the roster off: no request is made and nothing
    is marked. It is on by default. The Discuss tool is unaffected.
 

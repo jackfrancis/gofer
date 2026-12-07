@@ -29,7 +29,7 @@ func TestK8sMembershipTool(t *testing.T) {
 				http.Error(w, "boom", http.StatusInternalServerError)
 				return
 			}
-			body = "members:\n- sigsdev\n- both\n"
+			body = "admins: []\nmembers:\n- sigsdev\n- both\n"
 		default:
 			http.NotFound(w, r)
 			return
@@ -42,17 +42,21 @@ func TestK8sMembershipTool(t *testing.T) {
 
 	box := newGitHubToolBox(github.NewClient(srv.Client(), srv.URL), "tok", "o/r")
 	ctx := context.Background()
-	got, err := box.Invoke(ctx, k8sMembershipTool, json.RawMessage(`{"logins":["k8sdev","@SigsDev","both","owner","newcomer","not a login"]}`))
+	got, err := box.Invoke(ctx, k8sMembershipTool, json.RawMessage(`{"logins":["k8sdev","@SigsDev","both","owner","newcomer","not a login","dependabot[bot]","both[bot]","[bot]"]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"- @k8sdev: kubernetes: member; kubernetes-sigs: not a member\n",
-		"- @SigsDev: kubernetes: not a member; kubernetes-sigs: member\n",
-		"- @both: kubernetes: member; kubernetes-sigs: member\n",
-		"- @owner: kubernetes: member (org admin); kubernetes-sigs: not a member\n",
-		"- @newcomer: kubernetes: not a member; kubernetes-sigs: not a member\n",
+		"- @k8sdev: kubernetes: listed as a member; kubernetes-sigs: not listed\n",
+		"- @SigsDev: kubernetes: not listed; kubernetes-sigs: listed as a member\n",
+		"- @both: kubernetes: listed as a member; kubernetes-sigs: listed as a member\n",
+		"- @owner: kubernetes: listed as an admin; kubernetes-sigs: not listed\n",
+		"- @newcomer: kubernetes: not listed; kubernetes-sigs: not listed\n",
 		`- "not a login": not a GitHub login`,
+		"- @dependabot[bot] (a GitHub App bot account, not a user): kubernetes: not listed; kubernetes-sigs: not listed\n",
+		// An App's bot is never the user whose login it shares a prefix with.
+		"- @both[bot] (a GitHub App bot account, not a user): kubernetes: not listed; kubernetes-sigs: not listed\n",
+		`- "[bot]": not a GitHub login`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
@@ -72,11 +76,11 @@ func TestK8sMembershipTool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(got, "kubernetes-sigs: unknown") || strings.Contains(got, "kubernetes-sigs: not a member") {
+	if !strings.Contains(got, "kubernetes-sigs: unknown") || strings.Contains(got, "kubernetes-sigs: not listed") {
 		t.Errorf("unreadable org reported as:\n%s", got)
 	}
 	sigsDown.Store(false)
-	if got, _ = fresh.Invoke(ctx, k8sMembershipTool, json.RawMessage(`{"logins":["sigsdev"]}`)); !strings.Contains(got, "kubernetes-sigs: member") {
+	if got, _ = fresh.Invoke(ctx, k8sMembershipTool, json.RawMessage(`{"logins":["sigsdev"]}`)); !strings.Contains(got, "kubernetes-sigs: listed as a member") {
 		t.Errorf("after the file came back:\n%s", got)
 	}
 
@@ -92,12 +96,17 @@ func TestK8sMembershipTool(t *testing.T) {
 func TestFormatDiscussionNamesTheOpener(t *testing.T) {
 	text := formatDiscussion(github.Discussion{
 		Author: "dheerajdwivedi", AuthorAssociation: "NONE", Body: "Report by CBOM Security",
-		Comments: []github.Comment{{Author: "maintainer", Association: "MEMBER", Body: "thanks"}, {Author: "", Body: "gone"}},
+		Comments:       []github.Comment{{Author: "maintainer", Association: "MEMBER", Body: "thanks"}, {Author: "", Body: "gone"}},
+		Reviews:        []github.Review{{Author: "carol", Association: "MEMBER", State: "changes_requested", Body: "needs work"}, {Author: "dan", State: "approved"}},
+		ReviewComments: []github.Comment{{Author: "carol", Association: "MEMBER", Body: "[main.go] nit"}},
 	})
 	for _, want := range []string{
 		"Opened by: dheerajdwivedi (GitHub author_association on this repository: NONE)\n",
 		"- maintainer (MEMBER): thanks\n",
 		"- someone: gone\n",
+		"- carol (MEMBER) [changes_requested]: needs work\n",
+		"- dan [approved]\n",
+		"- carol (MEMBER): [main.go] nit\n",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in:\n%s", want, text)

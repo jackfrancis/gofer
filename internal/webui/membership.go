@@ -21,7 +21,13 @@ type helmView struct {
 
 // helm is the "helm" template function: the mark for login, or nil when no
 // organization lists it, the roster has not been read, or the mark is off. A
-// kubernetes member is marked as such even when kubernetes-sigs lists them too.
+// kubernetes listing is marked as such even when kubernetes-sigs lists them too, so
+// the lighter kubernetes-sigs helm waits until the kubernetes list has been read
+// (Membership.Complete): before then, a sigs listing may be a kubernetes member's.
+//
+// The roster names whom Kubernetes' membership process has admitted; peribolos may
+// list someone whose GitHub invitation is still pending, so the words say "listed",
+// not that they are a member on GitHub.
 func (h *Handler) helm(login string) *helmView {
 	if h.members == nil || login == "" {
 		return nil
@@ -31,11 +37,11 @@ func (h *Handler) helm(login string) *helmView {
 	if m.Admin {
 		role = "admin"
 	}
-	switch m.Org {
-	case k8sorg.Kubernetes:
-		return &helmView{Class: "zz-helm--k8s", Label: "Kubernetes org " + role}
-	case k8sorg.Sigs:
-		return &helmView{Class: "zz-helm--sigs", Label: "kubernetes-sigs org " + role}
+	switch {
+	case m.Org == k8sorg.Kubernetes:
+		return &helmView{Class: "zz-helm--k8s", Label: "Listed as a Kubernetes org " + role}
+	case m.Org == k8sorg.Sigs && m.Complete:
+		return &helmView{Class: "zz-helm--sigs", Label: "Listed as a kubernetes-sigs org " + role}
 	}
 	return nil
 }

@@ -804,7 +804,7 @@
         </div>
 {{end}}{{end}}
 {{/* Who opened the item, with their avatar's URL for avatar.js (no <img> in the markup), or nothing when the author is unknown. A Kubernetes org member's avatar sits in a helm ("helm"). */}}
-{{define "author"}}{{with .GitHub.Author}}{{$helm := helm .}}<span class="zz-author" title="Opened by {{.}}{{with $helm}} ({{.Label}}){{end}}"{{with authorAvatar $}} data-avatar="{{.}}"{{end}}>{{template "helm" $helm}}{{.}}</span>{{end}}{{end}}
+{{define "author"}}{{with .GitHub.Author}}{{$helm := helm .}}<span class="zz-author" title="Opened by {{.}}{{with $helm}} · {{.Label}}{{end}}"{{with authorAvatar $}} data-avatar="{{.}}"{{end}}>{{template "helm" $helm}}{{.}}</span>{{end}}{{end}}
 
 {{/* A Kubernetes org membership mark (internal/k8sorg, ADR 0014): a helm that avatar.js puts the avatar inside, or the helm alone without script or an avatar. Nothing for a login no Kubernetes org lists. */}}
 {{define "helm"}}{{with .}}<span class="zz-helm {{.Class}}" role="img" aria-label="{{.Label}}" title="{{.Label}}"></span>{{end}}{{end}}

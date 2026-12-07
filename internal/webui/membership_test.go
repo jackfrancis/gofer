@@ -43,11 +43,11 @@ func TestKubernetesMembershipHelm(t *testing.T) {
 	})
 	out := renderWith(t, h, data)
 
-	k8s := `<span class="zz-helm zz-helm--k8s" role="img" aria-label="Kubernetes org member" title="Kubernetes org member"></span>`
+	k8s := `<span class="zz-helm zz-helm--k8s" role="img" aria-label="Listed as a Kubernetes org member" title="Listed as a Kubernetes org member"></span>`
 	for _, want := range []string{
-		`title="Opened by K8sDev (Kubernetes org member)" data-avatar="https://avatars.githubusercontent.com/u/7?s=40&amp;v=4">` + k8s + `K8sDev</span>`,
-		`title="Opened by sigsdev (kubernetes-sigs org member)" data-avatar="https://avatars.githubusercontent.com/u/7?s=40&amp;v=4"><span class="zz-helm zz-helm--sigs" role="img" aria-label="kubernetes-sigs org member" title="kubernetes-sigs org member"></span>sigsdev</span>`,
-		`title="Opened by owner (Kubernetes org admin)"`,
+		`title="Opened by K8sDev · Listed as a Kubernetes org member" data-avatar="https://avatars.githubusercontent.com/u/7?s=40&amp;v=4">` + k8s + `K8sDev</span>`,
+		`title="Opened by sigsdev · Listed as a kubernetes-sigs org member" data-avatar="https://avatars.githubusercontent.com/u/7?s=40&amp;v=4"><span class="zz-helm zz-helm--sigs" role="img" aria-label="Listed as a kubernetes-sigs org member" title="Listed as a kubernetes-sigs org member"></span>sigsdev</span>`,
+		`title="Opened by owner · Listed as a Kubernetes org admin"`,
 		`title="Opened by newcomer" data-avatar="https://avatars.githubusercontent.com/u/7?s=40&amp;v=4">newcomer</span>`,
 		`<span class="zz-user" data-avatar="https://avatars.githubusercontent.com/u/583231?s=48&amp;v=4">` + k8s + `K8s Dev</span>`,
 		`data-avatar="https://avatars.githubusercontent.com/u/7?s=40&amp;v=4">` + k8s + `K8sDev</span> <span class="zz-filter-count">`,
@@ -68,6 +68,15 @@ func TestKubernetesMembershipHelm(t *testing.T) {
 		if out := renderWith(t, h, data); strings.Contains(out, "zz-helm") {
 			t.Errorf("%s: a helm was shown", name)
 		}
+	}
+
+	// Before the kubernetes list is read, a kubernetes-sigs listing gets no helm: the
+	// lighter one would claim they are not in kubernetes, which nobody knows yet.
+	partial := New(nil, nil, nil, nil, false, nil)
+	partial.UseMemberships(fakeMembers{"sigsdev": {Org: k8sorg.Sigs}, "k8sdev": {Org: k8sorg.Kubernetes}})
+	out = renderWith(t, partial, data)
+	if strings.Contains(out, "zz-helm--sigs") || !strings.Contains(out, "zz-helm--k8s") {
+		t.Error("an incomplete roster showed the kubernetes-sigs helm, or hid a kubernetes listing")
 	}
 
 	// A non-GitHub viewer whose handle matches a member's login gets no helm: the
