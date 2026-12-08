@@ -77,6 +77,7 @@ func work(ctx context.Context, rt *aeiruntime.Runtime) error {
 		JobType:     spec.TaskRef,
 		Provider:    "github",
 		ItemID:      spec.Parameters["item"],
+		Items:       refreshItems(spec.Parameters),
 		Turn:        strings.TrimSpace(spec.Parameters["turn"]),
 		Independent: strings.TrimSpace(spec.Parameters["independent"]) == "true",
 		Attempt:     strings.TrimSpace(spec.Parameters["attempt"]),
@@ -139,6 +140,19 @@ func focusItems(params map[string]string) []string {
 	}
 	ids := []string{}
 	for _, id := range strings.Split(v, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// refreshItems is a github-ingest run's items parameter (ingest.ItemsParam): the
+// items it refreshes alone, or nil, without the parameter or with one that names
+// nothing, to refresh as the run's other parameters say (item, or the worklist).
+func refreshItems(params map[string]string) []string {
+	var ids []string
+	for _, id := range strings.Split(params[ingest.ItemsParam], ",") {
 		if id = strings.TrimSpace(id); id != "" {
 			ids = append(ids, id)
 		}

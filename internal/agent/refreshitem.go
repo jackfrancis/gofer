@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,12 +13,14 @@ import (
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
-// runIngestItem is a github-ingest run for one item (p.ItemID): the per-item refresh.
-// It reads that issue or pull request directly from GitHub (github.Client.FetchItem)
-// instead of walking the searches, reconciles it with the stored item as a full
-// refresh reconciles a hit, writes it back, and continues into enrich, the turn
-// reading and rank for that item alone (readTargets), so one click re-reads its
-// state, timeline and CI and rescores it.
+// runIngestItems is a github-ingest run for a few items (p.Items, or the one
+// p.ItemID): the per-item refresh, and the refresh owed after gofer posts to some
+// items (ingest.RefreshFollowUpItems). It reads each issue or pull request directly
+// from GitHub (github.Client.FetchItem) instead of walking the searches, reconciles
+// it with the stored item as a full refresh reconciles a hit, writes it back, and
+// continues into enrich, the turn reading and rank for the items still open, alone
+// (readTargets), so one click (or one post) re-reads their state, timeline and CI and
+// rescores them.
 //
 // Only an item on the radar is refreshed: a hidden one carries no signals to refresh,
 // and a retired one may have left the radar because it no longer involves the user,
@@ -36,19 +41,30 @@ import (
 //     if the timeline shows it ended (carryPendingRequest), and no team request is
 //     attributed to the user (reviewSearch's zero value). A read can never confirm
 //     the item stopped involving the user, so this run never retires it for that.
-func runIngestItem(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
-	log := p.logger().With("item", p.ItemID)
-	stored, ok, err := sink.Item(ctx, p.ItemID, "")
-	if err != nil {
-		return fmt.Errorf("ingest item: read the stored item: %w", err)
+//
+// Each item stands alone: one whose read or write fails is left as stored and not
+// enriched, and the others go on; the run then reports the failures. A sign-in that
+// GitHub refuses ends the run.
+func runIngestItems(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
+	log := p.logger()
+	var targets []worklist.WorkItem
+	for _, id := range p.refreshScope() {
+		stored, ok, err := sink.Item(ctx, id, "")
+		if err != nil {
+			return fmt.Errorf("ingest item: read the stored item: %w", err)
+		}
+		if !ok || stored.Source != "github" || !stored.OnRadar() || stored.GitHub.Repo == "" || stored.GitHub.Number <= 0 {
+			log.Info("ingest item: not a GitHub item on the radar; nothing to refresh", "item", id)
+			continue
+		}
+		// The write-back keeps the stored thread (worklist.MergeRunItems); the run
+		// needs none of it.
+		stored.Thread = nil
+		targets = append(targets, stored)
 	}
-	if !ok || stored.Source != "github" || !stored.OnRadar() || stored.GitHub.Repo == "" || stored.GitHub.Number <= 0 {
-		log.Info("ingest item: not a GitHub item on the radar; nothing to refresh")
+	if len(targets) == 0 {
 		return nil
 	}
-	// The write-back keeps the stored thread (worklist.MergeRunItems); the run needs
-	// none of it.
-	stored.Thread = nil
 	provider := p.Provider
 	if provider == "" {
 		provider = "github"
@@ -59,21 +75,52 @@ func runIngestItem(ctx context.Context, p Params, vendor Vendor, sink Sink) erro
 	}
 	gh := github.NewClient(holder.client(p.Client), p.GitHubBaseURL)
 	login, err := gh.Login(ctx, holder.Token())
-	var read github.ItemRead
-	if err == nil {
-		read, err = gh.FetchItem(ctx, holder.Token(), stored.GitHub.Repo, stored.GitHub.Number, login)
-	}
 	if rerr := holder.Reconnect(); rerr != nil {
 		return fmt.Errorf("fetch github item: %w", rerr)
 	}
 	if err != nil {
 		return fmt.Errorf("fetch github item: %w", err)
 	}
-	open, carried, err := refreshItem(ctx, p, sink, stored, read)
-	if err != nil || !open {
-		return err // retired: nothing on the radar left to enrich or rank
+	var (
+		errs    []error
+		open    []string
+		carried map[string]bool
+	)
+	for _, stored := range targets {
+		if ctx.Err() != nil {
+			errs = append(errs, fmt.Errorf("fetch github item %s: %w", stored.ID, ctx.Err()))
+			break
+		}
+		read, err := gh.FetchItem(ctx, holder.Token(), stored.GitHub.Repo, stored.GitHub.Number, login)
+		if rerr := holder.Reconnect(); rerr != nil {
+			return fmt.Errorf("fetch github item: %w", rerr)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("fetch github item %s: %w", stored.ID, err))
+			continue
+		}
+		stays, kept, err := refreshItem(ctx, p, sink, stored, read)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !stays {
+			continue // retired, or left to a full refresh: nothing on the radar to enrich or rank
+		}
+		open = append(open, stored.ID)
+		for id := range kept {
+			if carried == nil {
+				carried = map[string]bool{}
+			}
+			carried[id] = true
+		}
 	}
-	// Go on as a full refresh does, for this item alone. Each pass is best-effort.
+	if len(open) == 0 {
+		return errors.Join(errs...)
+	}
+	// Go on as a full refresh does, for the items still open alone. Each pass is
+	// best-effort.
+	p.Items, p.ItemID = open, ""
 	if err := runEnrich(ctx, p, vendor, sink, carried, reviewSearch{}); err != nil {
 		if isSignInRequired(err) {
 			return fmt.Errorf("item enrich: %w", err)
@@ -86,12 +133,12 @@ func runIngestItem(ctx context.Context, p Params, vendor Vendor, sink Sink) erro
 	if err := runRank(ctx, p, sink); err != nil {
 		log.Warn("item rank failed", "err", err)
 	}
-	log.Info("ingest item: refresh complete")
-	return nil
+	log.Info("ingest item: refresh complete", "items", len(open), "failed", len(errs))
+	return errors.Join(errs...)
 }
 
 // refreshItem writes back what read shows of the stored item, deciding retirement as
-// runIngestItem describes, and reports whether the item stays open, with the item
+// runIngestItems describes, and reports whether the item stays open, with the item
 // named in carried if its review request was kept from the store.
 func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkItem, read github.ItemRead) (open bool, carried map[string]bool, err error) {
 	log := p.logger().With("item", stored.ID)
@@ -163,26 +210,57 @@ func retireItem(fresh, stored worklist.WorkItem, now time.Time) worklist.WorkIte
 }
 
 // readTargets reads the items sel names, a bounded page at a time (readAll), or, for
-// a one-item refresh (p.ItemID), that item alone, when sel admits it: on the radar
-// for an Open selection, and for a ranking (Top) neither awaiting its post-unhide
-// refresh nor waiting on someone else (worklist.Select). The item comes without its
-// thread, as a selection's do.
+// an item refresh (p.refreshScope), those items alone, the ones sel admits: on the
+// radar for an Open selection, and for a ranking (Top) neither awaiting its
+// post-unhide refresh nor waiting on someone else, at most Top of them, highest
+// baseline score first (worklist.Select's rules). The items come without their
+// threads, as a selection's do.
 func readTargets(ctx context.Context, p Params, sink Sink, sel worklist.Selection) ([]worklist.WorkItem, error) {
-	if p.ItemID == "" {
+	scope := p.refreshScope()
+	if scope == nil {
 		return readAll(ctx, p, sink, sel)
 	}
-	it, ok, err := sink.Item(ctx, p.ItemID, "")
-	if err != nil || !ok {
-		return nil, err
-	}
-	it.Thread = nil
-	if sel.Open && !it.OnRadar() {
-		return nil, nil
-	}
-	if sel.Top > 0 {
-		if _, waiting := it.Waiting(); waiting || it.Meta.AwaitingRefresh {
-			return nil, nil
+	var out []worklist.WorkItem
+	for _, id := range scope {
+		it, ok, err := sink.Item(ctx, id, "")
+		if err != nil {
+			return nil, err
 		}
+		if !ok {
+			continue
+		}
+		it.Thread = nil
+		if sel.Open && !it.OnRadar() {
+			continue
+		}
+		if sel.Top > 0 {
+			if _, waiting := it.Waiting(); waiting || it.Meta.AwaitingRefresh {
+				continue
+			}
+		}
+		out = append(out, it)
 	}
-	return []worklist.WorkItem{it}, nil
+	if sel.Top > 0 && len(out) > sel.Top {
+		now := time.Now()
+		rank := make(map[string]float64, len(out))
+		for _, it := range out {
+			rank[it.ID] = worklist.BaselineScore(it, now).Rank
+		}
+		slices.SortStableFunc(out, func(a, b worklist.WorkItem) int { return cmp.Compare(rank[b.ID], rank[a.ID]) })
+		out = out[:sel.Top]
+	}
+	return out, nil
+}
+
+// refreshScope names the items an item refresh covers (p.Items, else the one
+// p.ItemID), to which its passes are scoped (readTargets), or nil for the whole
+// worklist.
+func (p Params) refreshScope() []string {
+	if len(p.Items) > 0 {
+		return p.Items
+	}
+	if p.ItemID != "" {
+		return []string{p.ItemID}
+	}
+	return nil
 }

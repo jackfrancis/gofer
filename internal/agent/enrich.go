@@ -197,15 +197,15 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 	}
 	// The referenced items not on the radar are read last, display-only like CI, with
 	// whatever time the passes above left.
-	// References are judged owner-wide even when this pass enriches one item (a
-	// one-item refresh): which referenced items are on the radar, and every other
+	// References are judged owner-wide even when this pass enriches only a few items
+	// (an item refresh): which referenced items are on the radar, and every other
 	// item's copy of what this pass reads, which it settles too (others), though
 	// only the targets' references are looked up.
 	// If that radar cannot be read, within the time kept for writing back, the stage
-	// is left to a later pass: a result recorded on this item alone would leave every
-	// other parent's copy unsettled.
+	// is left to a later pass: a result recorded on these items alone would leave
+	// every other parent's copy unsettled.
 	all, allRefs, judge := items, commentRefs, true
-	if p.ItemID != "" {
+	if p.refreshScope() != nil {
 		rctx, cancel := reserveContext(ctx, enrichReserve)
 		radar, err := readAll(rctx, p, sink, worklist.Selection{Open: true})
 		cancel()

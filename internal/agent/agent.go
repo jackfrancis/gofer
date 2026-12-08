@@ -106,7 +106,8 @@ type Params struct {
 	Ranker        worklist.AxisRanker        // llm-rank ranker; nil uses the stub
 	RankLimit     int                        // max items to rank; 0 uses the default
 	FocusItems    []string                   // ingest/rank/enrich: spend model calls (turn reading, ranking) only on these items (run parameter focus_items); nil covers the worklist
-	ItemID        string                     // target item for a per-item job (github-converse/research), or the one item a github-ingest refreshes (runIngestItem), to which its enrich, turn reading and rank are then scoped (readTargets)
+	ItemID        string                     // target item for a per-item job (github-converse/research), or the one item a github-ingest refreshes (runIngestItems), to which its enrich, turn reading and rank are then scoped (readTargets)
+	Items         []string                   // github-ingest: the items it refreshes alone (run parameter items), as ItemID names one; its enrich, turn reading and rank are then scoped to them (readTargets). Takes precedence over ItemID
 	Turn          string                     // converse: Key of the user turn to answer; empty answers the latest unanswered one
 	Model         string                     // chat-model identifier stamped on agent replies (converse)
 	Converser     worklist.Conversationalist // github-converse assistant; required for that job
@@ -261,8 +262,8 @@ func Run(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 // runIngest vends the provider credential, fetches the user's work directly from
 // GitHub, and writes it to the sink. An empty result is a successful no-op.
 func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
-	if p.ItemID != "" {
-		return runIngestItem(ctx, p, vendor, sink)
+	if p.refreshScope() != nil {
+		return runIngestItems(ctx, p, vendor, sink)
 	}
 	log := p.logger()
 	provider := p.Provider

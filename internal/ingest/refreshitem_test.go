@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 )
@@ -25,7 +26,7 @@ func TestRefreshItemDispatchesThroughTheIngestGate(t *testing.T) {
 	if spec.TaskRef != taskIngest || spec.Parameters["item"] != "github:o/r#7" || spec.Parameters["owner"] != "github:1" || spec.Deadline != itemRefreshDeadline {
 		t.Fatalf("spec = %+v", spec)
 	}
-	if got := ig.LocalItemRefresh("github:1"); got != "github:o/r#7" {
+	if got := ig.LocalItemRefresh("github:1"); !slices.Equal(got, []string{"github:o/r#7"}) {
 		t.Fatalf("LocalItemRefresh = %q, want the item", got)
 	}
 	if _, active := ig.LocalRefreshState("github:1"); !active {
@@ -43,7 +44,7 @@ func TestRefreshItemDispatchesThroughTheIngestGate(t *testing.T) {
 	if err != nil || done != 1 {
 		t.Fatalf("refresh version = %d (err %v), want 1 once the item run ended", done, err)
 	}
-	if got := ig.LocalItemRefresh("github:1"); got != "" {
+	if got := ig.LocalItemRefresh("github:1"); got != nil {
 		t.Fatalf("LocalItemRefresh = %q after the run ended", got)
 	}
 	if err := ig.Refresh(ctx, "github:1"); err != nil || d.count() != 2 {
@@ -52,7 +53,7 @@ func TestRefreshItemDispatchesThroughTheIngestGate(t *testing.T) {
 	if _, ok := d.specs[1].Parameters["item"]; ok || d.specs[1].Deadline != ingestDeadline {
 		t.Fatalf("a whole refresh carried an item or the item deadline: %+v", d.specs[1])
 	}
-	if got := ig.LocalItemRefresh("github:1"); got != "" {
+	if got := ig.LocalItemRefresh("github:1"); got != nil {
 		t.Fatalf("LocalItemRefresh = %q during a whole refresh", got)
 	}
 }
@@ -66,8 +67,8 @@ func TestRefreshItemRequiresAnItem(t *testing.T) {
 	}
 }
 
-// A one-item refresh does not pay a follow-up debt (an unhidden item waits on a run
-// that reads every item): the follow-up still runs once the item refresh ends.
+// A one-item refresh does not pay a whole follow-up debt (an unhidden item waits on a
+// run that reads every item): the follow-up still runs once the item refresh ends.
 func TestRefreshItemDoesNotPayAFollowUp(t *testing.T) {
 	ctx := context.Background()
 	d := &gateDispatcher{phase: "Running"}
@@ -95,11 +96,46 @@ func TestRefreshItemDoesNotPayAFollowUp(t *testing.T) {
 	_ = ig2.RefreshFollowUp(ctx, "github:1")
 	ig2.mu.Lock()
 	f := ig2.followUps["github:1"]
-	r := &run{gen: f.after + 1, item: "github:o/r#7"}
+	r := &run{gen: f.after + 1, items: []string{"github:o/r#7"}}
 	ig2.payFollowUpLocked(ingestKey("github:1"), r)
 	stillOwed := ig2.followUps["github:1"] == f
 	ig2.mu.Unlock()
 	if !stillOwed {
 		t.Fatal("an item refresh paid the follow-up debt")
+	}
+}
+
+// An item refresh pays a debt owed for items it covers, and only that: one owed for
+// the clicked item is paid by its own refresh, one owed for another item is not.
+func TestItemRefreshPaysADebtItCovers(t *testing.T) {
+	for name, tc := range map[string]struct {
+		owed, ran []string
+		pays      bool
+	}{
+		"the same item":   {[]string{"a"}, []string{"a"}, true},
+		"all of them":     {[]string{"a", "b"}, []string{"a", "b", "c"}, true},
+		"another item":    {[]string{"a"}, []string{"b"}, false},
+		"some of them":    {[]string{"a", "b"}, []string{"a"}, false},
+		"a whole run":     {[]string{"a"}, nil, true},
+		"before the debt": {[]string{"a"}, []string{"a"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := &gateDispatcher{phase: "Running"}
+			ig := fastFollowUps(d, time.Minute)
+			ig.followUpPoll = time.Hour // the worker never tries within the test
+			_ = ig.Refresh(context.Background(), "github:1")
+			ig.RefreshFollowUpItems("github:1", tc.owed)
+			ig.mu.Lock()
+			defer ig.mu.Unlock()
+			f := ig.followUps["github:1"]
+			gen := f.after + 1
+			if name == "before the debt" {
+				gen = f.after
+			}
+			ig.payFollowUpLocked(ingestKey("github:1"), &run{gen: gen, items: tc.ran})
+			if paid := ig.followUps["github:1"] == nil; paid != tc.pays {
+				t.Fatalf("paid = %v, want %v", paid, tc.pays)
+			}
+		})
 	}
 }

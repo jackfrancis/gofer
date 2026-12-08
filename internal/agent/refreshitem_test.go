@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -445,5 +446,82 @@ func TestRunIngestReusedNumberIsANewItem(t *testing.T) {
 				t.Fatalf("%d direct reads for a new item", reads)
 			}
 		})
+	}
+}
+
+// An item refresh of several items (Params.Items: the refresh owed after a post)
+// reads each directly, with no search, and enriches and ranks those that stay open,
+// alone. One whose read fails is left as stored, the others go on, and the run
+// reports the failure; an item it does not name is never read.
+func TestRunIngestItemsRefreshesEachItem(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		paths []string
+	)
+	pr := func(n int, state string) string {
+		return fmt.Sprintf(`{"number":%d,"title":"Fresh %d","html_url":"https://github.com/o/r/pull/%d","state":%q,
+			"updated_at":"2026-02-01T00:00:00Z","merged_at":%s,"pull_request":{"url":"x"},"draft":false,
+			"head":{"ref":"b","sha":"sha%d"},"base":{"repo":{"full_name":"o/r"}}}`, n, n, n, state,
+			map[bool]string{true: `"2026-02-01T00:00:00Z"`, false: "null"}[state == "closed"], n)
+	}
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case "/repos/o/r/issues/1", "/repos/o/r/pulls/1":
+			_, _ = w.Write([]byte(pr(1, "open")))
+		case "/repos/o/r/issues/2", "/repos/o/r/pulls/2":
+			_, _ = w.Write([]byte(pr(2, "open")))
+		case "/repos/o/r/issues/3", "/repos/o/r/pulls/3":
+			_, _ = w.Write([]byte(pr(3, "closed")))
+		case "/repos/o/r/issues/4", "/repos/o/r/pulls/4":
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	var items []worklist.WorkItem
+	for n := 1; n <= 5; n++ {
+		it := prItem(n)
+		it.GitHub.Title = "Stale"
+		it.GitHub.UpdatedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		items = append(items, it)
+	}
+	sink := &memSink{items: items}
+	ranker := &itemIDRanker{}
+
+	err := Run(context.Background(), Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(),
+		Ranker: ranker, Items: []string{"github:o/r#1", "github:o/r#2", "github:o/r#3", "github:o/r#4"}}, fakeVendor{token: "tok"}, sink)
+	if err == nil || !strings.Contains(err.Error(), "github:o/r#4") {
+		t.Fatalf("err = %v, want the failed read of #4 reported", err)
+	}
+	for _, n := range []int{1, 2} {
+		got := itemByID(t, sink.items, fmt.Sprintf("github:o/r#%d", n))
+		if got.GitHub.Title != fmt.Sprintf("Fresh %d", n) || !got.Meta.CompletedAt.IsZero() {
+			t.Fatalf("#%d not refreshed: title %q completed %v", n, got.GitHub.Title, got.Meta.CompletedAt)
+		}
+	}
+	if got := itemByID(t, sink.items, "github:o/r#3"); got.Meta.CompletedAt.IsZero() {
+		t.Fatal("#3 was merged: it must be retired")
+	}
+	for _, n := range []int{4, 5} {
+		if got := itemByID(t, sink.items, fmt.Sprintf("github:o/r#%d", n)); got.GitHub.Title != "Stale" {
+			t.Fatalf("#%d changed: %+v", n, got.GitHub)
+		}
+	}
+	slices.Sort(ranker.ids)
+	if !slices.Equal(ranker.ids, []string{"github:o/r#1", "github:o/r#2"}) {
+		t.Fatalf("ranked %v; want the open refreshed items alone", ranker.ids)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range paths {
+		if strings.Contains(p, "/search/") || strings.Contains(p, "/5") {
+			t.Fatalf("an item refresh read %s", p)
+		}
 	}
 }
