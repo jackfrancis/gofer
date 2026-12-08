@@ -500,7 +500,7 @@
         </div>
         <div class="zz-toolbar-actions">
           <form method="post" action="/items/refresh">
-            <button class="btn btn-sm" type="submit" title="Pull in newly created or updated work from GitHub">Refresh</button>
+            <button class="btn btn-sm" type="submit" data-refresh-all title="{{.RefreshAllTitle}}"{{if .RefreshHistory}} data-last-refresh="{{refreshStamp .LastRefresh}}"{{end}}>Refresh</button>
           </form>
           {{if and .ConvEnabled .ReviewCount}}
             {{if .ReviewModelOptions}}
@@ -710,12 +710,12 @@
 {{define "projectScope"}}{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}{{end}}
 {{/* Words naming what a bulk action covers under the page's filters, for its tooltip. */}}
 {{define "filterScope"}}{{if .ProjectsFiltered}} in the selected projects{{end}}{{if .LabelsFiltered}} with the selected labels{{end}}{{if .AuthorsFiltered}} by the selected authors{{end}}{{end}}
-{{/* An item's refresh button (refreshControl): GitHub's sync icon, posting a refresh of that item alone. Disabled while any refresh runs (the page says so and reloads once it ends; reload.js makes every poll decide it, disabled while a run is in flight, idle once none is); spinning while that refresh is this item's. */}}
+{{/* An item's refresh button (refreshControl): GitHub's sync icon, posting a refresh of that item alone. Disabled while any refresh runs (the page says so and reloads once it ends; reload.js makes every poll decide it, disabled while a run is in flight, idle once none is); spinning while that refresh is this item's. Its tooltip ends with when the item was last refreshed (data-last-refresh, which reload.js words in the viewer's time zone). */}}
 {{define "refreshItem"}}<form method="post" action="/items/refresh-item">
                 <input type="hidden" name="id" value="{{.ID}}">{{with .Back}}
                 <input type="hidden" name="back" value="{{.}}">{{end}}{{with .Via}}
                 <input type="hidden" name="via" value="{{.}}">{{end}}
-                <button class="btn btn-sm zz-refresh{{if .Running}} zz-refresh--running{{end}}" type="submit" data-refresh-item{{if .Busy}} disabled{{end}} title="{{if .Running}}Refreshing this item from GitHub…{{else if .Busy}}A refresh from GitHub is already running{{else}}Refresh this item from GitHub{{end}}" aria-label="{{if .Running}}Refreshing this item from GitHub{{else}}Refresh this item from GitHub{{end}}">{{syncIcon}}</button>
+                <button class="btn btn-sm zz-refresh{{if .Running}} zz-refresh--running{{end}}" type="submit" data-refresh-item{{if .Busy}} disabled{{end}} title="{{.Title}}"{{if .History}} data-last-refresh="{{refreshStamp .Last}}"{{end}} aria-label="{{if .Running}}Refreshing this item from GitHub{{else}}Refresh this item from GitHub{{end}}">{{syncIcon}}</button>
               </form>{{end}}
 {{/* An item's row with the rows of the items it references attached below it, no gap between them (itemRow.Attachments): on the radar, and atop its thread (Thread). The title search matches the item's own title and shows or hides the whole group. */}}
 {{define "group"}}{{$refs := .Attachments}}

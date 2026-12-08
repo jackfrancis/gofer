@@ -1143,6 +1143,23 @@ Wired on the web-tier side; they define what a runtime must respect:
   Neither poller reloads over a control the user changed without submitting it, and
   `reload.js` shows each poll's status at once (it frees and stops the buttons) even
   while its reload waits.
+- The refresh buttons' tooltips say when the last refresh started: the radar's
+  Refresh the latest whole refresh, an item's button (radar, attached copy, thread)
+  the later of that and the latest refresh of that item alone
+  (`ingest.Ingestor.LastRefresh`, read through `webui.RefreshHistory` with the rest
+  of the refresh state, before the items). Only a run the backend reported
+  `Succeeded` counts (`noteSucceededLocked`, in `probeRun`), timed from when the
+  backend accepted it (everything it read from GitHub it read after that); a failed
+  run, or one that ended without gofer learning how, counts for nothing. A whole
+  refresh drops the item times it covers, so they hold only items refreshed alone
+  since, at most `maxItemRefreshTimes`. Both are kept in the run ledger
+  (`ingest_runs.refreshed_at`, `items_refreshed`, migration 4), so a restart keeps
+  them. The server words the time in UTC (`webui.lastRefreshNote`, a second line of
+  the `title`); each button carries it as `data-last-refresh` (Unix ms, empty for
+  none), and `reload.js` rewords it in the viewer's time zone, relative to now,
+  whenever the pointer or focus reaches the button and on every poll, so a page left
+  open never says "just now" an hour later. Keep `agoText` and reload.js's `ago` in
+  step.
 - The page's CSP admits one third-party origin, GitHub's avatar host, for images
   only, for the header's avatar and each item's author's (`webui.AvatarOrigin`).
   Rendered Markdown never emits an `<img>` (`internal/markdown` renders images as

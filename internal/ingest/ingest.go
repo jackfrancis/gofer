@@ -228,6 +228,11 @@ type Ingestor struct {
 	// to have ended (failed, succeeded, or past its deadline): the refresh version a
 	// worklist page compares to notice results it does not show (RefreshState).
 	gens, dones map[string]uint64
+	// refreshed and itemsRefreshed are when each owner's latest successful whole
+	// refresh, and latest successful refresh of each item alone since, started
+	// (LastRefresh, lastrefresh.go).
+	refreshed      map[string]time.Time
+	itemsRefreshed map[string]map[string]time.Time
 	// followUps holds, per owner, an ingest run still owed to a change the next run
 	// must see (RefreshFollowUp), with the worker that drives it. In memory only.
 	followUps map[string]*followUp
@@ -254,6 +259,7 @@ func New(d Dispatcher, audience, sinkURL string, log *slog.Logger, aiEndpoint, a
 		log = slog.Default()
 	}
 	return &Ingestor{d: d, audience: audience, sinkURL: sinkURL, aiEndpoint: aiEndpoint, aiModel: aiModel, log: log, runs: map[runKey]*run{}, gens: map[string]uint64{}, dones: map[string]uint64{},
+		refreshed: map[string]time.Time{}, itemsRefreshed: map[string]map[string]time.Time{},
 		followUps: map[string]*followUp{}, followUpPoll: followUpPoll, followUpMaxWait: followUpMaxWait, followUpGiveUp: followUpGiveUp}
 }
 
@@ -876,6 +882,9 @@ func (i *Ingestor) probeRun(ctx context.Context, key runKey) (failed, succeeded 
 	case "Succeeded":
 		i.mu.Lock()
 		changed := i.markDoneLocked(key, cur)
+		if key.task == taskIngest && i.noteSucceededLocked(key.owner, cur) {
+			changed = true
+		}
 		if i.runs[key] == cur {
 			cur.succeeded = true
 		}

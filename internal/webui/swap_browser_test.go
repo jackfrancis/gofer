@@ -94,6 +94,9 @@ type swapScenario struct {
 	status string
 	// itemRefresh offers each item's own refresh button (ItemRefresher).
 	itemRefresh bool
+	// lastRefresh, when set, is how long before the render the last whole refresh
+	// started (RefreshHistory), for the refresh buttons' tooltips; with itemRefresh.
+	lastRefresh time.Duration
 	// then, when set, is a third render, served after a second T.next().
 	then *browserPage
 }
@@ -197,6 +200,9 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		var pipe Pipeline = browserPipe{&recordPipeline{}, done}
 		if sc.itemRefresh {
 			pipe = browserItemPipe{browserPipe{&recordPipeline{}, done}}
+			if sc.lastRefresh != 0 {
+				pipe = browserHistoryPipe{browserItemPipe{browserPipe{&recordPipeline{}, done}}, time.Now().Add(-sc.lastRefresh)}
+			}
 		}
 		h := New(fakeSessions{&session.User{ID: user, Provider: "github", Login: "octocat"}}, store,
 			pipe, reconnectProviders{}, true, nil)
@@ -397,6 +403,18 @@ var _ ItemRefresher = browserItemPipe{}
 
 func (browserItemPipe) RefreshItem(context.Context, string, string) error { return nil }
 func (browserItemPipe) LocalItemRefresh(string) []string                  { return nil }
+
+// browserHistoryPipe is browserItemPipe that knows when the last whole refresh
+// started.
+type browserHistoryPipe struct {
+	browserItemPipe
+	at time.Time
+}
+
+var _ RefreshHistory = browserHistoryPipe{}
+
+func (p browserHistoryPipe) LastRefresh(string) (time.Time, map[string]time.Time) { return p.at, nil }
+
 func (p browserPipe) RefreshState(context.Context, string) (uint64, bool, error) {
 	return p.done, false, nil
 }
@@ -800,6 +818,30 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the other does not", !spins(30));
 			T.expect("every button is disabled", btn(30).disabled && btn(31).disabled && btn(32).disabled);
 			T.expect("a spinning button says so", btn(31).title === "Refreshing this item from GitHub…" && btn(30).title === "A refresh from GitHub is already running");
+			T.expect("without reloading", T.same());`,
+	}, {
+		name:        "the refresh buttons' tooltips say when the last refresh started, in the viewer's time",
+		before:      browserPage{items: []worklist.WorkItem{pr("o/b", 30, "R one", 0.9), pr("o/b", 31, "R two", 0.8)}},
+		after:       browserPage{items: []worklist.WorkItem{pr("o/b", 30, "R one", 0.9), pr("o/b", 31, "R two", 0.8)}},
+		itemRefresh: true,
+		lastRefresh: 2*time.Hour + 5*time.Minute,
+		status:      `{delay: 100, body: {active: true, reload: false, items: ["github:o/b#31"]}}`,
+		js: `
+			var btn = function (n) {
+				var f = T.q('input[name="id"][value="github:o/b#' + n + '"]');
+				return f && f.form.querySelector("button[data-refresh-item]");
+			};
+			var all = T.q("button[data-refresh-all]");
+			// The viewer's wording: the time without the server's " UTC".
+			var note = /\nLast refresh: 2 hours ago \([^)]*[^C)]\)$/;
+			T.expect("the render says it in UTC", / UTC\)$/.test(btn(30).title) && / UTC\)$/.test(all.title));
+			all.dispatchEvent(new PointerEvent("pointerover", {bubbles: true}));
+			btn(30).focus();
+			T.expect("hover rewords the radar's Refresh", all.title.indexOf("Pull in newly created or updated work from GitHub\n") === 0 && note.test(all.title));
+			T.expect("focus rewords an item's", btn(30).title.indexOf("Refresh this item from GitHub\n") === 0 && note.test(btn(30).title));
+			await T.wait(4000);
+			T.expect("a poll keeps the note with the new state", btn(31).title.indexOf("Refreshing this item from GitHub…\n") === 0 && note.test(btn(31).title) &&
+				btn(30).title.indexOf("A refresh from GitHub is already running\n") === 0 && note.test(btn(30).title));
 			T.expect("without reloading", T.same());`,
 	}}
 	for _, sc := range scenarios {

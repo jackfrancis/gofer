@@ -69,6 +69,15 @@ type RefreshProber interface {
 	RefreshState(ctx context.Context, ownerID string) (done uint64, active bool, err error)
 }
 
+// RefreshHistory is a Pipeline that reports when the owner's latest successful
+// refreshes started (ingest.Ingestor.LastRefresh): the whole worklist's, and each item
+// refreshed alone since. The refresh buttons' tooltips say it (lastRefreshNote): the
+// radar's Refresh the whole refresh's, an item's button the later of that and the
+// item's own. Without it the tooltips say nothing about it.
+type RefreshHistory interface {
+	LastRefresh(ownerID string) (whole time.Time, items map[string]time.Time)
+}
+
 // FollowUpRefresher is a Pipeline that can owe the owner a refresh: RefreshFollowUp
 // starts one now, or, while an ingest run is already in flight (which may have read
 // the store before the change), one more once that run ends. Unhide uses it, so an
@@ -362,6 +371,9 @@ type pageData struct {
 	ItemRefresh              bool                      // each item on the radar offers its own refresh (ItemRefresher)
 	RefreshRefused           bool                      // the item refresh this page returned from was refused by the backend (refreshRefused)
 	RefreshingItems          []string                  // the items an in-flight item refresh covers, if any (ItemRefresher.LocalItemRefresh)
+	RefreshHistory           bool                      // the pipeline reports when refreshes last succeeded (RefreshHistory): the refresh buttons' tooltips say it
+	LastRefresh              time.Time                 // when the latest successful whole refresh started; zero for none recorded
+	ItemRefreshTimes         map[string]time.Time      // when the latest successful refresh of each item alone since started
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
 	HideAllOffered           bool                      // thread: "Hide all" hides every visible turn (HideAllMessages); not while read-only or a reply is pending
 	ReplyStalled             bool                      // a pending reply has not arrived within its window (replyRuns) (thread view)
@@ -676,6 +688,18 @@ type refreshRead struct {
 	active      bool
 	itemRefresh bool
 	items       []string
+	// history says the pipeline reports when refreshes last succeeded
+	// (RefreshHistory): whole for the whole worklist, itemTimes for items refreshed
+	// alone since.
+	history   bool
+	whole     time.Time
+	itemTimes map[string]time.Time
+}
+
+// setHistory puts rr's last refresh times on the page, for the refresh buttons'
+// tooltips.
+func (rr refreshRead) setHistory(data *pageData) {
+	data.RefreshHistory, data.LastRefresh, data.ItemRefreshTimes = rr.history, rr.whole, rr.itemTimes
 }
 
 // readRefresh reads the refresh state from what gofer already knows (no backend
@@ -700,6 +724,10 @@ func (h *Handler) readRefresh(r *http.Request, user *session.User) refreshRead {
 			rr.items = ir.LocalItemRefresh(user.ID)
 		}
 	}
+	if rh, ok := h.pipeline.(RefreshHistory); ok {
+		rr.history = true
+		rr.whole, rr.itemTimes = rh.LastRefresh(user.ID)
+	}
 	return rr
 }
 
@@ -716,6 +744,7 @@ func threadRefreshState(r *http.Request, rr refreshRead, data *pageData) {
 		return
 	}
 	data.ItemRefresh = true
+	rr.setHistory(data)
 	if !rr.watch || !rr.active {
 		return
 	}
@@ -1131,6 +1160,88 @@ type refreshControl struct {
 	Via     string // the parent of the attached copy clicked, "" for the item's own row
 	Busy    bool   // a refresh of the owner's is in flight: the button is disabled
 	Running bool   // that refresh is this item's own (it spins)
+	// History says when the item was last refreshed is known (RefreshHistory): Last,
+	// when its latest successful refresh started, whole or its own; zero for none.
+	History bool
+	Last    time.Time
+}
+
+// Title is the button's tooltip: what a click does now, then when the item was last
+// refreshed (reload.js keeps both current: the first on every poll, the second in
+// the viewer's time zone whenever the pointer or focus reaches it).
+func (c refreshControl) Title() string {
+	base := "Refresh this item from GitHub"
+	switch {
+	case c.Running:
+		base = "Refreshing this item from GitHub…"
+	case c.Busy:
+		base = "A refresh from GitHub is already running"
+	}
+	return withLastRefresh(base, c.History, c.Last)
+}
+
+// newRefreshControl is the refresh button of the item id on page, returning to back.
+func (d pageData) newRefreshControl(id, back string) *refreshControl {
+	c := &refreshControl{ID: id, Back: back, Busy: d.Refreshing, Running: d.Refreshing && slices.Contains(d.RefreshingItems, id), History: d.RefreshHistory}
+	if c.History {
+		c.Last = d.LastRefresh
+		if at := d.ItemRefreshTimes[id]; at.After(c.Last) {
+			c.Last = at
+		}
+	}
+	return c
+}
+
+// RefreshAllTitle is the radar's Refresh button's tooltip.
+func (d pageData) RefreshAllTitle() string {
+	return withLastRefresh("Pull in newly created or updated work from GitHub", d.RefreshHistory, d.LastRefresh)
+}
+
+// withLastRefresh is a refresh button's tooltip: base, then, when known says the
+// pipeline reports it, a line saying when the last refresh started (lastRefreshNote).
+func withLastRefresh(base string, known bool, at time.Time) string {
+	if !known {
+		return base
+	}
+	return base + "\n" + lastRefreshNote(at, time.Now())
+}
+
+// lastRefreshNote says when the last refresh started, as of now: how long ago, and
+// when in UTC (the server does not know the viewer's time zone; reload.js rewrites it
+// in theirs, from the button's data-last-refresh).
+func lastRefreshNote(at, now time.Time) string {
+	if at.IsZero() {
+		return "Last refresh: none finished yet"
+	}
+	return "Last refresh: " + agoText(now.Sub(at)) + " (" + at.UTC().Format("Jan 2, 15:04 UTC") + ")"
+}
+
+// agoText words a duration in the past, as reload.js's ago does.
+func agoText(d time.Duration) string {
+	plural := func(n int, unit string) string {
+		if n == 1 {
+			return "1 " + unit + " ago"
+		}
+		return strconv.Itoa(n) + " " + unit + "s ago"
+	}
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return plural(int(d/time.Minute), "minute")
+	case d < 48*time.Hour:
+		return plural(int(d/time.Hour), "hour")
+	}
+	return plural(int(d/(24*time.Hour)), "day")
+}
+
+// refreshStamp is a last refresh time for a button's data-last-refresh: Unix
+// milliseconds, or "" for none.
+func refreshStamp(at time.Time) string {
+	if at.IsZero() {
+		return ""
+	}
+	return strconv.FormatInt(at.UnixMilli(), 10)
 }
 
 // ResetConversations handles POST /items/reset-conversations. It clears the Discuss
@@ -1950,6 +2061,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 			data.SecondOpinionMode, data.SecondOpinionMenuOptions = h.secondOpinionMenu(firstModels)
 		}
 		data.ItemRefresh, data.RefreshingItems = rr.itemRefresh, rr.items
+		rr.setHistory(&data)
 		if watch {
 			data.WatchRefresh, data.RefreshDone, data.Refreshing = true, done, refreshing
 			data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
@@ -2057,6 +2169,7 @@ var funcs = template.FuncMap{
 	"itemAnchor":             itemAnchor,
 	"copyAnchor":             copyAnchor,
 	"syncIcon":               syncIcon,
+	"refreshStamp":           refreshStamp,
 	"threadRow":              threadRow,
 	"hiddenRow":              hiddenRow,
 	"selection":              selectionValue,
@@ -2321,7 +2434,7 @@ func newItemRow(it worklist.WorkItem, page pageData) itemRow {
 			if !refreshable(o) {
 				return nil
 			}
-			return &refreshControl{ID: o.ID, Busy: page.Refreshing, Running: page.Refreshing && slices.Contains(page.RefreshingItems, o.ID)}
+			return page.newRefreshControl(o.ID, "")
 		}
 		row.Refresh = row.refresh(it)
 	}
@@ -2334,7 +2447,7 @@ func (d pageData) ThreadRefresh() *refreshControl {
 	if !d.ItemRefresh || !refreshable(d.Item) {
 		return nil
 	}
-	return &refreshControl{ID: d.Item.ID, Back: "thread", Busy: d.Refreshing, Running: d.Refreshing && slices.Contains(d.RefreshingItems, d.Item.ID)}
+	return d.newRefreshControl(d.Item.ID, "thread")
 }
 
 // waitingBadge labels an item waiting on someone else: who, and for how long ("" for

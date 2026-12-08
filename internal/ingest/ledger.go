@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"maps"
 	"time"
 )
 
@@ -20,6 +21,11 @@ type IngestRecord struct {
 	// plus the run's deadline (holdPending, holdUncertain); for an accepted run,
 	// RunAt plus the deadline.
 	RunUntil time.Time
+	// Refreshed is when the owner's latest successful whole refresh started, and
+	// ItemsRefreshed when the latest successful refresh of each item alone since
+	// did (Ingestor.LastRefresh); zero and nil for none.
+	Refreshed      time.Time
+	ItemsRefreshed map[string]time.Time
 }
 
 // RunLedger persists each owner's IngestRecord. The in-flight gate and the refresh
@@ -57,6 +63,12 @@ func (i *Ingestor) UseLedger(ctx context.Context, l RunLedger) error {
 	i.ledger = l
 	for owner, rec := range recs {
 		i.gens[owner], i.dones[owner] = max(rec.Gen, rec.RunGen, rec.Done), rec.Done
+		if !rec.Refreshed.IsZero() {
+			i.refreshed[owner] = rec.Refreshed
+		}
+		if items := keptItemTimes(rec.ItemsRefreshed, rec.Refreshed); len(items) > 0 {
+			i.itemsRefreshed[owner] = items
+		}
 		if rec.RunGen <= rec.Done {
 			continue
 		}
@@ -83,7 +95,8 @@ func (i *Ingestor) persist(ownerID string) error {
 	defer i.persistMu.Unlock()
 	i.mu.Lock()
 	l := i.ledger
-	rec := IngestRecord{Gen: i.gens[ownerID], Done: i.dones[ownerID]}
+	rec := IngestRecord{Gen: i.gens[ownerID], Done: i.dones[ownerID],
+		Refreshed: i.refreshed[ownerID], ItemsRefreshed: maps.Clone(i.itemsRefreshed[ownerID])}
 	if cur := i.runs[ingestKey(ownerID)]; cur != nil && cur.gen > 0 {
 		rec.RunGen, rec.RunID, rec.RunAt = cur.gen, cur.id, cur.at
 		rec.Pending = cur.pending || cur.uncertain
@@ -107,4 +120,22 @@ func (i *Ingestor) persist(ownerID string) error {
 		return err
 	}
 	return nil
+}
+
+// keptItemTimes is a stored record's item refresh times as the Ingestor keeps them
+// (noteSucceededLocked): only items refreshed after the whole refresh, at most
+// maxItemRefreshTimes.
+func keptItemTimes(stored map[string]time.Time, whole time.Time) map[string]time.Time {
+	var out map[string]time.Time
+	for id, at := range stored {
+		if id == "" || !at.After(whole) {
+			continue
+		}
+		if out == nil {
+			out = map[string]time.Time{}
+		}
+		out[id] = at
+	}
+	pruneItemTimes(out, maxItemRefreshTimes)
+	return out
 }

@@ -124,7 +124,7 @@ func TestRadarItemRefresh(t *testing.T) {
 	for _, want := range []string{
 		`<input type="hidden" name="id" value="` + one.ID + `">`,
 		`id="` + itemAnchor(one.ID) + `"`,
-		`type="submit" data-refresh-item title="Refresh this item from GitHub" aria-label="Refresh this item from GitHub"><svg class="zz-sync-icon"`,
+		"type=\"submit\" data-refresh-item title=\"Refresh this item from GitHub\nLast refresh: none finished yet\" data-last-refresh=\"\" aria-label=\"Refresh this item from GitHub\"><svg class=\"zz-sync-icon\"",
 	} {
 		if !strings.Contains(idle, want) {
 			t.Errorf("idle radar lacks %q", want)
@@ -148,7 +148,7 @@ func TestRadarItemRefresh(t *testing.T) {
 	if n := strings.Count(running, `type="submit" data-refresh-item disabled title=`); n != 2 {
 		t.Fatalf("%d disabled refresh buttons, want both while a refresh runs:\n%s", n, running)
 	}
-	if !strings.Contains(running, `title="Refreshing this item from GitHub…"`) || !strings.Contains(running, `title="A refresh from GitHub is already running"`) {
+	if !strings.Contains(running, `title="Refreshing this item from GitHub…`) || !strings.Contains(running, `title="A refresh from GitHub is already running`) {
 		t.Fatal("the buttons do not say why they are disabled")
 	}
 	// A second click (a stale tab) starts nothing while the first runs.
@@ -196,7 +196,7 @@ func TestThreadItemRefresh(t *testing.T) {
 	for _, want := range []string{
 		`action="/items/refresh-item"`,
 		`<input type="hidden" name="back" value="thread">`,
-		`title="Refresh this item from GitHub"`,
+		"title=\"Refresh this item from GitHub\nLast refresh: none finished yet\" data-last-refresh=\"\"",
 	} {
 		if !strings.Contains(idle, want) {
 			t.Errorf("idle thread lacks %q", want)

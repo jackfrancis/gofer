@@ -15,7 +15,8 @@
 // started in another tab, say), since a click would start nothing, and back to idle
 // once none is, whoever disabled them (a run the render saw pending may have been
 // refused, which ends nothing and so updates nothing); each answer's status (the
-// notice, the buttons) shows at once.
+// notice, the buttons) shows at once. Every refresh button's tooltip ends with when
+// the last refresh started (data-last-refresh), worded here in the viewer's time.
 //
 // On the radar and a thread (body data-view "worklist" or "thread") the update is a
 // background swap: the script fetches the page again and morphs the new render into
@@ -91,6 +92,64 @@
   var IDLE_TITLE = "Refresh this item from GitHub";
   var RUNNING_TITLE = "Refreshing this item from GitHub…";
   var RUNNING_LABEL = "Refreshing this item from GitHub";
+  var ALL_TITLE = "Pull in newly created or updated work from GitHub";
+
+  // The refresh buttons' tooltips end with when the last refresh started
+  // (data-last-refresh: Unix milliseconds, empty when none has finished). The server
+  // words it in UTC, relative to the render; this words it in the viewer's time zone,
+  // relative to now, whenever the pointer or focus reaches a button (and on every
+  // poll), so a page left open never says "just now" an hour later.
+  function ago(ms) {
+    var m = Math.floor(ms / 60000);
+    function plural(n, unit) {
+      return n + " " + unit + (n === 1 ? "" : "s") + " ago";
+    }
+    if (m < 1) {
+      return "just now";
+    }
+    if (m < 60) {
+      return plural(m, "minute");
+    }
+    var h = Math.floor(m / 60);
+    if (h < 48) {
+      return plural(h, "hour");
+    }
+    return plural(Math.floor(h / 24), "day");
+  }
+  function titled(b, base) {
+    if (!b.hasAttribute("data-last-refresh")) {
+      return base;
+    }
+    var at = parseInt(b.getAttribute("data-last-refresh"), 10);
+    if (!at) {
+      return base + "\nLast refresh: none finished yet";
+    }
+    var when;
+    try {
+      when = new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    } catch (e) {
+      when = new Date(at).toString();
+    }
+    return base + "\nLast refresh: " + ago(Math.max(0, Date.now() - at)) + " (" + when + ")";
+  }
+  // baseTitle is what a click on b does now, as showButtons sets it.
+  function baseTitle(b) {
+    if (b.hasAttribute("data-refresh-all")) {
+      return ALL_TITLE;
+    }
+    if (b.classList.contains("zz-refresh--running")) {
+      return RUNNING_TITLE;
+    }
+    return b.disabled ? BUSY_TITLE : IDLE_TITLE;
+  }
+  function retitle(e) {
+    var b = e.target && e.target.closest ? e.target.closest("button[data-last-refresh]") : null;
+    if (b) {
+      b.title = titled(b, baseTitle(b));
+    }
+  }
+  document.addEventListener("pointerover", retitle);
+  document.addEventListener("focusin", retitle);
 
   function busy() {
     if (document.querySelector("details[open], [data-comment-item]:checked")) {
@@ -199,12 +258,12 @@
           on = !!field && running.indexOf(field.value) >= 0;
         }
         b.classList.toggle("zz-refresh--running", on);
-        b.title = on ? RUNNING_TITLE : BUSY_TITLE;
+        b.title = titled(b, on ? RUNNING_TITLE : BUSY_TITLE);
         b.setAttribute("aria-label", on ? RUNNING_LABEL : IDLE_TITLE);
         b.disabled = true;
       } else {
         b.classList.remove("zz-refresh--running");
-        b.title = IDLE_TITLE;
+        b.title = titled(b, IDLE_TITLE);
         b.setAttribute("aria-label", IDLE_TITLE);
         b.disabled = false;
       }
