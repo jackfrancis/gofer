@@ -1450,7 +1450,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   (a Discuss run on a pull request takes the same settled snapshot and records
   `Head`/`Base`/`Diff`), and that its revision is the draft's, never whichever answer
   landed last (a later turn about CI may have read a diff the recommendation did not);
-  with none named, the latest review (`WorkItem.ApprovalBasis`): with no visible review the
+  the drafter is shown each turn's id, marked "current" where it may back this
+  draft's approval (`WorkItem.ApprovalBases`, `DraftInput.Current`); a drafter that
+  names none gets no approval (the run never picks one; only `AppendReply`, for a
+  runtime that never named one, falls back to the latest review,
+  `WorkItem.ApprovalBasis`); a named answer is kept on the reply even when it read
+  another revision, and `ReviewOutdated` judges the draft by it, so the thread offers
+  the review of the current revision the reply asks for: with no visible review the
   thread offers "Review this pull request" even while a redraft is redundant, and a
   draft run's `ThreadWindow` stays the newest-first window, its request naming the
   latest such answer before it with its revision (`WorkItem.approvalBasisBefore`,

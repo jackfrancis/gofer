@@ -616,7 +616,10 @@ func TestAppendReplyApprovalRestsOnTheNamedAnswer(t *testing.T) {
 		switch {
 		case want == "" && (m.Draft == nil || !m.Draft.Approve || m.ApprovalBasis != basis):
 			t.Errorf("basis %q: approval withheld: %+v (basis %q)\n%s", basis, m.Draft, m.ApprovalBasis, m.Content)
-		case want != "" && (m.Draft != nil || m.ApprovalBasis != "" || !strings.Contains(m.Content, want)):
+		case want != "" && (m.Draft != nil || !strings.Contains(m.Content, want)):
+			t.Errorf("basis %q: %+v (basis %q)\n%s", basis, m.Draft, m.ApprovalBasis, m.Content)
+		case want != "" && m.ApprovalBasis != map[string]string{"r": "r"}[basis]:
+			// A named eligible answer is kept even when stale; nothing else is.
 			t.Errorf("basis %q: %+v (basis %q)\n%s", basis, m.Draft, m.ApprovalBasis, m.Content)
 		}
 	}
@@ -628,6 +631,54 @@ func TestAppendReplyApprovalRestsOnTheNamedAnswer(t *testing.T) {
 	}
 	if m := item.Thread[len(item.Thread)-1]; m.ID != "b" || m.ApprovalBasis != "" {
 		t.Errorf("a basis was stored on a reply that approves nothing: %+v", m)
+	}
+}
+
+// Two reviews that both approve the same diff: only the later may back an approval
+// (an earlier review never outranks a later one), and the drafter is told so
+// (ApprovalBases), so following the prompt never earns "No approval drafted". A
+// Discuss answer after them that recorded the diff may too; one that recorded
+// another diff, or none, may not.
+func TestApprovalBasesAreTheEligibleAnswersOfTheDraftsDiff(t *testing.T) {
+	item := draftPR(
+		Message{ID: "q1", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+		Message{ID: "r1", ReplyTo: "q1", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: testDiff},
+		Message{ID: "q2", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+		Message{ID: "r2", ReplyTo: "q2", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: testDiff},
+		Message{ID: "g", Role: RoleUser, Content: "good to go?"},
+		Message{ID: "ga", ReplyTo: "g", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main", Diff: testDiff},
+		Message{ID: "o", Role: RoleUser, Content: "and the old diff?"},
+		Message{ID: "oa", ReplyTo: "o", Role: RoleAgent, Content: "fine", Head: testCommit, Base: "main", Diff: PatchDigest("another diff")},
+		Message{ID: "n", Role: RoleUser, Content: "and CI?"},
+		Message{ID: "na", ReplyTo: "n", Role: RoleAgent, Content: "green", Head: testCommit, Base: "main"},
+		Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+	)
+	got := item.ApprovalBases(len(item.Thread)-1, Revision{testCommit, "main", testDiff})
+	if len(got) != 2 || !got["r2"] || !got["ga"] {
+		t.Errorf("ApprovalBases = %v, want r2 and ga", got)
+	}
+}
+
+// The draft's reply keeps the answer its drafter named when that answer read another
+// revision, and the thread offers the review of the current revision the reply asks
+// for, even when a later answer about something else (CI) read the current diff. A
+// reply naming the current answer, or naming none, offers nothing.
+func TestReviewOutdatedFollowsTheNamedRecommendation(t *testing.T) {
+	oldDiff := PatchDigest("the diff before the dependency merged")
+	build := func(named string) WorkItem {
+		return draftPR(
+			Message{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			Message{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: oldDiff},
+			Message{ID: "ci", Role: RoleUser, Content: "Is CI green?"},
+			Message{ID: "cia", ReplyTo: "ci", Role: RoleAgent, Content: "Yes.", Head: testCommit, Base: "main", Diff: testDiff},
+			Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+			Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "No approval drafted.", Head: testCommit, Base: "main", Diff: testDiff, ApprovalBasis: named},
+		)
+	}
+	for named, want := range map[string]bool{"r": true, "cia": false, "": false} {
+		if got := build(named).ReviewOutdated(); got != want {
+			t.Errorf("named %q: ReviewOutdated = %v, want %v", named, got, want)
+		}
 	}
 }
 

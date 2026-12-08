@@ -276,16 +276,30 @@ same head and base), must not lend the CI answer's digest to the LGTM, and the
 drafter, shown only heads and bases, cannot tell those diffs apart.
 `WorkItem.ApprovalBasis` accepts a named answer only if it is a visible review no
 older than the latest review before the request (an earlier LGTM never outranks a
-later review), or a later visible Discuss answer that recorded a digest; with none
-named it is the latest review, as before drafters named one. A Discuss answer
+later review), or a later visible Discuss answer that recorded a digest. The
+drafter is shown which answers those are for this draft's diff (marked "current",
+`WorkItem.ApprovalBases`), so following its instructions never earns a refusal it
+could not foresee, and when only an outdated answer recommends approving it still
+names it, so the reply can say a review of this revision is needed. A drafter that
+names none gets no approval: the run never picks an answer for it, since the latest
+review may have read the diff without recommending it. Only `AppendReply`, for a
+reply from a runtime that never named one, falls back to the latest review, as
+before drafters named one. The named answer is kept on the reply even when it read
+another revision (`Message.ApprovalBasis`), and `WorkItem.ReviewOutdated` judges the
+draft by it, so "Review the current revision" follows what the reply asked for,
+whatever later answer about something else recorded the current diff. A Discuss answer
 without a digest (from before Discuss recorded one, or one the pull request moved
 under) backs nothing. An approval stands only on a draft pinned to exactly the
 revision that answer read, whole: the run checks it, and `AppendReply` checks it
 again, clearing the flag otherwise whatever the run sent
 (`worklist.NoApprovalUnnamed` for a name that is no eligible answer). The thread's
 "latest" basis (`WorkItem.ReviewedRevision`, `approvalBasisBefore`: the latest review,
-or a later Discuss answer with a digest) only decides what it offers ("Review the
-current revision") and what a draft's read names for reporting a stale revision.
+or a later Discuss answer with a digest) decides only what a draft's read names for
+reporting a stale revision, and what `ReviewOutdated` compares when a draft named no
+answer. What gofer checks is that the answer recorded the current diff: the thread
+says so in those words. Whether its model looked at the changed lines (a review, like
+a Discuss answer, is shown the head and file list, with tools for the rest) is a
+separate question, left to a follow-up for both.
 A push changes the head, a retarget the base, and a related change merged into the
 base (a stacked pull request's dependency) changes the diff while leaving both alone;
 an unrelated advance of the base changes none of them, since the merge base stays put.

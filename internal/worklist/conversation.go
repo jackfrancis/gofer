@@ -193,11 +193,13 @@ type Message struct {
 	// name) no longer counts as reviewed. Empty when the run did not read the diff
 	// whole.
 	Diff string `json:"diff,omitempty"`
-	// ApprovalBasis is, on an agent turn answering a draft-review request whose draft
-	// approves, the key of the answer the approval rests on, as the drafter named it
-	// (WorkItem.ApprovalBasis). AppendReply keeps it only while the approval stands;
-	// empty on every other turn, and on approvals stored before drafters named one
-	// (the latest review then).
+	// ApprovalBasis is, on an agent turn answering a draft-review request, the key of
+	// the answer the drafter named as recommending approval (WorkItem.ApprovalBasis):
+	// what a standing approval rests on, or, when that answer read another revision,
+	// what makes the thread offer a review of the current revision (ReviewOutdated).
+	// AppendReply keeps it only when it names an eligible answer; empty on every
+	// other turn, and on drafts stored before drafters named one (the latest review
+	// then).
 	ApprovalBasis string    `json:"approval_basis,omitempty"`
 	At            time.Time `json:"at"`
 }
@@ -596,6 +598,19 @@ func (w WorkItem) ApprovalBasis(key string, at int) (pos int, read Revision, ok 
 	return j, w.Thread[j].revision(), true
 }
 
+// ApprovalBases returns the keys of the answers an approval drafted by the request at
+// at, of revision rev, may rest on: eligible (eligibleBasis) and recorded exactly
+// rev. The drafter is told which they are (DraftInput.Current).
+func (w WorkItem) ApprovalBases(at int, rev Revision) map[string]bool {
+	out := map[string]bool{}
+	for j := 0; j < at && j < len(w.Thread); j++ {
+		if w.Thread[j].Role == RoleAgent && w.eligibleBasis(j, at) && w.Thread[j].revision().Covers(rev) {
+			out[w.TurnKey(j)] = true
+		}
+	}
+	return out
+}
+
 // Covers reports whether an answer that recorded r read exactly rev, whole
 // (Reviewed): the same head, base and diff digest.
 func (r Revision) Covers(rev Revision) bool { return reviewedAs(r, rev) }
@@ -759,11 +774,23 @@ func (w WorkItem) reviewOutdatedAt() int {
 			return -1
 		}
 		latest := w.approvalBasis()
-		if latest < 0 || latest > i || w.Thread[latest].revision() == w.Thread[j].revision() {
-			// No review to be out of date; one that landed after the draft was asked
-			// for, so the draft is what is stale (it read the pull request before that
-			// review, and drafting again is the way forward); or the same revision.
+		if latest > i {
+			// An assessment landed after the draft was asked for, so the draft is what
+			// is stale (it read the pull request before that answer, and drafting again
+			// is the way forward).
 			return -1
+		}
+		// The draft is judged against the answer its drafter named as recommending
+		// approval (Message.ApprovalBasis), kept even when it read another revision:
+		// then the reply asked for a review of the current revision, whatever later
+		// answer about something else read the current diff. With none named, the
+		// latest assessment.
+		b := latest
+		if k, ok := w.TurnIndex(w.Thread[j].ApprovalBasis); ok && w.Thread[j].ApprovalBasis != "" {
+			b = k
+		}
+		if b < 0 || w.Thread[b].revision() == w.Thread[j].revision() {
+			return -1 // nothing to be out of date, or the same revision
 		}
 		return j
 	}

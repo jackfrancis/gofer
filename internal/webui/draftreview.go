@@ -348,7 +348,7 @@ func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it wo
 			} else {
 				v.NeedsReview = true
 				if v.Ready || v.Redundant {
-					v.ReviewNote = "Drafting works from this conversation. To draft an approval (/lgtm, /approve), the latest review, or a later Discuss answer, must have read the current revision in full."
+					v.ReviewNote = "Drafting works from this conversation. To draft an approval (/lgtm, /approve), a review or a Discuss answer recommending it must have recorded the current diff."
 				}
 			}
 		}

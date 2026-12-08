@@ -76,7 +76,7 @@ const (
 	// NoApprovalUnnamed: the drafter named no answer an approval may rest on (a
 	// visible review no older than the latest one, or a later Discuss answer that read
 	// the whole revision).
-	NoApprovalUnnamed = "\n**No approval drafted.** The conversation agrees on approving, but gofer could not tie the approval to the review, or the Discuss answer that read the whole revision, that recommends it, so it cannot check what the approval rests on. Ask in Discuss whether the current revision is ready, or have it reviewed, then draft again.\n"
+	NoApprovalUnnamed = "\n**No approval drafted.** The conversation agrees on approving, but gofer could not tie the approval to the review, or the Discuss answer that recorded the diff it read, that recommends it, so it cannot check what the approval rests on. Ask in Discuss whether the current revision is ready, or have it reviewed, then draft again.\n"
 )
 
 // withholdApproval drops the approval from reply's draft (the whole draft, when that
@@ -924,6 +924,11 @@ type DraftInput struct {
 	// shows, which the draft is anchored to; a history turn's Head and Base are the
 	// revision it read.
 	Head, Base string
+	// Current holds the keys of the assistant turns an approval of this draft may
+	// rest on (WorkItem.ApprovalBases): eligible, and recorded exactly the diff the
+	// draft is anchored to. The drafter is shown which they are, so a recommendation
+	// it may cite is never refused for a reason it could not see.
+	Current map[string]bool
 }
 
 // DraftProposal is a ReviewDrafter's answer, before the run checks it against the

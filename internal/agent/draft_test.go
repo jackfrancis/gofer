@@ -188,7 +188,7 @@ func TestRunConverseDraftsApproval(t *testing.T) {
 		th := sink.items[0].Thread
 		return th[len(th)-1]
 	}
-	m := run(t, worklist.DraftProposal{Approve: true})
+	m := run(t, worklist.DraftProposal{Approve: true, ApproveBasis: "r"})
 	if d := m.Draft; d == nil || !d.Approve || d.Body != "" || len(d.Comments) != 0 || d.Commit != draftHead {
 		t.Fatalf("approval-only draft = %+v", m.Draft)
 	}
@@ -200,7 +200,7 @@ func TestRunConverseDraftsApproval(t *testing.T) {
 	if strings.Contains(m.Content, "Nothing to draft") {
 		t.Errorf("an approval read as nothing to draft:\n%s", m.Content)
 	}
-	m = run(t, worklist.DraftProposal{Approve: true, Comments: []worklist.DraftComment{{Path: "a.go", Line: 11, Side: "RIGHT", Body: "Nit: rename."}}})
+	m = run(t, worklist.DraftProposal{Approve: true, ApproveBasis: "r", Comments: []worklist.DraftComment{{Path: "a.go", Line: 11, Side: "RIGHT", Body: "Nit: rename."}}})
 	if d := m.Draft; d == nil || !d.Approve || len(d.Comments) != 1 {
 		t.Fatalf("approval with a nit = %+v", m.Draft)
 	}
@@ -220,7 +220,7 @@ func TestRunConverseWithholdsStaleApproval(t *testing.T) {
 			item := draftItem()
 			item.Thread[1].Head = head
 			sink := &memSink{items: []worklist.WorkItem{item}}
-			fd := &fakeDrafter{prop: worklist.DraftProposal{Approve: true}}
+			fd := &fakeDrafter{prop: worklist.DraftProposal{Approve: true, ApproveBasis: "r"}}
 			err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: item.ID, Turn: "d", Converser: &fakeConverser{}, Drafter: fd},
 				fakeVendor{token: "t"}, sink)
 			if err != nil {
@@ -251,7 +251,7 @@ func TestRunConverseWithholdsStaleApproval(t *testing.T) {
 	item := draftItem()
 	item.Thread[1].Head = "fedcba9876543210fedcba9876543210fedcba98"
 	sink := &memSink{items: []worklist.WorkItem{item}}
-	fd := &fakeDrafter{prop: worklist.DraftProposal{Approve: true, Comments: []worklist.DraftComment{{Path: "a.go", Line: 11, Side: "RIGHT", Body: "Rename."}}}}
+	fd := &fakeDrafter{prop: worklist.DraftProposal{Approve: true, ApproveBasis: "r", Comments: []worklist.DraftComment{{Path: "a.go", Line: 11, Side: "RIGHT", Body: "Rename."}}}}
 	if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: item.ID, Turn: "d", Converser: &fakeConverser{}, Drafter: fd},
 		fakeVendor{token: "t"}, sink); err != nil {
 		t.Fatal(err)
@@ -329,7 +329,7 @@ func TestRunConverseApprovalNeedsTheReviewedDiff(t *testing.T) {
 	item := draftItem()
 	item.Thread[1].Diff = worklist.PatchDigest("the diff before the dependency merged")
 	sink := &memSink{items: []worklist.WorkItem{item}}
-	if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: item.ID, Turn: "d", Converser: &fakeConverser{}, Drafter: &fakeDrafter{prop: worklist.DraftProposal{Approve: true}}},
+	if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: item.ID, Turn: "d", Converser: &fakeConverser{}, Drafter: &fakeDrafter{prop: worklist.DraftProposal{Approve: true, ApproveBasis: "r"}}},
 		fakeVendor{token: "t"}, sink); err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +339,7 @@ func TestRunConverseApprovalNeedsTheReviewedDiff(t *testing.T) {
 		t.Fatalf("reply = %+v", m)
 	}
 	sink = &memSink{items: []worklist.WorkItem{draftItem()}}
-	if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: "github:o/r#1", Turn: "d", Converser: &fakeConverser{}, Drafter: &fakeDrafter{prop: worklist.DraftProposal{Approve: true}}},
+	if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: "github:o/r#1", Turn: "d", Converser: &fakeConverser{}, Drafter: &fakeDrafter{prop: worklist.DraftProposal{Approve: true, ApproveBasis: "r"}}},
 		fakeVendor{token: "t"}, sink); err != nil {
 		t.Fatal(err)
 	}
@@ -495,7 +495,7 @@ func TestRunConverseDraftsFromADiscussion(t *testing.T) {
 		t.Errorf("comments from a discussion: %+v\n%s", m.Draft, m.Content)
 	}
 	m = run(t, worklist.DraftProposal{Approve: true})
-	if m.Draft != nil || !strings.Contains(m.Content, "no visible review, and no Discuss answer that recorded the whole diff") || !strings.Contains(m.Content, "Review this pull request") {
+	if m.Draft != nil || !strings.Contains(m.Content, "no visible review, and no Discuss answer that recorded the diff it read") || !strings.Contains(m.Content, "Review this pull request") {
 		t.Errorf("an approval from a discussion: %+v\n%s", m.Draft, m.Content)
 	}
 	m = run(t, worklist.DraftProposal{Approve: true, ApproveBasis: "r"}, draftDiff)
@@ -542,15 +542,27 @@ func TestRunConverseApprovalRestsOnTheNamedAnswer(t *testing.T) {
 		th := sink.items[0].Thread
 		return th[len(th)-1]
 	}
-	for _, basis := range []string{"r", ""} {
-		if m := run(t, basis); m.Draft != nil || !strings.Contains(m.Content, "its changes are no longer the ones that review read") || m.ApprovalBasis != "" {
-			t.Errorf("basis %q: an approval of a diff the recommendation did not read: %+v\n%s", basis, m.Draft, m.Content)
-		}
+	// Naming the review withholds the approval as stale, and keeps the name, so the
+	// thread offers the review of the current revision the reply asks for.
+	if m := run(t, "r"); m.Draft != nil || !strings.Contains(m.Content, "its changes are no longer the ones that review read") || m.ApprovalBasis != "r" {
+		t.Errorf("an approval of a diff the recommendation did not read: %+v (basis %q)\n%s", m.Draft, m.ApprovalBasis, m.Content)
+	}
+	// The drafter is told which answers may back this approval: the CI answer read
+	// this diff; the review read another.
+	fd := &fakeDrafter{}
+	if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: "github:o/r#1", Turn: "d", Converser: &fakeConverser{}, Drafter: fd},
+		fakeVendor{token: "t"}, &memSink{items: []worklist.WorkItem{item()}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fd.got.Current) != 1 || !fd.got.Current["cia"] {
+		t.Errorf("drafter told the current answers are %v, want only cia", fd.got.Current)
 	}
 	if m := run(t, "cia"); m.Draft == nil || !m.Draft.Approve || m.ApprovalBasis != "cia" {
 		t.Errorf("an approval named on the answer that read the diff: %+v (basis %q)\n%s", m.Draft, m.ApprovalBasis, m.Content)
 	}
-	for _, basis := range []string{"h", "ci", "q", "nope"} {
+	// Naming nothing ties the approval to nothing: the run never picks the latest
+	// review for the drafter, which may have read the diff without recommending it.
+	for _, basis := range []string{"", "h", "ci", "q", "nope"} {
 		if m := run(t, basis); m.Draft != nil || !strings.Contains(m.Content, "could not tie the approval") {
 			t.Errorf("basis %q: %+v\n%s", basis, m.Draft, m.Content)
 		}
@@ -606,7 +618,7 @@ func TestRunConverseWithholdsAnApprovalOverAnUnreadConversation(t *testing.T) {
 	run := func(t *testing.T, it worklist.WorkItem) (worklist.Message, *fakeDrafter) {
 		t.Helper()
 		sink := &memSink{items: []worklist.WorkItem{it}}
-		fd := &fakeDrafter{prop: worklist.DraftProposal{Approve: true}}
+		fd := &fakeDrafter{prop: worklist.DraftProposal{Approve: true, ApproveBasis: "r"}}
 		if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: it.ID, Turn: "d", Converser: &fakeConverser{}, Drafter: fd},
 			fakeVendor{token: "t"}, sink); err != nil {
 			t.Fatal(err)
@@ -652,7 +664,7 @@ func (o olderWebTier) Item(ctx context.Context, id, turn string) (worklist.WorkI
 // offered whichever tier stores the reply.
 func TestRunConverseApprovalAgainstAnOlderWebTier(t *testing.T) {
 	sink := &memSink{items: []worklist.WorkItem{draftItem()}}
-	fd := &fakeDrafter{prop: worklist.DraftProposal{Approve: true, Comments: []worklist.DraftComment{{Path: "a.go", Line: 11, Side: "RIGHT", Body: "nit"}}}}
+	fd := &fakeDrafter{prop: worklist.DraftProposal{Approve: true, ApproveBasis: "r", Comments: []worklist.DraftComment{{Path: "a.go", Line: 11, Side: "RIGHT", Body: "nit"}}}}
 	if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: "github:o/r#1", Turn: "d", Converser: &fakeConverser{}, Drafter: fd},
 		fakeVendor{token: "t"}, olderWebTier{sink}); err != nil {
 		t.Fatal(err)
@@ -713,7 +725,7 @@ func TestRunConverseNoApprovalPastAFilteredAnswer(t *testing.T) {
 		d,
 	}
 	sink := &memSink{items: []worklist.WorkItem{it}}
-	fd := &fakeDrafter{prop: worklist.DraftProposal{Approve: true}}
+	fd := &fakeDrafter{prop: worklist.DraftProposal{Approve: true, ApproveBasis: "r"}}
 	if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: it.ID, Turn: "d", Converser: &fakeConverser{}, Drafter: fd},
 		fakeVendor{token: "t"}, sink); err != nil {
 		t.Fatal(err)

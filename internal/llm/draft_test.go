@@ -35,9 +35,10 @@ func TestReviewDrafter(t *testing.T) {
 			{Role: worklist.RoleUser, Content: "hidden aside", Hidden: true},
 			{Role: worklist.RoleAgent, Content: "sign in", Notice: worklist.NoticeReconnect},
 		},
-		Diff: "### a.go (modified)\n[R3] +x\n",
-		Head: "89abcdef0123456789abcdef0123456789abcdef",
-		Base: "main",
+		Diff:    "### a.go (modified)\n[R3] +x\n",
+		Head:    "89abcdef0123456789abcdef0123456789abcdef",
+		Base:    "main",
+		Current: map[string]bool{"r1": true},
 	}
 	got, err := d.DraftReview(context.Background(), in)
 	if err != nil {
@@ -56,7 +57,7 @@ func TestReviewDrafter(t *testing.T) {
 		t.Errorf("request = %+v", req)
 	}
 	prompt := req.Messages[1].Content
-	for _, want := range []string{"o/r #1", "[user]: review?", "[assistant id=\"r1\", model m1, read commit 0123456789abcdef0123456789abcdef01234567 against main]: rename it", "Base branch (any approval is of the head against this branch): main", "[assistant, read commit unknown]: older answer", "Head commit (the diff below and any approval are of this commit): 89abcdef0123456789abcdef0123456789abcdef", "<<<BEGIN DIFF>>>\n### a.go (modified)\n[R3] +x\n<<<END DIFF>>>", "octocat"} {
+	for _, want := range []string{"o/r #1", "[user]: review?", "[assistant id=\"r1\", model m1, read commit 0123456789abcdef0123456789abcdef01234567 against main, current]: rename it", "Base branch (any approval is of the head against this branch): main", "[assistant, read commit unknown]: older answer", "Head commit (the diff below and any approval are of this commit): 89abcdef0123456789abcdef0123456789abcdef", "<<<BEGIN DIFF>>>\n### a.go (modified)\n[R3] +x\n<<<END DIFF>>>", "octocat"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, prompt)
 		}

@@ -644,10 +644,13 @@ func AppendReply(item *WorkItem, replyTo string, reply Message) (bool, error) {
 				withholdApproval(&reply, NoApprovalUnread)
 			}
 		}
-		if reply.Draft == nil || !reply.Draft.Approve {
-			reply.ApprovalBasis = "" // names what a standing approval rests on, nothing else
-		} else if j, _, ok := item.ApprovalBasis(reply.ApprovalBasis, i); ok && reply.ApprovalBasis != "" {
-			reply.ApprovalBasis = item.TurnKey(j) // canonical
+		// The named answer is kept whether or not the approval stood, but only as an
+		// eligible answer, canonical: one that read another revision is how the thread
+		// knows the reply asks for a review of the current revision (ReviewOutdated).
+		if j, _, ok := item.ApprovalBasis(reply.ApprovalBasis, i); ok && reply.ApprovalBasis != "" {
+			reply.ApprovalBasis = item.TurnKey(j)
+		} else {
+			reply.ApprovalBasis = ""
 		}
 	} else {
 		reply.Draft, reply.ApprovalBasis = nil, ""
