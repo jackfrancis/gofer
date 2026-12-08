@@ -2,9 +2,11 @@ package webui
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -413,5 +415,22 @@ func TestPostRefreshSpinsThePostedItems(t *testing.T) {
 	}
 	if n := strings.Count(running, `type="submit" data-refresh-item disabled title=`); n != 3 {
 		t.Fatalf("%d disabled refresh buttons, want all three while the refresh runs", n)
+	}
+	// Each status poll names them too, so a page rendered before the run was reserved
+	// starts them spinning.
+	rec := httptest.NewRecorder()
+	x.h.RefreshStatus(rec, httptest.NewRequest(http.MethodGet, "/items/refresh-status?done=0", nil))
+	var st struct {
+		Active bool     `json:"active"`
+		Items  []string `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil || !st.Active || !slices.Equal(st.Items, []string{one.ID, two.ID}) {
+		t.Fatalf("status = %s (err %v), want the two items while active", rec.Body, err)
+	}
+	x.d.set("Succeeded")
+	rec = httptest.NewRecorder()
+	x.h.RefreshStatus(rec, httptest.NewRequest(http.MethodGet, "/items/refresh-status?done=0", nil))
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil || st.Active || st.Items == nil || len(st.Items) != 0 {
+		t.Fatalf("status = %s (err %v), want no items once the run ended", rec.Body, err)
 	}
 }

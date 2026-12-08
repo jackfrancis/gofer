@@ -35,32 +35,34 @@ import (
 //   - closed or merged: the item is retired, with the state read (retireItem), a
 //     draft another contributor closed included, so its closure is recorded;
 //   - another contributor's open draft: retired as a full refresh retires one
-//     (retireDrafts), unless the store holds a ready state GitHub updated later;
+//     (retireDrafts), unless the store holds a ready state GitHub updated later, or
+//     the owner added it (Add Work), when it is reconciled as an open item;
 //   - open: reconciled as a hit of a refresh whose review-request search was partial
 //     (none ran), so a stored request is kept and the chained enrich drops it only
 //     if the timeline shows it ended (carryPendingRequest), and no team request is
 //     attributed to the user (reviewSearch's zero value). A read can never confirm
 //     the item stopped involving the user, so this run never retires it for that.
 //
-// Each item stands alone: one whose read or write fails is left as stored and not
-// enriched, and the others go on; the run then reports the failures. A sign-in that
-// GitHub refuses ends the run.
+// The stored items are read in one bounded selection, without their threads
+// (readScoped), as a full refresh reads what it reconciles with. After that each
+// item stands alone: one whose GitHub read or write-back fails is left as stored and
+// not enriched, and the others go on; the run then reports the failures. A sign-in
+// that GitHub refuses ends the run.
 func runIngestItems(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	log := p.logger()
+	scope := p.refreshScope()
+	read, err := readScoped(ctx, p, sink, worklist.Selection{Open: true}, scope)
+	if err != nil {
+		return fmt.Errorf("ingest item: read the stored items: %w", err)
+	}
 	var targets []worklist.WorkItem
-	for _, id := range p.refreshScope() {
-		stored, ok, err := sink.Item(ctx, id, "")
-		if err != nil {
-			return fmt.Errorf("ingest item: read the stored item: %w", err)
-		}
-		if !ok || stored.Source != "github" || !stored.OnRadar() || stored.GitHub.Repo == "" || stored.GitHub.Number <= 0 {
+	for _, id := range scope {
+		i := slices.IndexFunc(read, func(it worklist.WorkItem) bool { return it.ID == id })
+		if i < 0 || read[i].Source != "github" || read[i].GitHub.Repo == "" || read[i].GitHub.Number <= 0 {
 			log.Info("ingest item: not a GitHub item on the radar; nothing to refresh", "item", id)
 			continue
 		}
-		// The write-back keeps the stored thread (worklist.MergeRunItems); the run
-		// needs none of it.
-		stored.Thread = nil
-		targets = append(targets, stored)
+		targets = append(targets, read[i])
 	}
 	if len(targets) == 0 {
 		return nil
@@ -177,15 +179,17 @@ func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkI
 	case closed:
 		items = []worklist.WorkItem{retireItem(fresh, stored, now)}
 		log.Info("ingest item: closed on GitHub; retiring it")
-	case read.OthersDraft:
+	case read.OthersDraft && !stored.IsAdded():
 		items = retireDrafts(map[string]worklist.WorkItem{fresh.ID: fresh}, existing, now)
 		// Nothing to write only when the store holds a ready state GitHub updated
 		// later (readyAfterDraft): the item stays on the radar.
 		open = len(items) == 0
 		log.Info("ingest item: another contributor's draft", "retired", !open)
 	default:
-		// No review search ran: reconcile as after a partial one, which keeps a stored
-		// request (carried) for the timeline to confirm.
+		// Open, or another contributor's draft the owner added (Add Work), which stays
+		// on the radar with its fresh fields, as a full refresh keeps one (retireDrafts
+		// skips it). No review search ran: reconcile as after a partial one, which
+		// keeps a stored request (carried) for the timeline to confirm.
 		kept, pinned := keepNewerState([]worklist.WorkItem{fresh}, existing, nil, nil)
 		kept, carried = reconcileFetched(kept, existing, false)
 		items = settlePins(kept, existing, pinned)
@@ -210,46 +214,44 @@ func retireItem(fresh, stored worklist.WorkItem, now time.Time) worklist.WorkIte
 }
 
 // readTargets reads the items sel names, a bounded page at a time (readAll), or, for
-// an item refresh (p.refreshScope), those items alone, the ones sel admits: on the
-// radar for an Open selection, and for a ranking (Top) neither awaiting its
-// post-unhide refresh nor waiting on someone else, at most Top of them, highest
-// baseline score first (worklist.Select's rules). The items come without their
-// threads, as a selection's do.
+// an item refresh (p.refreshScope), those items alone (readScoped).
 func readTargets(ctx context.Context, p Params, sink Sink, sel worklist.Selection) ([]worklist.WorkItem, error) {
 	scope := p.refreshScope()
 	if scope == nil {
 		return readAll(ctx, p, sink, sel)
 	}
-	var out []worklist.WorkItem
-	for _, id := range scope {
-		it, ok, err := sink.Item(ctx, id, "")
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-		it.Thread = nil
-		if sel.Open && !it.OnRadar() {
-			continue
-		}
-		if sel.Top > 0 {
-			if _, waiting := it.Waiting(); waiting || it.Meta.AwaitingRefresh {
-				continue
-			}
-		}
-		out = append(out, it)
+	return readScoped(ctx, p, sink, sel, scope)
+}
+
+// readScoped reads the items scope names that sel admits, in one bounded selection
+// naming them (Selection.IDs), so no item's thread is read: on the radar for an Open
+// selection, and for a ranking (Top) neither awaiting its post-unhide refresh nor
+// waiting on someone else, highest baseline score first, at most Top of them
+// (worklist.Select's rules). The selection is paged and filtered here, not by the
+// web tier: one too old to know IDs answers with every item, which the filter
+// narrows, and with the top N of the whole worklist, which could leave a named item
+// out. The order matters even when every item fits: ranking stops starting model
+// calls near its deadline, so the items that matter most go first.
+func readScoped(ctx context.Context, p Params, sink Sink, sel worklist.Selection, scope []string) ([]worklist.WorkItem, error) {
+	all, err := readAll(ctx, p, sink, worklist.Selection{Open: sel.Open, IDs: scope})
+	if err != nil {
+		return nil, err
 	}
-	if sel.Top > 0 && len(out) > sel.Top {
-		now := time.Now()
-		rank := make(map[string]float64, len(out))
-		for _, it := range out {
-			rank[it.ID] = worklist.BaselineScore(it, now).Rank
-		}
-		slices.SortStableFunc(out, func(a, b worklist.WorkItem) int { return cmp.Compare(rank[b.ID], rank[a.ID]) })
-		out = out[:sel.Top]
+	out := onlyItems(all, scope)
+	if sel.Top <= 0 {
+		return out, nil
 	}
-	return out, nil
+	out = slices.DeleteFunc(out, func(it worklist.WorkItem) bool {
+		_, waiting := it.Waiting()
+		return waiting || it.Meta.AwaitingRefresh
+	})
+	now := time.Now()
+	rank := make(map[string]float64, len(out))
+	for _, it := range out {
+		rank[it.ID] = worklist.BaselineScore(it, now).Rank
+	}
+	slices.SortStableFunc(out, func(a, b worklist.WorkItem) int { return cmp.Compare(rank[b.ID], rank[a.ID]) })
+	return out[:min(len(out), sel.Top)], nil
 }
 
 // refreshScope names the items an item refresh covers (p.Items, else the one

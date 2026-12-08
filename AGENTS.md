@@ -638,7 +638,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   answered; a Discuss run without a turn asks for `worklist.LatestUserTurn`, which
   the read resolves against the stored thread; research, naming none, gets the newest
   turns, and so does Discuss's research pass, which reads again after its reply
-  lands and skips research if the reply was dropped; position keys are written into legacy turns) and `Select` (`GET /agent/worklist/select`, `worklist.SelectFrom`: no
+  lands and skips research if the reply was dropped; position keys are written into legacy turns) and `Select` (`GET /agent/worklist/select`, `worklist.SelectFrom`, optionally naming
+  up to `MaxSelectIDs` items, `Selection.IDs`, repeated query `id`: no
   threads, at most `MaxSelectLimit` items and `MaxSelectBytes`, with a cursor).
   Stored data past the bounds still reads: an oversized message is cut with a note,
   and an item over `MaxBriefBytes` is projected (`worklist.Project`), which marks
@@ -1076,9 +1077,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   when it ends). It pays a follow-up debt only one owed for that item alone
   (`followUp.covers` over `run.items`; a refresh after a post, below). The workload
   (`agent.runIngestItems`, which also takes several items, run parameter `items`,
-  `ingest.ItemsParam`, `Params.Items`; each item stands alone: one whose read or
-  write fails is left as stored and not enriched, the others go on, and the run
-  reports the failure) refreshes only a GitHub item on the radar: it reads the
+  `ingest.ItemsParam`, `Params.Items`; it reads the stored items, and every later
+  pass its items, in one selection naming them (`agent.readScoped`,
+  `worklist.Selection.IDs`), never an item's thread window, filtering and ordering
+  them itself, so a web tier that ignores `id` still serves a correct read; after
+  that each item stands alone: one whose GitHub read or write fails is left as
+  stored and not enriched, the others go on, and the run reports the failure)
+  refreshes only a GitHub item on the radar: it reads the
   issue and, for a pull request, the pull directly (`github.Client.FetchItem`, behind
   the public-only gate; no search), keeping the stored ID. Every field the pull and
   the issue share (state, merge, draft, title, labels, assignees, author, comments,
@@ -1097,17 +1102,23 @@ Wired on the web-tier side; they define what a runtime must respect:
   answer older than the stored state (`newerState`) closes nothing; a closed or
   merged item is retired with that state (a closed draft included, so its closure is
   recorded); another contributor's open draft is retired as a full refresh retires
-  one (`retireDrafts`). An open item is reconciled as a hit of a refresh whose review
+  one (`retireDrafts`), unless the owner added it (Add Work), when it is reconciled
+  as an open item, with its fresh fields, as a full refresh keeps it. An open item is
+  reconciled as a hit of a refresh whose review
   search was partial (none ran): a stored request the pull no longer names is
   carried and the chained enrich drops it only if the timeline shows it ended. One
   read cannot show the item stopped involving the user, so it never retires for
   that; a retired item is never resurfaced by it. Enrich, the turn reading and rank
   then read the items still open alone (`agent.readTargets`, scoped by
-  `Params.refreshScope`, the ranking at most its top N by baseline score). While
-  any refresh runs the buttons are disabled and those of the items an item refresh
-  covers spin (`Ingestor.LocalItemRefresh`, in memory, so a run restored after a
-  restart counts as a whole refresh); `reload.js` makes every poll decide them: disabled while a run
-  is in flight, all back to idle once none is (a pending run that was refused ends
+  `Params.refreshScope`, the ranking always ordered by baseline score, highest
+  first, since it stops starting model calls near its deadline, and at most its top
+  N). While any refresh runs the buttons are disabled and those of the items an item
+  refresh covers spin (`Ingestor.LocalItemRefresh`, in memory, so a run restored
+  after a restart counts as a whole refresh); `reload.js` makes every poll decide
+  them: disabled while a run is in flight, spinning for the items the poll names
+  (`refresh-status`'s `items`: the run owed after a post may be reserved only after
+  the page rendered; a swap's render shows its own until the next poll), all back
+  to idle once none is (a pending run that was refused ends
   nothing, so nothing reloads). A refresh the backend certainly refused
   (`ingest.ErrNotAccepted`) returns to the page with `refresh_refused`, which says
   nothing started and to try again (`pageData.RefreshRefused`); another refresh

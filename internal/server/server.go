@@ -33,6 +33,13 @@ import (
 // fixed stall window.
 var _ webui.TurnProber = (*ingest.Ingestor)(nil)
 
+// Likewise the item refresh (each row's button, the refresh after a post) and the
+// owed refresh after a post are found only through optional interfaces.
+var (
+	_ webui.ItemRefresher          = (*ingest.Ingestor)(nil)
+	_ webui.FollowUpItemsRefresher = (*ingest.Ingestor)(nil)
+)
+
 // New builds the fully wired HTTP handler for the web tier over injected
 // dependencies. The agent-runtime backend is injected as an ingest.Dispatcher, so
 // swapping backends (a no-op, AEI, agent-sandbox, …) never changes this package: the

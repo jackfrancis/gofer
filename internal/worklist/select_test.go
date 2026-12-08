@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -332,9 +333,11 @@ func TestSelectionQueryRoundTrip(t *testing.T) {
 		{},
 		{Open: true, After: "github:o/r#7", Limit: 50},
 		{Open: true, Top: 200, After: "40"},
+		{Open: true, IDs: []string{"github:o/r#1", "github:o/r#2"}},
+		{Open: true, Top: 10, IDs: []string{"github:o/r#3"}},
 	} {
 		got, err := ParseSelection(sel.Query())
-		if err != nil || got != sel {
+		if err != nil || !reflect.DeepEqual(got, sel) {
 			t.Fatalf("ParseSelection(%v) = (%+v, %v), want %+v", sel.Query(), got, err, sel)
 		}
 	}
@@ -443,5 +446,28 @@ func TestThreadWindowFindsTheLatestUserTurn(t *testing.T) {
 	}
 	if w := ThreadWindow(WorkItem{ID: "y", Thread: th[2:]}, LatestUserTurn, MaxItemBytes); ids2(w.Thread) != "r1" {
 		t.Fatalf("with no user turn the window = %s, want the newest turns", ids2(w.Thread))
+	}
+}
+
+// A selection naming IDs keeps only those items, still under its other rules (Open,
+// Top's waiting and order), and a query naming too many or an empty one is refused.
+func TestSelectByIDs(t *testing.T) {
+	now := time.Now()
+	retired := WorkItem{ID: "c", Source: "github"}
+	retired.Meta.CompletedAt = now
+	items := []WorkItem{{ID: "a", Source: "github"}, {ID: "b", Source: "github"}, retired, {ID: "d", Source: "github"}}
+	page, next := Select(items, Selection{Open: true, IDs: []string{"d", "c", "a"}}, now)
+	if next != "" || len(page) != 2 || page[0].ID != "a" || page[1].ID != "d" {
+		t.Fatalf("page = %+v, next %q; want a and d, the open items named", page, next)
+	}
+	ids := make([]string, MaxSelectIDs+1)
+	for i := range ids {
+		ids[i] = strconv.Itoa(i)
+	}
+	if _, err := ParseSelection(url.Values{"id": ids}); err == nil {
+		t.Fatal("too many ids accepted")
+	}
+	if _, err := ParseSelection(url.Values{"id": {"a", ""}}); err == nil {
+		t.Fatal("an empty id accepted")
 	}
 }

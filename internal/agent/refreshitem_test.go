@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -169,6 +170,30 @@ func TestRunIngestItemRetiresOthersDraft(t *testing.T) {
 	got := sink.items[0]
 	if got.Meta.CompletedAt.IsZero() || !got.GitHub.Draft {
 		t.Fatalf("draft not retired: completed %v draft %v", got.Meta.CompletedAt, got.GitHub.Draft)
+	}
+}
+
+// Another contributor's draft the owner added (Add Work) stays on the radar, as a
+// full refresh keeps it, and takes the fresh fields its read shows.
+func TestRunIngestItemKeepsAddedDraftFresh(t *testing.T) {
+	g := &itemGitHub{}
+	srv := g.server(t,
+		`{"number":1,"title":"WIP v2","state":"open","comments":3,"updated_at":"2026-02-01T00:00:00Z","user":{"login":"alice"},"pull_request":{"url":"x"}}`,
+		`{"number":1,"title":"WIP v2","state":"open","draft":true,"comments":3,"updated_at":"2026-02-01T00:00:00Z","user":{"login":"alice"},"head":{"ref":"b","sha":"sha1"},"base":{"repo":{"full_name":"o/r"}}}`, `[]`)
+	added := prItem(1)
+	added.GitHub.Title = "WIP"
+	added.GitHub.UpdatedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	added.AddedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	sink := &memSink{items: []worklist.WorkItem{added}}
+
+	runItemRefresh(t, srv, sink, "github:o/r#1", nil)
+
+	got := sink.items[0]
+	if !got.Meta.CompletedAt.IsZero() {
+		t.Fatal("an added draft was retired")
+	}
+	if got.GitHub.Title != "WIP v2" || !got.GitHub.Draft || got.Signals.Comments != 3 {
+		t.Fatalf("fresh fields not taken: title %q draft %v comments %d", got.GitHub.Title, got.GitHub.Draft, got.Signals.Comments)
 	}
 }
 
@@ -452,7 +477,8 @@ func TestRunIngestReusedNumberIsANewItem(t *testing.T) {
 // An item refresh of several items (Params.Items: the refresh owed after a post)
 // reads each directly, with no search, and enriches and ranks those that stay open,
 // alone. One whose read fails is left as stored, the others go on, and the run
-// reports the failure; an item it does not name is never read.
+// reports the failure; an item it does not name is never read. Its stored items are
+// read only through selections naming them, never a thread window (threadless).
 func TestRunIngestItemsRefreshesEachItem(t *testing.T) {
 	var (
 		mu    sync.Mutex
@@ -491,7 +517,8 @@ func TestRunIngestItemsRefreshesEachItem(t *testing.T) {
 		it.GitHub.UpdatedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		items = append(items, it)
 	}
-	sink := &memSink{items: items}
+	mem := &memSink{items: items}
+	sink := threadless{mem}
 	ranker := &itemIDRanker{}
 
 	err := Run(context.Background(), Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(),
@@ -500,16 +527,16 @@ func TestRunIngestItemsRefreshesEachItem(t *testing.T) {
 		t.Fatalf("err = %v, want the failed read of #4 reported", err)
 	}
 	for _, n := range []int{1, 2} {
-		got := itemByID(t, sink.items, fmt.Sprintf("github:o/r#%d", n))
+		got := itemByID(t, mem.items, fmt.Sprintf("github:o/r#%d", n))
 		if got.GitHub.Title != fmt.Sprintf("Fresh %d", n) || !got.Meta.CompletedAt.IsZero() {
 			t.Fatalf("#%d not refreshed: title %q completed %v", n, got.GitHub.Title, got.Meta.CompletedAt)
 		}
 	}
-	if got := itemByID(t, sink.items, "github:o/r#3"); got.Meta.CompletedAt.IsZero() {
+	if got := itemByID(t, mem.items, "github:o/r#3"); got.Meta.CompletedAt.IsZero() {
 		t.Fatal("#3 was merged: it must be retired")
 	}
 	for _, n := range []int{4, 5} {
-		if got := itemByID(t, sink.items, fmt.Sprintf("github:o/r#%d", n)); got.GitHub.Title != "Stale" {
+		if got := itemByID(t, mem.items, fmt.Sprintf("github:o/r#%d", n)); got.GitHub.Title != "Stale" {
 			t.Fatalf("#%d changed: %+v", n, got.GitHub)
 		}
 	}
@@ -523,5 +550,33 @@ func TestRunIngestItemsRefreshesEachItem(t *testing.T) {
 		if strings.Contains(p, "/search/") || strings.Contains(p, "/5") {
 			t.Fatalf("an item refresh read %s", p)
 		}
+	}
+}
+
+// threadless is a sink whose one-item read (and its thread window) fails: an item
+// refresh reads its items through selections naming them.
+type threadless struct{ *memSink }
+
+func (threadless) Item(context.Context, string, string) (worklist.WorkItem, bool, error) {
+	return worklist.WorkItem{}, false, errors.New("an item refresh read a thread window")
+}
+
+// A scoped ranking read orders the items by baseline score even when all of them
+// fit under its limit: ranking stops starting model calls near its deadline, so the
+// item that matters most goes first.
+func TestReadScopedRanksByBaseline(t *testing.T) {
+	low, high := prItem(1), prItem(2)
+	high.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested, worklist.ReasonAssignee}
+	now := time.Now()
+	if worklist.BaselineScore(high, now).Rank <= worklist.BaselineScore(low, now).Rank {
+		t.Fatal("fixture: the second item must score higher")
+	}
+	sink := threadless{&memSink{items: []worklist.WorkItem{low, high, prItem(3)}}}
+	got, err := readScoped(context.Background(), Params{}, sink, worklist.Selection{Open: true, Top: 200}, []string{low.ID, high.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != high.ID || got[1].ID != low.ID {
+		t.Fatalf("read %+v, want the higher-scored item first and nothing unnamed", got)
 	}
 }

@@ -2011,7 +2011,12 @@ func (h *Handler) RefreshStatus(w http.ResponseWriter, r *http.Request) {
 	var resp struct {
 		Active bool `json:"active"`
 		Reload bool `json:"reload"`
+		// Items names the items an in-flight item refresh covers, whose buttons spin
+		// (ItemRefresher.LocalItemRefresh): the run owed after a post may be reserved
+		// only after the page rendered, so each poll says, not the render alone.
+		Items []string `json:"items"`
 	}
+	resp.Items = []string{}
 	if p, ok := h.pipeline.(RefreshProber); ok {
 		ctx, cancel := context.WithTimeout(r.Context(), statusTimeout)
 		done, active, _ := p.RefreshState(ctx, user.ID)
@@ -2019,6 +2024,11 @@ func (h *Handler) RefreshStatus(w http.ResponseWriter, r *http.Request) {
 		pageDone, perr := strconv.ParseUint(r.URL.Query().Get("done"), 10, 64)
 		resp.Active = active
 		resp.Reload = perr != nil || done != pageDone
+		if ir, ok := h.pipeline.(ItemRefresher); ok && active {
+			if items := ir.LocalItemRefresh(user.ID); items != nil {
+				resp.Items = items
+			}
+		}
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }

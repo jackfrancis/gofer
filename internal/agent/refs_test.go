@@ -493,10 +493,14 @@ func TestRunEnrichOneItemSettlesOwnerWide(t *testing.T) {
 	}
 }
 
-// failSelect is a sink whose selections fail: the owner-wide radar cannot be read.
+// failSelect is a sink whose owner-wide selections fail: the radar cannot be read,
+// though the enriched item's own read (a selection naming it) still works.
 type failSelect struct{ *memSink }
 
-func (failSelect) Select(context.Context, worklist.Selection) ([]worklist.WorkItem, string, error) {
+func (f failSelect) Select(ctx context.Context, sel worklist.Selection) ([]worklist.WorkItem, string, error) {
+	if len(sel.IDs) > 0 {
+		return f.memSink.Select(ctx, sel)
+	}
 	return nil, "", errors.New("store unavailable")
 }
 

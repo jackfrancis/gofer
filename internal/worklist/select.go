@@ -32,6 +32,9 @@ const (
 	// MaxItemBytes bounds the encoded item ReadItem returns, thread window included
 	// (ThreadWindow).
 	MaxItemBytes = 4 << 20
+	// MaxSelectIDs bounds the items a Selection may name (Selection.IDs): an item
+	// refresh names at most ingest's maxRefreshItems.
+	MaxSelectIDs = 100
 )
 
 // Selection names a bounded read of one owner's items, without their threads.
@@ -58,12 +61,15 @@ type Selection struct {
 	// changes between pages can shift an item across a page boundary: a reader
 	// drops an ID it already has.
 	Top int
+	// IDs, when not empty, keeps only the items it names (an item refresh's passes,
+	// which read a few items without their threads). At most MaxSelectIDs.
+	IDs []string
 }
 
 // normalized applies the bounds every selection is held to.
 func (sel Selection) normalized() Selection {
 	if sel.Top > 0 {
-		return Selection{Open: sel.Open, After: sel.After, Top: min(sel.Top, MaxSelectLimit)}
+		return Selection{Open: sel.Open, After: sel.After, Top: min(sel.Top, MaxSelectLimit), IDs: sel.IDs}
 	}
 	sel.Top = 0
 	if sel.Limit <= 0 || sel.Limit > MaxSelectLimit {
@@ -80,6 +86,9 @@ func Select(items []WorkItem, sel Selection, now time.Time) (page []WorkItem, ne
 	sel = sel.normalized()
 	out := make([]WorkItem, 0, len(items))
 	for _, it := range items {
+		if len(sel.IDs) > 0 && !slices.Contains(sel.IDs, it.ID) {
+			continue
+		}
 		if sel.Open && !it.OnRadar() {
 			continue
 		}
@@ -550,6 +559,9 @@ func (sel Selection) Query() url.Values {
 	} else if sel.Limit > 0 {
 		q.Set("limit", strconv.Itoa(sel.Limit))
 	}
+	for _, id := range sel.IDs {
+		q.Add("id", id)
+	}
 	return q
 }
 
@@ -574,6 +586,17 @@ func ParseSelection(q url.Values) (Selection, error) {
 			return Selection{}, errors.New("worklist: " + name + " must be a non-negative integer")
 		}
 		*dst = n
+	}
+	if ids := q["id"]; len(ids) > 0 {
+		if len(ids) > MaxSelectIDs {
+			return Selection{}, fmt.Errorf("worklist: at most %d ids", MaxSelectIDs)
+		}
+		for _, id := range ids {
+			if id == "" {
+				return Selection{}, errors.New("worklist: an empty id")
+			}
+		}
+		sel.IDs = slices.Clone(ids)
 	}
 	sel.After = q.Get("after")
 	if sel.Top > 0 && sel.After != "" {
