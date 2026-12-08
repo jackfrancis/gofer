@@ -15,6 +15,7 @@ package webui
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -66,6 +67,8 @@ type browserPage struct {
 	cookie  *http.Cookie
 	user    string
 	members fakeMembers // the Kubernetes org roster this render reads; nil: the mark is off
+	// lastRefresh, when set, is the scenario's lastRefresh for this render alone.
+	lastRefresh time.Duration
 }
 
 // swapScenario is a radar before and after a refresh, and what a user does across
@@ -97,6 +100,10 @@ type swapScenario struct {
 	// lastRefresh, when set, is how long before the render the last whole refresh
 	// started (RefreshHistory), for the refresh buttons' tooltips; with itemRefresh.
 	lastRefresh time.Duration
+	// lateSuccess renders the after page at the before page's refresh version, so
+	// only its refresh times (each page's lastRefresh) differ, as when a success is
+	// learned after its run counted as ended.
+	lateSuccess bool
 	// then, when set, is a third render, served after a second T.next().
 	then *browserPage
 }
@@ -186,6 +193,9 @@ const noReload = `T.expect("the page is updated in place, never reloaded", false
 
 var testResult = regexp.MustCompile(`data-test-result="([^"]*)"`)
 
+// historyAttr is the refresh times' name a render gives its poll (data-history).
+var historyAttr = regexp.MustCompile(`data-history="([^"]*)"`)
+
 // runSwapScenario serves sc and runs Chrome on it, failing t on every expectation
 // the scenario recorded as unmet.
 func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
@@ -200,8 +210,8 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		var pipe Pipeline = browserPipe{&recordPipeline{}, done}
 		if sc.itemRefresh {
 			pipe = browserItemPipe{browserPipe{&recordPipeline{}, done}}
-			if sc.lastRefresh != 0 {
-				pipe = browserHistoryPipe{browserItemPipe{browserPipe{&recordPipeline{}, done}}, time.Now().Add(-sc.lastRefresh)}
+			if last := cmp.Or(p.lastRefresh, sc.lastRefresh); last != 0 {
+				pipe = browserHistoryPipe{browserItemPipe{browserPipe{&recordPipeline{}, done}}, time.Now().Add(-last)}
 			}
 		}
 		h := New(fakeSessions{&session.User{ID: user, Provider: "github", Login: "octocat"}}, store,
@@ -243,7 +253,11 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		out = strings.ReplaceAll(out, AvatarOrigin+"/", "/test/avatars/")
 		return []byte(strings.Replace(out, "</body>", `<script src="/test/scenario.js"></script></body>`, 1))
 	}
-	pages := [][]byte{render(sc.before, 1), render(sc.after, 2)}
+	afterDone := uint64(2)
+	if sc.lateSuccess {
+		afterDone = 1
+	}
+	pages := [][]byte{render(sc.before, 1), render(sc.after, afterDone)}
 	if sc.then != nil {
 		pages = append(pages, render(*sc.then, 3))
 	}
@@ -321,7 +335,13 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		done, _ := strconv.Atoi(r.URL.Query().Get("done"))
-		fmt.Fprintf(w, `{"active":false,"reload":%t}`, v > done)
+		reload := v > done
+		if sc.lateSuccess {
+			// As RefreshStatus judges it: the page's refresh times against the current.
+			m := historyAttr.FindSubmatch(pages[v-1])
+			reload = m != nil && r.URL.Query().Has("history") && r.URL.Query().Get("history") != string(m[1])
+		}
+		fmt.Fprintf(w, `{"active":false,"reload":%t}`, reload)
 	})
 	mux.Handle("GET /static/", assets.Static())
 	mux.HandleFunc("GET /test/avatars/", func(w http.ResponseWriter, r *http.Request) {
@@ -844,6 +864,26 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("a poll rewords the radar's Refresh too", all.title.indexOf("Pull in newly created or updated work from GitHub\n") === 0 && note.test(all.title) && !all.disabled);
 			T.expect("a poll keeps the note with the new state", btn(31).title.indexOf("Refreshing this item from GitHub…\n") === 0 && note.test(btn(31).title) &&
 				btn(30).title.indexOf("A refresh from GitHub is already running\n") === 0 && note.test(btn(30).title));
+			T.expect("without reloading", T.same());`,
+	}, {
+		name:        "a success learned after its run counted as ended reaches an open radar",
+		before:      browserPage{items: []worklist.WorkItem{pr("o/b", 30, "R one", 0.9)}, lastRefresh: 3 * time.Hour},
+		after:       browserPage{items: []worklist.WorkItem{pr("o/b", 30, "R one", 0.9)}, lastRefresh: 11 * time.Minute},
+		itemRefresh: true,
+		lateSuccess: true,
+		js: `
+			var all = T.q("button[data-refresh-all]");
+			var first = all.getAttribute("data-last-refresh");
+			await T.wait(2500);
+			T.expect("polls with nothing new leave the page", T.swaps() === 0);
+			T.next(); // the backend's late answer: the same version, newer times
+			T.expect("a poll brings the new times in", await T.swapped(4000));
+			all = T.q("button[data-refresh-all]");
+			all.dispatchEvent(new PointerEvent("pointerover", {bubbles: true}));
+			T.expect("the radar's Refresh says it", all.getAttribute("data-last-refresh") !== first && /\nLast refresh: 11 minutes ago \(/.test(all.title));
+			var swaps = T.swaps();
+			await T.wait(2500);
+			T.expect("and stops asking once shown", T.swaps() === swaps);
 			T.expect("without reloading", T.same());`,
 	}}
 	for _, sc := range scenarios {

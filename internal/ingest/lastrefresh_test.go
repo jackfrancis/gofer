@@ -2,7 +2,9 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -257,6 +259,159 @@ func TestLastRefreshRecordsAnUnwatchedSuccess(t *testing.T) {
 		t.Fatalf("tick 4: %v %v", ok, err)
 	}
 	if after, _ := ig.LastRefresh(owner); !after.Equal(before) {
+		t.Fatal("a run of unknown outcome was recorded")
+	}
+}
+
+// blockedStatus is a backend whose status reads wait for gate, whatever their
+// context says, and are counted.
+type blockedStatus struct {
+	*gateDispatcher
+	smu   sync.Mutex
+	reads int
+	gate  chan struct{}
+}
+
+func (d *blockedStatus) Status(ctx context.Context, id string) (RunStatus, error) {
+	d.smu.Lock()
+	d.reads++
+	g := d.gate
+	d.smu.Unlock()
+	if g != nil {
+		<-g
+	}
+	return d.gateDispatcher.Status(ctx, id)
+}
+
+func (d *blockedStatus) count() int {
+	d.smu.Lock()
+	defer d.smu.Unlock()
+	return d.reads
+}
+
+// expireRun puts owner's ingest run past its deadline, as if nobody had watched it.
+func expireRun(ig *Ingestor, owner string) {
+	ig.mu.Lock()
+	ig.runs[ingestKey(owner)].at = time.Now().Add(-2 * retryAfter)
+	ig.mu.Unlock()
+}
+
+// A run that succeeded while the radar was closed, and passed its deadline, counts
+// once the owner comes back: the render starts the backend lookup without waiting on
+// it, and the status poll waits on it (bounded) and then reports the success, never
+// the run as in flight. With no schedule, nothing else would ever ask.
+func TestStatusPollRecordsAnUnwatchedSuccess(t *testing.T) {
+	ctx := context.Background()
+	const owner = "github:1"
+	d := &blockedStatus{gateDispatcher: &gateDispatcher{phase: "Running"}}
+	ig := New(d, "", "", nil, "", "")
+	if err := ig.Refresh(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	d.set("Succeeded")
+	expireRun(ig, owner)
+	d.smu.Lock()
+	d.gate = make(chan struct{})
+	d.smu.Unlock()
+
+	start := time.Now()
+	done, active := ig.LocalRefreshState(owner) // the render
+	if active || done != 1 {
+		t.Fatalf("render: done %d active %v", done, active)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("the render waited on the backend")
+	}
+	if whole, _ := ig.LastRefresh(owner); !whole.IsZero() {
+		t.Fatal("recorded before the backend answered")
+	}
+	for wait := time.Now().Add(5 * time.Second); d.count() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(wait) {
+			t.Fatal("the render did not start the lookup")
+		}
+	}
+	close(d.gate)
+	if _, active, err := ig.RefreshState(ctx, owner); err != nil || active {
+		t.Fatalf("poll: active %v err %v", active, err)
+	}
+	if whole, _ := ig.LastRefresh(owner); whole.IsZero() {
+		t.Fatal("the poll did not record the unwatched success")
+	}
+	if n := d.count(); n != 1 {
+		t.Fatalf("%d status reads, want the render's one, shared by the poll", n)
+	}
+	// Learned, the outcome is never asked again.
+	if _, _, err := ig.RefreshState(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if n := d.count(); n != 1 {
+		t.Fatalf("%d status reads after the outcome was known", n)
+	}
+}
+
+// One run has at most one final lookup outstanding, whoever asks: a backend that
+// ignores cancellation, and replacements the backend refuses (each restoring the
+// expired run), leave one status read for it, which still records the success when
+// it comes.
+func TestFinalLookupSharedAcrossRetries(t *testing.T) {
+	ctx := context.Background()
+	const owner = "github:1"
+	d := &blockedStatus{gateDispatcher: &gateDispatcher{phase: "Running"}}
+	ig := New(d, "", "", nil, "", "")
+	ig.finalProbeWait = 20 * time.Millisecond
+	if err := ig.Refresh(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	d.set("Succeeded")
+	expireRun(ig, owner)
+	d.smu.Lock()
+	d.gate = make(chan struct{})
+	d.smu.Unlock()
+	for n := range 3 {
+		d.mu.Lock()
+		d.failNext = true
+		d.mu.Unlock()
+		if err := ig.Refresh(ctx, owner); !errors.Is(err, ErrNotAccepted) {
+			t.Fatalf("retry %d: %v, want a refusal", n, err)
+		}
+		_, _, _ = ig.RefreshState(ctx, owner)
+	}
+	if n := d.count(); n != 1 {
+		t.Fatalf("%d status reads outstanding for one run, want 1", n)
+	}
+	close(d.gate)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if whole, _ := ig.LastRefresh(owner); !whole.IsZero() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the shared lookup's success was not recorded")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Final lookups that learn nothing stop after maxFinalReads: the run then counts as
+// ended with its outcome unknown, and polls stop asking.
+func TestFinalLookupsBounded(t *testing.T) {
+	ctx := context.Background()
+	const owner = "github:1"
+	d := &blockedStatus{gateDispatcher: &gateDispatcher{phase: "Running"}}
+	ig := New(d, "", "", nil, "", "")
+	if err := ig.Refresh(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	expireRun(ig, owner) // still "Running" as the backend tells it
+	for range maxFinalReads + 3 {
+		if _, active, _ := ig.RefreshState(ctx, owner); active {
+			t.Fatal("an expired run counts as in flight")
+		}
+	}
+	if n := d.count(); n != maxFinalReads {
+		t.Fatalf("%d status reads, want %d", n, maxFinalReads)
+	}
+	if whole, _ := ig.LastRefresh(owner); !whole.IsZero() {
 		t.Fatal("a run of unknown outcome was recorded")
 	}
 }

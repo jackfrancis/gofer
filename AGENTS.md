@@ -1153,11 +1153,22 @@ Wired on the web-tier side; they define what a runtime must respect:
   reservation just before dispatch (`run.started`, never the acceptance's arrival,
   which a slow answer delays past the workload's first GitHub read); a failed run, or
   one that ended without gofer learning how, counts for nothing. A success need not
-  be watched: before the gate replaces an accepted ingest run past its deadline whose
-  outcome it never read (`run.outcomeUnknown`, as between two scheduled ticks with no
-  page polling), it asks the backend once (`finalProbe`, bounded by `finalProbeWait`
-  even against a backend that ignores its context), and a run that expired across a
-  restart is restored, holding nothing, for that read. A whole refresh drops the item
+  be watched: an accepted ingest run past its deadline whose outcome gofer never read
+  (`run.outcomeUnknown`, as between two scheduled ticks with no page polling) is asked
+  about (`finalProbe`) before the gate replaces it, by the status poll (bounded by its
+  own timeout, never counting the run in flight), and, without waiting, by the render
+  (`LocalRefreshState` starts the lookup the page's first poll waits on), so a radar
+  opened after the run expired learns of the success with no new refresh. One run has
+  at most one lookup outstanding, shared by every caller (`run.final`, detached from
+  them and bounded by `finalProbeWait`, so a backend that ignores its context, or
+  replacements it refuses, which restore the run, never stack status reads), and
+  after `maxFinalReads` lookups that learned nothing it is no longer asked. A run that
+  expired across a restart is restored, holding nothing, for that read. A success
+  learned this way can change the times without the refresh version (which the
+  run's expiry already raised), so the page names the times it rendered
+  (`webui.historyRev`, reload.js's `data-history`), each status poll sends that name
+  back, and `RefreshStatus` asks for a reload when the times differ (a page that sends
+  none is not reloaded for them). A whole refresh drops the item
   times it covers, so they hold only items refreshed alone since, at most
   `maxItemRefreshTimes`. All of it is kept in the run ledger (migration 4:
   `ingest_runs.refreshed_at`, `items_refreshed`, and the current run's `run_started`

@@ -2,12 +2,19 @@ package webui
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackfrancis/gofer/internal/ingest"
+	"github.com/jackfrancis/gofer/internal/session"
+	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
 // refreshButtonTitle is the tooltip of the refresh button the form for id carries
@@ -103,5 +110,72 @@ func TestLastRefreshNote(t *testing.T) {
 		if got := lastRefreshNote(c.at, now); got != c.want {
 			t.Errorf("lastRefreshNote(%v) = %q, want %q", c.at, got, c.want)
 		}
+	}
+}
+
+// lateHistory is an Ingestor whose last refresh times the test sets, as a success
+// learned only after its run had counted as ended changes them while the refresh
+// version stands.
+type lateHistory struct {
+	*ingest.Ingestor
+	mu    sync.Mutex
+	whole time.Time
+}
+
+func (p *lateHistory) LastRefresh(string) (time.Time, map[string]time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.whole, nil
+}
+
+// A status poll asks for the page when the last refresh times changed since its
+// render, even with the refresh version unchanged, so an open tab says what a fresh
+// render says; one from a page that named no times (rendered before they were named)
+// is not reloaded for them.
+func TestStatusPollReloadsForNewRefreshTimes(t *testing.T) {
+	store := worklist.NewMemoryStore()
+	store.Seed(owner, ghItem(1, "First PR"))
+	p := &lateHistory{Ingestor: ingest.New(&specDispatcher{phase: "Running"}, "", "", nil, "", "")}
+	h := New(fakeSessions{&session.User{ID: owner}}, store, p, nil, true, nil)
+	render := func() (done, history string) {
+		rec := httptest.NewRecorder()
+		h.Index(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		m := regexp.MustCompile(`data-done="(\d+)"[^>]*data-history="([^"]+)"`).FindStringSubmatch(rec.Body.String())
+		if m == nil {
+			t.Fatal("the radar names no refresh times for its poll")
+		}
+		return m[1], m[2]
+	}
+	poll := func(q string) bool {
+		rec := httptest.NewRecorder()
+		h.RefreshStatus(rec, httptest.NewRequest(http.MethodGet, "/items/refresh-status?"+q, nil))
+		var st struct {
+			Reload bool `json:"reload"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Reload
+	}
+	done, history := render()
+	q := "done=" + done + "&history=" + url.QueryEscape(history)
+	if poll(q) {
+		t.Fatal("reloaded with nothing changed")
+	}
+	p.mu.Lock()
+	p.whole = time.Now().Add(-11 * time.Minute)
+	p.mu.Unlock()
+	if !poll(q) {
+		t.Fatal("a late success left the open page saying what it rendered")
+	}
+	if poll("done=" + done) {
+		t.Fatal("a page that named no times was reloaded for them")
+	}
+	done2, history2 := render()
+	if done2 != done || history2 == history {
+		t.Fatalf("render: done %s history %s, was %s %s", done2, history2, done, history)
+	}
+	if poll("done=" + done2 + "&history=" + url.QueryEscape(history2)) {
+		t.Fatal("reloaded again after rendering the new times")
 	}
 }

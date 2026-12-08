@@ -59,6 +59,13 @@ type run struct {
 	succeeded bool
 	message   string
 	logged    bool
+	// final (ingest only) is the outstanding final status lookup of an expired run
+	// whose outcome gofer never learned (finalProbe), closed when it ends, nil while
+	// none is; finalReads counts the ones that ended without learning it. Every caller
+	// shares the outstanding one, so a backend that ignores cancellation never has
+	// more than one status read per run outstanding.
+	final      chan struct{}
+	finalReads int
 	// prev is the run this reservation replaced, restored if Submit fails. It is kept
 	// only until this reservation's Submit returns.
 	prev *run
@@ -87,27 +94,70 @@ func (r *run) expired(now time.Time) bool {
 	return !now.Before(r.deadline())
 }
 
-// finalProbeTimeout bounds the status read reserve makes of an expired ingest run
-// whose outcome gofer never learned (outcomeUnknown); Ingestor.finalProbeWait is it,
-// a field so tests run fast.
+// finalProbeTimeout bounds a final status lookup of an expired ingest run whose
+// outcome gofer never learned (outcomeUnknown), and how long a caller waits on it;
+// Ingestor.finalProbeWait is it, a field so tests run fast.
 const finalProbeTimeout = 5 * time.Second
 
-// finalProbe asks the backend how the run tracked for key went (probeRun, which
-// records a success), waiting at most finalProbeWait even for a backend that ignores
-// its context: an answer that comes later is still recorded on that run, whatever
-// has replaced it.
+// maxFinalReads is how many final lookups of one run may end without learning its
+// outcome (a failed read, or a backend still calling it running) before gofer stops
+// asking: the run then counts as ended with its outcome unknown, as before there was
+// a final lookup.
+const maxFinalReads = 3
+
+// finalProbe asks the backend how the run tracked for key went, if it is an expired
+// ingest run whose outcome gofer never learned (startFinalProbe), and waits for the
+// answer at most finalProbeWait, or until ctx is done, even for a backend that ignores
+// its context. A success is recorded (probeRun) whenever the answer comes, on that
+// run, whatever has replaced it.
 func (i *Ingestor) finalProbe(ctx context.Context, key runKey) {
-	pctx, cancel := context.WithTimeout(ctx, i.finalProbeWait)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer cancel()
-		_, _, _, _ = i.probeRun(pctx, key)
-	}()
-	select {
-	case <-done:
-	case <-pctx.Done():
+	ch := i.startFinalProbe(key)
+	if ch == nil {
+		return
 	}
+	t := time.NewTimer(i.finalProbeWait)
+	defer t.Stop()
+	select {
+	case <-ch:
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
+
+// startFinalProbe starts the final lookup of the run tracked for key, unless one is
+// outstanding, and returns the channel the outstanding lookup closes when it ends; nil
+// when there is nothing to ask: no such run (outcomeUnknown), or maxFinalReads lookups
+// of it ended without an answer. It never waits, so a page render can start one. The
+// lookup is detached from every caller, bounded by finalProbeWait alone, so callers
+// that stop waiting never cancel a lookup another shares.
+func (i *Ingestor) startFinalProbe(key runKey) <-chan struct{} {
+	now := time.Now()
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	cur := i.runs[key]
+	switch {
+	case cur == nil || !cur.outcomeUnknown(now, key):
+		return nil
+	case cur.final != nil:
+		return cur.final
+	case cur.finalReads >= maxFinalReads:
+		return nil
+	}
+	ch := make(chan struct{})
+	cur.final = ch
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), i.finalProbeWait)
+		defer cancel()
+		failed, succeeded, _, _ := i.probeOf(ctx, key, cur)
+		i.mu.Lock()
+		cur.final = nil
+		if !failed && !succeeded {
+			cur.finalReads++
+		}
+		i.mu.Unlock()
+		close(ch)
+	}()
+	return ch
 }
 
 // outcomeUnknown reports whether r, the run tracked for key, is an accepted ingest run
@@ -193,9 +243,10 @@ func (i *Ingestor) reserve(ctx context.Context, key runKey, g gate, want func() 
 		cur := i.runs[key]
 		if cur != nil && !probed && cur.outcomeUnknown(now, key) {
 			// An accepted ingest run past its deadline that nobody saw end (no page
-			// polled, as between two scheduled ticks): ask the backend once, bounded,
-			// before replacing it, so a success still counts (LastRefresh). A failed
-			// read changes nothing; the run is replaced either way.
+			// polled, as between two scheduled ticks): ask the backend, bounded, before
+			// replacing it, so a success still counts (LastRefresh), sharing a lookup
+			// already outstanding. A failed read changes nothing; the run is replaced
+			// either way, and a refused replacement restores it with its lookup.
 			i.mu.Unlock()
 			i.finalProbe(ctx, key)
 			continue

@@ -680,9 +680,16 @@ func (i *Ingestor) ScheduledRefresh(ctx context.Context, ownerID string) (bool, 
 // The run, the debt and the version are read together, under one lock, after the
 // probe: while a status read waits on run A, A may end, the debt's worker start run B
 // and B pay the debt, and A's answer alone would say nothing is in flight.
+//
+// An accepted run past its deadline whose outcome gofer never learned (no page
+// watched it end, a restart) counts as ended, but the poll also asks the backend how
+// it went (finalProbe, sharing a lookup the render started), within ctx, so a success
+// still counts (LastRefresh) by the time the page next reads it. It never counts the
+// run as in flight.
 func (i *Ingestor) RefreshState(ctx context.Context, ownerID string) (done uint64, active bool, err error) {
 	active, err = i.Active(ctx, ownerID)
 	key := ingestKey(ownerID)
+	i.finalProbe(ctx, key)
 	now := time.Now()
 	i.mu.Lock()
 	cur := i.runs[key]
@@ -697,8 +704,10 @@ func (i *Ingestor) RefreshState(ctx context.Context, ownerID string) (done uint6
 // counts as in flight (the page's first poll asks the backend), until its deadline,
 // when it counts as ended. A run still owed (RefreshFollowUp) counts as in flight, as
 // RefreshState counts it. Every run up to done ended before this returned, so items
-// read after it hold everything those runs wrote.
+// read after it hold everything those runs wrote. For an expired run whose outcome is
+// unknown it starts the backend lookup RefreshState waits on, without waiting itself.
 func (i *Ingestor) LocalRefreshState(ownerID string) (done uint64, active bool) {
+	defer i.startFinalProbe(ingestKey(ownerID))
 	key := ingestKey(ownerID)
 	now := time.Now()
 	i.mu.Lock()
@@ -843,6 +852,14 @@ func (i *Ingestor) dispatchIngestScoped(ctx context.Context, ownerID string, g g
 func (i *Ingestor) probeRun(ctx context.Context, key runKey) (failed, succeeded bool, message string, err error) {
 	i.mu.Lock()
 	cur := i.runs[key]
+	i.mu.Unlock()
+	return i.probeOf(ctx, key, cur)
+}
+
+// probeOf is probeRun of cur, the run tracked for key when the caller read it, which
+// may since have been replaced: its outcome is recorded on it all the same.
+func (i *Ingestor) probeOf(ctx context.Context, key runKey, cur *run) (failed, succeeded bool, message string, err error) {
+	i.mu.Lock()
 	var (
 		id                      string
 		curFailed, curSucceeded bool

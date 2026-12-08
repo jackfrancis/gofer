@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"html/template"
 	"io"
 	"log/slog"
@@ -374,6 +375,7 @@ type pageData struct {
 	RefreshHistory           bool                      // the pipeline reports when refreshes last succeeded (RefreshHistory): the refresh buttons' tooltips say it
 	LastRefresh              time.Time                 // when the latest successful whole refresh started; zero for none recorded
 	ItemRefreshTimes         map[string]time.Time      // when the latest successful refresh of each item alone since started
+	RefreshHistoryRev        string                    // names LastRefresh and ItemRefreshTimes (historyRev), for the status poll to compare
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
 	HideAllOffered           bool                      // thread: "Hide all" hides every visible turn (HideAllMessages); not while read-only or a reply is pending
 	ReplyStalled             bool                      // a pending reply has not arrived within its window (replyRuns) (thread view)
@@ -700,6 +702,9 @@ type refreshRead struct {
 // tooltips.
 func (rr refreshRead) setHistory(data *pageData) {
 	data.RefreshHistory, data.LastRefresh, data.ItemRefreshTimes = rr.history, rr.whole, rr.itemTimes
+	if rr.history {
+		data.RefreshHistoryRev = historyRev(rr.whole, rr.itemTimes)
+	}
 }
 
 // readRefresh reads the refresh state from what gofer already knows (no backend
@@ -1242,6 +1247,33 @@ func refreshStamp(at time.Time) string {
 		return ""
 	}
 	return strconv.FormatInt(at.UnixMilli(), 10)
+}
+
+// historyRev names a set of last refresh times (RefreshHistory) in a few characters:
+// the page renders it (reload.js's data-history) and its status poll sends it back
+// (RefreshStatus's history), and a poll that finds other times asks for a reload, so
+// a success learned late (a run nobody watched end, whose version had already been
+// counted when it expired) reaches an open page as it reaches a fresh render.
+func historyRev(whole time.Time, items map[string]time.Time) string {
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%d", stampNanos(whole))
+	ids := make([]string, 0, len(items))
+	for id := range items {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		fmt.Fprintf(h, "\x00%s\x00%d", id, stampNanos(items[id]))
+	}
+	return strconv.FormatUint(h.Sum64(), 36)
+}
+
+// stampNanos is at in Unix nanoseconds, 0 for none.
+func stampNanos(at time.Time) int64 {
+	if at.IsZero() {
+		return 0
+	}
+	return at.UnixNano()
 }
 
 // ResetConversations handles POST /items/reset-conversations. It clears the Discuss
@@ -2136,6 +2168,15 @@ func (h *Handler) RefreshStatus(w http.ResponseWriter, r *http.Request) {
 		pageDone, perr := strconv.ParseUint(r.URL.Query().Get("done"), 10, 64)
 		resp.Active = active
 		resp.Reload = perr != nil || done != pageDone
+		// The last refresh times can change while the version does not: a success
+		// learned only after the run's deadline had counted it ended (RefreshState's
+		// final lookup). A page that rendered them sends their name (historyRev); one
+		// that sends none (rendered before it was named) is not reloaded for it.
+		if rh, ok := h.pipeline.(RefreshHistory); ok && r.URL.Query().Has("history") {
+			if historyRev(rh.LastRefresh(user.ID)) != r.URL.Query().Get("history") {
+				resp.Reload = true
+			}
+		}
 		if ir, ok := h.pipeline.(ItemRefresher); ok && active {
 			if items := ir.LocalItemRefresh(user.ID); items != nil {
 				resp.Items = items

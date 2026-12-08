@@ -71,13 +71,17 @@
   // What the page watches, from this script's attributes: read at load and again
   // after each swap, which updates them from the new render (a thread starts or stops
   // watching a refresh as its item's state changes).
-  var done = "0", active = false, poll = 3, idle = 30, stopIdle = false, watching = true;
+  // history names the last refresh times the render shows (data-history), which every
+  // poll sends back: a success learned late changes them without the version, and the
+  // poll then asks for the page as a finished refresh does.
+  var done = "0", history = null, active = false, poll = 3, idle = 30, stopIdle = false, watching = true;
   // The items whose refresh buttons spin, from the latest poll (its "items"), or null
   // until a poll since the page's render says: the render's own spinning stands.
   var running = null;
   function readConfig() {
     running = null; // a new render shows its own
     done = el.getAttribute("data-done") || done;
+    history = el.getAttribute("data-history");
     active = el.getAttribute("data-active") === "1";
     poll = parseInt(el.getAttribute("data-poll-secs"), 10) || 3;
     idle = parseInt(el.getAttribute("data-idle-poll-secs"), 10) || 30;
@@ -1116,7 +1120,11 @@
       return;
     }
     var asked = renders;
-    fetch("/items/refresh-status?done=" + encodeURIComponent(done), { credentials: "same-origin", cache: "no-store" })
+    var q = "/items/refresh-status?done=" + encodeURIComponent(done);
+    if (history !== null) {
+      q += "&history=" + encodeURIComponent(history);
+    }
+    fetch(q, { credentials: "same-origin", cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (s) {
         if (asked !== renders || leaving) {
