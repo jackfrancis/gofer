@@ -85,7 +85,8 @@ func runDraftReview(ctx context.Context, p Params, sink Sink, item worklist.Work
 	if err != nil {
 		return fmt.Errorf("draft review: %w", err)
 	}
-	// The conversation's approval is of the revision its latest review read. If the
+	// The conversation's approval is of the revision its latest review read, or a
+	// later Discuss answer that read the whole revision (WorkItem.ReviewedRevision). If the
 	// head was pushed, the base retargeted, or the diff moved since (or that review
 	// recorded none), it approves nothing here, and the reply says so whatever the
 	// model answered, so the owner knows to review again: the store applies the same
@@ -115,8 +116,9 @@ func runDraftReview(ctx context.Context, p Params, sink Sink, item worklist.Work
 			return reply(draftUpdatingReply, nil)
 		}
 	case !basis.Review:
-		// Drafted from a discussion with no review in it: comments need none, but an
-		// approval is pinned to the revision a review read, so it needs one.
+		// Drafted from a discussion with no review in it, and no Discuss answer that
+		// read the whole revision: comments need neither, but an approval is pinned to
+		// the revision one of them read, so it needs one.
 		if prop.Approve {
 			stale = &staleReview{noReview: true, approved: true}
 		}
@@ -173,7 +175,7 @@ func triggerIndex(item worklist.WorkItem, key string) int {
 type staleReview struct {
 	reviewed, now worklist.Revision
 	unverifiable  string
-	noReview      bool // the conversation has no visible review
+	noReview      bool // the conversation has no visible review, nor a Discuss answer that read the whole revision
 	unread        bool // the read does not hold the latest review and every visible turn before the request
 	approved      bool
 }
@@ -361,7 +363,7 @@ func draftContent(d *worklist.DraftReview, excluded []string, moved, omitted int
 	switch {
 	case stale == nil:
 	case stale.noReview:
-		b.WriteString("\n**No approval drafted.** The conversation agrees on approving, but an approval is pinned to the revision a review read, and this conversation has no visible review. Use Review this pull request, then draft again.\n")
+		b.WriteString("\n**No approval drafted.** The conversation agrees on approving, but an approval is pinned to the revision a review or a Discuss answer read in full, and this conversation has neither: no visible review, and no Discuss answer that recorded the whole diff it read. Use Review this pull request, or ask in Discuss whether the current revision is ready, then draft again.\n")
 	case stale.unread:
 		b.WriteString(worklist.NoApprovalUnread)
 	case stale.unverifiable != "":

@@ -1443,10 +1443,13 @@ Wired on the web-tier side; they define what a runtime must respect:
 - Draft review comments (ADR 0010): at the bottom of a pull request's thread with an
   answered exchange (`WorkItem.HasDiscussion`: a review, or a Discuss question
   answered; no review request needed, except to draft an approval, which is pinned to
-  a review's revision: with no visible review the thread offers "Review this pull
-  request" even while a redraft is redundant, and a draft run's `ThreadWindow` stays the
-  newest-first window, its request naming the latest review before it with that
-  review's revision, `WorkItem.DraftBasis`; an approval needs a read holding that
+  the revision the latest review read, or a later Discuss answer that read the whole
+  revision as a review does (a Discuss run on a pull request takes the same settled
+  snapshot and records `Head`/`Base`/`Diff`; one that recorded no digest never
+  displaces a review), `WorkItem.approvalBasisBefore`: with no visible review the
+  thread offers "Review this pull request" even while a redraft is redundant, and a
+  draft run's `ThreadWindow` stays the newest-first window, its request naming that
+  basis before it with its revision, `WorkItem.DraftBasis`; an approval needs a read holding that
   review and every visible turn before the request (an owner's hold placed before the
   review was asked for is not lifted by asking for one), which the run and the store both
   check, the store on the read it serves, and only while no earlier turn was hidden or
@@ -1487,9 +1490,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   `worklist.ApprovalCommands`, `/lgtm` and `/approve` on lines of their own, a flag
   apart from the summary so its bound never cuts them, offered as its own checkbox
   and joined by `worklist.ReviewBody`; an approval stands only on a draft pinned to
-  the revision the latest visible review read, head, base and whole-diff digest,
-  `WorkItem.Reviewed` over the `Message.Head`/`Base`/`Diff` a review records from
-  one settled snapshot that is also what its model is shown (`github.PullDiff`,
+  the revision its basis (the latest visible review, or a later visible Discuss answer
+  that recorded a digest) read, head, base and whole-diff digest,
+  `WorkItem.Reviewed` over the `Message.Head`/`Base`/`Diff` a review or Discuss
+  answer records from one settled snapshot that is also what its model is shown (`github.PullDiff`,
   settled on head, base branch, base commit and file count, re-read while the base
   moves; a reconnect at the final read discards the answer; no
   digest if the pull request moved while the model worked, or for a diff

@@ -617,8 +617,9 @@ func AppendReply(item *WorkItem, replyTo string, reply Message) (bool, error) {
 		if reply.Draft != nil {
 			reply.Draft.Edited = 0 // the owner's edits are the web tier's (EditDraft), never a run's
 		}
-		// An approval approves the revision the latest review before the request read
-		// (the one the draft's run judged by; a review landing after the request is
+		// An approval approves the revision the latest review before the request read,
+		// or a later Discuss answer that read the whole revision (approvalBasisBefore:
+		// the one the draft's run judged by; an answer landing after the request is
 		// not), so it stands only on a draft pinned to that head, base and diff; only
 		// if no turn before the request was hidden or unhidden since it was saved, so
 		// the read the store can rebuild now is the one the run got (toggledSince:
@@ -631,7 +632,7 @@ func AppendReply(item *WorkItem, replyTo string, reply Message) (bool, error) {
 		if proposed {
 			d := reply.Draft
 			switch {
-			case d == nil || !d.Approve || !reviewedAs(item.revisionAt(item.latestReviewBefore(i)), Revision{d.Commit, d.BaseRef, d.Diff}):
+			case d == nil || !d.Approve || !reviewedAs(item.revisionAt(item.approvalBasisBefore(i)), Revision{d.Commit, d.BaseRef, d.Diff}):
 				withholdApproval(&reply, noApprovalStale)
 			case item.toggledSince(i):
 				withholdApproval(&reply, noApprovalToggled)

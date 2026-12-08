@@ -348,12 +348,15 @@ func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it wo
 			} else {
 				v.NeedsReview = true
 				if v.Ready || v.Redundant {
-					v.ReviewNote = "Drafting works from this conversation. A review is needed only to draft an approval (/lgtm, /approve)."
+					v.ReviewNote = "Drafting works from this conversation. To draft an approval (/lgtm, /approve), the latest review, or a later Discuss answer, must have read the current revision in full."
 				}
 			}
 		}
 	}
-	if it.ReviewOutdated() {
+	// An outdated basis with no review in the thread (a Discuss answer that read an
+	// earlier revision) is already answered by "Review this pull request" above: one
+	// review button, never two.
+	if it.ReviewOutdated() && it.LatestReviewAt() >= 0 {
 		v.ReviewOutdated = true
 		switch {
 		case it.ReplyPending(now, win):

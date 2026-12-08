@@ -95,7 +95,7 @@ func runConverse(ctx context.Context, p Params, vendor Vendor, sink Sink) error 
 		holder        *tokenHolder
 		noGitHub      bool
 		head, base    string // the pull request's head commit and base branch, as the discussion read showed them
-		diffDigest    string // a review's: the digest of the whole diff it read (github.PullDiff.Digest)
+		diffDigest    string // a review's or Discuss answer's: the digest of the whole diff it read (github.PullDiff.Digest)
 		// unmoved re-reads the pull request after the model answered: true when its
 		// head and base are still the ones recorded. Set only with a diff to vouch for.
 		unmoved func(context.Context) bool
@@ -128,13 +128,15 @@ func runConverse(ctx context.Context, p Params, vendor Vendor, sink Sink) error 
 			return runDraftReview(turnCtx, p, sink, item, triggerKey, gh, holder, viewerLogin)
 		}
 		isPR := item.Type == worklist.TypePullRequest
-		// A review records the revision it read, whole diff included, so an approval
-		// drafted later stands only on that (a stacked pull request's diff can change
-		// with its head and base name). It reads one settled snapshot first and shows
-		// the model that snapshot's head and files, so what the model is told it
-		// reviews and what is recorded are the same read.
+		// A review, and a Discuss answer, record the revision they read, whole diff
+		// included, so an approval drafted later stands only on that (a stacked pull
+		// request's diff can change with its head and base name): an approval rests on
+		// the latest review or a later Discuss answer that recorded one
+		// (WorkItem.ReviewedRevision). The run reads one settled snapshot first and
+		// shows the model that snapshot's head and files, so what the model is told it
+		// assesses and what is recorded are the same read.
 		var snap *github.PullDiff
-		if isPR && triggerKind == worklist.KindReviewRequest {
+		if isPR && (triggerKind == worklist.KindReviewRequest || triggerKind == "") {
 			if d, derr := gh.PullDiff(ctx, token, item.GitHub.Repo, item.GitHub.Number); derr == nil {
 				snap = &d
 			}
@@ -234,7 +236,7 @@ func runConverse(ctx context.Context, p Params, vendor Vendor, sink Sink) error 
 		Content: content,
 		Model:   p.Model,
 		Verdict: verdict,
-		Head:    head, // what a review read: an approval drafted later must be of this revision
+		Head:    head, // what a review or Discuss answer read: an approval drafted later must be of this revision
 		Base:    base,
 		Diff:    diffDigest,
 		At:      time.Now().UTC(),

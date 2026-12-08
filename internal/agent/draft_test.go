@@ -399,19 +399,22 @@ func TestRunConverseReviewRecordsItsSnapshot(t *testing.T) {
 	}
 }
 
-// A draft from a discussion with no review never pins an approval: comments need no
-// review, so the reply says nothing about one unless the drafter proposed an
-// approval, which it withholds and says a review is needed for.
+// A draft from a discussion with no review, whose answer read no whole diff, never
+// pins an approval: comments need no review, so the reply says nothing about one
+// unless the drafter proposed an approval, which it withholds and says a review (or a
+// Discuss answer that reads the current revision) is needed for. A Discuss answer
+// that recorded the whole revision the draft reads is an assessment an approval can
+// rest on, as a review is.
 func TestRunConverseDraftsFromADiscussion(t *testing.T) {
-	discussion := func() worklist.WorkItem {
+	discussion := func(diff string) worklist.WorkItem {
 		it := draftItem()
 		it.Thread[0].Kind = "" // a Discuss question, not a review request
-		it.Thread[1].Head, it.Thread[1].Base, it.Thread[1].Diff = draftHead, "main", ""
+		it.Thread[1].Head, it.Thread[1].Base, it.Thread[1].Diff = draftHead, "main", diff
 		return it
 	}
-	run := func(t *testing.T, prop worklist.DraftProposal) worklist.Message {
+	run := func(t *testing.T, prop worklist.DraftProposal, diff ...string) worklist.Message {
 		t.Helper()
-		sink := &memSink{items: []worklist.WorkItem{discussion()}}
+		sink := &memSink{items: []worklist.WorkItem{discussion(append(diff, "")[0])}}
 		if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: "github:o/r#1", Turn: "d", Converser: &fakeConverser{}, Drafter: &fakeDrafter{prop: prop}},
 			fakeVendor{token: "t"}, sink); err != nil {
 			t.Fatal(err)
@@ -424,8 +427,37 @@ func TestRunConverseDraftsFromADiscussion(t *testing.T) {
 		t.Errorf("comments from a discussion: %+v\n%s", m.Draft, m.Content)
 	}
 	m = run(t, worklist.DraftProposal{Approve: true})
-	if m.Draft != nil || !strings.Contains(m.Content, "this conversation has no visible review") || !strings.Contains(m.Content, "Review this pull request") {
+	if m.Draft != nil || !strings.Contains(m.Content, "no visible review, and no Discuss answer that recorded the whole diff") || !strings.Contains(m.Content, "Review this pull request") {
 		t.Errorf("an approval from a discussion: %+v\n%s", m.Draft, m.Content)
+	}
+	m = run(t, worklist.DraftProposal{Approve: true}, draftDiff)
+	if d := m.Draft; d == nil || !d.Approve || d.Diff != draftDiff || strings.Contains(m.Content, "No approval drafted") {
+		t.Errorf("an approval from a Discuss answer that read the whole revision: %+v\n%s", m.Draft, m.Content)
+	}
+	m = run(t, worklist.DraftProposal{Approve: true}, worklist.PatchDigest("another diff"))
+	if m.Draft != nil || !strings.Contains(m.Content, "No approval drafted") {
+		t.Errorf("an approval from a Discuss answer that read another diff: %+v\n%s", m.Draft, m.Content)
+	}
+}
+
+// A Discuss answer on a pull request records the revision it read, whole diff
+// included, from one settled snapshot, as a review does, so an approval can rest on
+// it; one asked while the pull request moved vouches for no diff.
+func TestRunConverseDiscussRecordsItsRevision(t *testing.T) {
+	item := draftItem()
+	item.Thread = item.Thread[:1]
+	item.Thread[0].Kind = "" // a Discuss question
+	sink := &memSink{items: []worklist.WorkItem{item}}
+	if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: item.ID, Turn: "q", Converser: &fakeConverser{reply: "Good to go."}},
+		fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	th := sink.items[0].Thread
+	if m := th[len(th)-1]; m.ReplyTo != "q" || m.Head != draftHead || m.Base != "main" || m.Diff != draftDiff {
+		t.Fatalf("reply = %+v", m)
+	}
+	if !sink.items[0].Reviewed(worklist.Revision{Head: draftHead, Base: "main", Diff: draftDiff}) {
+		t.Errorf("an approval cannot rest on the Discuss answer: %+v", th[len(th)-1])
 	}
 }
 

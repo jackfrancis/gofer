@@ -487,6 +487,91 @@ func TestAppendReplyApprovalJudgedByTheReviewBeforeTheRequest(t *testing.T) {
 	}
 }
 
+// An approval rests on the latest review, or on a later Discuss answer that read the
+// whole revision as a review reads it (head, base and diff digest): the owner asked
+// "is this good to go?" and the answer assessed the revision. A Discuss answer that
+// recorded no digest vouches for nothing and never displaces a review; a later
+// review displaces a Discuss answer; and the store, the run's read and
+// ReviewOutdated all judge by the same answer.
+func TestApprovalRestsOnADiscussAnswerThatReadTheWholeRevision(t *testing.T) {
+	const older = "fedcba9876543210fedcba9876543210fedcba98"
+	approving := func() *DraftReview {
+		d := pinned("")
+		d.Approve, d.Diff = true, testDiff
+		return d
+	}
+	cases := []struct {
+		name   string
+		thread []Message
+		want   string // the head ReviewedRevision names
+		keeps  bool   // the store keeps the approval of testCommit
+	}{
+		{"discussion only, whole revision", []Message{
+			{ID: "q", Role: RoleUser, Content: "good to go?"},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main", Diff: testDiff},
+		}, testCommit, true},
+		{"discussion only, no digest", []Message{
+			{ID: "q", Role: RoleUser, Content: "good to go?"},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main"},
+		}, "", false},
+		{"discussion after an older review", []Message{
+			{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "changes needed", Head: older, Base: "main", Diff: testDiff},
+			{ID: "q2", Role: RoleUser, Content: "good to go now?"},
+			{ID: "r2", ReplyTo: "q2", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main", Diff: testDiff},
+		}, testCommit, true},
+		{"digestless discussion after a review", []Message{
+			{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: testDiff},
+			{ID: "q2", Role: RoleUser, Content: "anything else?"},
+			{ID: "r2", ReplyTo: "q2", Role: RoleAgent, Content: "no", Head: older, Base: "main"},
+		}, testCommit, true},
+		{"review after a discussion", []Message{
+			{ID: "q", Role: RoleUser, Content: "good to go?"},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main", Diff: testDiff},
+			{ID: "q2", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			{ID: "r2", ReplyTo: "q2", Role: RoleAgent, Content: "LGTM", Head: older, Base: "main", Diff: testDiff},
+		}, older, false},
+		{"hidden discussion", []Message{
+			{ID: "q", Role: RoleUser, Content: "good to go?", Hidden: true},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main", Diff: testDiff},
+		}, "", false},
+		{"a draft's own revision is no basis", []Message{
+			{ID: "q", Role: RoleUser, Content: "good to go?"},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main"},
+			{ID: "d0", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+			{ID: "a0", ReplyTo: "d0", Role: RoleAgent, Content: "nothing", Head: testCommit, Base: "main", Diff: testDiff},
+		}, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			item := draftPR(tc.thread...)
+			if got := item.ReviewedRevision().Head; got != tc.want {
+				t.Errorf("ReviewedRevision = %q, want %q", got, tc.want)
+			}
+			item.Thread = append(item.Thread, Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true})
+			// The run's read names the same answer, with its revision.
+			win := ThreadWindow(item, "d", MaxItemBytes)
+			k, _ := win.TurnIndex("d")
+			if b := win.DraftBasis(k); b.Review != (tc.want != "") || b.Revision.Head != tc.want || (tc.want != "" && !b.Read) {
+				t.Errorf("DraftBasis = %+v", b)
+			}
+			if _, err := AppendReply(&item, "d", Message{ID: "a", Content: "approve", Draft: approving(), Head: testCommit, Base: "main", Diff: testDiff}); err != nil {
+				t.Fatal(err)
+			}
+			d := item.Thread[len(item.Thread)-1].Draft
+			if kept := d != nil && d.Approve; kept != tc.keeps {
+				t.Errorf("approval kept = %v, want %v (%+v)", kept, tc.keeps, d)
+			}
+			// The draft read testCommit: the basis is outdated exactly when it read
+			// another revision.
+			if got, want := item.ReviewOutdated(), tc.want != "" && tc.want != testCommit; got != want {
+				t.Errorf("ReviewOutdated = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 // The store cannot rebuild a read made before a turn was hidden or unhidden: an
 // approval whose request saw an earlier turn's visibility change since it was saved
 // is withheld, even when the read the store would serve now fits (a run that missed

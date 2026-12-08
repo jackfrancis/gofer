@@ -392,7 +392,7 @@ func ThreadWindow(item WorkItem, turn string, budget int) WorkItem {
 				// disagrees with it.
 				th[anchor].Reviews, th[anchor].Head, th[anchor].Base, th[anchor].Diff = nil, "", "", ""
 				th[anchor].BasisNamed = true
-				if j := keyed.latestReviewBefore(anchor); j >= 0 {
+				if j := keyed.approvalBasisBefore(anchor); j >= 0 {
 					r := th[j].revision()
 					th[anchor].Reviews = []string{th[keyed.requestOf(j)].ID}
 					th[anchor].Head, th[anchor].Base, th[anchor].Diff = r.Head, r.Base, r.Diff

@@ -36,8 +36,10 @@ review's text is written by a model, so this feature needs that rule amended.
    counts for nothing, as for an approval) it also offers "Review this pull request"
    right there (`webui.ReviewAgain`), as an option when drafting already works, and
    even while a redraft would only repeat the offered draft: comments need no review,
-   but an approval is pinned to the revision a review read, so a draft from a
-   discussion alone withholds an approval and says a review is needed for it. A draft
+   but an approval is pinned to the revision a review read, or a later Discuss answer
+   that read the whole revision as a review does, so a draft from a discussion whose
+   answers recorded no whole revision withholds an approval and says a review (or a
+   Discuss answer about the current revision) is needed for it. A draft
    run's read is the ordinary newest-first window: a review kept out of order would
    push out a later word that disagrees with it. The request names the latest review
    before it and carries the revision that review recorded (`WorkItem.DraftBasis`),
@@ -245,8 +247,12 @@ the base branch, and the digest of the whole diff GitHub shows
 (`worklist.Revision`; `github.DiffDigest`: SHA-256 over the files sorted by path, one
 line each of path, previous path, status, blob SHA and the patch's SHA-256). Every
 converse reply on a pull request records the head and base it read (`Message.Head`
-and `Base`, kept only as a valid pair), and a review also records the digest of the
-whole diff (`Message.Diff`). A review reads one settled snapshot first
+and `Base`, kept only as a valid pair), and a review or a Discuss answer also records
+the digest of the whole diff (`Message.Diff`). A Discuss answer to "is this good to
+go?" assesses the revision as a review does, and when the owner has asked for one
+there is no reason to make them ask again in a review request's words: the drafter
+judges whether it recommends approving, told the revision each answer read. A run of
+either reads one settled snapshot first
 (`github.PullDiff`: the pull request, every file, then the pull request again, settled
 only when the second read names the same comparison: head, base branch, base commit
 and file count; a stacked dependency merged in between moves the base commit while
@@ -260,8 +266,12 @@ notice, never a saved review. A diff gofer cannot identify has no digest either
 (`PullDiff.Unverifiable`): a list not read whole, a snapshot that did not settle, or a
 file other than a new one that GitHub shows no patch for (a binary change), since its
 entry names only the head blob and a merge base that moved under it would leave the
-digest unchanged. `WorkItem.ReviewedRevision` is the revision the latest visible review
-read (the visible answer to a visible review request that landed last). An approval
+digest unchanged. `WorkItem.ReviewedRevision` is the revision an approval's basis read:
+the latest visible review (the visible answer to a visible review request that landed
+last), or a visible Discuss answer that landed after it and recorded a digest
+(`WorkItem.approvalBasisBefore`). A Discuss answer without one (from before Discuss
+recorded it, or one the pull request moved under) vouches for nothing and never
+displaces a review; a review landing later displaces the Discuss answer. An approval
 stands only on a draft pinned to exactly that revision, read whole
 (`WorkItem.Reviewed`): `AppendReply` clears the flag otherwise, whatever the run sent.
 A push changes the head, a retarget the base, and a related change merged into the

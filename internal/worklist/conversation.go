@@ -507,11 +507,47 @@ func (w WorkItem) latestReviewBefore(end int) int {
 	return latest
 }
 
-// ReviewedRevision returns the pull request revision the latest review read
-// (latestReview): the zero Revision when there is no such review, or when that
+// approvalBasisBefore returns the position of the answer an approval drafted at end
+// rests on, among the turns before end: the latest review (latestReviewBefore), or a
+// later visible answer to a visible Discuss question (a user turn of no kind) that
+// read the whole revision as a review reads it (Head and Diff recorded: one settled
+// snapshot, unmoved while the model worked), whichever landed last; -1 when there is
+// neither. A Discuss answer is an assessment like a review when the owner asked for
+// one ("is this good to go?"): what decides whether it recommends approving is the
+// drafter, told the revision each answer read, and the store holds the approval to
+// the revision that answer recorded, as it holds a review's. A Discuss answer that
+// recorded no digest (a run from before Discuss recorded one, or a pull request that
+// moved while it worked) vouches for nothing and never displaces a review. One pass.
+func (w WorkItem) approvalBasisBefore(end int) int {
+	replies := w.replies()
+	latest := -1
+	for i := 0; i < end && i < len(w.Thread); i++ {
+		m := w.Thread[i]
+		if m.Role != RoleUser || m.Hidden || (m.Kind != KindReviewRequest && m.Kind != "") {
+			continue
+		}
+		j, ok := replies[w.TurnKey(i)]
+		if !ok || j >= end || w.Thread[j].Hidden {
+			continue
+		}
+		if m.Kind == "" && (w.Thread[j].Head == "" || w.Thread[j].Diff == "") {
+			continue
+		}
+		latest = max(latest, j)
+	}
+	return latest
+}
+
+// approvalBasis is the answer an approval drafted now would rest on
+// (approvalBasisBefore the end of the thread), or -1.
+func (w WorkItem) approvalBasis() int { return w.approvalBasisBefore(len(w.Thread)) }
+
+// ReviewedRevision returns the pull request revision the answer an approval rests on
+// read (approvalBasis: the latest review, or a later Discuss answer that read the
+// whole revision): the zero Revision when there is no such answer, or when that
 // answer recorded none. An approval drafted from the conversation approves that
 // revision, and nothing else.
-func (w WorkItem) ReviewedRevision() Revision { return w.revisionAt(w.latestReview()) }
+func (w WorkItem) ReviewedRevision() Revision { return w.revisionAt(w.approvalBasis()) }
 
 // revisionAt is the revision recorded on the turn at j, or the zero Revision for -1.
 func (w WorkItem) revisionAt(j int) Revision {
@@ -660,7 +696,7 @@ func (w WorkItem) reviewOutdatedAt() int {
 		if w.Thread[i].Hidden || !ok || w.Thread[j].Hidden || w.Thread[j].Head == "" {
 			return -1
 		}
-		latest := w.latestReview()
+		latest := w.approvalBasis()
 		if latest < 0 || latest > i || w.Thread[latest].revision() == w.Thread[j].revision() {
 			// No review to be out of date; one that landed after the draft was asked
 			// for, so the draft is what is stale (it read the pull request before that
