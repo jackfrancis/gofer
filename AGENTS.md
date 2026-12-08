@@ -1082,12 +1082,16 @@ Wired on the web-tier side; they define what a runtime must respect:
   `ingest.ItemsParam`, `Params.Items`; it reads the stored items, and every later
   pass its items, in one selection naming them (`agent.readScoped`,
   `worklist.Selection.IDs`), never an item's thread window, filtering them itself,
-  so a web tier that ignores `id` still serves a correct read; it writes what the
-  reads show in as few write-backs as `writeBackChunk` allows, retirements first
-  (`agent.writeRefreshed`: each write-back is a store update that reads the owner's
-  whole worklist), sending a failed one again an item at a time; each item stands
-  alone: one whose GitHub read or write fails is left as stored and not enriched,
-  the others go on, and the run reports the failure)
+  so a web tier that ignores `id` still serves a correct read (a ranking read whose
+  answer names another item is ranked in the runtime instead, `agent.rankHere`); its
+  GitHub reads stop `itemFetchReserve` before the deadline, so what they found is
+  still written; it writes that in as few write-backs as `writeBackChunk` allows,
+  retirements first (`agent.writeRefreshed`: each write-back is a store update that
+  reads the owner's whole worklist), sending one again an item at a time only when
+  the plane certainly refused it (`writeRefused`, a 4xx), never after an unknown
+  outcome, which may have landed (a resend would put back fields older than a write
+  since); each item stands alone: one whose GitHub read or write fails is left as
+  stored and not enriched, the others go on, and the run reports the failure)
   refreshes only a GitHub item on the radar: it reads the
   issue and, for a pull request, the pull directly (`github.Client.FetchItem`, behind
   the public-only gate; no search), keeping the stored ID. Every field the pull and

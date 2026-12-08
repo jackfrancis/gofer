@@ -558,12 +558,13 @@ func TestRunIngestItemsRefreshesEachItem(t *testing.T) {
 	}
 }
 
-// batchSink records the items of each write-back, and refuses any write-back naming
-// fail, writing nothing of it.
+// batchSink records the items of each write-back, and fails any write-back naming
+// fail with failErr (writing nothing of it).
 type batchSink struct {
 	threadless
 	batches [][]string
 	fail    string
+	failErr error
 }
 
 func (b *batchSink) Ingest(ctx context.Context, items []worklist.WorkItem) error {
@@ -573,15 +574,13 @@ func (b *batchSink) Ingest(ctx context.Context, items []worklist.WorkItem) error
 	}
 	b.batches = append(b.batches, ids)
 	if b.fail != "" && slices.Contains(ids, b.fail) {
-		return errors.New("write refused")
+		return b.failErr
 	}
 	return b.threadless.Ingest(ctx, items)
 }
 
-// A write-back that fails is sent again an item at a time: the item whose write is
-// refused is reported, left as stored and neither enriched nor ranked, and the
-// others land and go on.
-func TestRunIngestItemsIsolatesAFailedWrite(t *testing.T) {
+// freshPRs serves two open pull requests, #1 and #2, each titled "Fresh".
+func freshPRs(t *testing.T) *httptest.Server {
 	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/user":
@@ -596,28 +595,134 @@ func TestRunIngestItemsIsolatesAFailedWrite(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	var items []worklist.WorkItem
-	for n := 1; n <= 2; n++ {
-		it := prItem(n)
-		it.GitHub.Title = "Stale"
-		items = append(items, it)
+	return srv
+}
+
+// A write-back the agent plane certainly refused (a 4xx: nothing stored) is sent
+// again an item at a time: the item whose write is refused is reported, left as
+// stored and neither enriched nor ranked, and the others land and go on. One whose
+// outcome is unknown (a lost answer, a 5xx) may have landed, so it is never sent
+// again (a resend could put back fields older than a write since): its items are
+// reported and go no further.
+func TestRunIngestItemsFailedWrites(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err       error
+		sends     int      // write-backs naming #2
+		fresh     []string // written
+		wantRanks []string
+	}{
+		"refused": {&PlaneStatusError{What: "ingest", Status: http.StatusRequestEntityTooLarge}, 2, []string{"github:o/r#1"}, []string{"github:o/r#1"}},
+		"unknown": {&PlaneStatusError{What: "ingest", Status: http.StatusBadGateway}, 1, nil, nil},
+		"lost":    {errors.New("connection reset"), 1, nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := freshPRs(t)
+			var items []worklist.WorkItem
+			for n := 1; n <= 2; n++ {
+				it := prItem(n)
+				it.GitHub.Title = "Stale"
+				items = append(items, it)
+			}
+			mem := &memSink{items: items}
+			sink := &batchSink{threadless: threadless{mem}, fail: "github:o/r#2", failErr: tc.err}
+			ranker := &itemIDRanker{}
+			err := Run(context.Background(), Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(),
+				Ranker: ranker, Items: []string{"github:o/r#1", "github:o/r#2"}}, fakeVendor{token: "tok"}, sink)
+			if err == nil || !strings.Contains(err.Error(), "github:o/r#2") {
+				t.Fatalf("err = %v, want the failed write of #2 reported", err)
+			}
+			sends := 0
+			for _, b := range sink.batches {
+				if slices.Contains(b, "github:o/r#2") {
+					sends++
+				}
+			}
+			if sends != tc.sends {
+				t.Fatalf("write-backs %q: #2 sent %d times, want %d", sink.batches, sends, tc.sends)
+			}
+			for _, id := range []string{"github:o/r#1", "github:o/r#2"} {
+				want := "Stale"
+				if slices.Contains(tc.fresh, id) {
+					want = "Fresh"
+				}
+				if got := itemByID(t, mem.items, id); got.GitHub.Title != want {
+					t.Fatalf("%s title %q, want %q", id, got.GitHub.Title, want)
+				}
+			}
+			if !slices.Equal(ranker.ids, tc.wantRanks) {
+				t.Fatalf("ranked %v; want %v", ranker.ids, tc.wantRanks)
+			}
+		})
 	}
-	mem := &memSink{items: items}
-	sink := &batchSink{threadless: threadless{mem}, fail: "github:o/r#2"}
-	ranker := &itemIDRanker{}
-	err := Run(context.Background(), Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(),
-		Ranker: ranker, Items: []string{"github:o/r#1", "github:o/r#2"}}, fakeVendor{token: "tok"}, sink)
-	if err == nil || !strings.Contains(err.Error(), "github:o/r#2") || strings.Contains(err.Error(), "github:o/r#1") {
-		t.Fatalf("err = %v, want the refused write of #2 alone reported", err)
+}
+
+// The reads stop itemFetchReserve before the run's deadline: an item already read is
+// written back under the run's context even when a later read runs out the time.
+func TestRunIngestItemsWritesWhatWasReadBeforeTheDeadline(t *testing.T) {
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case "/repos/o/r/issues/1", "/repos/o/r/pulls/1":
+			_, _ = w.Write([]byte(`{"number":1,"title":"Merged","html_url":"https://github.com/o/r/pull/1","state":"closed",
+				"updated_at":"2026-02-01T00:00:00Z","merged_at":"2026-02-01T00:00:00Z","pull_request":{"url":"x"},"draft":false,
+				"head":{"ref":"b","sha":"sha"},"base":{"repo":{"full_name":"o/r"}}}`))
+		case "/repos/o/r/issues/2", "/repos/o/r/pulls/2":
+			<-r.Context().Done() // GitHub never answers within the run
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	mem := &memSink{items: []worklist.WorkItem{prItem(1), prItem(2)}}
+	ctx, cancel := context.WithTimeout(context.Background(), itemFetchReserve+500*time.Millisecond)
+	defer cancel()
+	err := Run(ctx, Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(),
+		Items: []string{"github:o/r#1", "github:o/r#2"}}, fakeVendor{token: "tok"}, ctxSink{threadless{mem}})
+	if err == nil || !strings.Contains(err.Error(), "github:o/r#2") {
+		t.Fatalf("err = %v, want the unfinished read of #2 reported", err)
 	}
-	if got := itemByID(t, mem.items, "github:o/r#1"); got.GitHub.Title != "Fresh" {
-		t.Fatalf("#1 not written: %q", got.GitHub.Title)
+	if got := itemByID(t, mem.items, "github:o/r#1"); got.Meta.CompletedAt.IsZero() || !got.GitHub.Merged {
+		t.Fatalf("#1, read merged, must be retired: %+v", got.Meta)
 	}
-	if got := itemByID(t, mem.items, "github:o/r#2"); got.GitHub.Title != "Stale" {
-		t.Fatalf("#2 changed: %q", got.GitHub.Title)
+}
+
+// ctxSink fails a write-back whose context is done, as the agent plane's HTTP client
+// does.
+type ctxSink struct{ threadless }
+
+func (c ctxSink) Ingest(ctx context.Context, items []worklist.WorkItem) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if !slices.Equal(ranker.ids, []string{"github:o/r#1"}) {
-		t.Fatalf("ranked %v; want #1 alone", ranker.ids)
+	return c.threadless.Ingest(ctx, items)
+}
+
+// oldTier is a web tier from before Selection.IDs: it ignores them.
+type oldTier struct{ threadless }
+
+func (o oldTier) Select(ctx context.Context, sel worklist.Selection) ([]worklist.WorkItem, string, error) {
+	sel.IDs = nil
+	return o.threadless.Select(ctx, sel)
+}
+
+// A web tier that ignores the selection's IDs ranks the whole worklist, where a named
+// item can fall past the cutoff: an answer naming another item makes the ranking read
+// rank the named items here instead.
+func TestReadScopedRanksHereForAnOlderWebTier(t *testing.T) {
+	named, other := prItem(1), prItem(2)
+	other.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested, worklist.ReasonAssignee}
+	now := time.Now()
+	if worklist.BaselineScore(other, now).Rank <= worklist.BaselineScore(named, now).Rank {
+		t.Fatal("fixture: the unnamed item must score higher")
+	}
+	sink := oldTier{threadless{&memSink{items: []worklist.WorkItem{named, other}}}}
+	got, err := readScoped(context.Background(), Params{}, sink, worklist.Selection{Open: true, Top: 200}, []string{named.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != named.ID {
+		t.Fatalf("read %d items, want %s alone", len(got), named.ID)
 	}
 }
 

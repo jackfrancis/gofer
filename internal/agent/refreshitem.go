@@ -48,7 +48,14 @@ import (
 // show is written back in as few store updates as possible (writeRefreshed). Each
 // item still stands alone: one whose GitHub read or write-back fails is left as
 // stored and not enriched, and the others go on; the run then reports the failures.
-// A sign-in that GitHub refuses ends the run.
+// The reads end itemFetchReserve before the run's deadline, so a slow read cannot
+// cost the items already read their write-back. A sign-in that GitHub refuses ends
+// the run.
+// itemFetchReserve is the slice of the run's remaining time an item refresh's GitHub
+// reads leave for writing back what they found, as the reads of added items leave
+// addedReserve.
+const itemFetchReserve = 30 * time.Second
+
 func runIngestItems(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	log := p.logger()
 	scope := p.refreshScope()
@@ -77,7 +84,11 @@ func runIngestItems(ctx context.Context, p Params, vendor Vendor, sink Sink) err
 		return fmt.Errorf("vend credential: %w", err)
 	}
 	gh := github.NewClient(holder.client(p.Client), p.GitHubBaseURL)
-	login, err := gh.Login(ctx, holder.Token())
+	// The reads stop itemFetchReserve before the run's deadline, so what they found
+	// is still written back under the run's own context.
+	fctx, cancel := reserveContext(ctx, itemFetchReserve)
+	defer cancel()
+	login, err := gh.Login(fctx, holder.Token())
 	if rerr := holder.Reconnect(); rerr != nil {
 		return fmt.Errorf("fetch github item: %w", rerr)
 	}
@@ -89,11 +100,11 @@ func runIngestItems(ctx context.Context, p Params, vendor Vendor, sink Sink) err
 		done []refreshed
 	)
 	for _, stored := range targets {
-		if ctx.Err() != nil {
-			errs = append(errs, fmt.Errorf("fetch github item %s: %w", stored.ID, ctx.Err()))
+		if fctx.Err() != nil {
+			errs = append(errs, fmt.Errorf("fetch github item %s: %w", stored.ID, fctx.Err()))
 			break
 		}
-		read, err := gh.FetchItem(ctx, holder.Token(), stored.GitHub.Repo, stored.GitHub.Number, login)
+		read, err := gh.FetchItem(fctx, holder.Token(), stored.GitHub.Repo, stored.GitHub.Number, login)
 		if rerr := holder.Reconnect(); rerr != nil {
 			return fmt.Errorf("fetch github item: %w", rerr)
 		}
@@ -215,9 +226,12 @@ func refreshItem(p Params, stored worklist.WorkItem, read github.ItemRead) refre
 // writeBackChunk allows, since each is one store update that reads the owner's whole
 // worklist. An item's writes stay in one write-back, and retirements go first, so one
 // frees its Add Work slot before a later write-back counts it, as a full refresh
-// orders them. A write-back that fails is sent again an item at a time, so a failure
-// is reported as that item's own and the others still land. It returns the items not
-// written, with the errors.
+// orders them. A write-back the agent plane certainly refused (writeRefused: it
+// stored nothing) is sent again an item at a time, so one item's refusal is its own
+// and the others still land. One whose outcome is unknown (a lost answer, a 5xx) is
+// never sent again: it may have landed, and a resend would put back GitHub fields
+// older than whatever was written since (an add, a refresh); its items count as
+// failed. It returns the items not known written, with the errors.
 func writeRefreshed(ctx context.Context, sink Sink, done []refreshed) (failed map[string]bool, errs []error) {
 	order := slices.Clone(done)
 	slices.SortStableFunc(order, func(a, b refreshed) int {
@@ -225,6 +239,14 @@ func writeRefreshed(ctx context.Context, sink Sink, done []refreshed) (failed ma
 	})
 	var batch []refreshed
 	size := 0
+	fail := func(rs []refreshed, err error) {
+		ids := make([]string, len(rs))
+		for i, r := range rs {
+			ids[i] = r.id
+			failed = markFailed(failed, r.id)
+		}
+		errs = append(errs, fmt.Errorf("ingest items %s: %w", strings.Join(ids, ", "), err))
+	}
 	flush := func() {
 		if len(batch) == 0 {
 			return
@@ -233,18 +255,16 @@ func writeRefreshed(ctx context.Context, sink Sink, done []refreshed) (failed ma
 		for _, r := range batch {
 			items = append(items, r.writes...)
 		}
-		if err := sink.Ingest(ctx, items); err != nil {
-			if len(batch) == 1 {
-				failed = markFailed(failed, batch[0].id)
-				errs = append(errs, fmt.Errorf("ingest item %s: %w", batch[0].id, err))
-			} else {
-				for _, r := range batch {
-					if err := sink.Ingest(ctx, r.writes); err != nil {
-						failed = markFailed(failed, r.id)
-						errs = append(errs, fmt.Errorf("ingest item %s: %w", r.id, err))
-					}
+		switch err := sink.Ingest(ctx, items); {
+		case err == nil:
+		case len(batch) > 1 && writeRefused(err):
+			for _, r := range batch {
+				if err := sink.Ingest(ctx, r.writes); err != nil {
+					fail([]refreshed{r}, err)
 				}
 			}
+		default:
+			fail(batch, err)
 		}
 		batch, size = nil, 0
 	}
@@ -306,24 +326,50 @@ func readTargets(ctx context.Context, p Params, sink Sink, sel worklist.Selectio
 // else, highest baseline score first, ties in first-insertion order, as a full
 // refresh ranks), at most Top of them. The order matters even when every item fits:
 // ranking stops starting model calls near its deadline, so the items that matter most
-// go first. The result is filtered here too, and a ranking asks for every item the
-// store ranks (MaxSelectLimit) and is cut here: a web tier too old to know IDs
-// answers with every item, or ranks the whole worklist, where a named item could
-// fall past Top.
+// go first.
+//
+// A web tier too old to know IDs ignores them: it answers a paged read with every
+// item, which the filter here narrows, and ranks the whole worklist, where a named
+// item could fall past the cutoff. So a ranking asks for as many items as scope names
+// and, if any answer is an item scope does not name, ranks the named items here
+// instead (rankHere).
 func readScoped(ctx context.Context, p Params, sink Sink, sel worklist.Selection, scope []string) ([]worklist.WorkItem, error) {
-	read := worklist.Selection{Open: sel.Open, IDs: scope}
-	if sel.Top > 0 {
-		read.Top = worklist.MaxSelectLimit
+	if sel.Top <= 0 {
+		all, err := readAll(ctx, p, sink, worklist.Selection{Open: sel.Open, IDs: scope})
+		if err != nil {
+			return nil, err
+		}
+		return onlyItems(all, scope), nil
 	}
-	all, err := readAll(ctx, p, sink, read)
+	ranked, err := readAll(ctx, p, sink, worklist.Selection{Open: sel.Open, Top: len(scope), IDs: scope})
 	if err != nil {
 		return nil, err
 	}
-	out := onlyItems(all, scope)
-	if sel.Top > 0 {
-		out = out[:min(len(out), sel.Top)]
+	if len(onlyItems(slices.Clone(ranked), scope)) < len(ranked) {
+		return rankHere(ctx, p, sink, sel, scope)
 	}
-	return out, nil
+	return ranked[:min(len(ranked), sel.Top)], nil
+}
+
+// rankHere is readScoped's ranking for a web tier that ignored the selection's IDs: a
+// paged read, narrowed to scope and ranked as worklist.Select ranks, except that
+// equal scores keep the read's ID order, since first-insertion order is the store's.
+func rankHere(ctx context.Context, p Params, sink Sink, sel worklist.Selection, scope []string) ([]worklist.WorkItem, error) {
+	all, err := readAll(ctx, p, sink, worklist.Selection{Open: sel.Open, IDs: scope})
+	if err != nil {
+		return nil, err
+	}
+	out := slices.DeleteFunc(onlyItems(all, scope), func(it worklist.WorkItem) bool {
+		_, waiting := it.Waiting()
+		return waiting || it.Meta.AwaitingRefresh
+	})
+	now := time.Now()
+	rank := make(map[string]float64, len(out))
+	for _, it := range out {
+		rank[it.ID] = worklist.BaselineScore(it, now).Rank
+	}
+	slices.SortStableFunc(out, func(a, b worklist.WorkItem) int { return cmp.Compare(rank[b.ID], rank[a.ID]) })
+	return out[:min(len(out), sel.Top)], nil
 }
 
 // refreshScope names the items an item refresh covers (p.Items, else the one

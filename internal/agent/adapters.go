@@ -407,9 +407,27 @@ func (c *PlaneClient) post(ctx context.Context, path, what string, v any) error 
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: status %d", what, resp.StatusCode)
+		return &PlaneStatusError{What: what, Status: resp.StatusCode}
 	}
 	return nil
+}
+
+// PlaneStatusError is an agent-plane write the plane answered with a status other
+// than 200.
+type PlaneStatusError struct {
+	What   string
+	Status int
+}
+
+func (e *PlaneStatusError) Error() string { return fmt.Sprintf("%s: status %d", e.What, e.Status) }
+
+// writeRefused reports whether err says certainly that a write stored nothing: the
+// agent plane answered it with a 4xx, which its handlers send only before writing
+// (authentication, an unreadable or oversized body). A 5xx (a gateway can answer one
+// after the plane committed) or a lost answer leaves it unknown.
+func writeRefused(err error) bool {
+	var se *PlaneStatusError
+	return errors.As(err, &se) && se.Status >= 400 && se.Status < 500
 }
 
 // do authenticates and sends one agent-plane request.
