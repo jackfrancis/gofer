@@ -172,10 +172,12 @@ func fitBytes(items []WorkItem, budget int) int {
 
 // SelectFrom applies sel to the owner's items in store, reading only what the
 // selection needs: a paged read fetches the page's rows after the cursor, a top-N
-// read the owner's items without threads.
+// read the owner's items without threads. The items a selection names (IDs) are
+// filtered by the store, before its page limit: filtered after it, a page of other
+// items would hide the named ones and end the read with no cursor.
 func SelectFrom(ctx context.Context, store Store, ownerID string, sel Selection, now time.Time) ([]WorkItem, string, error) {
 	sel = sel.normalized()
-	q := BriefQuery{Open: sel.Open}
+	q := BriefQuery{Open: sel.Open, IDs: sel.IDs}
 	if sel.Top == 0 {
 		// One row past the page tells Select whether another page follows.
 		q.After, q.Limit = sel.After, sel.Limit+1
@@ -193,6 +195,8 @@ type BriefQuery struct {
 	// Open keeps only items on the radar (WorkItem.OnRadar): neither retired nor
 	// hidden.
 	Open bool
+	// IDs, when not empty, keeps only the items it names, before Limit applies.
+	IDs []string
 	// With Limit > 0, Briefs returns up to Limit items whose ID sorts after After,
 	// in ID order. Otherwise it returns every item, in first-insertion order.
 	After string
@@ -204,6 +208,9 @@ type BriefQuery struct {
 func ApplyBriefQuery(items []WorkItem, q BriefQuery) []WorkItem {
 	out := make([]WorkItem, 0, len(items))
 	for _, it := range items {
+		if len(q.IDs) > 0 && !slices.Contains(q.IDs, it.ID) {
+			continue
+		}
 		if q.Open && !it.OnRadar() {
 			continue
 		}

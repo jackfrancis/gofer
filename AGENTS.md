@@ -639,7 +639,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   the read resolves against the stored thread; research, naming none, gets the newest
   turns, and so does Discuss's research pass, which reads again after its reply
   lands and skips research if the reply was dropped; position keys are written into legacy turns) and `Select` (`GET /agent/worklist/select`, `worklist.SelectFrom`, optionally naming
-  up to `MaxSelectIDs` items, `Selection.IDs`, repeated query `id`: no
+  up to `MaxSelectIDs` items, `Selection.IDs`, repeated query `id`, which the stores
+  filter before a page's limit (`BriefQuery.IDs`), so a page of other items never
+  hides a named one: no
   threads, at most `MaxSelectLimit` items and `MaxSelectBytes`, with a cursor).
   Stored data past the bounds still reads: an oversized message is cut with a note,
   and an item over `MaxBriefBytes` is projected (`worklist.Project`), which marks
@@ -1079,10 +1081,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`agent.runIngestItems`, which also takes several items, run parameter `items`,
   `ingest.ItemsParam`, `Params.Items`; it reads the stored items, and every later
   pass its items, in one selection naming them (`agent.readScoped`,
-  `worklist.Selection.IDs`), never an item's thread window, filtering and ordering
-  them itself, so a web tier that ignores `id` still serves a correct read; after
-  that each item stands alone: one whose GitHub read or write fails is left as
-  stored and not enriched, the others go on, and the run reports the failure)
+  `worklist.Selection.IDs`), never an item's thread window, filtering them itself,
+  so a web tier that ignores `id` still serves a correct read; it writes what the
+  reads show in as few write-backs as `writeBackChunk` allows, retirements first
+  (`agent.writeRefreshed`: each write-back is a store update that reads the owner's
+  whole worklist), sending a failed one again an item at a time; each item stands
+  alone: one whose GitHub read or write fails is left as stored and not enriched,
+  the others go on, and the run reports the failure)
   refreshes only a GitHub item on the radar: it reads the
   issue and, for a pull request, the pull directly (`github.Client.FetchItem`, behind
   the public-only gate; no search), keeping the stored ID. Every field the pull and
@@ -1110,8 +1115,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   read cannot show the item stopped involving the user, so it never retires for
   that; a retired item is never resurfaced by it. Enrich, the turn reading and rank
   then read the items still open alone (`agent.readTargets`, scoped by
-  `Params.refreshScope`, the ranking always ordered by baseline score, highest
-  first, since it stops starting model calls near its deadline, and at most its top
+  `Params.refreshScope`, the ranking the store's own top-N ranking of them, by
+  baseline score, highest first, ties in first-insertion order, as a full refresh
+  ranks, since it stops starting model calls near its deadline, and at most its top
   N). While any refresh runs the buttons are disabled and those of the items an item
   refresh covers spin (`Ingestor.LocalItemRefresh`, in memory, so a run restored
   after a restart counts as a whole refresh); `reload.js` makes every poll decide

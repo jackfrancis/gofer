@@ -518,13 +518,18 @@ func TestRunIngestItemsRefreshesEachItem(t *testing.T) {
 		items = append(items, it)
 	}
 	mem := &memSink{items: items}
-	sink := threadless{mem}
+	sink := &batchSink{threadless: threadless{mem}}
 	ranker := &itemIDRanker{}
 
 	err := Run(context.Background(), Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(),
 		Ranker: ranker, Items: []string{"github:o/r#1", "github:o/r#2", "github:o/r#3", "github:o/r#4"}}, fakeVendor{token: "tok"}, sink)
 	if err == nil || !strings.Contains(err.Error(), "github:o/r#4") {
 		t.Fatalf("err = %v, want the failed read of #4 reported", err)
+	}
+	// One write-back for the three items read, the retirement first (each write-back
+	// is a store update that reads the owner's whole worklist).
+	if len(sink.batches) == 0 || !slices.Equal(sink.batches[0], []string{"github:o/r#3", "github:o/r#1", "github:o/r#2"}) {
+		t.Fatalf("write-backs %q; want #3, #1 and #2 in the first, #3 first", sink.batches)
 	}
 	for _, n := range []int{1, 2} {
 		got := itemByID(t, mem.items, fmt.Sprintf("github:o/r#%d", n))
@@ -553,6 +558,69 @@ func TestRunIngestItemsRefreshesEachItem(t *testing.T) {
 	}
 }
 
+// batchSink records the items of each write-back, and refuses any write-back naming
+// fail, writing nothing of it.
+type batchSink struct {
+	threadless
+	batches [][]string
+	fail    string
+}
+
+func (b *batchSink) Ingest(ctx context.Context, items []worklist.WorkItem) error {
+	var ids []string
+	for _, it := range items {
+		ids = append(ids, it.ID)
+	}
+	b.batches = append(b.batches, ids)
+	if b.fail != "" && slices.Contains(ids, b.fail) {
+		return errors.New("write refused")
+	}
+	return b.threadless.Ingest(ctx, items)
+}
+
+// A write-back that fails is sent again an item at a time: the item whose write is
+// refused is reported, left as stored and neither enriched nor ranked, and the
+// others land and go on.
+func TestRunIngestItemsIsolatesAFailedWrite(t *testing.T) {
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case "/repos/o/r/issues/1", "/repos/o/r/pulls/1", "/repos/o/r/issues/2", "/repos/o/r/pulls/2":
+			n := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/repos/o/r/issues/"), "/repos/o/r/pulls/")
+			fmt.Fprintf(w, `{"number":%s,"title":"Fresh","html_url":"https://github.com/o/r/pull/%s","state":"open",
+				"updated_at":"2026-02-01T00:00:00Z","pull_request":{"url":"x"},"draft":false,
+				"head":{"ref":"b","sha":"sha"},"base":{"repo":{"full_name":"o/r"}}}`, n, n)
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	var items []worklist.WorkItem
+	for n := 1; n <= 2; n++ {
+		it := prItem(n)
+		it.GitHub.Title = "Stale"
+		items = append(items, it)
+	}
+	mem := &memSink{items: items}
+	sink := &batchSink{threadless: threadless{mem}, fail: "github:o/r#2"}
+	ranker := &itemIDRanker{}
+	err := Run(context.Background(), Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(),
+		Ranker: ranker, Items: []string{"github:o/r#1", "github:o/r#2"}}, fakeVendor{token: "tok"}, sink)
+	if err == nil || !strings.Contains(err.Error(), "github:o/r#2") || strings.Contains(err.Error(), "github:o/r#1") {
+		t.Fatalf("err = %v, want the refused write of #2 alone reported", err)
+	}
+	if got := itemByID(t, mem.items, "github:o/r#1"); got.GitHub.Title != "Fresh" {
+		t.Fatalf("#1 not written: %q", got.GitHub.Title)
+	}
+	if got := itemByID(t, mem.items, "github:o/r#2"); got.GitHub.Title != "Stale" {
+		t.Fatalf("#2 changed: %q", got.GitHub.Title)
+	}
+	if !slices.Equal(ranker.ids, []string{"github:o/r#1"}) {
+		t.Fatalf("ranked %v; want #1 alone", ranker.ids)
+	}
+}
+
 // threadless is a sink whose one-item read (and its thread window) fails: an item
 // refresh reads its items through selections naming them.
 type threadless struct{ *memSink }
@@ -578,5 +646,24 @@ func TestReadScopedRanksByBaseline(t *testing.T) {
 	}
 	if len(got) != 2 || got[0].ID != high.ID || got[1].ID != low.ID {
 		t.Fatalf("read %+v, want the higher-scored item first and nothing unnamed", got)
+	}
+}
+
+// Equal baseline scores keep the store's first-insertion order, as a full refresh's
+// ranking does (worklist.Select), not the ID order a paged read returns: which item
+// gets a model call at the limit must not depend on how the read was made.
+func TestReadScopedBreaksTiesByInsertion(t *testing.T) {
+	first, second := prItem(2), prItem(1) // stored #2 then #1; #1 sorts first by ID
+	sink := threadless{&memSink{items: []worklist.WorkItem{first, second}}}
+	got, err := readScoped(context.Background(), Params{}, sink, worklist.Selection{Open: true, Top: 1}, []string{second.ID, first.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != first.ID {
+		var ids []string
+		for _, it := range got {
+			ids = append(ids, it.ID)
+		}
+		t.Fatalf("read %q, want %s, stored first", ids, first.ID)
 	}
 }

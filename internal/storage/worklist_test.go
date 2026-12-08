@@ -502,6 +502,10 @@ func TestWorklistGetAndBriefsParity(t *testing.T) {
 		{After: "a", Limit: 2},
 		{Open: true, After: "a", Limit: 10},
 		{After: "zzz", Limit: 3},
+		{IDs: []string{"d", "a"}},
+		{Open: true, IDs: []string{"e", "c", "a"}},
+		{IDs: []string{"d", "c"}, Limit: 1}, // the filter comes before the limit
+		{IDs: []string{"e", "d"}, After: "d", Limit: 1},
 	}
 	for name, s := range worklistImpls(t) {
 		t.Run(name, func(t *testing.T) {
@@ -541,6 +545,43 @@ func TestWorklistGetAndBriefsParity(t *testing.T) {
 			}
 			if _, ok, err := s.Get(ctx, "u1", "nope"); err != nil || ok {
 				t.Fatalf("Get(u1, nope) = %v %v", ok, err)
+			}
+		})
+	}
+}
+
+// A selection naming items finds them however many other items sort before them:
+// the stores filter by ID before a page's limit, so a page of other items never
+// hides a named one and ends the read with no cursor (an item refresh would then
+// report success having refreshed nothing). A top-N read naming items ranks them
+// alone, ties in first-insertion order.
+func TestSelectFromNamedItemsPastAPage(t *testing.T) {
+	now := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
+	for name, s := range worklistImpls(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			var items []worklist.WorkItem
+			for i := range 502 {
+				it := item(fmt.Sprintf("github:o/r#%04d", i), "T")
+				it.Thread = nil
+				items = append(items, it)
+			}
+			if err := s.Upsert(ctx, "u1", items...); err != nil {
+				t.Fatal(err)
+			}
+			last := items[len(items)-1].ID
+			page, next, err := worklist.SelectFrom(ctx, s, "u1", worklist.Selection{Open: true, Limit: 500, IDs: []string{last}}, now)
+			if err != nil || next != "" || len(page) != 1 || page[0].ID != last {
+				t.Fatalf("paged selection of %s = %d items, next %q, err %v; want that item", last, len(page), next, err)
+			}
+			// Two tied items, the later-sorting one stored first: the top 1 is the first stored.
+			tied := []string{items[501].ID, items[500].ID}
+			if err := s.Upsert(ctx, "u2", items[501], items[500]); err != nil {
+				t.Fatal(err)
+			}
+			page, _, err = worklist.SelectFrom(ctx, s, "u2", worklist.Selection{Open: true, Top: 1, IDs: tied}, now)
+			if err != nil || len(page) != 1 || page[0].ID != items[501].ID {
+				t.Fatalf("top 1 of tied %q = %+v, err %v; want the first stored", tied, page, err)
 			}
 		})
 	}

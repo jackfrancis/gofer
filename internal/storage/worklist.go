@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackfrancis/gofer/internal/worklist"
@@ -52,11 +53,19 @@ func (s *WorklistStore) Get(ctx context.Context, ownerID, id string) (worklist.W
 
 // Briefs reads the owner's items that q names without their threads: SQLite drops
 // each document's thread before it is returned, a page reads only its rows (through
-// the (owner_id, id) index), and the on-radar filter runs in the query. It matches
-// worklist.ApplyBriefQuery.
+// the (owner_id, id) index), and the ID and on-radar filters run in the query, before
+// its LIMIT. It matches worklist.ApplyBriefQuery.
 func (s *WorklistStore) Briefs(ctx context.Context, ownerID string, q worklist.BriefQuery) ([]worklist.WorkItem, error) {
 	query := `SELECT json_remove(doc, '$.thread') FROM work_items WHERE owner_id = ?`
 	args := []any{ownerID}
+	if len(q.IDs) > 0 {
+		// At most worklist.MaxSelectIDs from the agent plane, far under SQLite's
+		// limit on bound parameters.
+		query += ` AND id IN (?` + strings.Repeat(`, ?`, len(q.IDs)-1) + `)`
+		for _, id := range q.IDs {
+			args = append(args, id)
+		}
+	}
 	if q.Open {
 		// On the radar: neither retired nor hidden. A zero time.Time encodes as its
 		// zero value, not as an absent field.

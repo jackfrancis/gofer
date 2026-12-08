@@ -44,10 +44,11 @@ import (
 //     the item stopped involving the user, so this run never retires it for that.
 //
 // The stored items are read in one bounded selection, without their threads
-// (readScoped), as a full refresh reads what it reconciles with. After that each
-// item stands alone: one whose GitHub read or write-back fails is left as stored and
-// not enriched, and the others go on; the run then reports the failures. A sign-in
-// that GitHub refuses ends the run.
+// (readScoped), as a full refresh reads what it reconciles with, and what the reads
+// show is written back in as few store updates as possible (writeRefreshed). Each
+// item still stands alone: one whose GitHub read or write-back fails is left as
+// stored and not enriched, and the others go on; the run then reports the failures.
+// A sign-in that GitHub refuses ends the run.
 func runIngestItems(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	log := p.logger()
 	scope := p.refreshScope()
@@ -84,9 +85,8 @@ func runIngestItems(ctx context.Context, p Params, vendor Vendor, sink Sink) err
 		return fmt.Errorf("fetch github item: %w", err)
 	}
 	var (
-		errs    []error
-		open    []string
-		carried map[string]bool
+		errs []error
+		done []refreshed
 	)
 	for _, stored := range targets {
 		if ctx.Err() != nil {
@@ -101,16 +101,20 @@ func runIngestItems(ctx context.Context, p Params, vendor Vendor, sink Sink) err
 			errs = append(errs, fmt.Errorf("fetch github item %s: %w", stored.ID, err))
 			continue
 		}
-		stays, kept, err := refreshItem(ctx, p, sink, stored, read)
-		if err != nil {
-			errs = append(errs, err)
-			continue
+		done = append(done, refreshItem(p, stored, read))
+	}
+	failed, werrs := writeRefreshed(ctx, sink, done)
+	errs = append(errs, werrs...)
+	var (
+		open    []string
+		carried map[string]bool
+	)
+	for _, r := range done {
+		if !r.open || failed[r.id] {
+			continue // retired, left to a full refresh, or not written: nothing to enrich or rank
 		}
-		if !stays {
-			continue // retired, or left to a full refresh: nothing on the radar to enrich or rank
-		}
-		open = append(open, stored.ID)
-		for id := range kept {
+		open = append(open, r.id)
+		for id := range r.carried {
 			if carried == nil {
 				carried = map[string]bool{}
 			}
@@ -139,18 +143,28 @@ func runIngestItems(ctx context.Context, p Params, vendor Vendor, sink Sink) err
 	return errors.Join(errs...)
 }
 
-// refreshItem writes back what read shows of the stored item, deciding retirement as
-// runIngestItems describes, and reports whether the item stays open, with the item
-// named in carried if its review request was kept from the store.
-func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkItem, read github.ItemRead) (open bool, carried map[string]bool, err error) {
+// refreshed is what one item's direct read decided (refreshItem): the writes it needs
+// (none for a stale answer, or a path left to a full refresh), whether it stays open,
+// and the item named in carried if its review request was kept from the store.
+type refreshed struct {
+	id      string
+	writes  []worklist.WorkItem
+	open    bool
+	carried map[string]bool
+}
+
+// refreshItem decides what read shows of the stored item, retirement included, as
+// runIngestItems describes. It writes nothing: writeRefreshed does.
+func refreshItem(p Params, stored worklist.WorkItem, read github.ItemRead) refreshed {
 	log := p.logger().With("item", stored.ID)
+	out := refreshed{id: stored.ID}
 	fresh := read.Item
 	if !strings.EqualFold(fresh.GitHub.Repo, stored.GitHub.Repo) {
 		// The path redirects (the repository was renamed or transferred): the item
 		// lives under another ID now, which the full refresh's searches find. Nothing
 		// is written under the old name.
 		log.Info("ingest item: the path redirects to another repository; leaving it to a full refresh")
-		return false, nil, nil
+		return out
 	}
 	// A one-item write must land on the item it was asked for.
 	fresh.ID, fresh.GitHub.Repo = stored.ID, stored.GitHub.Repo
@@ -160,14 +174,13 @@ func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkI
 		// at all: the direct read labels anything "involved". Only the full refresh's
 		// searches can, so this run writes nothing.
 		log.Info("ingest item: another GitHub item at this path now; leaving it to a full refresh")
-		return false, nil, nil
+		return out
 	}
 	// The owner's add weighs here as in a full refresh: the item open at the version
 	// Add Work read (withAddedViews), so both entry points judge one observation alike.
 	stored = withAddedViews([]worklist.WorkItem{stored})[0]
 	existing := []worklist.WorkItem{stored}
 	now := time.Now().UTC()
-	var items []worklist.WorkItem
 	closed := !strings.EqualFold(fresh.GitHub.State, "open")
 	switch {
 	case closed && newerState(stored, fresh):
@@ -175,32 +188,95 @@ func refreshItem(ctx context.Context, p Params, sink Sink, stored worklist.WorkI
 		// stale, and must not take the item off the radar. Nothing is written; enrich
 		// reads its timeline and CI afresh.
 		log.Info("ingest item: closed answer older than the stored state; keeping the item")
-		open = true
+		out.open = true
 	case closed:
-		items = []worklist.WorkItem{retireItem(fresh, stored, now)}
+		out.writes = []worklist.WorkItem{retireItem(fresh, stored, now)}
 		log.Info("ingest item: closed on GitHub; retiring it")
 	case read.OthersDraft && !stored.IsAdded():
-		items = retireDrafts(map[string]worklist.WorkItem{fresh.ID: fresh}, existing, now)
+		out.writes = retireDrafts(map[string]worklist.WorkItem{fresh.ID: fresh}, existing, now)
 		// Nothing to write only when the store holds a ready state GitHub updated
 		// later (readyAfterDraft): the item stays on the radar.
-		open = len(items) == 0
-		log.Info("ingest item: another contributor's draft", "retired", !open)
+		out.open = len(out.writes) == 0
+		log.Info("ingest item: another contributor's draft", "retired", !out.open)
 	default:
 		// Open, or another contributor's draft the owner added (Add Work), which stays
 		// on the radar with its fresh fields, as a full refresh keeps one (retireDrafts
 		// skips it). No review search ran: reconcile as after a partial one, which
 		// keeps a stored request (carried) for the timeline to confirm.
 		kept, pinned := keepNewerState([]worklist.WorkItem{fresh}, existing, nil, nil)
-		kept, carried = reconcileFetched(kept, existing, false)
-		items = settlePins(kept, existing, pinned)
-		open = true
+		kept, out.carried = reconcileFetched(kept, existing, false)
+		out.writes = settlePins(kept, existing, pinned)
+		out.open = true
 	}
-	if len(items) > 0 {
-		if err := writeBack(ctx, sink, items); err != nil {
-			return false, nil, fmt.Errorf("ingest item: %w", err)
+	return out
+}
+
+// writeRefreshed writes back what an item refresh decided, in as few write-backs as
+// writeBackChunk allows, since each is one store update that reads the owner's whole
+// worklist. An item's writes stay in one write-back, and retirements go first, so one
+// frees its Add Work slot before a later write-back counts it, as a full refresh
+// orders them. A write-back that fails is sent again an item at a time, so a failure
+// is reported as that item's own and the others still land. It returns the items not
+// written, with the errors.
+func writeRefreshed(ctx context.Context, sink Sink, done []refreshed) (failed map[string]bool, errs []error) {
+	order := slices.Clone(done)
+	slices.SortStableFunc(order, func(a, b refreshed) int {
+		return cmp.Compare(retires(a), retires(b))
+	})
+	var batch []refreshed
+	size := 0
+	flush := func() {
+		if len(batch) == 0 {
+			return
 		}
+		var items []worklist.WorkItem
+		for _, r := range batch {
+			items = append(items, r.writes...)
+		}
+		if err := sink.Ingest(ctx, items); err != nil {
+			if len(batch) == 1 {
+				failed = markFailed(failed, batch[0].id)
+				errs = append(errs, fmt.Errorf("ingest item %s: %w", batch[0].id, err))
+			} else {
+				for _, r := range batch {
+					if err := sink.Ingest(ctx, r.writes); err != nil {
+						failed = markFailed(failed, r.id)
+						errs = append(errs, fmt.Errorf("ingest item %s: %w", r.id, err))
+					}
+				}
+			}
+		}
+		batch, size = nil, 0
 	}
-	return open, carried, nil
+	for _, r := range order {
+		if len(r.writes) == 0 {
+			continue
+		}
+		if size > 0 && size+len(r.writes) > writeBackChunk {
+			flush()
+		}
+		batch = append(batch, r)
+		size += len(r.writes)
+	}
+	flush()
+	return failed, errs
+}
+
+// retires orders a write-back that retires its item (it leaves the radar) before one
+// that keeps it: 0 for a retirement, 1 otherwise.
+func retires(r refreshed) int {
+	if r.open {
+		return 1
+	}
+	return 0
+}
+
+func markFailed(failed map[string]bool, id string) map[string]bool {
+	if failed == nil {
+		failed = map[string]bool{}
+	}
+	failed[id] = true
+	return failed
 }
 
 // retireItem returns the write-back retiring stored, which a direct read found closed
@@ -225,33 +301,29 @@ func readTargets(ctx context.Context, p Params, sink Sink, sel worklist.Selectio
 
 // readScoped reads the items scope names that sel admits, in one bounded selection
 // naming them (Selection.IDs), so no item's thread is read: on the radar for an Open
-// selection, and for a ranking (Top) neither awaiting its post-unhide refresh nor
-// waiting on someone else, highest baseline score first, at most Top of them
-// (worklist.Select's rules). The selection is paged and filtered here, not by the
-// web tier: one too old to know IDs answers with every item, which the filter
-// narrows, and with the top N of the whole worklist, which could leave a named item
-// out. The order matters even when every item fits: ranking stops starting model
-// calls near its deadline, so the items that matter most go first.
+// selection, and for a ranking (Top) the store's own top-N ranking of them
+// (worklist.Select: neither awaiting its post-unhide refresh nor waiting on someone
+// else, highest baseline score first, ties in first-insertion order, as a full
+// refresh ranks), at most Top of them. The order matters even when every item fits:
+// ranking stops starting model calls near its deadline, so the items that matter most
+// go first. The result is filtered here too, and a ranking asks for every item the
+// store ranks (MaxSelectLimit) and is cut here: a web tier too old to know IDs
+// answers with every item, or ranks the whole worklist, where a named item could
+// fall past Top.
 func readScoped(ctx context.Context, p Params, sink Sink, sel worklist.Selection, scope []string) ([]worklist.WorkItem, error) {
-	all, err := readAll(ctx, p, sink, worklist.Selection{Open: sel.Open, IDs: scope})
+	read := worklist.Selection{Open: sel.Open, IDs: scope}
+	if sel.Top > 0 {
+		read.Top = worklist.MaxSelectLimit
+	}
+	all, err := readAll(ctx, p, sink, read)
 	if err != nil {
 		return nil, err
 	}
 	out := onlyItems(all, scope)
-	if sel.Top <= 0 {
-		return out, nil
+	if sel.Top > 0 {
+		out = out[:min(len(out), sel.Top)]
 	}
-	out = slices.DeleteFunc(out, func(it worklist.WorkItem) bool {
-		_, waiting := it.Waiting()
-		return waiting || it.Meta.AwaitingRefresh
-	})
-	now := time.Now()
-	rank := make(map[string]float64, len(out))
-	for _, it := range out {
-		rank[it.ID] = worklist.BaselineScore(it, now).Rank
-	}
-	slices.SortStableFunc(out, func(a, b worklist.WorkItem) int { return cmp.Compare(rank[b.ID], rank[a.ID]) })
-	return out[:min(len(out), sel.Top)], nil
+	return out, nil
 }
 
 // refreshScope names the items an item refresh covers (p.Items, else the one
