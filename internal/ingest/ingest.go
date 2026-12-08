@@ -240,8 +240,11 @@ type Ingestor struct {
 	// how often it retries (doubling after a refusal, up to followUpMaxWait), and how
 	// long it tries before giving up. Fields, not constants, so tests run it fast.
 	followUpPoll, followUpMaxWait, followUpGiveUp time.Duration
-	ledger                                        RunLedger  // nil: all of this is lost on restart (ledger.go)
-	persistMu                                     sync.Mutex // serializes ledger writes (persist)
+	// finalProbeWait bounds reserve's last status read of an expired run
+	// (finalProbe); a field, not a constant, so tests run it fast.
+	finalProbeWait time.Duration
+	ledger         RunLedger  // nil: all of this is lost on restart (ledger.go)
+	persistMu      sync.Mutex // serializes ledger writes (persist)
 }
 
 var (
@@ -260,7 +263,8 @@ func New(d Dispatcher, audience, sinkURL string, log *slog.Logger, aiEndpoint, a
 	}
 	return &Ingestor{d: d, audience: audience, sinkURL: sinkURL, aiEndpoint: aiEndpoint, aiModel: aiModel, log: log, runs: map[runKey]*run{}, gens: map[string]uint64{}, dones: map[string]uint64{},
 		refreshed: map[string]time.Time{}, itemsRefreshed: map[string]map[string]time.Time{},
-		followUps: map[string]*followUp{}, followUpPoll: followUpPoll, followUpMaxWait: followUpMaxWait, followUpGiveUp: followUpGiveUp}
+		followUps: map[string]*followUp{}, followUpPoll: followUpPoll, followUpMaxWait: followUpMaxWait, followUpGiveUp: followUpGiveUp,
+		finalProbeWait: finalProbeTimeout}
 }
 
 // UseModelGateway marks every run this Ingestor dispatches as reaching the chat model
@@ -404,6 +408,7 @@ func (i *Ingestor) RefreshItem(ctx context.Context, ownerID, itemID string) erro
 // (RefreshItem's one, or the items a follow-up was owed for), as far as gofer knows
 // without asking the backend (like LocalRefreshState), or nil when the ingest run in
 // flight, if any, is a whole refresh. A run restored from the ledger after a restart
+// keeps its items, unless its record kept none (written before they were), when it
 // counts as a whole refresh.
 func (i *Ingestor) LocalItemRefresh(ownerID string) []string {
 	now := time.Now()

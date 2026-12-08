@@ -839,7 +839,9 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			btn(30).focus();
 			T.expect("hover rewords the radar's Refresh", all.title.indexOf("Pull in newly created or updated work from GitHub\n") === 0 && note.test(all.title));
 			T.expect("focus rewords an item's", btn(30).title.indexOf("Refresh this item from GitHub\n") === 0 && note.test(btn(30).title));
+			all.title = "stale"; // as if the minute turned while it stayed hovered
 			await T.wait(4000);
+			T.expect("a poll rewords the radar's Refresh too", all.title.indexOf("Pull in newly created or updated work from GitHub\n") === 0 && note.test(all.title) && !all.disabled);
 			T.expect("a poll keeps the note with the new state", btn(31).title.indexOf("Refreshing this item from GitHub…\n") === 0 && note.test(btn(31).title) &&
 				btn(30).title.indexOf("A refresh from GitHub is already running\n") === 0 && note.test(btn(30).title));
 			T.expect("without reloading", T.same());`,

@@ -1123,8 +1123,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   baseline score, highest first, ties in first-insertion order, as a full refresh
   ranks, since it stops starting model calls near its deadline, and at most its top
   N). While any refresh runs the buttons are disabled and those of the items an item
-  refresh covers spin (`Ingestor.LocalItemRefresh`, in memory, so a run restored
-  after a restart counts as a whole refresh); `reload.js` makes every poll decide
+  refresh covers spin (`Ingestor.LocalItemRefresh`; a run restored after a
+  restart keeps its items from the ledger, and counts as a whole refresh only when its
+  record kept none); `reload.js` makes every poll decide
   them: disabled while a run is in flight, spinning for the items the poll names
   (`refresh-status`'s `items`: the run owed after a post may be reserved only after
   the page rendered; a swap's render shows its own until the next poll), all back
@@ -1148,18 +1149,27 @@ Wired on the web-tier side; they define what a runtime must respect:
   the later of that and the latest refresh of that item alone
   (`ingest.Ingestor.LastRefresh`, read through `webui.RefreshHistory` with the rest
   of the refresh state, before the items). Only a run the backend reported
-  `Succeeded` counts (`noteSucceededLocked`, in `probeRun`), timed from when the
-  backend accepted it (everything it read from GitHub it read after that); a failed
-  run, or one that ended without gofer learning how, counts for nothing. A whole
-  refresh drops the item times it covers, so they hold only items refreshed alone
-  since, at most `maxItemRefreshTimes`. Both are kept in the run ledger
-  (`ingest_runs.refreshed_at`, `items_refreshed`, migration 4), so a restart keeps
-  them. The server words the time in UTC (`webui.lastRefreshNote`, a second line of
-  the `title`); each button carries it as `data-last-refresh` (Unix ms, empty for
-  none), and `reload.js` rewords it in the viewer's time zone, relative to now,
-  whenever the pointer or focus reaches the button and on every poll, so a page left
-  open never says "just now" an hour later. Keep `agoText` and reload.js's `ago` in
-  step.
+  `Succeeded` counts (`noteSucceededLocked`, in `probeRun`), timed from its
+  reservation just before dispatch (`run.started`, never the acceptance's arrival,
+  which a slow answer delays past the workload's first GitHub read); a failed run, or
+  one that ended without gofer learning how, counts for nothing. A success need not
+  be watched: before the gate replaces an accepted ingest run past its deadline whose
+  outcome it never read (`run.outcomeUnknown`, as between two scheduled ticks with no
+  page polling), it asks the backend once (`finalProbe`, bounded by `finalProbeWait`
+  even against a backend that ignores its context), and a run that expired across a
+  restart is restored, holding nothing, for that read. A whole refresh drops the item
+  times it covers, so they hold only items refreshed alone since, at most
+  `maxItemRefreshTimes`. All of it is kept in the run ledger (migration 4:
+  `ingest_runs.refreshed_at`, `items_refreshed`, and the current run's `run_started`
+  and `run_items`), so a restart keeps it; a restored run keeps its items, so its
+  success records only them, and one from a record that kept no scope (`run_items`
+  NULL) records nothing, never a whole refresh. The server words the time in UTC
+  (`webui.lastRefreshNote`, a second line of the `title`); each button carries it as
+  `data-last-refresh` (Unix ms, empty for none), and `reload.js` rewords it in the
+  viewer's time zone, relative to now, whenever the pointer or focus reaches the
+  button and on every poll (the radar's Refresh included, which takes no other state
+  from a poll), so a page left open never says "just now" an hour later. Keep
+  `agoText` and reload.js's `ago` in step.
 - The page's CSP admits one third-party origin, GitHub's avatar host, for images
   only, for the header's avatar and each item's author's (`webui.AvatarOrigin`).
   Rendered Markdown never emits an `<img>` (`internal/markdown` renders images as

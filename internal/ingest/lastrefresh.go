@@ -15,9 +15,10 @@ const maxItemRefreshTimes = 1000
 // tick, the backfill; zero for none), and items, for each item refreshed alone since
 // (RefreshItem, a follow-up owed for some items), the latest such run's that covered
 // it. An item was last refreshed at the later of whole and its own entry. A run's time
-// is when the backend accepted it: everything it read from GitHub it read after that.
-// A run that failed, or ended without gofer learning how, is not counted. The map is
-// the caller's.
+// is when gofer reserved it, just before dispatching it: everything it read from
+// GitHub it read after that, however late the backend's acceptance reached gofer. A
+// run that failed, or ended without gofer learning how, is not counted, and neither
+// is one restored from a ledger record that kept no scope. The map is the caller's.
 func (i *Ingestor) LastRefresh(ownerID string) (whole time.Time, items map[string]time.Time) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -27,17 +28,18 @@ func (i *Ingestor) LastRefresh(ownerID string) (whole time.Time, items map[strin
 // noteSucceededLocked records that r, an ingest run of ownerID's, succeeded
 // (LastRefresh), and reports whether that changed anything. The caller holds i.mu.
 func (i *Ingestor) noteSucceededLocked(ownerID string, r *run) bool {
-	if r.id == "" || r.at.IsZero() {
-		return false // never accepted
+	if r.id == "" || r.started.IsZero() || r.scopeUnknown {
+		return false // never accepted, or what it refreshed is not known
 	}
+	at := r.started
 	whole := i.refreshed[ownerID]
 	if len(r.items) == 0 {
-		if !r.at.After(whole) {
+		if !at.After(whole) {
 			return false
 		}
-		i.refreshed[ownerID] = r.at
-		for id, at := range i.itemsRefreshed[ownerID] {
-			if !at.After(r.at) {
+		i.refreshed[ownerID] = at
+		for id, t := range i.itemsRefreshed[ownerID] {
+			if !t.After(at) {
 				delete(i.itemsRefreshed[ownerID], id)
 			}
 		}
@@ -46,18 +48,18 @@ func (i *Ingestor) noteSucceededLocked(ownerID string, r *run) bool {
 		}
 		return true
 	}
-	if !r.at.After(whole) {
+	if !at.After(whole) {
 		return false
 	}
 	m := i.itemsRefreshed[ownerID]
 	changed := false
 	for _, id := range r.items {
-		if r.at.After(m[id]) {
+		if at.After(m[id]) {
 			if m == nil {
 				m = map[string]time.Time{}
 				i.itemsRefreshed[ownerID] = m
 			}
-			m[id] = r.at
+			m[id] = at
 			changed = true
 		}
 	}

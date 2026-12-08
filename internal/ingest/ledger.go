@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"maps"
+	"slices"
 	"time"
 )
 
@@ -21,6 +22,13 @@ type IngestRecord struct {
 	// plus the run's deadline (holdPending, holdUncertain); for an accepted run,
 	// RunAt plus the deadline.
 	RunUntil time.Time
+	// RunStarted is when the current run was reserved, before Submit (run.started),
+	// and RunItems the items it refreshes alone (nil for a whole refresh), known only
+	// when RunScopeKnown: a record written before they were kept has neither, and a
+	// success of that run then says nothing about what it refreshed (LastRefresh).
+	RunStarted    time.Time
+	RunItems      []string
+	RunScopeKnown bool
 	// Refreshed is when the owner's latest successful whole refresh started, and
 	// ItemsRefreshed when the latest successful refresh of each item alone since
 	// did (Ingestor.LastRefresh); zero and nil for none.
@@ -69,17 +77,28 @@ func (i *Ingestor) UseLedger(ctx context.Context, l RunLedger) error {
 		if items := keptItemTimes(rec.ItemsRefreshed, rec.Refreshed); len(items) > 0 {
 			i.itemsRefreshed[owner] = items
 		}
-		if rec.RunGen <= rec.Done {
+		if rec.RunGen == 0 {
 			continue
 		}
 		r := &run{id: rec.RunID, at: rec.RunAt, g: refreshGate, gen: rec.RunGen,
-			uncertain: rec.Pending || rec.RunID == "", until: rec.RunUntil}
+			uncertain: rec.Pending || rec.RunID == "", until: rec.RunUntil,
+			started: rec.RunStarted, items: slices.Clone(rec.RunItems),
+			scopeUnknown: !rec.RunScopeKnown || rec.RunStarted.IsZero()}
 		if r.uncertain && r.until.IsZero() {
 			r.until = rec.RunAt.Add(holdPending) // a record without its expiry: assume the longest
 		}
 		if r.expired(now) {
-			i.dones[owner] = rec.RunGen
+			// It ended, as far as the gate goes. An accepted one whose outcome may never
+			// have been read is kept, holding nothing (expired), so the next reservation
+			// asks the backend how it went before replacing it (outcomeUnknown).
+			i.dones[owner] = max(i.dones[owner], rec.RunGen)
+			if r.id != "" && !r.uncertain && !r.scopeUnknown {
+				i.runs[ingestKey(owner)] = r
+			}
 			continue
+		}
+		if rec.RunGen <= rec.Done {
+			continue // seen to end: its outcome was read then
 		}
 		i.runs[ingestKey(owner)] = r
 	}
@@ -99,6 +118,9 @@ func (i *Ingestor) persist(ownerID string) error {
 		Refreshed: i.refreshed[ownerID], ItemsRefreshed: maps.Clone(i.itemsRefreshed[ownerID])}
 	if cur := i.runs[ingestKey(ownerID)]; cur != nil && cur.gen > 0 {
 		rec.RunGen, rec.RunID, rec.RunAt = cur.gen, cur.id, cur.at
+		if !cur.scopeUnknown {
+			rec.RunStarted, rec.RunItems, rec.RunScopeKnown = cur.started, slices.Clone(cur.items), true
+		}
 		rec.Pending = cur.pending || cur.uncertain
 		rec.RunUntil = cur.deadline()
 		if cur.pending {

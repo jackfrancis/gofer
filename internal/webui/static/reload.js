@@ -247,7 +247,13 @@
   // of the items an item refresh covers spinning (the poll's items; as rendered until
   // a poll says), and all back to idle once none is. A refresh owed after a post can
   // be reserved only after the page rendered, so its items start spinning on a poll.
+  // The radar's Refresh button takes no state from a poll (a click during a run
+  // starts nothing, as the server decides), only its tooltip's time.
   function showButtons() {
+    var all = document.querySelector("button[data-refresh-all]");
+    if (all) {
+      all.title = titled(all, ALL_TITLE);
+    }
     var buttons = document.querySelectorAll("button[data-refresh-item]");
     for (var i = 0; i < buttons.length; i++) {
       var b = buttons[i];

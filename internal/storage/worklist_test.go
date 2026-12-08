@@ -636,7 +636,9 @@ func TestMigrationStripsHiddenItems(t *testing.T) {
 	// Replay migration 3 over these rows, and the later ones after it, undoing what
 	// they added first.
 	for _, q := range []string{
-		"ALTER TABLE ingest_runs DROP COLUMN items_refreshed", // migration 4
+		"ALTER TABLE ingest_runs DROP COLUMN run_items", // migration 4
+		"ALTER TABLE ingest_runs DROP COLUMN run_started",
+		"ALTER TABLE ingest_runs DROP COLUMN items_refreshed",
 		"ALTER TABLE ingest_runs DROP COLUMN refreshed_at",
 		"PRAGMA user_version = 2",
 	} {

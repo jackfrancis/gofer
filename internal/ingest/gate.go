@@ -40,6 +40,13 @@ type run struct {
 	pending bool      // reserved; Submit has not returned yet
 	gen     uint64    // ingest only: the owner's refresh generation, taken when reserved
 	items   []string  // ingest only: the items the run refreshes alone (RefreshItem, RefreshFollowUpItems), sorted; nil for a whole refresh
+	// started (ingest only) is when the run was reserved, before Submit: the earliest
+	// it can have read GitHub, whenever the backend's acceptance reached gofer
+	// (LastRefresh). scopeUnknown marks a run restored from a ledger record that kept
+	// neither it nor items (written before they were), whose success says nothing
+	// about what it refreshed.
+	started      time.Time
+	scopeUnknown bool
 	// uncertain (ingest and research): Submit failed without saying the backend
 	// refused (ErrNotAccepted), so a run may exist that gofer cannot probe. It holds
 	// the key, and counts as in flight, until its deadline (uncertainHold).
@@ -78,6 +85,36 @@ func (r *run) expired(now time.Time) bool {
 		return false
 	}
 	return !now.Before(r.deadline())
+}
+
+// finalProbeTimeout bounds the status read reserve makes of an expired ingest run
+// whose outcome gofer never learned (outcomeUnknown); Ingestor.finalProbeWait is it,
+// a field so tests run fast.
+const finalProbeTimeout = 5 * time.Second
+
+// finalProbe asks the backend how the run tracked for key went (probeRun, which
+// records a success), waiting at most finalProbeWait even for a backend that ignores
+// its context: an answer that comes later is still recorded on that run, whatever
+// has replaced it.
+func (i *Ingestor) finalProbe(ctx context.Context, key runKey) {
+	pctx, cancel := context.WithTimeout(ctx, i.finalProbeWait)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer cancel()
+		_, _, _, _ = i.probeRun(pctx, key)
+	}()
+	select {
+	case <-done:
+	case <-pctx.Done():
+	}
+}
+
+// outcomeUnknown reports whether r, the run tracked for key, is an accepted ingest run
+// past its deadline whose outcome gofer never learned. The caller holds Ingestor.mu.
+func (r *run) outcomeUnknown(now time.Time, key runKey) bool {
+	return key.task == taskIngest && r.id != "" && !r.pending && !r.uncertain &&
+		!r.failed && !r.succeeded && r.expired(now)
 }
 
 // deadline is when r stops counting as in flight however it went.
@@ -154,11 +191,20 @@ func (i *Ingestor) reserve(ctx context.Context, key runKey, g gate, want func() 
 			return nil, false
 		}
 		cur := i.runs[key]
+		if cur != nil && !probed && cur.outcomeUnknown(now, key) {
+			// An accepted ingest run past its deadline that nobody saw end (no page
+			// polled, as between two scheduled ticks): ask the backend once, bounded,
+			// before replacing it, so a success still counts (LastRefresh). A failed
+			// read changes nothing; the run is replaced either way.
+			i.mu.Unlock()
+			i.finalProbe(ctx, key)
+			continue
+		}
 		if cur == nil || !cur.live(now, g.probe) {
 			if cur != nil {
 				i.markDoneLocked(key, cur) // failed, succeeded, or past its deadline
 			}
-			mine = &run{at: now, g: g, pending: true, prev: cur}
+			mine = &run{at: now, started: now, g: g, pending: true, prev: cur}
 			if key.task == taskIngest {
 				i.gens[key.owner]++
 				mine.gen = i.gens[key.owner]
