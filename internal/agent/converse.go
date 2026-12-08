@@ -97,7 +97,8 @@ func runConverse(ctx context.Context, p Params, vendor Vendor, sink Sink) error 
 		head, base    string // the pull request's head commit and base branch, as the discussion read showed them
 		diffDigest    string // a review's or Discuss answer's: the digest of the whole diff it read (github.PullDiff.Digest)
 		// unmoved re-reads the pull request after the model answered: true when its
-		// head and base are still the ones recorded. Set only with a diff to vouch for.
+		// head and base are still the ones recorded and, if the base commit moved, the
+		// diff still has the recorded digest. Set only with a diff to vouch for.
 		unmoved func(context.Context) bool
 	)
 	provider := p.Provider
@@ -152,10 +153,21 @@ func runConverse(ctx context.Context, p Params, vendor Vendor, sink Sink) error 
 			sourceContext = formatDiscussion(disc)
 		}
 		if diffDigest != "" {
-			repo, number := item.GitHub.Repo, item.GitHub.Number
+			repo, number, baseSHA := item.GitHub.Repo, item.GitHub.Number, snap.BaseSHA
 			unmoved = func(ctx context.Context) bool {
-				h, b, err := gh.PullRevision(ctx, holder.Token(), repo, number)
-				return err == nil && strings.EqualFold(h, head) && b == base
+				h, b, bs, err := gh.PullRevision(ctx, holder.Token(), repo, number)
+				if err != nil || !strings.EqualFold(h, head) || b != base {
+					return false
+				}
+				if bs == baseSHA {
+					return true
+				}
+				// The base commit moved. An unrelated advance leaves the comparison as
+				// it was, but a stacked dependency merged into the base changes the diff
+				// while leaving the head and the branch's name alone: read it again, and
+				// the digest stands only if the diff is still the one read.
+				d, err := gh.PullDiff(ctx, holder.Token(), repo, number)
+				return err == nil && strings.EqualFold(d.HeadSHA, head) && d.BaseRef == base && d.Digest() == diffDigest
 			}
 		}
 		// The token was vended unexpired but GitHub refused it, and the broker

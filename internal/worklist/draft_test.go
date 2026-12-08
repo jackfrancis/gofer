@@ -556,7 +556,12 @@ func TestApprovalRestsOnADiscussAnswerThatReadTheWholeRevision(t *testing.T) {
 			if b := win.DraftBasis(k); b.Review != (tc.want != "") || b.Revision.Head != tc.want || (tc.want != "" && !b.Read) {
 				t.Errorf("DraftBasis = %+v", b)
 			}
-			if _, err := AppendReply(&item, "d", Message{ID: "a", Content: "approve", Draft: approving(), Head: testCommit, Base: "main", Diff: testDiff}); err != nil {
+			// The drafter names the latest answer, as the run does when it recommends.
+			basis := ""
+			if j := item.approvalBasisBefore(len(item.Thread) - 1); j >= 0 {
+				basis = item.TurnKey(j)
+			}
+			if _, err := AppendReply(&item, "d", Message{ID: "a", Content: "approve", Draft: approving(), Head: testCommit, Base: "main", Diff: testDiff, ApprovalBasis: basis}); err != nil {
 				t.Fatal(err)
 			}
 			d := item.Thread[len(item.Thread)-1].Draft
@@ -569,6 +574,60 @@ func TestApprovalRestsOnADiscussAnswerThatReadTheWholeRevision(t *testing.T) {
 				t.Errorf("ReviewOutdated = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// The store holds an approval to the answer the run named as recommending it, not
+// to whichever answer landed last: a review's LGTM of an older diff (a stacked
+// dependency merged since, same head and base) followed by a Discuss answer about
+// CI that read the new diff approves nothing when the review is named, or when
+// nothing is named (the latest review then). A name that is no eligible answer (a
+// question, a hidden answer, a review older than the latest) is refused as such.
+func TestAppendReplyApprovalRestsOnTheNamedAnswer(t *testing.T) {
+	oldDiff := PatchDigest("the diff before the dependency merged")
+	build := func() WorkItem {
+		return draftPR(
+			Message{ID: "q0", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			Message{ID: "r0", ReplyTo: "q0", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: testDiff},
+			Message{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			Message{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: oldDiff},
+			Message{ID: "ci", Role: RoleUser, Content: "Is CI green?"},
+			Message{ID: "cia", ReplyTo: "ci", Role: RoleAgent, Content: "Yes.", Head: testCommit, Base: "main", Diff: testDiff},
+			Message{ID: "x", Role: RoleUser, Content: "and this?"},
+			Message{ID: "xa", ReplyTo: "x", Role: RoleAgent, Content: "fine", Head: testCommit, Base: "main", Diff: testDiff, Hidden: true},
+			Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+		)
+	}
+	for basis, want := range map[string]string{
+		"r":   "latest review did not read",
+		"":    "latest review did not read",
+		"r0":  "could not tie the approval",
+		"ci":  "could not tie the approval",
+		"xa":  "could not tie the approval",
+		"cia": "",
+	} {
+		item := build()
+		d := pinned("")
+		d.Approve, d.Diff = true, testDiff
+		if _, err := AppendReply(&item, "d", Message{ID: "a", Content: ApprovalLead, Draft: d, ApprovalBasis: basis}); err != nil {
+			t.Fatal(err)
+		}
+		m := item.Thread[len(item.Thread)-1]
+		switch {
+		case want == "" && (m.Draft == nil || !m.Draft.Approve || m.ApprovalBasis != basis):
+			t.Errorf("basis %q: approval withheld: %+v (basis %q)\n%s", basis, m.Draft, m.ApprovalBasis, m.Content)
+		case want != "" && (m.Draft != nil || m.ApprovalBasis != "" || !strings.Contains(m.Content, want)):
+			t.Errorf("basis %q: %+v (basis %q)\n%s", basis, m.Draft, m.ApprovalBasis, m.Content)
+		}
+	}
+	// A basis on a reply that approves nothing, or to another turn, is not stored.
+	item := build()
+	item.Thread = append(item.Thread, Message{ID: "y", Role: RoleUser, Content: "one more?"})
+	if _, err := AppendReply(&item, "y", Message{ID: "b", Content: "ok", ApprovalBasis: "cia"}); err != nil {
+		t.Fatal(err)
+	}
+	if m := item.Thread[len(item.Thread)-1]; m.ID != "b" || m.ApprovalBasis != "" {
+		t.Errorf("a basis was stored on a reply that approves nothing: %+v", m)
 	}
 }
 

@@ -192,8 +192,14 @@ type Message struct {
 	// request whose dependency merged into its base (a new diff, same head and base
 	// name) no longer counts as reviewed. Empty when the run did not read the diff
 	// whole.
-	Diff string    `json:"diff,omitempty"`
-	At   time.Time `json:"at"`
+	Diff string `json:"diff,omitempty"`
+	// ApprovalBasis is, on an agent turn answering a draft-review request whose draft
+	// approves, the key of the answer the approval rests on, as the drafter named it
+	// (WorkItem.ApprovalBasis). AppendReply keeps it only while the approval stands;
+	// empty on every other turn, and on approvals stored before drafters named one
+	// (the latest review then).
+	ApprovalBasis string    `json:"approval_basis,omitempty"`
+	At            time.Time `json:"at"`
 }
 
 // ParseVerdict extracts the leading verdict token the consensus synthesis is asked to
@@ -537,6 +543,62 @@ func (w WorkItem) approvalBasisBefore(end int) int {
 	}
 	return latest
 }
+
+// eligibleBasis reports whether the agent turn at j may back an approval drafted by
+// the request at at: a visible answer (no notice) before the request to a visible
+// review request, or to a visible Discuss question when the answer read the whole
+// revision (Head and Diff recorded), and no older than the latest review before the
+// request (latestReviewBefore), so an earlier assessment never outranks a later
+// review that disagrees with it.
+func (w WorkItem) eligibleBasis(j, at int) bool {
+	if j < 0 || j >= at || j >= len(w.Thread) {
+		return false
+	}
+	a := w.Thread[j]
+	if a.Role != RoleAgent || a.Hidden || a.Notice != "" {
+		return false
+	}
+	q := w.requestOf(j)
+	if q < 0 || q >= j {
+		return false
+	}
+	m := w.Thread[q]
+	if m.Role != RoleUser || m.Hidden || (m.Kind != KindReviewRequest && m.Kind != "") {
+		return false
+	}
+	if r, ok := w.replies()[w.TurnKey(q)]; !ok || r != j {
+		return false
+	}
+	if m.Kind == "" && (a.Head == "" || a.Diff == "") {
+		return false
+	}
+	return j >= w.latestReviewBefore(at)
+}
+
+// ApprovalBasis resolves the answer an approval drafted by the request at at rests
+// on, and the revision it read. key is the turn the drafter named as the assessment
+// that recommends approving (DraftProposal.ApproveBasis, Message.ApprovalBasis): the
+// approval rests on that answer alone, never on a later one about something else
+// that happened to read the current diff, and it must be eligible (eligibleBasis).
+// With no key (a run from before drafters named one) it is the latest review before
+// the request, as it always was: a Discuss answer backs an approval only when named.
+// ok is false when key names no eligible answer, or with no key there is no review.
+func (w WorkItem) ApprovalBasis(key string, at int) (pos int, read Revision, ok bool) {
+	j := -1
+	if key == "" {
+		j = w.latestReviewBefore(at)
+	} else if i, found := w.TurnIndex(key); found && w.eligibleBasis(i, at) {
+		j = i
+	}
+	if j < 0 {
+		return -1, Revision{}, false
+	}
+	return j, w.Thread[j].revision(), true
+}
+
+// Covers reports whether an answer that recorded r read exactly rev, whole
+// (Reviewed): the same head, base and diff digest.
+func (r Revision) Covers(rev Revision) bool { return reviewedAs(r, rev) }
 
 // approvalBasis is the answer an approval drafted now would rest on
 // (approvalBasisBefore the end of the thread), or -1.

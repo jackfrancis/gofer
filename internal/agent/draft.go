@@ -36,6 +36,7 @@ const (
 // turns before the request are the conversation drafted from (draftHistory).
 func runDraftReview(ctx context.Context, p Params, sink Sink, item worklist.WorkItem, triggerKey string, gh *github.Client, holder *tokenHolder, viewer string) error {
 	var rev worklist.Revision // the revision the draft read, recorded on its reply (WorkItem.ReviewOutdated)
+	var basisKey string       // the answer a standing approval rests on (Message.ApprovalBasis)
 	reply := func(content string, draft *worklist.DraftReview) error {
 		msg := worklist.Message{
 			ID:      worklist.NewMessageID(),
@@ -48,6 +49,9 @@ func runDraftReview(ctx context.Context, p Params, sink Sink, item worklist.Work
 			Base:    rev.Base,
 			Diff:    rev.Diff,
 			At:      time.Now().UTC(),
+		}
+		if draft != nil && draft.Approve {
+			msg.ApprovalBasis = basisKey
 		}
 		if err := sink.Reply(ctx, item.ID, triggerKey, msg); err != nil {
 			return fmt.Errorf("reply: %w", err)
@@ -123,17 +127,43 @@ func runDraftReview(ctx context.Context, p Params, sink Sink, item worklist.Work
 			stale = &staleReview{noReview: true, approved: true}
 		}
 		prop.Approve = false
-	case !basis.Covers(rev):
-		stale = &staleReview{reviewed: basis.Revision, now: rev, approved: prop.Approve}
-		prop.Approve = false
-	case !basis.Read:
-		// The conversation since that review was asked for is longer than a read:
-		// a later word the drafter never saw (the owner's, even one posted while the
-		// review stalled) may disagree, so what it read is no agreement to approve.
-		if prop.Approve {
-			stale = &staleReview{unread: true, approved: true}
+	case !prop.Approve:
+		// Nothing to vouch for; the reply still says when the latest assessment is out
+		// of date, so the owner knows a draft cannot approve yet.
+		if !basis.Covers(rev) {
+			stale = &staleReview{reviewed: basis.Revision, now: rev}
 		}
-		prop.Approve = false
+	default:
+		// The approval rests on the answer the drafter named as recommending it, never
+		// on whichever answer landed last: a later turn about something else (CI, say)
+		// may have read the current diff while the recommendation read an older one (a
+		// stacked dependency merged into the base since). With none named, the latest
+		// review, as before drafters named one (WorkItem.ApprovalBasis). The store
+		// checks the same (AppendReply).
+		j, read, named := item.ApprovalBasis(prop.ApproveBasis, at)
+		switch {
+		case !named && !basis.Read && !basis.Covers(rev):
+			// The answer is not in the cut read, and even the latest assessment the
+			// read names is of another revision: report that first, since hiding turns
+			// cannot make an old commit current.
+			stale = &staleReview{reviewed: basis.Revision, now: rev, approved: true}
+		case !named && !basis.Read:
+			stale = &staleReview{unread: true, approved: true}
+		case !named:
+			stale = &staleReview{unnamed: true, approved: true}
+		case !read.Covers(rev):
+			stale = &staleReview{reviewed: read, now: rev, approved: true}
+		case !basis.Read:
+			// The conversation since that review was asked for is longer than a read:
+			// a later word the drafter never saw (the owner's, even one posted while the
+			// review stalled) may disagree, so what it read is no agreement to approve.
+			stale = &staleReview{unread: true, approved: true}
+		default:
+			basisKey = item.TurnKey(j)
+		}
+		if stale != nil {
+			prop.Approve = false
+		}
 	}
 	pin := worklist.DraftReview{Repo: item.GitHub.Repo, Number: item.GitHub.Number, Commit: diff.HeadSHA, BaseRef: diff.BaseRef, Patches: patches, Diff: rev.Diff}
 	draft, moved := anchorDraft(prop, anchors, pin)
@@ -176,6 +206,7 @@ type staleReview struct {
 	reviewed, now worklist.Revision
 	unverifiable  string
 	noReview      bool // the conversation has no visible review, nor a Discuss answer that read the whole revision
+	unnamed       bool // the drafter named an answer no approval may rest on
 	unread        bool // the read does not hold the latest review and every visible turn before the request
 	approved      bool
 }
@@ -364,6 +395,8 @@ func draftContent(d *worklist.DraftReview, excluded []string, moved, omitted int
 	case stale == nil:
 	case stale.noReview:
 		b.WriteString("\n**No approval drafted.** The conversation agrees on approving, but an approval is pinned to the revision a review or a Discuss answer read in full, and this conversation has neither: no visible review, and no Discuss answer that recorded the whole diff it read. Use Review this pull request, or ask in Discuss whether the current revision is ready, then draft again.\n")
+	case stale.unnamed:
+		b.WriteString(worklist.NoApprovalUnnamed)
 	case stale.unread:
 		b.WriteString(worklist.NoApprovalUnread)
 	case stale.unverifiable != "":

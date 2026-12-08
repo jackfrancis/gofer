@@ -251,8 +251,8 @@ and `Base`, kept only as a valid pair), and a review or a Discuss answer also re
 the digest of the whole diff (`Message.Diff`). A Discuss answer to "is this good to
 go?" assesses the revision as a review does, and when the owner has asked for one
 there is no reason to make them ask again in a review request's words: the drafter
-judges whether it recommends approving, told the revision each answer read. A run of
-either reads one settled snapshot first
+judges whether it recommends approving, told each answer's id and the revision it
+read. A run of either reads one settled snapshot first
 (`github.PullDiff`: the pull request, every file, then the pull request again, settled
 only when the second read names the same comparison: head, base branch, base commit
 and file count; a stacked dependency merged in between moves the base commit while
@@ -260,24 +260,37 @@ leaving the rest alone, so the whole read is tried again, up to three times, and
 unrelated advance of the base still settles) and shows the model that snapshot's head
 and file list, so what the model is told it reviews and what gofer records are the
 same read. The model's tools read GitHub live, so after it answers the run reads the
-pull request once more: if the head or base moved while it worked, the review vouches
-for no diff, and if that read finds the access gone, the turn gets the reconnect
+pull request once more: if the head or base branch moved while it worked, the answer
+vouches for no diff; if only the base commit moved, which any advance of the base
+does, it reads the diff again, and the digest stands only if the diff still has it (a
+stacked dependency merged meanwhile changes it); and if that read finds the access gone, the turn gets the reconnect
 notice, never a saved review. A diff gofer cannot identify has no digest either
 (`PullDiff.Unverifiable`): a list not read whole, a snapshot that did not settle, or a
 file other than a new one that GitHub shows no patch for (a binary change), since its
 entry names only the head blob and a merge base that moved under it would leave the
-digest unchanged. `WorkItem.ReviewedRevision` is the revision an approval's basis read:
-the latest visible review (the visible answer to a visible review request that landed
-last), or a visible Discuss answer that landed after it and recorded a digest
-(`WorkItem.approvalBasisBefore`). A Discuss answer without one (from before Discuss
-recorded it, or one the pull request moved under) vouches for nothing and never
-displaces a review; a review landing later displaces the Discuss answer. An approval
-stands only on a draft pinned to exactly that revision, read whole
-(`WorkItem.Reviewed`): `AppendReply` clears the flag otherwise, whatever the run sent.
+digest unchanged. An approval rests on the answer that recommends it, which the
+drafter names (`approve_basis`; `Message.ApprovalBasis` on the draft's reply), not on
+whichever answer landed last: a review's LGTM of an older diff, followed by a
+Discuss answer about CI that read the new one (a stacked dependency merged between,
+same head and base), must not lend the CI answer's digest to the LGTM, and the
+drafter, shown only heads and bases, cannot tell those diffs apart.
+`WorkItem.ApprovalBasis` accepts a named answer only if it is a visible review no
+older than the latest review before the request (an earlier LGTM never outranks a
+later review), or a later visible Discuss answer that recorded a digest; with none
+named it is the latest review, as before drafters named one. A Discuss answer
+without a digest (from before Discuss recorded one, or one the pull request moved
+under) backs nothing. An approval stands only on a draft pinned to exactly the
+revision that answer read, whole: the run checks it, and `AppendReply` checks it
+again, clearing the flag otherwise whatever the run sent
+(`worklist.NoApprovalUnnamed` for a name that is no eligible answer). The thread's
+"latest" basis (`WorkItem.ReviewedRevision`, `approvalBasisBefore`: the latest review,
+or a later Discuss answer with a digest) only decides what it offers ("Review the
+current revision") and what a draft's read names for reporting a stale revision.
 A push changes the head, a retarget the base, and a related change merged into the
 base (a stacked pull request's dependency) changes the diff while leaving both alone;
 an unrelated advance of the base changes none of them, since the merge base stays put.
-The drafter is told the head and base, and the revision each assistant turn read.
+The drafter is told the head and base, and each assistant turn's id and the revision
+it read.
 
 An approving draft carries the diff digest it approves (`DraftReview.Diff`; without a
 valid one it approves nothing). When the owner keeps the approval, the web tier sends

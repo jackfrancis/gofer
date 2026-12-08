@@ -73,6 +73,10 @@ const (
 	NoApprovalUnread  = "\n**No approval drafted.** The conversation agrees on approving, but it is longer than gofer reads at once, so some of it was not read, and a message there (a hold you placed, say) could disagree. Hide the turns you no longer need, then draft again.\n"
 	noApprovalToggled = "\n**No approval drafted.** The conversation agrees on approving, but a turn before the request was hidden or unhidden after this draft was asked for, so gofer cannot confirm the conversation the draft read. Draft again.\n"
 	noApprovalStale   = "\n**No approval drafted.** The conversation agrees on approving, but its latest review did not read the revision this draft is anchored to, so no approval can be drafted from it. Review the current revision, then draft again.\n"
+	// NoApprovalUnnamed: the drafter named no answer an approval may rest on (a
+	// visible review no older than the latest one, or a later Discuss answer that read
+	// the whole revision).
+	NoApprovalUnnamed = "\n**No approval drafted.** The conversation agrees on approving, but gofer could not tie the approval to the review, or the Discuss answer that read the whole revision, that recommends it, so it cannot check what the approval rests on. Ask in Discuss whether the current revision is ready, or have it reviewed, then draft again.\n"
 )
 
 // withholdApproval drops the approval from reply's draft (the whole draft, when that
@@ -932,6 +936,11 @@ type DraftProposal struct {
 	General  []string
 	Excluded []string
 	Approve  bool
+	// ApproveBasis is, with Approve, the key of the assistant turn whose own
+	// assessment recommends approving (a review, or a Discuss answer about whether it
+	// is ready): the approval rests on that answer's revision alone
+	// (WorkItem.ApprovalBasis). Empty means the latest review.
+	ApproveBasis string
 }
 
 // ReviewDrafter drafts the review comments a conversation agrees on. It is
