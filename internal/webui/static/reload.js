@@ -71,7 +71,11 @@
   // after each swap, which updates them from the new render (a thread starts or stops
   // watching a refresh as its item's state changes).
   var done = "0", active = false, poll = 3, idle = 30, stopIdle = false, watching = true;
+  // The items whose refresh buttons spin, from the latest poll (its "items"), or null
+  // until a poll since the page's render says: the render's own spinning stands.
+  var running = null;
   function readConfig() {
+    running = null; // a new render shows its own
     done = el.getAttribute("data-done") || done;
     active = el.getAttribute("data-active") === "1";
     poll = parseInt(el.getAttribute("data-poll-secs"), 10) || 3;
@@ -85,6 +89,8 @@
 
   var BUSY_TITLE = "A refresh from GitHub is already running";
   var IDLE_TITLE = "Refresh this item from GitHub";
+  var RUNNING_TITLE = "Refreshing this item from GitHub…";
+  var RUNNING_LABEL = "Refreshing this item from GitHub";
 
   function busy() {
     if (document.querySelector("details[open], [data-comment-item]:checked")) {
@@ -178,17 +184,24 @@
     }
     showButtons();
   }
-  // The refresh buttons follow every poll: disabled while a run is in flight (the one
-  // spinning for its own item stays as rendered), and all back to idle once none is.
+  // The refresh buttons follow every poll: disabled while a run is in flight, those
+  // of the items an item refresh covers spinning (the poll's items; as rendered until
+  // a poll says), and all back to idle once none is. A refresh owed after a post can
+  // be reserved only after the page rendered, so its items start spinning on a poll.
   function showButtons() {
     var buttons = document.querySelectorAll("button[data-refresh-item]");
     for (var i = 0; i < buttons.length; i++) {
       var b = buttons[i];
       if (active) {
-        if (!b.disabled) {
-          b.title = BUSY_TITLE;
-          b.disabled = true;
+        var on = b.classList.contains("zz-refresh--running");
+        if (running) {
+          var f = b.form, field = f && f.querySelector('input[name="id"]');
+          on = !!field && running.indexOf(field.value) >= 0;
         }
+        b.classList.toggle("zz-refresh--running", on);
+        b.title = on ? RUNNING_TITLE : BUSY_TITLE;
+        b.setAttribute("aria-label", on ? RUNNING_LABEL : IDLE_TITLE);
+        b.disabled = true;
       } else {
         b.classList.remove("zz-refresh--running");
         b.title = IDLE_TITLE;
@@ -1048,6 +1061,7 @@
         // The status shows at once, even when the reload must wait for the user's
         // unsaved input: a run that ended stops spinning and frees the buttons.
         active = !!s.active;
+        running = Array.isArray(s.items) ? s.items : null;
         showActive();
         var due = s.reload || (swappable && heldBack && released());
         if (due && !(deferred && scopedHeld())) {

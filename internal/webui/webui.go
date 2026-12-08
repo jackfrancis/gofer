@@ -81,18 +81,19 @@ type FollowUpRefresher interface {
 // ItemRefresher is a Pipeline that can refresh one item alone (ingest.Ingestor):
 // RefreshItem dispatches a run that re-reads that item from GitHub, through the same
 // gate as Refresh, so it starts nothing while any refresh of the owner's is in flight.
-// LocalItemRefresh names the item an in-flight one-item refresh covers ("" for none,
-// or for a whole refresh), from what gofer already knows. Without it no item offers
-// its refresh button.
+// LocalItemRefresh names the items an in-flight item refresh covers (nil for none,
+// or for a whole refresh), from what gofer already knows: RefreshItem's one, or the
+// items a refresh after a post was owed for. Without it no item offers its refresh
+// button.
 type ItemRefresher interface {
 	RefreshItem(ctx context.Context, ownerID, itemID string) error
-	LocalItemRefresh(ownerID string) string
+	LocalItemRefresh(ownerID string) []string
 }
 
 // FollowUpItemsRefresher is a Pipeline that can owe the owner a refresh for a change to a few
-// items (ingest.Ingestor.RefreshFollowUpItems): the run ranks only those items with
-// the chat model, and the call never waits on the backend, recording the debt before
-// it returns so the next page counts the refresh in flight.
+// items (ingest.Ingestor.RefreshFollowUpItems): the run refreshes only those items, as
+// an item's own refresh does, and the call never waits on the backend, recording the
+// debt before it returns so the next page counts the refresh in flight.
 type FollowUpItemsRefresher interface {
 	RefreshFollowUpItems(ownerID string, ids []string)
 }
@@ -104,9 +105,9 @@ type FollowUpItemsRefresher interface {
 // never delays the response. It owes the owner a run rather than asking for one
 // (FollowUpItemsRefresher, else FollowUpRefresher, as Unhide does): an ingest run already in
 // flight may have read GitHub before the post, so only a run reserved after it
-// counts. The owed run ranks only ids, whose inputs the post changed, so a post
-// costs no model calls for the rest of the worklist. A Pipeline with neither gets a
-// plain Refresh. Creating a pending review asks for none: only its author sees it,
+// counts. The owed run refreshes only ids, the items the post changed, reading each
+// from GitHub directly as its own refresh button does, so a post searches, reads and
+// ranks nothing else on the worklist. A Pipeline with neither gets a plain Refresh. Creating a pending review asks for none: only its author sees it,
 // and no refresh reads it.
 func (h *Handler) refreshAfterPost(ctx context.Context, ownerID string, ids []string) {
 	if f, ok := h.pipeline.(FollowUpItemsRefresher); ok {
@@ -360,7 +361,7 @@ type pageData struct {
 	FallbackURL              string                    // no script: where the <noscript> refresh goes (worklist: while a refresh runs, refreshCheck; thread: the thread itself, without threadEnd, with refreshCheck while a refresh runs)
 	ItemRefresh              bool                      // each item on the radar offers its own refresh (ItemRefresher)
 	RefreshRefused           bool                      // the item refresh this page returned from was refused by the backend (refreshRefused)
-	RefreshingItem           string                    // the item an in-flight one-item refresh covers, if any (ItemRefresher.LocalItemRefresh)
+	RefreshingItems          []string                  // the items an in-flight item refresh covers, if any (ItemRefresher.LocalItemRefresh)
 	ReplyPending             bool                      // a reply is plausibly in flight (thread view): shown as working, no new review panel
 	HideAllOffered           bool                      // thread: "Hide all" hides every visible turn (HideAllMessages); not while read-only or a reply is pending
 	ReplyStalled             bool                      // a pending reply has not arrived within its window (replyRuns) (thread view)
@@ -668,13 +669,13 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 // refreshRead is the owner's refresh state as a page reads it, BEFORE its items: the
 // refresh version and whether a refresh is in flight (RefreshProber; watch says the
 // pipeline reports them), and whether the pipeline refreshes one item
-// (ItemRefresher), with the item an in-flight one-item refresh covers.
+// (ItemRefresher), with the items an in-flight item refresh covers.
 type refreshRead struct {
 	watch       bool
 	done        uint64
 	active      bool
 	itemRefresh bool
-	item        string
+	items       []string
 }
 
 // readRefresh reads the refresh state from what gofer already knows (no backend
@@ -696,7 +697,7 @@ func (h *Handler) readRefresh(r *http.Request, user *session.User) refreshRead {
 	if ir, ok := h.pipeline.(ItemRefresher); ok {
 		rr.itemRefresh = true
 		if rr.active {
-			rr.item = ir.LocalItemRefresh(user.ID)
+			rr.items = ir.LocalItemRefresh(user.ID)
 		}
 	}
 	return rr
@@ -718,7 +719,7 @@ func threadRefreshState(r *http.Request, rr refreshRead, data *pageData) {
 	if !rr.watch || !rr.active {
 		return
 	}
-	data.Refreshing, data.RefreshingItem = true, rr.item
+	data.Refreshing, data.RefreshingItems = true, rr.items
 	data.WatchRefresh, data.RefreshDone = true, rr.done
 	data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
 	// The thread itself, without threadEnd (see the reply poll's fallback), keeping
@@ -1948,7 +1949,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		if data.SecondOpinionEnabled && secondCount > 0 {
 			data.SecondOpinionMode, data.SecondOpinionMenuOptions = h.secondOpinionMenu(firstModels)
 		}
-		data.ItemRefresh, data.RefreshingItem = rr.itemRefresh, rr.item
+		data.ItemRefresh, data.RefreshingItems = rr.itemRefresh, rr.items
 		if watch {
 			data.WatchRefresh, data.RefreshDone, data.Refreshing = true, done, refreshing
 			data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
@@ -2010,7 +2011,12 @@ func (h *Handler) RefreshStatus(w http.ResponseWriter, r *http.Request) {
 	var resp struct {
 		Active bool `json:"active"`
 		Reload bool `json:"reload"`
+		// Items names the items an in-flight item refresh covers, whose buttons spin
+		// (ItemRefresher.LocalItemRefresh): the run owed after a post may be reserved
+		// only after the page rendered, so each poll says, not the render alone.
+		Items []string `json:"items"`
 	}
+	resp.Items = []string{}
 	if p, ok := h.pipeline.(RefreshProber); ok {
 		ctx, cancel := context.WithTimeout(r.Context(), statusTimeout)
 		done, active, _ := p.RefreshState(ctx, user.ID)
@@ -2018,6 +2024,11 @@ func (h *Handler) RefreshStatus(w http.ResponseWriter, r *http.Request) {
 		pageDone, perr := strconv.ParseUint(r.URL.Query().Get("done"), 10, 64)
 		resp.Active = active
 		resp.Reload = perr != nil || done != pageDone
+		if ir, ok := h.pipeline.(ItemRefresher); ok && active {
+			if items := ir.LocalItemRefresh(user.ID); items != nil {
+				resp.Items = items
+			}
+		}
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -2310,7 +2321,7 @@ func newItemRow(it worklist.WorkItem, page pageData) itemRow {
 			if !refreshable(o) {
 				return nil
 			}
-			return &refreshControl{ID: o.ID, Busy: page.Refreshing, Running: page.Refreshing && page.RefreshingItem == o.ID}
+			return &refreshControl{ID: o.ID, Busy: page.Refreshing, Running: page.Refreshing && slices.Contains(page.RefreshingItems, o.ID)}
 		}
 		row.Refresh = row.refresh(it)
 	}
@@ -2323,7 +2334,7 @@ func (d pageData) ThreadRefresh() *refreshControl {
 	if !d.ItemRefresh || !refreshable(d.Item) {
 		return nil
 	}
-	return &refreshControl{ID: d.Item.ID, Back: "thread", Busy: d.Refreshing, Running: d.Refreshing && d.RefreshingItem == d.Item.ID}
+	return &refreshControl{ID: d.Item.ID, Back: "thread", Busy: d.Refreshing, Running: d.Refreshing && slices.Contains(d.RefreshingItems, d.Item.ID)}
 }
 
 // waitingBadge labels an item waiting on someone else: who, and for how long ("" for

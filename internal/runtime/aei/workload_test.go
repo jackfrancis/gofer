@@ -211,3 +211,17 @@ func TestFocusItemsParam(t *testing.T) {
 		t.Fatalf("list = %v", got)
 	}
 }
+
+// The items parameter names the items an ingest run refreshes alone; without it, or
+// naming nothing, the run refreshes as its other parameters say.
+func TestRefreshItemsParam(t *testing.T) {
+	if got := refreshItems(map[string]string{}); got != nil {
+		t.Fatalf("no parameter: %q", got)
+	}
+	if got := refreshItems(map[string]string{ingest.ItemsParam: " , "}); got != nil {
+		t.Fatalf("a parameter naming nothing: %q", got)
+	}
+	if got := refreshItems(map[string]string{ingest.ItemsParam: "github:o/r#1, ,github:o/r#2"}); len(got) != 2 || got[0] != "github:o/r#1" || got[1] != "github:o/r#2" {
+		t.Fatalf("got %q", got)
+	}
+}

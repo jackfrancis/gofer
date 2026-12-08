@@ -39,7 +39,7 @@ type run struct {
 	g       gate      // the policy the run was reserved under
 	pending bool      // reserved; Submit has not returned yet
 	gen     uint64    // ingest only: the owner's refresh generation, taken when reserved
-	item    string    // ingest only: the one item the run refreshes (RefreshItem); empty for a whole refresh
+	items   []string  // ingest only: the items the run refreshes alone (RefreshItem, RefreshFollowUpItems), sorted; nil for a whole refresh
 	// uncertain (ingest and research): Submit failed without saying the backend
 	// refused (ErrNotAccepted), so a run may exist that gofer cannot probe. It holds
 	// the key, and counts as in flight, until its deadline (uncertainHold).

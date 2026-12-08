@@ -197,10 +197,12 @@ const (
 	retryAfter = ingestDeadline
 )
 
-// itemRefreshDeadline bounds a one-item github-ingest run (RefreshItem): two reads of
-// the item, its timeline and CI, and at most one model call each for the turn reading
-// and the ranking. The gate still holds it for the ingest ttl at most, since the
-// backend's status frees it as soon as it ends.
+// itemRefreshDeadline bounds a one-item github-ingest run (RefreshItem, or a
+// follow-up owed for one item): two reads of the item, its timeline and CI, and at
+// most one model call each for the turn reading and the ranking. The gate still holds
+// it for the ingest ttl at most, since the backend's status frees it as soon as it
+// ends. A run of several items (ItemsParam) gets ingestDeadline: it reads each, and a
+// runtime that does not know the parameter refreshes the whole worklist instead.
 const itemRefreshDeadline = 5 * time.Minute
 
 // Ingestor turns web-tier actions into agent run requests and submits them through a
@@ -325,9 +327,18 @@ func (i *Ingestor) runParams(ownerID string) map[string]string {
 
 // FocusItemsParam is the run parameter of a github-ingest run whose chat-model work
 // (the turn reading and the ranking) covers only the items it names (comma-separated
-// IDs), instead of the whole worklist (RefreshFollowUpItems). A runtime that does
-// not know it reads and ranks as any refresh does.
+// IDs), instead of the whole worklist. gofer sends it beside ItemsParam, naming the
+// same items, so a runtime that does not know ItemsParam, and so refreshes the whole
+// worklist, still spends model calls only on them. A runtime that knows neither reads
+// and ranks as any refresh does.
 const FocusItemsParam = "focus_items"
+
+// ItemsParam is the run parameter of a github-ingest run that refreshes only the
+// items it names (comma-separated IDs, at least two; one item travels as run
+// parameter item, as RefreshItem sends it): the runtime reads each directly from
+// GitHub, then enriches, reads the turns of and ranks those items alone, as a
+// one-item refresh does (RefreshFollowUpItems).
+const ItemsParam = "items"
 
 // AIAuthGateway is the value of run parameter ai_auth for a run whose chat model is
 // behind gofer's model gateway. A run without ai_auth vends the model token.
@@ -372,32 +383,34 @@ func (i *Ingestor) Refresh(ctx context.Context, ownerID string) error {
 // run for the owner is in flight (that run may already cover the item), a refresh or
 // tick starts nothing while it runs, and two runs never write one owner's worklist at
 // once. It takes the owner's next generation like any ingest run, so the radar
-// reloads once it ends (RefreshState). It never pays a follow-up debt
-// (RefreshFollowUp): a run that reads one item does not refresh the others.
+// reloads once it ends (RefreshState). It pays a follow-up debt only one owed for
+// that item alone (RefreshFollowUpItems, payFollowUpLocked): a run that reads one
+// item does not refresh the others.
 func (i *Ingestor) RefreshItem(ctx context.Context, ownerID, itemID string) error {
 	if itemID == "" {
 		return errors.New("ingest: an item refresh requires an item")
 	}
-	_, err := i.dispatchIngestItem(ctx, ownerID, refreshGate, true, nil, itemID)
+	_, err := i.dispatchIngestScoped(ctx, ownerID, refreshGate, true, nil, []string{itemID})
 	return err
 }
 
-// LocalItemRefresh names the item an in-flight one-item refresh (RefreshItem) of
-// ownerID's covers, as far as gofer knows without asking the backend (like
-// LocalRefreshState), or "" when the ingest run in flight, if any, is a whole
-// refresh. A run restored from the ledger after a restart counts as a whole refresh.
-func (i *Ingestor) LocalItemRefresh(ownerID string) string {
+// LocalItemRefresh names the items an in-flight item refresh of ownerID's covers
+// (RefreshItem's one, or the items a follow-up was owed for), as far as gofer knows
+// without asking the backend (like LocalRefreshState), or nil when the ingest run in
+// flight, if any, is a whole refresh. A run restored from the ledger after a restart
+// counts as a whole refresh.
+func (i *Ingestor) LocalItemRefresh(ownerID string) []string {
 	now := time.Now()
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	cur := i.runs[ingestKey(ownerID)]
-	if cur == nil || cur.item == "" || cur.expired(now) {
-		return ""
+	if cur == nil || len(cur.items) == 0 || cur.expired(now) {
+		return nil
 	}
-	if cur.pending || cur.uncertain || (cur.id != "" && !cur.failed && !cur.succeeded) {
-		return cur.item
+	if cur.liveLocally() {
+		return slices.Clone(cur.items)
 	}
-	return ""
+	return nil
 }
 
 // RefreshFollowUp is Refresh for a change the next ingest run must see, such as an
@@ -425,14 +438,16 @@ func (i *Ingestor) RefreshFollowUp(ctx context.Context, ownerID string) error {
 }
 
 // RefreshFollowUpItems is RefreshFollowUp for a change that touched only the items
-// ids names, such as a comment gofer posted to them: the run it owes spends chat-model
-// calls only on those items (run parameter focus_items: the turn reading and the
-// ranking), so a post never re-reads or re-ranks the whole worklist, and the posted
-// item's last word is never crowded out of the reading's limit. Ingest and enrich,
-// which call no model, still read everything. It joins a standing debt
-// like RefreshFollowUp: the items are added to it, and a debt owed for the whole
-// worklist (an unhide) stays whole. Any accepted ingest run reserved after the call
-// still pays it, a full one included. An empty ids owes a whole refresh.
+// ids names, such as a comment gofer posted to them: the run it owes refreshes those
+// items alone, as RefreshItem refreshes one (run parameter item, or ItemsParam for
+// several, with FocusItemsParam beside it): each is read directly from GitHub, then
+// enriched, its turn read and ranked, and nothing else on the radar is searched,
+// read or ranked. It joins a standing debt like RefreshFollowUp: the items are added
+// to it, and a debt owed for the whole worklist (an unhide) stays whole, as does one
+// past maxRefreshItems. Any accepted ingest run reserved after the call that covers
+// every item owed pays it: a whole one (a click, a tick), or an item refresh naming
+// them all (RefreshItem's, for a debt of that one item). An empty ids owes a whole
+// refresh.
 //
 // Unlike RefreshFollowUp it never waits on the backend: the debt is recorded before
 // it returns, so the page rendered next already counts the refresh in flight
@@ -486,16 +501,16 @@ func (i *Ingestor) owe(ownerID string, items []string) (f *followUp, start bool)
 }
 
 // owedRun is the want of a dispatch that pays f (dispatchIngestIf): it reserves
-// only while f is still ownerID's debt, and then ranks what f is owed for, read under
-// the same lock as the reservation, so a run that pays f covers every item added to
-// it before the run was reserved (one added after moves f.after past the run, which
-// then does not pay it).
-func (i *Ingestor) owedRun(ownerID string, f *followUp) func() (bool, string) {
-	return func() (bool, string) {
+// only while f is still ownerID's debt, and then refreshes what f is owed for (nil:
+// the whole worklist), read under the same lock as the reservation, so a run that
+// pays f covers every item added to it before the run was reserved (one added after
+// moves f.after past the run, which then does not pay it).
+func (i *Ingestor) owedRun(ownerID string, f *followUp) func() (bool, []string) {
+	return func() (bool, []string) {
 		if i.followUps[ownerID] != f {
-			return false, ""
+			return false, nil
 		}
-		return true, f.focusItems()
+		return true, f.scope()
 	}
 }
 
@@ -505,16 +520,34 @@ func (i *Ingestor) owedRun(ownerID string, f *followUp) func() (bool, string) {
 type followUp struct {
 	after uint64
 	until time.Time
-	// items names the only items the owed run spends chat-model calls on
-	// (RefreshFollowUpItems); whole means it reads and ranks as any refresh does. Guarded by Ingestor.mu.
+	// items names the only items the owed run refreshes (RefreshFollowUpItems); whole
+	// means it refreshes the worklist as any refresh does. Guarded by Ingestor.mu.
 	items map[string]bool
 	whole bool
 }
 
-// maxFocusItems bounds how many items an owed run names (focus_items, a run
-// parameter): past it the run reads and ranks as any refresh does, whose model calls
-// are bounded too (the turn reading's and the ranking's limits).
-const maxFocusItems = 50
+// covers reports whether a run refreshing items (nil: the whole worklist) refreshes
+// everything f is owed for. The caller holds Ingestor.mu.
+func (f *followUp) covers(items []string) bool {
+	if len(items) == 0 {
+		return true
+	}
+	if f.whole {
+		return false
+	}
+	for id := range f.items {
+		if !slices.Contains(items, id) {
+			return false
+		}
+	}
+	return true
+}
+
+// maxRefreshItems bounds how many items an owed run refreshes alone (run parameters
+// item and ItemsParam): past it the run refreshes the worklist as any refresh does,
+// whose search reads every item at once and whose model calls are bounded (the turn
+// reading's and the ranking's limits).
+const maxRefreshItems = 50
 
 // owe adds items to what f is owed for: nil owes a whole refresh, which stays whole
 // until paid. first marks a new debt. The caller holds Ingestor.mu.
@@ -532,24 +565,23 @@ func (f *followUp) owe(items []string, first bool) {
 	for _, id := range items {
 		f.items[id] = true
 	}
-	if len(f.items) > maxFocusItems {
+	if len(f.items) > maxRefreshItems {
 		f.whole, f.items = true, nil
 	}
 }
 
-// focusItems is the focus_items parameter of the run that pays f: the items it is owed
-// for, sorted and comma-separated, or "" for a whole refresh. The caller holds
-// Ingestor.mu.
-func (f *followUp) focusItems() string {
+// scope is what the run that pays f refreshes: the items it is owed for, sorted, or
+// nil for the whole worklist. The caller holds Ingestor.mu.
+func (f *followUp) scope() []string {
 	if f.whole || len(f.items) == 0 {
-		return ""
+		return nil
 	}
 	ids := make([]string, 0, len(f.items))
 	for id := range f.items {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
-	return strings.Join(ids, ",")
+	return ids
 }
 
 // Pacing of a follow-up's worker (Ingestor.followUpPoll and friends). The give-up
@@ -562,10 +594,11 @@ const (
 )
 
 // payFollowUpLocked settles ownerID's debt (RefreshFollowUp) when the backend has
-// accepted r, a whole-worklist ingest run reserved after it was owed. A one-item
-// refresh (run.item) pays nothing. The caller holds i.mu.
+// accepted r, an ingest run reserved after it was owed that refreshes everything it
+// is owed for (followUp.covers): a whole refresh, or an item refresh (run.items)
+// naming every item owed. The caller holds i.mu.
 func (i *Ingestor) payFollowUpLocked(key runKey, r *run) {
-	if f := i.followUps[key.owner]; key.task == taskIngest && r.item == "" && f != nil && r.gen > f.after {
+	if f := i.followUps[key.owner]; key.task == taskIngest && f != nil && r.gen > f.after && f.covers(r.items) {
 		delete(i.followUps, key.owner)
 	}
 }
@@ -726,23 +759,25 @@ func (i *Ingestor) dispatchIngest(ctx context.Context, ownerID string, g gate, d
 }
 
 // dispatchIngestIf is dispatchIngest that reserves only while want (when not nil),
-// called with i.mu held, still reports true (see reserve). With a rank list from
-// want, the run's chat-model work covers only those items (run parameter
-// focus_items); "" covers the worklist as any refresh does.
-func (i *Ingestor) dispatchIngestIf(ctx context.Context, ownerID string, g gate, detach bool, want func() (bool, string)) (bool, error) {
-	return i.dispatchIngestItem(ctx, ownerID, g, detach, want, "")
+// called with i.mu held, still reports true (see reserve). The items want returns
+// with it are what the run refreshes alone (dispatchIngestScoped); nil refreshes the
+// worklist as any refresh does.
+func (i *Ingestor) dispatchIngestIf(ctx context.Context, ownerID string, g gate, detach bool, want func() (bool, []string)) (bool, error) {
+	return i.dispatchIngestScoped(ctx, ownerID, g, detach, want, nil)
 }
 
-// dispatchIngestItem is dispatchIngestIf for a run that refreshes item alone, or the
-// whole worklist when item is empty. Either way it holds the owner's ingest key.
-func (i *Ingestor) dispatchIngestItem(ctx context.Context, ownerID string, g gate, detach bool, want func() (bool, string), item string) (bool, error) {
+// dispatchIngestScoped is dispatchIngestIf for a run that refreshes items alone, or
+// the whole worklist when items is empty; items from want, when it is given, replace
+// items. Either way it holds the owner's ingest key. One item travels as run
+// parameter item (RefreshItem's, which every runtime with item refreshes knows);
+// several as ItemsParam, with FocusItemsParam naming them too.
+func (i *Ingestor) dispatchIngestScoped(ctx context.Context, ownerID string, g gate, detach bool, want func() (bool, []string), items []string) (bool, error) {
 	key := ingestKey(ownerID)
-	var rank string
 	var reserveIf func() bool
 	if want != nil {
 		reserveIf = func() bool {
 			var ok bool
-			ok, rank = want()
+			ok, items = want()
 			return ok
 		}
 	}
@@ -751,11 +786,19 @@ func (i *Ingestor) dispatchIngestItem(ctx context.Context, ownerID string, g gat
 		return false, nil
 	}
 	params, deadline := i.runParams(ownerID), ingestDeadline
-	if item != "" {
-		params["item"] = item
+	switch len(items) {
+	case 0:
+	case 1:
+		params["item"] = items[0]
 		deadline = itemRefreshDeadline
+	default:
+		params[ItemsParam] = strings.Join(items, ",")
+		params[FocusItemsParam] = params[ItemsParam]
+	}
+	if len(items) > 0 {
+		// Set before the run can be accepted: payFollowUpLocked reads it then.
 		i.mu.Lock()
-		mine.item = item
+		mine.items = slices.Clone(items)
 		i.mu.Unlock()
 	}
 	if err := i.persist(ownerID); err != nil {
@@ -768,9 +811,6 @@ func (i *Ingestor) dispatchIngestItem(ctx context.Context, ownerID string, g gat
 	}
 	sctx, cancel := context.WithTimeout(parent, submitTimeout)
 	defer cancel()
-	if rank != "" {
-		params[FocusItemsParam] = rank
-	}
 	id, err := i.submit(sctx, RunSpec{
 		TaskRef:    taskIngest,
 		Parameters: params,

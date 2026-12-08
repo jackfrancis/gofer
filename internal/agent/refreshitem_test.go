@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -168,6 +170,30 @@ func TestRunIngestItemRetiresOthersDraft(t *testing.T) {
 	got := sink.items[0]
 	if got.Meta.CompletedAt.IsZero() || !got.GitHub.Draft {
 		t.Fatalf("draft not retired: completed %v draft %v", got.Meta.CompletedAt, got.GitHub.Draft)
+	}
+}
+
+// Another contributor's draft the owner added (Add Work) stays on the radar, as a
+// full refresh keeps it, and takes the fresh fields its read shows.
+func TestRunIngestItemKeepsAddedDraftFresh(t *testing.T) {
+	g := &itemGitHub{}
+	srv := g.server(t,
+		`{"number":1,"title":"WIP v2","state":"open","comments":3,"updated_at":"2026-02-01T00:00:00Z","user":{"login":"alice"},"pull_request":{"url":"x"}}`,
+		`{"number":1,"title":"WIP v2","state":"open","draft":true,"comments":3,"updated_at":"2026-02-01T00:00:00Z","user":{"login":"alice"},"head":{"ref":"b","sha":"sha1"},"base":{"repo":{"full_name":"o/r"}}}`, `[]`)
+	added := prItem(1)
+	added.GitHub.Title = "WIP"
+	added.GitHub.UpdatedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	added.AddedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	sink := &memSink{items: []worklist.WorkItem{added}}
+
+	runItemRefresh(t, srv, sink, "github:o/r#1", nil)
+
+	got := sink.items[0]
+	if !got.Meta.CompletedAt.IsZero() {
+		t.Fatal("an added draft was retired")
+	}
+	if got.GitHub.Title != "WIP v2" || !got.GitHub.Draft || got.Signals.Comments != 3 {
+		t.Fatalf("fresh fields not taken: title %q draft %v comments %d", got.GitHub.Title, got.GitHub.Draft, got.Signals.Comments)
 	}
 }
 
@@ -445,5 +471,304 @@ func TestRunIngestReusedNumberIsANewItem(t *testing.T) {
 				t.Fatalf("%d direct reads for a new item", reads)
 			}
 		})
+	}
+}
+
+// An item refresh of several items (Params.Items: the refresh owed after a post)
+// reads each directly, with no search, and enriches and ranks those that stay open,
+// alone. One whose read fails is left as stored, the others go on, and the run
+// reports the failure; an item it does not name is never read. Its stored items are
+// read only through selections naming them, never a thread window (threadless).
+func TestRunIngestItemsRefreshesEachItem(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		paths []string
+	)
+	pr := func(n int, state string) string {
+		return fmt.Sprintf(`{"number":%d,"title":"Fresh %d","html_url":"https://github.com/o/r/pull/%d","state":%q,
+			"updated_at":"2026-02-01T00:00:00Z","merged_at":%s,"pull_request":{"url":"x"},"draft":false,
+			"head":{"ref":"b","sha":"sha%d"},"base":{"repo":{"full_name":"o/r"}}}`, n, n, n, state,
+			map[bool]string{true: `"2026-02-01T00:00:00Z"`, false: "null"}[state == "closed"], n)
+	}
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case "/repos/o/r/issues/1", "/repos/o/r/pulls/1":
+			_, _ = w.Write([]byte(pr(1, "open")))
+		case "/repos/o/r/issues/2", "/repos/o/r/pulls/2":
+			_, _ = w.Write([]byte(pr(2, "open")))
+		case "/repos/o/r/issues/3", "/repos/o/r/pulls/3":
+			_, _ = w.Write([]byte(pr(3, "closed")))
+		case "/repos/o/r/issues/4", "/repos/o/r/pulls/4":
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	var items []worklist.WorkItem
+	for n := 1; n <= 5; n++ {
+		it := prItem(n)
+		it.GitHub.Title = "Stale"
+		it.GitHub.UpdatedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		items = append(items, it)
+	}
+	mem := &memSink{items: items}
+	sink := &batchSink{threadless: threadless{mem}}
+	ranker := &itemIDRanker{}
+
+	err := Run(context.Background(), Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(),
+		Ranker: ranker, Items: []string{"github:o/r#1", "github:o/r#2", "github:o/r#3", "github:o/r#4"}}, fakeVendor{token: "tok"}, sink)
+	if err == nil || !strings.Contains(err.Error(), "github:o/r#4") {
+		t.Fatalf("err = %v, want the failed read of #4 reported", err)
+	}
+	// One write-back for the three items read, the retirement first (each write-back
+	// is a store update that reads the owner's whole worklist).
+	if len(sink.batches) == 0 || !slices.Equal(sink.batches[0], []string{"github:o/r#3", "github:o/r#1", "github:o/r#2"}) {
+		t.Fatalf("write-backs %q; want #3, #1 and #2 in the first, #3 first", sink.batches)
+	}
+	for _, n := range []int{1, 2} {
+		got := itemByID(t, mem.items, fmt.Sprintf("github:o/r#%d", n))
+		if got.GitHub.Title != fmt.Sprintf("Fresh %d", n) || !got.Meta.CompletedAt.IsZero() {
+			t.Fatalf("#%d not refreshed: title %q completed %v", n, got.GitHub.Title, got.Meta.CompletedAt)
+		}
+	}
+	if got := itemByID(t, mem.items, "github:o/r#3"); got.Meta.CompletedAt.IsZero() {
+		t.Fatal("#3 was merged: it must be retired")
+	}
+	for _, n := range []int{4, 5} {
+		if got := itemByID(t, mem.items, fmt.Sprintf("github:o/r#%d", n)); got.GitHub.Title != "Stale" {
+			t.Fatalf("#%d changed: %+v", n, got.GitHub)
+		}
+	}
+	slices.Sort(ranker.ids)
+	if !slices.Equal(ranker.ids, []string{"github:o/r#1", "github:o/r#2"}) {
+		t.Fatalf("ranked %v; want the open refreshed items alone", ranker.ids)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range paths {
+		if strings.Contains(p, "/search/") || strings.Contains(p, "/5") {
+			t.Fatalf("an item refresh read %s", p)
+		}
+	}
+}
+
+// batchSink records the items of each write-back, and fails any write-back naming
+// fail with failErr (writing nothing of it).
+type batchSink struct {
+	threadless
+	batches [][]string
+	fail    string
+	failErr error
+}
+
+func (b *batchSink) Ingest(ctx context.Context, items []worklist.WorkItem) error {
+	var ids []string
+	for _, it := range items {
+		ids = append(ids, it.ID)
+	}
+	b.batches = append(b.batches, ids)
+	if b.fail != "" && slices.Contains(ids, b.fail) {
+		return b.failErr
+	}
+	return b.threadless.Ingest(ctx, items)
+}
+
+// freshPRs serves two open pull requests, #1 and #2, each titled "Fresh".
+func freshPRs(t *testing.T) *httptest.Server {
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case "/repos/o/r/issues/1", "/repos/o/r/pulls/1", "/repos/o/r/issues/2", "/repos/o/r/pulls/2":
+			n := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/repos/o/r/issues/"), "/repos/o/r/pulls/")
+			fmt.Fprintf(w, `{"number":%s,"title":"Fresh","html_url":"https://github.com/o/r/pull/%s","state":"open",
+				"updated_at":"2026-02-01T00:00:00Z","pull_request":{"url":"x"},"draft":false,
+				"head":{"ref":"b","sha":"sha"},"base":{"repo":{"full_name":"o/r"}}}`, n, n)
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A write-back the agent plane certainly refused (a 4xx: nothing stored) is sent
+// again an item at a time: the item whose write is refused is reported, left as
+// stored and neither enriched nor ranked, and the others land and go on. One whose
+// outcome is unknown (a lost answer, a 5xx) may have landed, so it is never sent
+// again (a resend could put back fields older than a write since): its items are
+// reported and go no further.
+func TestRunIngestItemsFailedWrites(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err       error
+		sends     int      // write-backs naming #2
+		fresh     []string // written
+		wantRanks []string
+	}{
+		"refused": {&PlaneStatusError{What: "ingest", Status: http.StatusRequestEntityTooLarge}, 2, []string{"github:o/r#1"}, []string{"github:o/r#1"}},
+		"unknown": {&PlaneStatusError{What: "ingest", Status: http.StatusBadGateway}, 1, nil, nil},
+		"lost":    {errors.New("connection reset"), 1, nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := freshPRs(t)
+			var items []worklist.WorkItem
+			for n := 1; n <= 2; n++ {
+				it := prItem(n)
+				it.GitHub.Title = "Stale"
+				items = append(items, it)
+			}
+			mem := &memSink{items: items}
+			sink := &batchSink{threadless: threadless{mem}, fail: "github:o/r#2", failErr: tc.err}
+			ranker := &itemIDRanker{}
+			err := Run(context.Background(), Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(),
+				Ranker: ranker, Items: []string{"github:o/r#1", "github:o/r#2"}}, fakeVendor{token: "tok"}, sink)
+			if err == nil || !strings.Contains(err.Error(), "github:o/r#2") {
+				t.Fatalf("err = %v, want the failed write of #2 reported", err)
+			}
+			sends := 0
+			for _, b := range sink.batches {
+				if slices.Contains(b, "github:o/r#2") {
+					sends++
+				}
+			}
+			if sends != tc.sends {
+				t.Fatalf("write-backs %q: #2 sent %d times, want %d", sink.batches, sends, tc.sends)
+			}
+			for _, id := range []string{"github:o/r#1", "github:o/r#2"} {
+				want := "Stale"
+				if slices.Contains(tc.fresh, id) {
+					want = "Fresh"
+				}
+				if got := itemByID(t, mem.items, id); got.GitHub.Title != want {
+					t.Fatalf("%s title %q, want %q", id, got.GitHub.Title, want)
+				}
+			}
+			if !slices.Equal(ranker.ids, tc.wantRanks) {
+				t.Fatalf("ranked %v; want %v", ranker.ids, tc.wantRanks)
+			}
+		})
+	}
+}
+
+// The reads stop itemFetchReserve before the run's deadline: an item already read is
+// written back under the run's context even when a later read runs out the time.
+func TestRunIngestItemsWritesWhatWasReadBeforeTheDeadline(t *testing.T) {
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case "/repos/o/r/issues/1", "/repos/o/r/pulls/1":
+			_, _ = w.Write([]byte(`{"number":1,"title":"Merged","html_url":"https://github.com/o/r/pull/1","state":"closed",
+				"updated_at":"2026-02-01T00:00:00Z","merged_at":"2026-02-01T00:00:00Z","pull_request":{"url":"x"},"draft":false,
+				"head":{"ref":"b","sha":"sha"},"base":{"repo":{"full_name":"o/r"}}}`))
+		case "/repos/o/r/issues/2", "/repos/o/r/pulls/2":
+			<-r.Context().Done() // GitHub never answers within the run
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	mem := &memSink{items: []worklist.WorkItem{prItem(1), prItem(2)}}
+	ctx, cancel := context.WithTimeout(context.Background(), itemFetchReserve+500*time.Millisecond)
+	defer cancel()
+	err := Run(ctx, Params{JobType: JobIngest, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client(),
+		Items: []string{"github:o/r#1", "github:o/r#2"}}, fakeVendor{token: "tok"}, ctxSink{threadless{mem}})
+	if err == nil || !strings.Contains(err.Error(), "github:o/r#2") {
+		t.Fatalf("err = %v, want the unfinished read of #2 reported", err)
+	}
+	if got := itemByID(t, mem.items, "github:o/r#1"); got.Meta.CompletedAt.IsZero() || !got.GitHub.Merged {
+		t.Fatalf("#1, read merged, must be retired: %+v", got.Meta)
+	}
+}
+
+// ctxSink fails a write-back whose context is done, as the agent plane's HTTP client
+// does.
+type ctxSink struct{ threadless }
+
+func (c ctxSink) Ingest(ctx context.Context, items []worklist.WorkItem) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.threadless.Ingest(ctx, items)
+}
+
+// oldTier is a web tier from before Selection.IDs: it ignores them.
+type oldTier struct{ threadless }
+
+func (o oldTier) Select(ctx context.Context, sel worklist.Selection) ([]worklist.WorkItem, string, error) {
+	sel.IDs = nil
+	return o.threadless.Select(ctx, sel)
+}
+
+// A web tier that ignores the selection's IDs ranks the whole worklist, where a named
+// item can fall past the cutoff: an answer naming another item makes the ranking read
+// rank the named items here instead.
+func TestReadScopedRanksHereForAnOlderWebTier(t *testing.T) {
+	named, other := prItem(1), prItem(2)
+	other.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested, worklist.ReasonAssignee}
+	now := time.Now()
+	if worklist.BaselineScore(other, now).Rank <= worklist.BaselineScore(named, now).Rank {
+		t.Fatal("fixture: the unnamed item must score higher")
+	}
+	sink := oldTier{threadless{&memSink{items: []worklist.WorkItem{named, other}}}}
+	got, err := readScoped(context.Background(), Params{}, sink, worklist.Selection{Open: true, Top: 200}, []string{named.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != named.ID {
+		t.Fatalf("read %d items, want %s alone", len(got), named.ID)
+	}
+}
+
+// threadless is a sink whose one-item read (and its thread window) fails: an item
+// refresh reads its items through selections naming them.
+type threadless struct{ *memSink }
+
+func (threadless) Item(context.Context, string, string) (worklist.WorkItem, bool, error) {
+	return worklist.WorkItem{}, false, errors.New("an item refresh read a thread window")
+}
+
+// A scoped ranking read orders the items by baseline score even when all of them
+// fit under its limit: ranking stops starting model calls near its deadline, so the
+// item that matters most goes first.
+func TestReadScopedRanksByBaseline(t *testing.T) {
+	low, high := prItem(1), prItem(2)
+	high.Signals.Reasons = []worklist.Reason{worklist.ReasonReviewRequested, worklist.ReasonAssignee}
+	now := time.Now()
+	if worklist.BaselineScore(high, now).Rank <= worklist.BaselineScore(low, now).Rank {
+		t.Fatal("fixture: the second item must score higher")
+	}
+	sink := threadless{&memSink{items: []worklist.WorkItem{low, high, prItem(3)}}}
+	got, err := readScoped(context.Background(), Params{}, sink, worklist.Selection{Open: true, Top: 200}, []string{low.ID, high.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != high.ID || got[1].ID != low.ID {
+		t.Fatalf("read %+v, want the higher-scored item first and nothing unnamed", got)
+	}
+}
+
+// Equal baseline scores keep the store's first-insertion order, as a full refresh's
+// ranking does (worklist.Select), not the ID order a paged read returns: which item
+// gets a model call at the limit must not depend on how the read was made.
+func TestReadScopedBreaksTiesByInsertion(t *testing.T) {
+	first, second := prItem(2), prItem(1) // stored #2 then #1; #1 sorts first by ID
+	sink := threadless{&memSink{items: []worklist.WorkItem{first, second}}}
+	got, err := readScoped(context.Background(), Params{}, sink, worklist.Selection{Open: true, Top: 1}, []string{second.ID, first.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != first.ID {
+		var ids []string
+		for _, it := range got {
+			ids = append(ids, it.ID)
+		}
+		t.Fatalf("read %q, want %s, stored first", ids, first.ID)
 	}
 }

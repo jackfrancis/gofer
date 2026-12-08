@@ -391,8 +391,12 @@ func (p browserPipe) LocalRefreshState(string) (uint64, bool) { return p.done, f
 // browserItemPipe offers each item's own refresh, none of them running.
 type browserItemPipe struct{ browserPipe }
 
+// The handler finds the item refresh by a type assertion, which a drifted signature
+// would fail silently (no button rendered): hold the double to the interface.
+var _ ItemRefresher = browserItemPipe{}
+
 func (browserItemPipe) RefreshItem(context.Context, string, string) error { return nil }
-func (browserItemPipe) LocalItemRefresh(string) string                    { return "" }
+func (browserItemPipe) LocalItemRefresh(string) []string                  { return nil }
 func (p browserPipe) RefreshState(context.Context, string) (uint64, bool, error) {
 	return p.done, false, nil
 }
@@ -775,6 +779,28 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			await T.wait(500);
 			T.expect("every member's avatar is inside its helm, exactly once", whole());
 			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		// A refresh owed after a post can be reserved after the page rendered: the
+		// render shows no item refresh, and a later poll names the items it covers.
+		name:        "a status poll starts the buttons of the items an item refresh covers spinning",
+		before:      browserPage{items: []worklist.WorkItem{pr("o/b", 30, "R one", 0.9), pr("o/b", 31, "R two", 0.8), pr("o/b", 32, "R three", 0.7)}},
+		after:       browserPage{items: []worklist.WorkItem{pr("o/b", 30, "R one", 0.9), pr("o/b", 31, "R two", 0.8), pr("o/b", 32, "R three", 0.7)}},
+		itemRefresh: true,
+		status:      `{delay: 100, body: {active: true, reload: false, items: ["github:o/b#31", "github:o/b#32"]}}`,
+		js: `
+			var btn = function (n) {
+				var f = T.q('input[name="id"][value="github:o/b#' + n + '"]');
+				return f && f.form.querySelector("button[data-refresh-item]");
+			};
+			var spins = function (n) { return btn(n).classList.contains("zz-refresh--running"); };
+			T.expect("each item offers its refresh", !!btn(30) && !!btn(31) && !!btn(32));
+			T.expect("the render shows none running", !btn(30).disabled && !spins(31) && !spins(32));
+			await T.wait(4000);
+			T.expect("the items the poll names spin", spins(31) && spins(32));
+			T.expect("the other does not", !spins(30));
+			T.expect("every button is disabled", btn(30).disabled && btn(31).disabled && btn(32).disabled);
+			T.expect("a spinning button says so", btn(31).title === "Refreshing this item from GitHub…" && btn(30).title === "A refresh from GitHub is already running");
+			T.expect("without reloading", T.same());`,
 	}}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {

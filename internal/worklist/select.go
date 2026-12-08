@@ -32,6 +32,9 @@ const (
 	// MaxItemBytes bounds the encoded item ReadItem returns, thread window included
 	// (ThreadWindow).
 	MaxItemBytes = 4 << 20
+	// MaxSelectIDs bounds the items a Selection may name (Selection.IDs): an item
+	// refresh names at most ingest's maxRefreshItems.
+	MaxSelectIDs = 100
 )
 
 // Selection names a bounded read of one owner's items, without their threads.
@@ -58,12 +61,15 @@ type Selection struct {
 	// changes between pages can shift an item across a page boundary: a reader
 	// drops an ID it already has.
 	Top int
+	// IDs, when not empty, keeps only the items it names (an item refresh's passes,
+	// which read a few items without their threads). At most MaxSelectIDs.
+	IDs []string
 }
 
 // normalized applies the bounds every selection is held to.
 func (sel Selection) normalized() Selection {
 	if sel.Top > 0 {
-		return Selection{Open: sel.Open, After: sel.After, Top: min(sel.Top, MaxSelectLimit)}
+		return Selection{Open: sel.Open, After: sel.After, Top: min(sel.Top, MaxSelectLimit), IDs: sel.IDs}
 	}
 	sel.Top = 0
 	if sel.Limit <= 0 || sel.Limit > MaxSelectLimit {
@@ -80,6 +86,9 @@ func Select(items []WorkItem, sel Selection, now time.Time) (page []WorkItem, ne
 	sel = sel.normalized()
 	out := make([]WorkItem, 0, len(items))
 	for _, it := range items {
+		if len(sel.IDs) > 0 && !slices.Contains(sel.IDs, it.ID) {
+			continue
+		}
 		if sel.Open && !it.OnRadar() {
 			continue
 		}
@@ -163,10 +172,12 @@ func fitBytes(items []WorkItem, budget int) int {
 
 // SelectFrom applies sel to the owner's items in store, reading only what the
 // selection needs: a paged read fetches the page's rows after the cursor, a top-N
-// read the owner's items without threads.
+// read the owner's items without threads. The items a selection names (IDs) are
+// filtered by the store, before its page limit: filtered after it, a page of other
+// items would hide the named ones and end the read with no cursor.
 func SelectFrom(ctx context.Context, store Store, ownerID string, sel Selection, now time.Time) ([]WorkItem, string, error) {
 	sel = sel.normalized()
-	q := BriefQuery{Open: sel.Open}
+	q := BriefQuery{Open: sel.Open, IDs: sel.IDs}
 	if sel.Top == 0 {
 		// One row past the page tells Select whether another page follows.
 		q.After, q.Limit = sel.After, sel.Limit+1
@@ -184,6 +195,8 @@ type BriefQuery struct {
 	// Open keeps only items on the radar (WorkItem.OnRadar): neither retired nor
 	// hidden.
 	Open bool
+	// IDs, when not empty, keeps only the items it names, before Limit applies.
+	IDs []string
 	// With Limit > 0, Briefs returns up to Limit items whose ID sorts after After,
 	// in ID order. Otherwise it returns every item, in first-insertion order.
 	After string
@@ -195,6 +208,9 @@ type BriefQuery struct {
 func ApplyBriefQuery(items []WorkItem, q BriefQuery) []WorkItem {
 	out := make([]WorkItem, 0, len(items))
 	for _, it := range items {
+		if len(q.IDs) > 0 && !slices.Contains(q.IDs, it.ID) {
+			continue
+		}
 		if q.Open && !it.OnRadar() {
 			continue
 		}
@@ -550,6 +566,9 @@ func (sel Selection) Query() url.Values {
 	} else if sel.Limit > 0 {
 		q.Set("limit", strconv.Itoa(sel.Limit))
 	}
+	for _, id := range sel.IDs {
+		q.Add("id", id)
+	}
 	return q
 }
 
@@ -574,6 +593,17 @@ func ParseSelection(q url.Values) (Selection, error) {
 			return Selection{}, errors.New("worklist: " + name + " must be a non-negative integer")
 		}
 		*dst = n
+	}
+	if ids := q["id"]; len(ids) > 0 {
+		if len(ids) > MaxSelectIDs {
+			return Selection{}, fmt.Errorf("worklist: at most %d ids", MaxSelectIDs)
+		}
+		for _, id := range ids {
+			if id == "" {
+				return Selection{}, errors.New("worklist: an empty id")
+			}
+		}
+		sel.IDs = slices.Clone(ids)
 	}
 	sel.After = q.Get("after")
 	if sel.Top > 0 && sel.After != "" {

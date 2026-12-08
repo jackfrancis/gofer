@@ -2,9 +2,11 @@ package webui
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -378,5 +380,57 @@ func TestAttachedCopyRefreshReturnsToIt(t *testing.T) {
 	}
 	if got := x.d.items(); len(got) != 1 || got[0] != two.ID {
 		t.Fatalf("dispatched %v, want one run for %s", got, two.ID)
+	}
+}
+
+// The refresh owed after a post to a few items refreshes those items alone: once
+// its run is submitted, each posted item's button spins, the rest are disabled, and
+// the run names exactly those items.
+func TestPostRefreshSpinsThePostedItems(t *testing.T) {
+	one, two, three := ghItem(1, "First PR"), ghItem(2, "Second PR"), ghItem(3, "Third PR")
+	x := newItemHarness(t, one, two, three)
+	x.h.refreshAfterPost(context.Background(), owner, []string{two.ID, one.ID})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		x.d.mu.Lock()
+		n := len(x.d.specs)
+		x.d.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the owed refresh was never submitted")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	x.d.mu.Lock()
+	params := x.d.specs[0].Parameters
+	x.d.mu.Unlock()
+	if want := one.ID + "," + two.ID; params[ingest.ItemsParam] != want {
+		t.Fatalf("items = %q, want %q", params[ingest.ItemsParam], want)
+	}
+	running := x.radar()
+	if n := strings.Count(running, "zz-refresh--running"); n != 2 {
+		t.Fatalf("%d spinning buttons, want the two posted items'", n)
+	}
+	if n := strings.Count(running, `type="submit" data-refresh-item disabled title=`); n != 3 {
+		t.Fatalf("%d disabled refresh buttons, want all three while the refresh runs", n)
+	}
+	// Each status poll names them too, so a page rendered before the run was reserved
+	// starts them spinning.
+	rec := httptest.NewRecorder()
+	x.h.RefreshStatus(rec, httptest.NewRequest(http.MethodGet, "/items/refresh-status?done=0", nil))
+	var st struct {
+		Active bool     `json:"active"`
+		Items  []string `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil || !st.Active || !slices.Equal(st.Items, []string{one.ID, two.ID}) {
+		t.Fatalf("status = %s (err %v), want the two items while active", rec.Body, err)
+	}
+	x.d.set("Succeeded")
+	rec = httptest.NewRecorder()
+	x.h.RefreshStatus(rec, httptest.NewRequest(http.MethodGet, "/items/refresh-status?done=0", nil))
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil || st.Active || st.Items == nil || len(st.Items) != 0 {
+		t.Fatalf("status = %s (err %v), want no items once the run ended", rec.Body, err)
 	}
 }

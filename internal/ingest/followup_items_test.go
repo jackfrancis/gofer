@@ -3,24 +3,46 @@ package ingest
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 )
 
-// focusParam returns the focus_items parameter of d's n-th submission (0-based) and
-// whether it was set.
-func focusParam(d *gateDispatcher, n int) (string, bool) {
+// scopeParam returns what d's n-th submission (0-based) refreshes alone: its items
+// parameter, else its item parameter, and whether either was set. A run naming items
+// must name the same ones as focus_items, and one naming an item none.
+func scopeParam(t *testing.T, d *gateDispatcher, n int) (string, bool) {
+	t.Helper()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	v, ok := d.specs[n].Parameters[FocusItemsParam]
-	return v, ok
+	p := d.specs[n].Parameters
+	focus, focused := p[FocusItemsParam]
+	if v, ok := p[ItemsParam]; ok {
+		if !focused || focus != v {
+			t.Fatalf("items %q without the same focus_items (%q, %v)", v, focus, focused)
+		}
+		if d.specs[n].Deadline != ingestDeadline {
+			t.Fatalf("a run of several items has deadline %v", d.specs[n].Deadline)
+		}
+		return v, true
+	}
+	if focused {
+		t.Fatalf("focus_items %q without items", focus)
+	}
+	if v, ok := p["item"]; ok {
+		if d.specs[n].Deadline != itemRefreshDeadline {
+			t.Fatalf("a one-item run has deadline %v", d.specs[n].Deadline)
+		}
+		return v, true
+	}
+	return "", false
 }
 
 // RefreshFollowUpItems records the debt before it returns, so the next page counts a
-// refresh in flight, and dispatches in the background a run that ranks only the
-// items named (sorted, deduplicated).
-func TestRefreshFollowUpItemsRanksOnlyThoseItems(t *testing.T) {
+// refresh in flight, and dispatches in the background a run that refreshes only the
+// items named (sorted, deduplicated), which pays the debt.
+func TestRefreshFollowUpItemsRefreshesOnlyThoseItems(t *testing.T) {
 	d := &gateDispatcher{phase: "Running", hold: make(chan struct{})}
 	ig := fastFollowUps(d, time.Minute)
 	ig.RefreshFollowUpItems("github:1", []string{"github:o/r#2", "github:o/r#1", "github:o/r#2", "bad,id"})
@@ -29,14 +51,30 @@ func TestRefreshFollowUpItemsRanksOnlyThoseItems(t *testing.T) {
 	}
 	close(d.hold)
 	waitCount(t, d, 1)
-	if v, ok := focusParam(d, 0); !ok || v != "github:o/r#1,github:o/r#2" {
-		t.Fatalf("focus_items = %q (%v), want the two items, sorted", v, ok)
+	if v, ok := scopeParam(t, d, 0); !ok || v != "github:o/r#1,github:o/r#2" {
+		t.Fatalf("items = %q (%v), want the two items, sorted", v, ok)
+	}
+	if got := ig.LocalItemRefresh("github:1"); !slices.Equal(got, []string{"github:o/r#1", "github:o/r#2"}) {
+		t.Fatalf("LocalItemRefresh = %q, want both items", got)
 	}
 	stays(t, d, 1, "the accepted run paid the debt")
 }
 
-// Items owed while a run is in flight join one debt: the run that pays it ranks all
-// of them. A whole refresh owed (an unhide) makes it whole, before or after.
+// A debt for one item is paid by a run of that item, sent as the item parameter
+// every item-refreshing runtime knows, with the one-item deadline.
+func TestRefreshFollowUpOneItem(t *testing.T) {
+	d := &gateDispatcher{phase: "Running"}
+	ig := fastFollowUps(d, time.Minute)
+	ig.RefreshFollowUpItems("github:1", []string{"github:o/r#1"})
+	waitCount(t, d, 1)
+	if v, ok := scopeParam(t, d, 0); !ok || v != "github:o/r#1" {
+		t.Fatalf("item = %q (%v), want the item", v, ok)
+	}
+	stays(t, d, 1, "the accepted run paid the debt")
+}
+
+// Items owed while a run is in flight join one debt: the run that pays it refreshes
+// all of them. A whole refresh owed (an unhide) makes it whole, before or after.
 func TestRefreshFollowUpItemsJoin(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
@@ -57,7 +95,7 @@ func TestRefreshFollowUpItemsJoin(t *testing.T) {
 			ig.RefreshFollowUpItems("github:1", []string{"b"})
 		}, "", false},
 		"too many": {func(ig *Ingestor) {
-			ids := make([]string, maxFocusItems+1)
+			ids := make([]string, maxRefreshItems+1)
 			for i := range ids {
 				ids[i] = fmt.Sprintf("github:o/r#%d", i)
 			}
@@ -77,11 +115,11 @@ func TestRefreshFollowUpItemsJoin(t *testing.T) {
 			stays(t, d, 1, "nothing overlaps the run in flight")
 			d.set("Succeeded")
 			waitCount(t, d, 2)
-			if v, ok := focusParam(d, 1); ok != tc.wantSet || v != tc.wantParam {
-				t.Fatalf("focus_items = %q (set %v), want %q (set %v)", v, ok, tc.wantParam, tc.wantSet)
+			if v, ok := scopeParam(t, d, 1); ok != tc.wantSet || v != tc.wantParam {
+				t.Fatalf("items = %q (set %v), want %q (set %v)", v, ok, tc.wantParam, tc.wantSet)
 			}
-			if _, ok := focusParam(d, 0); ok {
-				t.Fatal("a plain Refresh ranks as any refresh does")
+			if _, ok := scopeParam(t, d, 0); ok {
+				t.Fatal("a plain Refresh refreshes the whole worklist")
 			}
 			stays(t, d, 2, "one run pays the debt")
 		})
