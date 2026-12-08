@@ -172,6 +172,7 @@ type Handler struct {
 	keySecret   [32]byte      // binds a comment form key to its account (comment.go)
 	now         func() time.Time
 	background  func(func()) // runs work off the request (refreshAfterPost); tests run it inline
+	members     Memberships  // nil: no Kubernetes membership mark (membership.go)
 }
 
 // New builds the UI handler. The embedded templates are parsed once; a parse
@@ -181,9 +182,7 @@ type Handler struct {
 // default first (options[0]); the thread offers a picker over them and, for any
 // non-default option, a "2nd opinion" review.
 func New(sessions Sessions, store worklist.Store, pipeline Pipeline, providers Providers, convEnabled bool, options []ModelOption) *Handler {
-	tmpl := template.Must(template.New("webui").Funcs(funcs).ParseFS(templatesFS, "templates/*.html"))
 	h := &Handler{
-		tmpl:        tmpl,
 		sessions:    sessions,
 		store:       store,
 		pipeline:    pipeline,
@@ -195,6 +194,8 @@ func New(sessions Sessions, store worklist.Store, pipeline Pipeline, providers P
 		now:         time.Now,
 		background:  func(f func()) { go f() },
 	}
+	// The membership mark reads the roster this handler is given (UseMemberships).
+	h.tmpl = template.Must(template.New("webui").Funcs(funcs).Funcs(template.FuncMap{"helm": h.helm}).ParseFS(templatesFS, "templates/*.html"))
 	if rc, ok := providers.(Reconnector); ok {
 		h.reconnect = rc
 	}
@@ -351,6 +352,7 @@ type pageData struct {
 	SecondOpinionMenuOptions []ModelOption             // menu-mode models (every model except the single first-review model)
 	ResetCount               int                       // stored items carrying a conversation (hidden and closed too: Reset clears them all); gates/labels "Reset Conversations"
 	RefreshSecs              int                       // when > 0, the page auto-refreshes after this many seconds
+	ReadThrough              string                    // thread: the key of the newest reply the page shows (the read receipt names it)
 	WatchRefresh             bool                      // worklist, or a thread awaiting its refresh: watch the refresh state (reload.js) and reload once a pass that started after this render has ended
 	RefreshDone              uint64                    // worklist: the refresh version read before the items were (every run up to it had ended)
 	Refreshing               bool                      // worklist: a refresh was in flight before the items were read
@@ -374,6 +376,7 @@ type pageData struct {
 	NotGitHubAccount         bool                      // the error view's user signed in with another provider: gofer has no GitHub work to fetch for them
 	GitHubSignIn             string                    // with NotGitHubAccount: GitHub's sign-in link when that provider is enabled, else empty
 	RetryURL                 string                    // where the error view's "Try again" goes; empty = the radar
+	Unsent                   string                    // the error view: a message the user wrote that was not sent, to copy
 	SignInRequired           bool                      // gofer holds no usable credential: prompt the user to sign in again
 	Projects                 []ProjectOption           // the project filter's checklist, by name (worklist view)
 	ProjectsFiltered         bool                      // some project is deselected: Items is a subset of the radar
@@ -443,7 +446,8 @@ func (h *Handler) Index(w http.ResponseWriter, r *http.Request) {
 // assistive conversation for the signed-in owner. While a user turn awaits its reply,
 // the page auto-refreshes so the assistant's answer appears when the converse run
 // lands. A GET whose page is delivered marks the newest reply shown as read
-// (worklist.MarkThreadRead).
+// (worklist.MarkThreadRead), unless it is the page's own background read (swapRead):
+// that page says what it put on screen itself (ThreadRead).
 func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 	user := h.sessions.CurrentUser(r)
 	if user == nil {
@@ -625,12 +629,20 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			if h.threadReceipt(w, r, user, &data, now) {
 				return
 			}
-			// Delivering the thread is the read receipt (the UI has no script to send
-			// one). The key is the newest reply on this page, taken from the snapshot
+			// Delivering the thread is the read receipt (a page without script sends
+			// none). The key is the newest reply on this page, taken from the snapshot
 			// it was built from, so a reply that lands meanwhile stays unread.
 			seen := it.LatestReplyKey()
+			data.ReadThrough = seen
 			if err := h.render(w, http.StatusOK, data); err != nil || r.Method != http.MethodGet {
 				return // a HEAD, or a page that never reached the browser, shows nothing
+			}
+			if swapRead(r) {
+				// The page's own background read: it may keep this render off screen for a
+				// while (the user holds what it would replace) or drop it, so delivering it
+				// shows nothing. The page acknowledges the reply once it shows it
+				// (ThreadRead).
+				return
 			}
 			// Write only when the receipt can move the cursor: the page's auto-refresh
 			// re-renders an already-read thread every few seconds. The cursor only moves
@@ -791,8 +803,22 @@ func (h *Handler) ThreadPost(w http.ResponseWriter, r *http.Request) {
 	// stored thread; the message never rides the run's environment. The append is
 	// atomic, so a run's reply landing at the same moment is not lost.
 	msg := worklist.Message{ID: worklist.NewMessageID(), Role: worklist.RoleUser, Content: content, At: h.now().UTC(), Effort: turnEffort(opt, r.FormValue("effort"))}
-	if h.appendTurn(r.Context(), user.ID, id, msg) {
+	// The composer names the GitHub item it was written about (item_key): once another
+	// item holds this ID (a path GitHub reused, say), the question is about an item no
+	// longer here, so it is refused, never added to the other item's conversation. A
+	// page from before the field sends none.
+	want, other := r.FormValue("item_key"), false
+	sameItem := func(it worklist.WorkItem) bool {
+		other = want != "" && worklist.Identity(it) != want
+		return !other
+	}
+	if h.appendTurnIf(r.Context(), user.ID, id, msg, sameItem) {
 		_ = h.pipeline.Converse(r.Context(), user.ID, worklist.TurnRef{Item: id, Turn: msg.ID}, opt.Endpoint, opt.Model)
+	} else if other {
+		h.render(w, http.StatusConflict, pageData{View: "error", User: user, Unsent: content,
+			Failure:  "This address now holds another GitHub item than the one your message was about, so gofer did not send it. Open the thread again to see what is here now.",
+			RetryURL: "/items/thread?id=" + url.QueryEscape(id) + threadEnd})
+		return
 	}
 	http.Redirect(w, r, "/items/thread?id="+url.QueryEscape(id)+threadEnd, http.StatusSeeOther)
 }
@@ -1669,14 +1695,16 @@ func threadReadOnly(it worklist.WorkItem) bool {
 }
 
 // appendTurnIf is appendTurn, appending only if ok (when set) accepts the item as
-// stored, inside the same update.
+// stored, inside the same update. ok sees the stored item before the read-only check,
+// so it learns what is at the ID even when nothing may be added (ThreadPost tells a
+// replacement item, hidden or not, from the one its message was written about).
 func (h *Handler) appendTurnIf(ctx context.Context, ownerID, id string, msg worklist.Message, ok func(worklist.WorkItem) bool) bool {
 	found := false
 	err := h.store.Update(ctx, ownerID, func(current []worklist.WorkItem) ([]worklist.WorkItem, error) {
 		found = false
 		for i := range current {
 			if current[i].ID == id {
-				if threadReadOnly(current[i]) || (ok != nil && !ok(current[i])) {
+				if (ok != nil && !ok(current[i])) || threadReadOnly(current[i]) {
 					return nil, nil
 				}
 				current[i].Thread = append(current[i].Thread, msg)
@@ -1699,13 +1727,48 @@ func (h *Handler) view(r *http.Request) (pageData, int) {
 	return data, status
 }
 
-// swapHeader marks a request as the radar's background read (static/reload.js), which
-// morphs the new render into the page on screen: not a visit. A render must not
-// consume, for such a read, anything only a visit should take.
+// swapHeader marks a request as a page's background read (static/reload.js: the radar
+// and the Discuss thread), which morphs the new render into the page on screen: not a
+// visit. A render must not consume, for such a read, anything only a visit should take
+// (a comment kept through reconnecting), nor take it as shown (a thread's read
+// receipt).
 const swapHeader = "X-Gofer-Swap"
 
-// swapRead reports whether r is the radar's background read.
+// swapRead reports whether r is a page's background read.
 func swapRead(r *http.Request) bool { return r.Header.Get(swapHeader) != "" }
+
+// ThreadRead handles POST /items/thread/read (form id, seen): the Discuss thread's
+// read receipt for a reply its background swap put on screen (static/reload.js), whose
+// read marked nothing (swapRead). seen is the key of the newest reply the page shows;
+// MarkRead moves the cursor only forward and only to an agent turn the thread holds,
+// so a stale or forged key changes nothing (204, as for a receipt that moved it).
+// Same-origin only, URL-encoded only (the script sends nothing else). A store write
+// that failed answers 503, so the page sends the receipt again: nothing else would,
+// since the render that delivered the last reply also stopped the reply poll.
+func (h *Handler) ThreadRead(w http.ResponseWriter, r *http.Request) {
+	user := h.sessions.CurrentUser(r)
+	if user == nil || !sameOrigin(r) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); ct != "application/x-www-form-urlencoded" {
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if id, seen := r.PostForm.Get("id"), r.PostForm.Get("seen"); id != "" && seen != "" {
+		if err := worklist.MarkThreadRead(r.Context(), h.store, user.ID, id, seen); err != nil {
+			slog.WarnContext(r.Context(), "thread read receipt not recorded", "user", user.ID, "item", id, "err", err)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
 
 // signedInView renders the views for a signed-in user.
 func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, int) {
@@ -2018,6 +2081,9 @@ var funcs = template.FuncMap{
 	"userHandle":   userHandle,
 	"avatarURL":    avatarURL,
 	"authorAvatar": authorAvatarURL,
+	// helm is per handler (Handler.helm, over its roster); this stands in where the
+	// templates are parsed without one.
+	"helm": func(string) *helmView { return nil },
 }
 
 // AvatarOrigin serves GitHub avatars. It is the one third-party origin the page

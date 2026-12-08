@@ -35,6 +35,19 @@ body {
 /* An item's author, with their avatar (avatar.js) before the login. */
 .zz-author { display: inline-flex; align-items: center; gap: 4px; }
 .zz-author .zz-avatar { width: 16px; height: 16px; }
+/* A Kubernetes org member (internal/k8sorg): their avatar framed by a helm, the
+   wheel half again as wide as the avatar; a lighter helm for kubernetes-sigs. The
+   negative margins keep the frame from growing the line it sits in. Without an
+   avatar (no script, none recorded, a failed load) the helm shows alone. */
+.zz-helm {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 24px; height: 24px; margin: -4px 0 -4px -2px;
+  background: url(/static/helm-k8s.svg) center / contain no-repeat;
+}
+.zz-helm--sigs { background-image: url(/static/helm-sigs.svg); }
+.zz-helm .zz-avatar { width: 16px; height: 16px; box-shadow: none; }
+.zz-user .zz-helm { width: 36px; height: 36px; margin: -6px 0 -6px -4px; }
+.zz-user .zz-helm .zz-avatar { width: 24px; height: 24px; }
 
 .zz-signin h1, .zz-empty h1 { font-size: 28px; margin: 24px 0 8px; }
 .zz-signin p, .zz-empty p { color: var(--muted); }
@@ -379,6 +392,8 @@ body {
 /* Wraps when the destination picker, Model picker and Send do not fit (a phone),
    so the destination picker is never pushed off the left edge. */
 .zz-chat-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; }
+/* A swap slot (reload.js data-swap-slot) only marks what a swap may replace: its contents lay out as if it were not there. */
+.zz-swap-slot { display: contents; }
 .zz-model-picker { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
 .zz-model-picker select {
   padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px;

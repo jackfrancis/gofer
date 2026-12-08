@@ -200,7 +200,7 @@ func TestThreadItemRefresh(t *testing.T) {
 			t.Errorf("idle thread lacks %q", want)
 		}
 	}
-	if strings.Contains(idle, "/static/reload.js") || strings.Contains(idle, "data-refreshing") {
+	if strings.Contains(idle, watchingTag) || strings.Contains(idle, "data-refreshing") {
 		t.Fatal("an idle thread watches for a refresh")
 	}
 
@@ -223,7 +223,7 @@ func TestThreadItemRefresh(t *testing.T) {
 	x.d.set("Succeeded")
 	rec := httptest.NewRecorder()
 	x.h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?id="+url.QueryEscape(one.ID)+"&refresh=1", nil))
-	if out := rec.Body.String(); strings.Contains(out, "/static/reload.js") || strings.Contains(out, "zz-refresh--running") {
+	if out := rec.Body.String(); strings.Contains(out, watchingTag) || strings.Contains(out, "zz-refresh--running") {
 		t.Fatal("the fallback keeps watching after the refresh ended")
 	}
 }

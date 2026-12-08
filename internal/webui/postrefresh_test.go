@@ -185,7 +185,7 @@ func TestSubmittedReceiptWatchesTheRefresh(t *testing.T) {
 		"no refresh running":  {worklist.SubmittedApproved, receipt, false},
 	} {
 		out := receiptPage(t, at, tc.mark, tc.query, tc.active, tc.active)
-		if strings.Contains(out, "/static/reload.js") || strings.Contains(out, "is refreshing this pull request") {
+		if strings.Contains(out, watchingTag) || strings.Contains(out, "is refreshing this pull request") {
 			t.Errorf("%s: the thread watches the refresh", name)
 		}
 	}
@@ -207,7 +207,7 @@ func TestSubmittedReceiptNoScriptReload(t *testing.T) {
 	// The reload asks the backend, which says the refresh ended though gofer had
 	// not seen it end: neither the link nor the watcher.
 	checked := url.Values{"id": {draftItemID}, "receipt": {"a"}, "at": {receipt.Get("at")}, refreshCheck: {"1"}}
-	if out := receiptPage(t, at, worklist.SubmittedApproved, checked, true, false); strings.Contains(out, "is refreshing this pull request") || strings.Contains(out, "/static/reload.js") {
+	if out := receiptPage(t, at, worklist.SubmittedApproved, checked, true, false); strings.Contains(out, "is refreshing this pull request") || strings.Contains(out, watchingTag) {
 		t.Fatal("the no-script reload still offers a reload once the backend says the refresh ended")
 	}
 }
