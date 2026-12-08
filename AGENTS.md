@@ -1443,10 +1443,28 @@ Wired on the web-tier side; they define what a runtime must respect:
 - Draft review comments (ADR 0010): at the bottom of a pull request's thread with an
   answered exchange (`WorkItem.HasDiscussion`: a review, or a Discuss question
   answered; no review request needed, except to draft an approval, which is pinned to
-  a review's revision: with no visible review the thread offers "Review this pull
-  request" even while a redraft is redundant, and a draft run's `ThreadWindow` stays the
-  newest-first window, its request naming the latest review before it with that
-  review's revision, `WorkItem.DraftBasis`; an approval needs a read holding that
+  the revision the answer recommending it read: the drafter names that assistant turn
+  (`approve_basis`, `DraftProposal.ApproveBasis`, stored as `Message.ApprovalBasis`),
+  and the run and `AppendReply` each check it is a visible review no older than the
+  latest one, or a visible Discuss answer that read the whole revision as a review does
+  (a Discuss run on a pull request takes the same settled snapshot and records
+  `Head`/`Base`/`Diff`), and that its revision is the draft's, never whichever answer
+  landed last (a later turn about CI may have read a diff the recommendation did not);
+  the drafter is shown each turn's id, marked "current" where it may back this
+  draft's approval (`WorkItem.ApprovalBases`, `DraftInput.Current`); a drafter that
+  names none gets no approval (the run never picks one; only `AppendReply`, for a
+  runtime that never named one, falls back to the latest review,
+  `WorkItem.ApprovalBasis`); the drafter names the recommendation whether or not it
+  approves (a decline over an outdated one names it too), and a named answer is kept
+  on the reply even when it read another revision, and `ReviewOutdated` judges the
+  draft by it, resolved as `ApprovalBasis` resolves it now (one the owner hid since
+  counts for nothing, and the latest assessment decides), so the thread offers the
+  review of the current revision the reply asks for; the citable answers are found
+  in one pass (`eligibleBases`), never a scan per answer: with no visible review the
+  thread offers "Review this pull request" even while a redraft is redundant, and a
+  draft run's `ThreadWindow` stays the newest-first window, its request naming the
+  latest such answer before it with its revision (`WorkItem.approvalBasisBefore`,
+  `WorkItem.DraftBasis`: whether any exists, and the stale revision reported first); an approval needs a read holding that
   review and every visible turn before the request (an owner's hold placed before the
   review was asked for is not lifted by asking for one), which the run and the store both
   check, the store on the read it serves, and only while no earlier turn was hidden or
@@ -1487,12 +1505,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   `worklist.ApprovalCommands`, `/lgtm` and `/approve` on lines of their own, a flag
   apart from the summary so its bound never cuts them, offered as its own checkbox
   and joined by `worklist.ReviewBody`; an approval stands only on a draft pinned to
-  the revision the latest visible review read, head, base and whole-diff digest,
-  `WorkItem.Reviewed` over the `Message.Head`/`Base`/`Diff` a review records from
-  one settled snapshot that is also what its model is shown (`github.PullDiff`,
+  the revision its named basis read, head, base and whole-diff digest,
+  `WorkItem.Reviewed` over the `Message.Head`/`Base`/`Diff` a review or Discuss
+  answer records from one settled snapshot that is also what its model is shown (`github.PullDiff`,
   settled on head, base branch, base commit and file count, re-read while the base
   moves; a reconnect at the final read discards the answer; no
-  digest if the pull request moved while the model worked, or for a diff
+  digest if the pull request moved while the model worked (head or base branch; a
+  moved base commit re-reads the diff, which must keep its digest), or for a diff
   `PullDiff.Unverifiable` names: cut, unsettled, or a binary change with no patch;
   `github.DiffDigest`, matched by `ghcomment.DiffDigest`, which `PendingReview`
   checks against every file, read 100 a page to `changed_files` as the workload

@@ -36,8 +36,10 @@ review's text is written by a model, so this feature needs that rule amended.
    counts for nothing, as for an approval) it also offers "Review this pull request"
    right there (`webui.ReviewAgain`), as an option when drafting already works, and
    even while a redraft would only repeat the offered draft: comments need no review,
-   but an approval is pinned to the revision a review read, so a draft from a
-   discussion alone withholds an approval and says a review is needed for it. A draft
+   but an approval is pinned to the revision a review read, or a later Discuss answer
+   that read the whole revision as a review does, so a draft from a discussion whose
+   answers recorded no whole revision withholds an approval and says a review (or a
+   Discuss answer about the current revision) is needed for it. A draft
    run's read is the ordinary newest-first window: a review kept out of order would
    push out a later word that disagrees with it. The request names the latest review
    before it and carries the revision that review recorded (`WorkItem.DraftBasis`),
@@ -245,8 +247,12 @@ the base branch, and the digest of the whole diff GitHub shows
 (`worklist.Revision`; `github.DiffDigest`: SHA-256 over the files sorted by path, one
 line each of path, previous path, status, blob SHA and the patch's SHA-256). Every
 converse reply on a pull request records the head and base it read (`Message.Head`
-and `Base`, kept only as a valid pair), and a review also records the digest of the
-whole diff (`Message.Diff`). A review reads one settled snapshot first
+and `Base`, kept only as a valid pair), and a review or a Discuss answer also records
+the digest of the whole diff (`Message.Diff`). A Discuss answer to "is this good to
+go?" assesses the revision as a review does, and when the owner has asked for one
+there is no reason to make them ask again in a review request's words: the drafter
+judges whether it recommends approving, told each answer's id and the revision it
+read. A run of either reads one settled snapshot first
 (`github.PullDiff`: the pull request, every file, then the pull request again, settled
 only when the second read names the same comparison: head, base branch, base commit
 and file count; a stacked dependency merged in between moves the base commit while
@@ -254,20 +260,55 @@ leaving the rest alone, so the whole read is tried again, up to three times, and
 unrelated advance of the base still settles) and shows the model that snapshot's head
 and file list, so what the model is told it reviews and what gofer records are the
 same read. The model's tools read GitHub live, so after it answers the run reads the
-pull request once more: if the head or base moved while it worked, the review vouches
-for no diff, and if that read finds the access gone, the turn gets the reconnect
+pull request once more: if the head or base branch moved while it worked, the answer
+vouches for no diff; if only the base commit moved, which any advance of the base
+does, it reads the diff again, and the digest stands only if the diff still has it (a
+stacked dependency merged meanwhile changes it); and if that read finds the access gone, the turn gets the reconnect
 notice, never a saved review. A diff gofer cannot identify has no digest either
 (`PullDiff.Unverifiable`): a list not read whole, a snapshot that did not settle, or a
 file other than a new one that GitHub shows no patch for (a binary change), since its
 entry names only the head blob and a merge base that moved under it would leave the
-digest unchanged. `WorkItem.ReviewedRevision` is the revision the latest visible review
-read (the visible answer to a visible review request that landed last). An approval
-stands only on a draft pinned to exactly that revision, read whole
-(`WorkItem.Reviewed`): `AppendReply` clears the flag otherwise, whatever the run sent.
+digest unchanged. An approval rests on the answer that recommends it, which the
+drafter names (`approve_basis`; `Message.ApprovalBasis` on the draft's reply), not on
+whichever answer landed last: a review's LGTM of an older diff, followed by a
+Discuss answer about CI that read the new one (a stacked dependency merged between,
+same head and base), must not lend the CI answer's digest to the LGTM, and the
+drafter, shown only heads and bases, cannot tell those diffs apart.
+`WorkItem.ApprovalBasis` accepts a named answer only if it is a visible review no
+older than the latest review before the request (an earlier LGTM never outranks a
+later review), or a later visible Discuss answer that recorded a digest. The
+drafter is shown which answers those are for this draft's diff (marked "current",
+`WorkItem.ApprovalBases`), so following its instructions never earns a refusal it
+could not foresee. It names the recommendation whether or not it approves: when only
+an outdated answer recommends approving it declines and still names it, so the reply
+can say a review of this revision is needed, and naming an answer never approves
+anything by itself. A drafter that
+names none gets no approval: the run never picks an answer for it, since the latest
+review may have read the diff without recommending it. Only `AppendReply`, for a
+reply from a runtime that never named one, falls back to the latest review, as
+before drafters named one. The named answer is kept on the reply even when it read
+another revision (`Message.ApprovalBasis`), and `WorkItem.ReviewOutdated` judges the
+draft by it, so "Review the current revision" follows what the reply asked for,
+whatever later answer about something else recorded the current diff. It resolves
+the name as `ApprovalBasis` does at that moment: an answer the owner hid since
+vouches for nothing, and the latest visible assessment decides instead. A Discuss answer
+without a digest (from before Discuss recorded one, or one the pull request moved
+under) backs nothing. An approval stands only on a draft pinned to exactly the
+revision that answer read, whole: the run checks it, and `AppendReply` checks it
+again, clearing the flag otherwise whatever the run sent
+(`worklist.NoApprovalUnnamed` for a name that is no eligible answer). The thread's
+"latest" basis (`WorkItem.ReviewedRevision`, `approvalBasisBefore`: the latest review,
+or a later Discuss answer with a digest) decides only what a draft's read names for
+reporting a stale revision, and what `ReviewOutdated` compares when a draft named no
+answer. What gofer checks is that the answer recorded the current diff: the thread
+says so in those words. Whether its model looked at the changed lines (a review, like
+a Discuss answer, is shown the head and file list, with tools for the rest) is a
+separate question, left to a follow-up for both.
 A push changes the head, a retarget the base, and a related change merged into the
 base (a stacked pull request's dependency) changes the diff while leaving both alone;
 an unrelated advance of the base changes none of them, since the merge base stays put.
-The drafter is told the head and base, and the revision each assistant turn read.
+The drafter is told the head and base, and each assistant turn's id and the revision
+it read.
 
 An approving draft carries the diff digest it approves (`DraftReview.Diff`; without a
 valid one it approves nothing). When the owner keeps the approval, the web tier sends

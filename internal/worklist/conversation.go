@@ -192,8 +192,16 @@ type Message struct {
 	// request whose dependency merged into its base (a new diff, same head and base
 	// name) no longer counts as reviewed. Empty when the run did not read the diff
 	// whole.
-	Diff string    `json:"diff,omitempty"`
-	At   time.Time `json:"at"`
+	Diff string `json:"diff,omitempty"`
+	// ApprovalBasis is, on an agent turn answering a draft-review request, the key of
+	// the answer the drafter named as recommending approval (WorkItem.ApprovalBasis):
+	// what a standing approval rests on, or, when that answer read another revision,
+	// what makes the thread offer a review of the current revision (ReviewOutdated).
+	// AppendReply keeps it only when it names an eligible answer; empty on every
+	// other turn, and on drafts stored before drafters named one (the latest review
+	// then).
+	ApprovalBasis string    `json:"approval_basis,omitempty"`
+	At            time.Time `json:"at"`
 }
 
 // ParseVerdict extracts the leading verdict token the consensus synthesis is asked to
@@ -492,8 +500,11 @@ func (w WorkItem) latestReview() int { return w.latestReviewBefore(len(w.Thread)
 // before end (a visible review request answered by a visible reply, both before
 // end), or -1: the review a draft requested at end read, whatever landed after the
 // request. One pass over the thread.
-func (w WorkItem) latestReviewBefore(end int) int {
-	replies := w.replies()
+func (w WorkItem) latestReviewBefore(end int) int { return w.latestReviewWith(w.replies(), end) }
+
+// latestReviewWith is latestReviewBefore over replies (WorkItem.replies), built once
+// by a caller that needs it for more.
+func (w WorkItem) latestReviewWith(replies map[string]int, end int) int {
 	latest := -1
 	for i := 0; i < end && i < len(w.Thread); i++ {
 		m := w.Thread[i]
@@ -507,11 +518,119 @@ func (w WorkItem) latestReviewBefore(end int) int {
 	return latest
 }
 
-// ReviewedRevision returns the pull request revision the latest review read
-// (latestReview): the zero Revision when there is no such review, or when that
+// approvalBasisBefore returns the position of the answer an approval drafted at end
+// rests on, among the turns before end: the latest review (latestReviewBefore), or a
+// later visible answer to a visible Discuss question (a user turn of no kind) that
+// read the whole revision as a review reads it (Head and Diff recorded: one settled
+// snapshot, unmoved while the model worked), whichever landed last; -1 when there is
+// neither. A Discuss answer is an assessment like a review when the owner asked for
+// one ("is this good to go?"): what decides whether it recommends approving is the
+// drafter, told the revision each answer read, and the store holds the approval to
+// the revision that answer recorded, as it holds a review's. A Discuss answer that
+// recorded no digest (a run from before Discuss recorded one, or a pull request that
+// moved while it worked) vouches for nothing and never displaces a review. One pass.
+func (w WorkItem) approvalBasisBefore(end int) int {
+	replies := w.replies()
+	latest := -1
+	for i := 0; i < end && i < len(w.Thread); i++ {
+		m := w.Thread[i]
+		if m.Role != RoleUser || m.Hidden || (m.Kind != KindReviewRequest && m.Kind != "") {
+			continue
+		}
+		j, ok := replies[w.TurnKey(i)]
+		if !ok || j >= end || w.Thread[j].Hidden {
+			continue
+		}
+		if m.Kind == "" && (w.Thread[j].Head == "" || w.Thread[j].Diff == "") {
+			continue
+		}
+		latest = max(latest, j)
+	}
+	return latest
+}
+
+// eligibleBasis reports whether the agent turn at j may back an approval drafted by
+// the request at at (eligibleBases).
+func (w WorkItem) eligibleBasis(j, at int) bool { return slices.Contains(w.eligibleBases(at), j) }
+
+// eligibleBases returns the positions of the agent turns that may back an approval
+// drafted by the request at at: each a visible answer (no notice) before the request
+// to a visible review request, or to a visible Discuss question when the answer read
+// the whole revision (Head and Diff recorded), and no older than the latest review
+// before the request (latestReviewBefore), so an earlier assessment never outranks a
+// later review that disagrees with it. One pass over the thread, whatever its length:
+// the replies are mapped once, and each answer is found from its question.
+func (w WorkItem) eligibleBases(at int) []int {
+	at = min(at, len(w.Thread))
+	replies := w.replies()
+	latest := w.latestReviewWith(replies, at)
+	var out []int
+	for q := 0; q < at; q++ {
+		m := w.Thread[q]
+		if m.Role != RoleUser || m.Hidden || (m.Kind != KindReviewRequest && m.Kind != "") {
+			continue
+		}
+		j, ok := replies[w.TurnKey(q)]
+		if !ok || j <= q || j >= at || j < latest || w.Thread[j].Hidden {
+			continue
+		}
+		if m.Kind == "" && (w.Thread[j].Head == "" || w.Thread[j].Diff == "") {
+			continue
+		}
+		out = append(out, j)
+	}
+	return out
+}
+
+// ApprovalBasis resolves the answer an approval drafted by the request at at rests
+// on, and the revision it read. key is the turn the drafter named as the assessment
+// that recommends approving (DraftProposal.ApproveBasis, Message.ApprovalBasis): the
+// approval rests on that answer alone, never on a later one about something else
+// that happened to read the current diff, and it must be eligible (eligibleBasis).
+// With no key (a run from before drafters named one) it is the latest review before
+// the request, as it always was: a Discuss answer backs an approval only when named.
+// ok is false when key names no eligible answer, or with no key there is no review.
+func (w WorkItem) ApprovalBasis(key string, at int) (pos int, read Revision, ok bool) {
+	j := -1
+	if key == "" {
+		j = w.latestReviewBefore(at)
+	} else if i, found := w.TurnIndex(key); found && w.eligibleBasis(i, at) {
+		j = i
+	}
+	if j < 0 {
+		return -1, Revision{}, false
+	}
+	return j, w.Thread[j].revision(), true
+}
+
+// ApprovalBases returns the keys of the answers an approval drafted by the request at
+// at, of revision rev, may rest on: eligible (eligibleBasis) and recorded exactly
+// rev. The drafter is told which they are (DraftInput.Current). One pass
+// (eligibleBases).
+func (w WorkItem) ApprovalBases(at int, rev Revision) map[string]bool {
+	out := map[string]bool{}
+	for _, j := range w.eligibleBases(at) {
+		if w.Thread[j].revision().Covers(rev) {
+			out[w.TurnKey(j)] = true
+		}
+	}
+	return out
+}
+
+// Covers reports whether an answer that recorded r read exactly rev, whole
+// (Reviewed): the same head, base and diff digest.
+func (r Revision) Covers(rev Revision) bool { return reviewedAs(r, rev) }
+
+// approvalBasis is the answer an approval drafted now would rest on
+// (approvalBasisBefore the end of the thread), or -1.
+func (w WorkItem) approvalBasis() int { return w.approvalBasisBefore(len(w.Thread)) }
+
+// ReviewedRevision returns the pull request revision the answer an approval rests on
+// read (approvalBasis: the latest review, or a later Discuss answer that read the
+// whole revision): the zero Revision when there is no such answer, or when that
 // answer recorded none. An approval drafted from the conversation approves that
 // revision, and nothing else.
-func (w WorkItem) ReviewedRevision() Revision { return w.revisionAt(w.latestReview()) }
+func (w WorkItem) ReviewedRevision() Revision { return w.revisionAt(w.approvalBasis()) }
 
 // revisionAt is the revision recorded on the turn at j, or the zero Revision for -1.
 func (w WorkItem) revisionAt(j int) Revision {
@@ -660,12 +779,29 @@ func (w WorkItem) reviewOutdatedAt() int {
 		if w.Thread[i].Hidden || !ok || w.Thread[j].Hidden || w.Thread[j].Head == "" {
 			return -1
 		}
-		latest := w.latestReview()
-		if latest < 0 || latest > i || w.Thread[latest].revision() == w.Thread[j].revision() {
-			// No review to be out of date; one that landed after the draft was asked
-			// for, so the draft is what is stale (it read the pull request before that
-			// review, and drafting again is the way forward); or the same revision.
+		latest := w.approvalBasis()
+		if latest > i {
+			// An assessment landed after the draft was asked for, so the draft is what
+			// is stale (it read the pull request before that answer, and drafting again
+			// is the way forward).
 			return -1
+		}
+		// The draft is judged against the answer its drafter named as recommending
+		// approval (Message.ApprovalBasis), kept even when it read another revision,
+		// and even when the drafter declined to approve: then the reply asked for a
+		// review of the current revision, whatever later answer about something else
+		// read the current diff. The name is resolved as the store resolves it now
+		// (ApprovalBasis): one the owner hid since, or that no longer qualifies, says
+		// nothing. With none named, or none that still qualifies, the latest
+		// assessment.
+		b := latest
+		if key := w.Thread[j].ApprovalBasis; key != "" {
+			if k, _, ok := w.ApprovalBasis(key, i); ok {
+				b = k
+			}
+		}
+		if b < 0 || w.Thread[b].revision() == w.Thread[j].revision() {
+			return -1 // nothing to be out of date, or the same revision
 		}
 		return j
 	}

@@ -3,6 +3,7 @@ package worklist
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -484,6 +485,270 @@ func TestAppendReplyApprovalJudgedByTheReviewBeforeTheRequest(t *testing.T) {
 	}
 	if m.Omitted {
 		t.Error("a read's Omitted mark was stored")
+	}
+}
+
+// An approval rests on the latest review, or on a later Discuss answer that read the
+// whole revision as a review reads it (head, base and diff digest): the owner asked
+// "is this good to go?" and the answer assessed the revision. A Discuss answer that
+// recorded no digest vouches for nothing and never displaces a review; a later
+// review displaces a Discuss answer; and the store, the run's read and
+// ReviewOutdated all judge by the same answer.
+func TestApprovalRestsOnADiscussAnswerThatReadTheWholeRevision(t *testing.T) {
+	const older = "fedcba9876543210fedcba9876543210fedcba98"
+	approving := func() *DraftReview {
+		d := pinned("")
+		d.Approve, d.Diff = true, testDiff
+		return d
+	}
+	cases := []struct {
+		name   string
+		thread []Message
+		want   string // the head ReviewedRevision names
+		keeps  bool   // the store keeps the approval of testCommit
+	}{
+		{"discussion only, whole revision", []Message{
+			{ID: "q", Role: RoleUser, Content: "good to go?"},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main", Diff: testDiff},
+		}, testCommit, true},
+		{"discussion only, no digest", []Message{
+			{ID: "q", Role: RoleUser, Content: "good to go?"},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main"},
+		}, "", false},
+		{"discussion after an older review", []Message{
+			{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "changes needed", Head: older, Base: "main", Diff: testDiff},
+			{ID: "q2", Role: RoleUser, Content: "good to go now?"},
+			{ID: "r2", ReplyTo: "q2", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main", Diff: testDiff},
+		}, testCommit, true},
+		{"digestless discussion after a review", []Message{
+			{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: testDiff},
+			{ID: "q2", Role: RoleUser, Content: "anything else?"},
+			{ID: "r2", ReplyTo: "q2", Role: RoleAgent, Content: "no", Head: older, Base: "main"},
+		}, testCommit, true},
+		{"review after a discussion", []Message{
+			{ID: "q", Role: RoleUser, Content: "good to go?"},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main", Diff: testDiff},
+			{ID: "q2", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			{ID: "r2", ReplyTo: "q2", Role: RoleAgent, Content: "LGTM", Head: older, Base: "main", Diff: testDiff},
+		}, older, false},
+		{"hidden discussion", []Message{
+			{ID: "q", Role: RoleUser, Content: "good to go?", Hidden: true},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main", Diff: testDiff},
+		}, "", false},
+		{"a draft's own revision is no basis", []Message{
+			{ID: "q", Role: RoleUser, Content: "good to go?"},
+			{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main"},
+			{ID: "d0", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+			{ID: "a0", ReplyTo: "d0", Role: RoleAgent, Content: "nothing", Head: testCommit, Base: "main", Diff: testDiff},
+		}, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			item := draftPR(tc.thread...)
+			if got := item.ReviewedRevision().Head; got != tc.want {
+				t.Errorf("ReviewedRevision = %q, want %q", got, tc.want)
+			}
+			item.Thread = append(item.Thread, Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true})
+			// The run's read names the same answer, with its revision.
+			win := ThreadWindow(item, "d", MaxItemBytes)
+			k, _ := win.TurnIndex("d")
+			if b := win.DraftBasis(k); b.Review != (tc.want != "") || b.Revision.Head != tc.want || (tc.want != "" && !b.Read) {
+				t.Errorf("DraftBasis = %+v", b)
+			}
+			// The drafter names the latest answer, as the run does when it recommends.
+			basis := ""
+			if j := item.approvalBasisBefore(len(item.Thread) - 1); j >= 0 {
+				basis = item.TurnKey(j)
+			}
+			if _, err := AppendReply(&item, "d", Message{ID: "a", Content: "approve", Draft: approving(), Head: testCommit, Base: "main", Diff: testDiff, ApprovalBasis: basis}); err != nil {
+				t.Fatal(err)
+			}
+			d := item.Thread[len(item.Thread)-1].Draft
+			if kept := d != nil && d.Approve; kept != tc.keeps {
+				t.Errorf("approval kept = %v, want %v (%+v)", kept, tc.keeps, d)
+			}
+			// The draft read testCommit: the basis is outdated exactly when it read
+			// another revision.
+			if got, want := item.ReviewOutdated(), tc.want != "" && tc.want != testCommit; got != want {
+				t.Errorf("ReviewOutdated = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// The store holds an approval to the answer the run named as recommending it, not
+// to whichever answer landed last: a review's LGTM of an older diff (a stacked
+// dependency merged since, same head and base) followed by a Discuss answer about
+// CI that read the new diff approves nothing when the review is named, or when
+// nothing is named (the latest review then). A name that is no eligible answer (a
+// question, a hidden answer, a review older than the latest) is refused as such.
+func TestAppendReplyApprovalRestsOnTheNamedAnswer(t *testing.T) {
+	oldDiff := PatchDigest("the diff before the dependency merged")
+	build := func() WorkItem {
+		return draftPR(
+			Message{ID: "q0", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			Message{ID: "r0", ReplyTo: "q0", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: testDiff},
+			Message{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			Message{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: oldDiff},
+			Message{ID: "ci", Role: RoleUser, Content: "Is CI green?"},
+			Message{ID: "cia", ReplyTo: "ci", Role: RoleAgent, Content: "Yes.", Head: testCommit, Base: "main", Diff: testDiff},
+			Message{ID: "x", Role: RoleUser, Content: "and this?"},
+			Message{ID: "xa", ReplyTo: "x", Role: RoleAgent, Content: "fine", Head: testCommit, Base: "main", Diff: testDiff, Hidden: true},
+			Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+		)
+	}
+	for basis, want := range map[string]string{
+		"r":   "latest review did not read",
+		"":    "latest review did not read",
+		"r0":  "could not tie the approval",
+		"ci":  "could not tie the approval",
+		"xa":  "could not tie the approval",
+		"cia": "",
+	} {
+		item := build()
+		d := pinned("")
+		d.Approve, d.Diff = true, testDiff
+		if _, err := AppendReply(&item, "d", Message{ID: "a", Content: ApprovalLead, Draft: d, ApprovalBasis: basis}); err != nil {
+			t.Fatal(err)
+		}
+		m := item.Thread[len(item.Thread)-1]
+		switch {
+		case want == "" && (m.Draft == nil || !m.Draft.Approve || m.ApprovalBasis != basis):
+			t.Errorf("basis %q: approval withheld: %+v (basis %q)\n%s", basis, m.Draft, m.ApprovalBasis, m.Content)
+		case want != "" && (m.Draft != nil || !strings.Contains(m.Content, want)):
+			t.Errorf("basis %q: %+v (basis %q)\n%s", basis, m.Draft, m.ApprovalBasis, m.Content)
+		case want != "" && m.ApprovalBasis != map[string]string{"r": "r"}[basis]:
+			// A named eligible answer is kept even when stale; nothing else is.
+			t.Errorf("basis %q: %+v (basis %q)\n%s", basis, m.Draft, m.ApprovalBasis, m.Content)
+		}
+	}
+	// A basis on a reply that approves nothing, or to another turn, is not stored.
+	item := build()
+	item.Thread = append(item.Thread, Message{ID: "y", Role: RoleUser, Content: "one more?"})
+	if _, err := AppendReply(&item, "y", Message{ID: "b", Content: "ok", ApprovalBasis: "cia"}); err != nil {
+		t.Fatal(err)
+	}
+	if m := item.Thread[len(item.Thread)-1]; m.ID != "b" || m.ApprovalBasis != "" {
+		t.Errorf("a basis was stored on a reply that approves nothing: %+v", m)
+	}
+}
+
+// Two reviews that both approve the same diff: only the later may back an approval
+// (an earlier review never outranks a later one), and the drafter is told so
+// (ApprovalBases), so following the prompt never earns "No approval drafted". A
+// Discuss answer after them that recorded the diff may too; one that recorded
+// another diff, or none, may not.
+func TestApprovalBasesAreTheEligibleAnswersOfTheDraftsDiff(t *testing.T) {
+	item := draftPR(
+		Message{ID: "q1", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+		Message{ID: "r1", ReplyTo: "q1", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: testDiff},
+		Message{ID: "q2", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+		Message{ID: "r2", ReplyTo: "q2", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: testDiff},
+		Message{ID: "g", Role: RoleUser, Content: "good to go?"},
+		Message{ID: "ga", ReplyTo: "g", Role: RoleAgent, Content: "yes", Head: testCommit, Base: "main", Diff: testDiff},
+		Message{ID: "o", Role: RoleUser, Content: "and the old diff?"},
+		Message{ID: "oa", ReplyTo: "o", Role: RoleAgent, Content: "fine", Head: testCommit, Base: "main", Diff: PatchDigest("another diff")},
+		Message{ID: "n", Role: RoleUser, Content: "and CI?"},
+		Message{ID: "na", ReplyTo: "n", Role: RoleAgent, Content: "green", Head: testCommit, Base: "main"},
+		Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+	)
+	got := item.ApprovalBases(len(item.Thread)-1, Revision{testCommit, "main", testDiff})
+	if len(got) != 2 || !got["r2"] || !got["ga"] {
+		t.Errorf("ApprovalBases = %v, want r2 and ga", got)
+	}
+}
+
+// The draft's reply keeps the answer its drafter named when that answer read another
+// revision, and the thread offers the review of the current revision the reply asks
+// for, even when a later answer about something else (CI) read the current diff. A
+// reply naming the current answer, or naming none, offers nothing.
+func TestReviewOutdatedFollowsTheNamedRecommendation(t *testing.T) {
+	oldDiff := PatchDigest("the diff before the dependency merged")
+	build := func(named string) WorkItem {
+		return draftPR(
+			Message{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+			Message{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: oldDiff},
+			Message{ID: "ci", Role: RoleUser, Content: "Is CI green?"},
+			Message{ID: "cia", ReplyTo: "ci", Role: RoleAgent, Content: "Yes.", Head: testCommit, Base: "main", Diff: testDiff},
+			Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+			Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "No approval drafted.", Head: testCommit, Base: "main", Diff: testDiff, ApprovalBasis: named},
+		)
+	}
+	for named, want := range map[string]bool{"r": true, "cia": false, "": false} {
+		if got := build(named).ReviewOutdated(); got != want {
+			t.Errorf("named %q: ReviewOutdated = %v, want %v", named, got, want)
+		}
+	}
+}
+
+// A recommendation the drafter named is resolved as the store resolves it now: once
+// the owner hides it, it says nothing, and the draft is judged against the latest
+// assessment still visible, here a review of an older diff, so the thread offers a
+// review of the current revision.
+func TestReviewOutdatedIgnoresAHiddenRecommendation(t *testing.T) {
+	item := draftPR(
+		Message{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+		Message{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: PatchDigest("an older diff")},
+		Message{ID: "g", Role: RoleUser, Content: "good to go?"},
+		Message{ID: "ga", ReplyTo: "g", Role: RoleAgent, Content: "Yes.", Head: testCommit, Base: "main", Diff: testDiff},
+		Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+		Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "Drafted.", Head: testCommit, Base: "main", Diff: testDiff, ApprovalBasis: "ga"},
+	)
+	if item.ReviewOutdated() {
+		t.Fatal("fixture: the named recommendation read the current diff")
+	}
+	item.SetHidden(3, true)
+	if !item.ReviewOutdated() {
+		t.Error("a hidden recommendation still vouches for the current revision")
+	}
+}
+
+// A draft that declines to approve still keeps the recommendation its drafter named
+// when that read an older revision: the reply explains the decline, and the thread
+// offers the review of the current revision it asks for.
+func TestAppendReplyKeepsTheRecommendationOfADecline(t *testing.T) {
+	item := draftPR(
+		Message{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+		Message{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: PatchDigest("an older diff")},
+		Message{ID: "ci", Role: RoleUser, Content: "Is CI green?"},
+		Message{ID: "cia", ReplyTo: "ci", Role: RoleAgent, Content: "Yes.", Head: testCommit, Base: "main", Diff: testDiff},
+		Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+	)
+	if _, err := AppendReply(&item, "d", Message{ID: "a", Content: "Nothing to draft.", Head: testCommit, Base: "main", Diff: testDiff, ApprovalBasis: "r"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := item.Thread[len(item.Thread)-1].ApprovalBasis; got != "r" {
+		t.Errorf("ApprovalBasis = %q, want the declined recommendation r", got)
+	}
+	if !item.ReviewOutdated() {
+		t.Error("the thread does not offer a review of the current revision")
+	}
+}
+
+// Marking the citable answers is one pass over the thread: doubling a long
+// conversation roughly doubles the memory it allocates, never quadruples it.
+func TestApprovalBasesIsLinear(t *testing.T) {
+	allocs := func(pairs int) float64 {
+		var th []Message
+		for i := range pairs {
+			id := strconv.Itoa(i)
+			th = append(th,
+				Message{ID: "q" + id, Role: RoleUser, Content: "?"},
+				Message{ID: "a" + id, ReplyTo: "q" + id, Role: RoleAgent, Content: "!", Head: testCommit, Base: "main", Diff: testDiff})
+		}
+		item := draftPR(append(th, Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest})...)
+		rev := Revision{testCommit, "main", testDiff}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		item.ApprovalBases(len(item.Thread)-1, rev)
+		runtime.ReadMemStats(&after)
+		return float64(after.TotalAlloc - before.TotalAlloc)
+	}
+	small, large := allocs(512), allocs(1024)
+	if large > 3*small {
+		t.Errorf("allocated bytes grew from %.0f to %.0f when the thread doubled", small, large)
 	}
 }
 

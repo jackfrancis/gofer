@@ -26,6 +26,10 @@ const (
 type PullDiff struct {
 	HeadSHA string
 	BaseRef string
+	// BaseSHA is the base branch's commit the comparison was read against. It moves
+	// with any advance of the base, related or not: a reader that sees it moved reads
+	// the diff again before trusting the digest (Digest).
+	BaseSHA string
 	Open    bool
 	Files   []DiffFile
 	// Complete is true when every changed file was read: as many as the pull
@@ -142,14 +146,15 @@ func (c *Client) readPullRevision(ctx context.Context, token, repo string, numbe
 	return pr, nil
 }
 
-// PullRevision reads repo's pull request number's head commit and base branch now.
-func (c *Client) PullRevision(ctx context.Context, token, repo string, number int) (head, base string, err error) {
+// PullRevision reads repo's pull request number's head commit, base branch and the
+// base branch's commit now.
+func (c *Client) PullRevision(ctx context.Context, token, repo string, number int) (head, base, baseSHA string, err error) {
 	repo, err = c.gate(ctx, token, repo)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	pr, err := c.readPullRevision(ctx, token, repo, number)
-	return pr.Head.SHA, pr.Base.Ref, err
+	return pr.Head.SHA, pr.Base.Ref, pr.Base.SHA, err
 }
 
 // PullDiff reads repo's pull request number: its head commit, base branch, state and
@@ -174,7 +179,7 @@ func (c *Client) PullDiff(ctx context.Context, token, repo string, number int) (
 	}
 	var d PullDiff
 	for attempt := 1; ; attempt++ {
-		d = PullDiff{HeadSHA: pr.Head.SHA, BaseRef: pr.Base.Ref, Open: strings.EqualFold(pr.State, "open")}
+		d = PullDiff{HeadSHA: pr.Head.SHA, BaseRef: pr.Base.Ref, BaseSHA: pr.Base.SHA, Open: strings.EqualFold(pr.State, "open")}
 		for page := 1; page <= maxDiffPages && len(d.Files) < pr.ChangedFiles; page++ {
 			body, err := c.get(ctx, token, fmt.Sprintf("/repos/%s/pulls/%d/files?per_page=100&page=%d", repo, number, page))
 			if err != nil {

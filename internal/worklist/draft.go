@@ -73,6 +73,10 @@ const (
 	NoApprovalUnread  = "\n**No approval drafted.** The conversation agrees on approving, but it is longer than gofer reads at once, so some of it was not read, and a message there (a hold you placed, say) could disagree. Hide the turns you no longer need, then draft again.\n"
 	noApprovalToggled = "\n**No approval drafted.** The conversation agrees on approving, but a turn before the request was hidden or unhidden after this draft was asked for, so gofer cannot confirm the conversation the draft read. Draft again.\n"
 	noApprovalStale   = "\n**No approval drafted.** The conversation agrees on approving, but its latest review did not read the revision this draft is anchored to, so no approval can be drafted from it. Review the current revision, then draft again.\n"
+	// NoApprovalUnnamed: the drafter named no answer an approval may rest on (a
+	// visible review no older than the latest one, or a later Discuss answer that read
+	// the whole revision).
+	NoApprovalUnnamed = "\n**No approval drafted.** The conversation agrees on approving, but gofer could not tie the approval to the review, or the Discuss answer that recorded the diff it read, that recommends it, so it cannot check what the approval rests on. Ask in Discuss whether the current revision is ready, or have it reviewed, then draft again.\n"
 )
 
 // withholdApproval drops the approval from reply's draft (the whole draft, when that
@@ -920,6 +924,11 @@ type DraftInput struct {
 	// shows, which the draft is anchored to; a history turn's Head and Base are the
 	// revision it read.
 	Head, Base string
+	// Current holds the keys of the assistant turns an approval of this draft may
+	// rest on (WorkItem.ApprovalBases): eligible, and recorded exactly the diff the
+	// draft is anchored to. The drafter is shown which they are, so a recommendation
+	// it may cite is never refused for a reason it could not see.
+	Current map[string]bool
 }
 
 // DraftProposal is a ReviewDrafter's answer, before the run checks it against the
@@ -932,6 +941,14 @@ type DraftProposal struct {
 	General  []string
 	Excluded []string
 	Approve  bool
+	// ApproveBasis is the key of the assistant turn whose own assessment recommends
+	// approving (a review, or a Discuss answer about whether it is ready), named
+	// whether or not Approve is set: an approval rests on that answer's revision
+	// alone (WorkItem.ApprovalBasis), and a decline names it too, so a
+	// recommendation of an older revision tells the owner to review this one
+	// (WorkItem.ReviewOutdated). Empty means no turn recommends approving: the run
+	// then approves nothing.
+	ApproveBasis string
 }
 
 // ReviewDrafter drafts the review comments a conversation agrees on. It is

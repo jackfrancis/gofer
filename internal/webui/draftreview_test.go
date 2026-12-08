@@ -1147,7 +1147,7 @@ func TestDraftFromDiscussionWithoutReview(t *testing.T) {
 	if i < 0 || strings.Contains(page[i:strings.Index(page[i:], "</form>")+i], "disabled") {
 		t.Fatalf("drafting from a discussion is not enabled:\n%s", page)
 	}
-	for _, want := range []string{"A review is needed only to draft an approval", `name="review" value="first"`, ">Review this pull request</button>"} {
+	for _, want := range []string{"To draft an approval (/lgtm, /approve), a review or a Discuss answer recommending it must have recorded the current diff.", `name="review" value="first"`, ">Review this pull request</button>"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("thread lacks %q", want)
 		}
@@ -1186,6 +1186,53 @@ func TestDraftFromDiscussionWithoutReview(t *testing.T) {
 	}
 }
 
+// A Discuss answer that read the whole revision is what an approval rests on when
+// the thread has no review: once a draft reads a later revision it is outdated, and
+// the thread offers one review, "Review this pull request", never that and "Review
+// the current revision" side by side.
+func TestOutdatedDiscussBasisOffersOneReview(t *testing.T) {
+	const pushed = "fedcba9876543210fedcba9876543210fedcba98"
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	at := time.Now().Add(-time.Hour)
+	th := []worklist.Message{
+		{ID: "q", Role: worklist.RoleUser, Content: "Good to go?", At: at},
+		{ID: "r", ReplyTo: "q", Role: worklist.RoleAgent, Content: "Yes: /lgtm /approve.", Head: draftCommit, Base: "main", Diff: draftDiff, At: at},
+		{ID: "d", Role: worklist.RoleUser, Content: "draft", Kind: worklist.KindDraftReviewRequest, ReadRevKnown: true, At: at},
+		{ID: "a", ReplyTo: "d", Role: worklist.RoleAgent, Content: "No approval drafted.", Head: pushed, Base: "main", Diff: draftDiff, At: at},
+	}
+	h, _, _ := draftFixture(t, c, th)
+	page, _ := threadPage(t, h)
+	if !strings.Contains(page, ">Review this pull request</button>") || strings.Contains(page, `action="/items/review-again"`) && strings.Contains(page, "Review the current revision") {
+		t.Errorf("an outdated Discuss basis does not offer exactly one review:\n%s", page)
+	}
+}
+
+// A draft that withheld an approval because the review recommending it read an
+// older diff asks for a review of the current revision, and the thread offers it,
+// even though a later Discuss answer about CI recorded the current diff.
+func TestStaleNamedRecommendationOffersReviewAgain(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
+	at := time.Now().Add(-time.Hour)
+	oldDiff := worklist.PatchDigest("the diff before the dependency merged")
+	th := []worklist.Message{
+		{ID: "q", Role: worklist.RoleUser, Content: "review?", Kind: worklist.KindReviewRequest, At: at},
+		{ID: "r", ReplyTo: "q", Role: worklist.RoleAgent, Content: "LGTM", Head: draftCommit, Base: "main", Diff: oldDiff, At: at},
+		{ID: "ci", Role: worklist.RoleUser, Content: "Is CI green?", At: at},
+		{ID: "cia", ReplyTo: "ci", Role: worklist.RoleAgent, Content: "Yes.", Head: draftCommit, Base: "main", Diff: draftDiff, At: at},
+		{ID: "d", Role: worklist.RoleUser, Content: "draft", Kind: worklist.KindDraftReviewRequest, ReadRevKnown: true, At: at},
+		{ID: "a", ReplyTo: "d", Role: worklist.RoleAgent, Content: "No approval drafted.", Head: draftCommit, Base: "main", Diff: draftDiff, ApprovalBasis: "r", At: at},
+	}
+	h, _, _ := draftFixture(t, c, th)
+	if page, _ := threadPage(t, h); !strings.Contains(page, `action="/items/review-again"`) || !strings.Contains(page, "Review the current revision") {
+		t.Errorf("a stale named recommendation offers no review of the current revision:\n%s", page)
+	}
+	th[5].ApprovalBasis = "cia"
+	h, _, _ = draftFixture(t, c, th)
+	if page, _ := threadPage(t, h); strings.Contains(page, "Review the current revision") {
+		t.Errorf("a current named recommendation offers a review of the current revision")
+	}
+}
+
 // A draft from a discussion that withheld an approval tells the user to ask for a
 // review, so the thread offers one even while a redraft would only repeat that draft
 // (RedraftRedundant hides only the draft button). A review whose request or answer
@@ -1204,7 +1251,7 @@ func TestReviewOfferedBesideARedundantDraftOrAHiddenReview(t *testing.T) {
 	if strings.Contains(page, `action="/items/draft-review"`) {
 		t.Error("a redundant redraft is offered")
 	}
-	for _, want := range []string{`name="review" value="first"`, ">Review this pull request</button>", "A review is needed only to draft an approval"} {
+	for _, want := range []string{`name="review" value="first"`, ">Review this pull request</button>", "To draft an approval (/lgtm, /approve), a review or a Discuss answer recommending it must have recorded the current diff."} {
 		if !strings.Contains(page, want) {
 			t.Errorf("redundant draft: thread lacks %q", want)
 		}

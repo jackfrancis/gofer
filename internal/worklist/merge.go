@@ -617,10 +617,12 @@ func AppendReply(item *WorkItem, replyTo string, reply Message) (bool, error) {
 		if reply.Draft != nil {
 			reply.Draft.Edited = 0 // the owner's edits are the web tier's (EditDraft), never a run's
 		}
-		// An approval approves the revision the latest review before the request read
-		// (the one the draft's run judged by; a review landing after the request is
-		// not), so it stands only on a draft pinned to that head, base and diff; only
-		// if no turn before the request was hidden or unhidden since it was saved, so
+		// An approval approves the revision the answer it rests on read: the one the
+		// drafter named (Message.ApprovalBasis: a review no older than the latest
+		// before the request, or a later Discuss answer that read the whole revision),
+		// or with none named the latest review before the request (ApprovalBasis; an
+		// answer landing after the request never counts), so it stands only on a
+		// draft pinned to that head, base and diff; only if no turn before the request was hidden or unhidden since it was saved, so
 		// the read the store can rebuild now is the one the run got (toggledSince:
 		// the store keeps no copy of a read); and only if that read held that review
 		// and every visible turn before the request (DraftBasis.Read). Each is judged
@@ -630,8 +632,11 @@ func AppendReply(item *WorkItem, replyTo string, reply Message) (bool, error) {
 		// (withholdApproval), and keeps the comments.
 		if proposed {
 			d := reply.Draft
+			_, read, named := item.ApprovalBasis(reply.ApprovalBasis, i)
 			switch {
-			case d == nil || !d.Approve || !reviewedAs(item.revisionAt(item.latestReviewBefore(i)), Revision{d.Commit, d.BaseRef, d.Diff}):
+			case d != nil && d.Approve && reply.ApprovalBasis != "" && !named:
+				withholdApproval(&reply, NoApprovalUnnamed)
+			case d == nil || !d.Approve || !named || !read.Covers(Revision{d.Commit, d.BaseRef, d.Diff}):
 				withholdApproval(&reply, noApprovalStale)
 			case item.toggledSince(i):
 				withholdApproval(&reply, noApprovalToggled)
@@ -639,8 +644,16 @@ func AppendReply(item *WorkItem, replyTo string, reply Message) (bool, error) {
 				withholdApproval(&reply, NoApprovalUnread)
 			}
 		}
+		// The named answer is kept whether or not the approval stood, but only as an
+		// eligible answer, canonical: one that read another revision is how the thread
+		// knows the reply asks for a review of the current revision (ReviewOutdated).
+		if j, _, ok := item.ApprovalBasis(reply.ApprovalBasis, i); ok && reply.ApprovalBasis != "" {
+			reply.ApprovalBasis = item.TurnKey(j)
+		} else {
+			reply.ApprovalBasis = ""
+		}
 	} else {
-		reply.Draft = nil
+		reply.Draft, reply.ApprovalBasis = nil, ""
 	}
 	if reply.ID == "" {
 		reply.ID = NewMessageID()
