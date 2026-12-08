@@ -3,6 +3,7 @@ package worklist
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -679,6 +680,75 @@ func TestReviewOutdatedFollowsTheNamedRecommendation(t *testing.T) {
 		if got := build(named).ReviewOutdated(); got != want {
 			t.Errorf("named %q: ReviewOutdated = %v, want %v", named, got, want)
 		}
+	}
+}
+
+// A recommendation the drafter named is resolved as the store resolves it now: once
+// the owner hides it, it says nothing, and the draft is judged against the latest
+// assessment still visible, here a review of an older diff, so the thread offers a
+// review of the current revision.
+func TestReviewOutdatedIgnoresAHiddenRecommendation(t *testing.T) {
+	item := draftPR(
+		Message{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+		Message{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: PatchDigest("an older diff")},
+		Message{ID: "g", Role: RoleUser, Content: "good to go?"},
+		Message{ID: "ga", ReplyTo: "g", Role: RoleAgent, Content: "Yes.", Head: testCommit, Base: "main", Diff: testDiff},
+		Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+		Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "Drafted.", Head: testCommit, Base: "main", Diff: testDiff, ApprovalBasis: "ga"},
+	)
+	if item.ReviewOutdated() {
+		t.Fatal("fixture: the named recommendation read the current diff")
+	}
+	item.SetHidden(3, true)
+	if !item.ReviewOutdated() {
+		t.Error("a hidden recommendation still vouches for the current revision")
+	}
+}
+
+// A draft that declines to approve still keeps the recommendation its drafter named
+// when that read an older revision: the reply explains the decline, and the thread
+// offers the review of the current revision it asks for.
+func TestAppendReplyKeepsTheRecommendationOfADecline(t *testing.T) {
+	item := draftPR(
+		Message{ID: "q", Role: RoleUser, Content: "review?", Kind: KindReviewRequest},
+		Message{ID: "r", ReplyTo: "q", Role: RoleAgent, Content: "LGTM", Head: testCommit, Base: "main", Diff: PatchDigest("an older diff")},
+		Message{ID: "ci", Role: RoleUser, Content: "Is CI green?"},
+		Message{ID: "cia", ReplyTo: "ci", Role: RoleAgent, Content: "Yes.", Head: testCommit, Base: "main", Diff: testDiff},
+		Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest, ReadRevKnown: true},
+	)
+	if _, err := AppendReply(&item, "d", Message{ID: "a", Content: "Nothing to draft.", Head: testCommit, Base: "main", Diff: testDiff, ApprovalBasis: "r"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := item.Thread[len(item.Thread)-1].ApprovalBasis; got != "r" {
+		t.Errorf("ApprovalBasis = %q, want the declined recommendation r", got)
+	}
+	if !item.ReviewOutdated() {
+		t.Error("the thread does not offer a review of the current revision")
+	}
+}
+
+// Marking the citable answers is one pass over the thread: doubling a long
+// conversation roughly doubles the memory it allocates, never quadruples it.
+func TestApprovalBasesIsLinear(t *testing.T) {
+	allocs := func(pairs int) float64 {
+		var th []Message
+		for i := range pairs {
+			id := strconv.Itoa(i)
+			th = append(th,
+				Message{ID: "q" + id, Role: RoleUser, Content: "?"},
+				Message{ID: "a" + id, ReplyTo: "q" + id, Role: RoleAgent, Content: "!", Head: testCommit, Base: "main", Diff: testDiff})
+		}
+		item := draftPR(append(th, Message{ID: "d", Role: RoleUser, Content: "draft", Kind: KindDraftReviewRequest})...)
+		rev := Revision{testCommit, "main", testDiff}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		item.ApprovalBases(len(item.Thread)-1, rev)
+		runtime.ReadMemStats(&after)
+		return float64(after.TotalAlloc - before.TotalAlloc)
+	}
+	small, large := allocs(512), allocs(1024)
+	if large > 3*small {
+		t.Errorf("allocated bytes grew from %.0f to %.0f when the thread doubled", small, large)
 	}
 }
 

@@ -941,10 +941,13 @@ type DraftProposal struct {
 	General  []string
 	Excluded []string
 	Approve  bool
-	// ApproveBasis is, with Approve, the key of the assistant turn whose own
-	// assessment recommends approving (a review, or a Discuss answer about whether it
-	// is ready): the approval rests on that answer's revision alone
-	// (WorkItem.ApprovalBasis). Empty means the latest review.
+	// ApproveBasis is the key of the assistant turn whose own assessment recommends
+	// approving (a review, or a Discuss answer about whether it is ready), named
+	// whether or not Approve is set: an approval rests on that answer's revision
+	// alone (WorkItem.ApprovalBasis), and a decline names it too, so a
+	// recommendation of an older revision tells the owner to review this one
+	// (WorkItem.ReviewOutdated). Empty means no turn recommends approving: the run
+	// then approves nothing.
 	ApproveBasis string
 }
 

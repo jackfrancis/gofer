@@ -279,15 +279,19 @@ older than the latest review before the request (an earlier LGTM never outranks 
 later review), or a later visible Discuss answer that recorded a digest. The
 drafter is shown which answers those are for this draft's diff (marked "current",
 `WorkItem.ApprovalBases`), so following its instructions never earns a refusal it
-could not foresee, and when only an outdated answer recommends approving it still
-names it, so the reply can say a review of this revision is needed. A drafter that
+could not foresee. It names the recommendation whether or not it approves: when only
+an outdated answer recommends approving it declines and still names it, so the reply
+can say a review of this revision is needed, and naming an answer never approves
+anything by itself. A drafter that
 names none gets no approval: the run never picks an answer for it, since the latest
 review may have read the diff without recommending it. Only `AppendReply`, for a
 reply from a runtime that never named one, falls back to the latest review, as
 before drafters named one. The named answer is kept on the reply even when it read
 another revision (`Message.ApprovalBasis`), and `WorkItem.ReviewOutdated` judges the
 draft by it, so "Review the current revision" follows what the reply asked for,
-whatever later answer about something else recorded the current diff. A Discuss answer
+whatever later answer about something else recorded the current diff. It resolves
+the name as `ApprovalBasis` does at that moment: an answer the owner hid since
+vouches for nothing, and the latest visible assessment decides instead. A Discuss answer
 without a digest (from before Discuss recorded one, or one the pull request moved
 under) backs nothing. An approval stands only on a draft pinned to exactly the
 revision that answer read, whole: the run checks it, and `AppendReply` checks it

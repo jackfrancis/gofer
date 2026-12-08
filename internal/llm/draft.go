@@ -27,8 +27,8 @@ Draft a comment ONLY for a point the conversation agrees on:
 Approval:
 - An approval is of the pull request's head commit against its base branch, both named above the conversation. An assistant turn is marked with its id and the revision it read; a review of an earlier commit or another base does not approve this one, since what would merge changed after it.
 - Set "approve" to true only when the conversation agrees the pull request is ready to approve as it stands, and the assessment that recommends it (a review, or an assistant's answer to the user's question about whether it is ready) read this head against this base: an assessment of an earlier commit, followed only by turns about something else, does not approve this one. The reviews and assessments (or the settled outcome of their disagreement) recommend approving or merging it, no agreed point asks the author for a change before it merges, no disagreement about whether it should merge is unsettled, and the user has not said to hold it. The user's own messages decide: if the user approves it or asks to approve it, it is approved; if the user says not to, it is not.
-- When "approve" is true, set "approve_basis" to the id of the one assistant turn whose own assessment recommends approving: a review, or an answer to the user's question about whether the pull request is ready. Never name a turn about something else (CI status, a question of fact) because it read the same diff: the approval rests on what the named turn read. If no assistant turn makes that recommendation, "approve" is false. Leave "approve_basis" empty when "approve" is false.
-- An assistant turn marked "current" recorded exactly this diff and may back an approval. When several turns recommend approving, name one marked "current". When every turn recommending it is unmarked, still name the latest of them: gofer then withholds the approval and tells the user the pull request needs a review of this revision.
+- Set "approve_basis" to the id of the one assistant turn whose own assessment recommends approving (a review, or an answer to the user's question about whether the pull request is ready), whenever a turn makes that recommendation, whether or not "approve" is true: naming it never approves anything, and when "approve" is false it tells the user why no approval was drafted. Never name a turn about something else (CI status, a question of fact) because it read the same diff: an approval rests on what the named turn read. If no assistant turn recommends approving, "approve" is false and "approve_basis" is empty.
+- An assistant turn marked "current" recorded exactly this diff and may back an approval. When several turns recommend approving, name one marked "current". When every turn recommending it is unmarked, name the latest of them and set "approve" to false: gofer then tells the user the pull request needs a review of this revision.
 - Optional, non-blocking suggestions (nits) may still be drafted as comments alongside an approval; a point the author must address before merging means "approve" is false.
 - When in doubt, set "approve" to false. Never write an approval, "LGTM" or an approval command in a comment or in "general": "approve" carries it.
 
@@ -73,7 +73,8 @@ type draftDoc struct {
 	General  []string `json:"general"`
 	Excluded []string `json:"excluded"`
 	Approve  bool     `json:"approve"`
-	// ApproveBasis is the id of the assistant turn that recommends approving.
+	// ApproveBasis is the id of the assistant turn that recommends approving, set
+	// whether or not Approve is.
 	ApproveBasis string `json:"approve_basis"`
 }
 
@@ -105,9 +106,9 @@ func (d *ReviewDrafter) DraftReview(ctx context.Context, in worklist.DraftInput)
 	out.General = nonEmpty(doc.General)
 	out.Excluded = nonEmpty(doc.Excluded)
 	out.Approve = doc.Approve
-	if out.Approve {
-		out.ApproveBasis = strings.TrimSpace(doc.ApproveBasis)
-	}
+	// The recommendation is kept whether or not the drafter approves: a decline it
+	// explains (a recommendation of an older revision) still names it.
+	out.ApproveBasis = strings.TrimSpace(doc.ApproveBasis)
 	return out, nil
 }
 

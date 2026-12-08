@@ -547,6 +547,19 @@ func TestRunConverseApprovalRestsOnTheNamedAnswer(t *testing.T) {
 	if m := run(t, "r"); m.Draft != nil || !strings.Contains(m.Content, "its changes are no longer the ones that review read") || m.ApprovalBasis != "r" {
 		t.Errorf("an approval of a diff the recommendation did not read: %+v (basis %q)\n%s", m.Draft, m.ApprovalBasis, m.Content)
 	}
+	// A drafter that declines, since the recommendation it names read another
+	// revision, still names it: the reply says the review is out of date, the name is
+	// kept, and the thread offers a review of the current revision, though the CI
+	// answer read the current diff.
+	sink := &memSink{items: []worklist.WorkItem{item()}}
+	if err := Run(context.Background(), Params{JobType: JobConverse, GitHubBaseURL: draftGitHub(t, "open"), ItemID: "github:o/r#1", Turn: "d", Converser: &fakeConverser{}, Drafter: &fakeDrafter{prop: worklist.DraftProposal{ApproveBasis: "r"}}},
+		fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	th := sink.items[0].Thread
+	if m := th[len(th)-1]; m.ApprovalBasis != "r" || !strings.Contains(m.Content, "its changes are no longer the ones that review read") || !sink.items[0].ReviewOutdated() {
+		t.Errorf("a decline over an outdated recommendation: basis %q, outdated %v\n%s", m.ApprovalBasis, sink.items[0].ReviewOutdated(), m.Content)
+	}
 	// The drafter is told which answers may back this approval: the CI answer read
 	// this diff; the review read another.
 	fd := &fakeDrafter{}

@@ -106,6 +106,18 @@ func runDraftReview(ctx context.Context, p Params, sink Sink, item worklist.Work
 	// (RedraftRedundant), whichever tier stores the reply: an older one keeps no field
 	// it does not know.
 	basis := item.DraftBasis(at)
+	// The answer the drafter named as recommending approval, whether or not it
+	// approves: the approval rests on it alone, and a decline it explains (an older
+	// revision's recommendation) is kept too (Message.ApprovalBasis), so the thread
+	// offers the review of the current revision the reply asks for (ReviewOutdated).
+	// The store checks and keeps it the same way (AppendReply).
+	j, read, named := -1, worklist.Revision{}, false
+	if prop.ApproveBasis != "" {
+		j, read, named = item.ApprovalBasis(prop.ApproveBasis, at)
+	}
+	if named {
+		basisKey = item.TurnKey(j)
+	}
 	var stale *staleReview
 	switch {
 	case diff.Unverifiable() != "":
@@ -126,9 +138,13 @@ func runDraftReview(ctx context.Context, p Params, sink Sink, item worklist.Work
 		}
 		prop.Approve = false
 	case !prop.Approve:
-		// Nothing to vouch for; the reply still says when the latest assessment is out
-		// of date, so the owner knows a draft cannot approve yet.
-		if !basis.Covers(rev) {
+		// Nothing to vouch for; the reply still says when the recommendation the
+		// drafter named (else the latest assessment) is out of date, so the owner knows
+		// a draft cannot approve yet.
+		switch {
+		case named && !read.Covers(rev):
+			stale = &staleReview{reviewed: read, now: rev}
+		case !named && !basis.Covers(rev):
 			stale = &staleReview{reviewed: basis.Revision, now: rev}
 		}
 	default:
@@ -138,16 +154,7 @@ func runDraftReview(ctx context.Context, p Params, sink Sink, item worklist.Work
 		// stacked dependency merged into the base since). A drafter that names none
 		// ties the approval to nothing: the run never picks one for it (the store's
 		// latest-review fallback is for replies from runtimes that never named one).
-		// The store checks the same (AppendReply). A named answer that read another
-		// revision is kept on the reply (Message.ApprovalBasis), so the thread offers
-		// the review of the current revision the reply asks for (ReviewOutdated).
-		j, read, named := -1, worklist.Revision{}, false
-		if prop.ApproveBasis != "" {
-			j, read, named = item.ApprovalBasis(prop.ApproveBasis, at)
-		}
-		if named {
-			basisKey = item.TurnKey(j)
-		}
+		// The store checks the same (AppendReply).
 		switch {
 		case !named && !basis.Read && !basis.Covers(rev):
 			// The answer is not in the cut read, and even the latest assessment the

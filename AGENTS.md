@@ -1454,9 +1454,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   draft's approval (`WorkItem.ApprovalBases`, `DraftInput.Current`); a drafter that
   names none gets no approval (the run never picks one; only `AppendReply`, for a
   runtime that never named one, falls back to the latest review,
-  `WorkItem.ApprovalBasis`); a named answer is kept on the reply even when it read
-  another revision, and `ReviewOutdated` judges the draft by it, so the thread offers
-  the review of the current revision the reply asks for: with no visible review the
+  `WorkItem.ApprovalBasis`); the drafter names the recommendation whether or not it
+  approves (a decline over an outdated one names it too), and a named answer is kept
+  on the reply even when it read another revision, and `ReviewOutdated` judges the
+  draft by it, resolved as `ApprovalBasis` resolves it now (one the owner hid since
+  counts for nothing, and the latest assessment decides), so the thread offers the
+  review of the current revision the reply asks for; the citable answers are found
+  in one pass (`eligibleBases`), never a scan per answer: with no visible review the
   thread offers "Review this pull request" even while a redraft is redundant, and a
   draft run's `ThreadWindow` stays the newest-first window, its request naming the
   latest such answer before it with its revision (`WorkItem.approvalBasisBefore`,

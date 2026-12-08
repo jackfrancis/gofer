@@ -50,6 +50,9 @@ func TestReviewDrafter(t *testing.T) {
 	if !got.Approve || got.ApproveBasis != "r1" {
 		t.Errorf("the approval was not parsed with its basis: %v %q", got.Approve, got.ApproveBasis)
 	}
+	if !strings.Contains(draftSystem, "whether or not \"approve\" is true") {
+		t.Error("the drafter is not told to name the recommendation when it declines")
+	}
 	if len(got.General) != 1 || len(got.Excluded) != 1 {
 		t.Errorf("general %v, excluded %v", got.General, got.Excluded)
 	}
@@ -64,6 +67,23 @@ func TestReviewDrafter(t *testing.T) {
 	}
 	if strings.Contains(prompt, "hidden aside") || strings.Contains(prompt, "sign in") {
 		t.Errorf("a hidden turn or notice reached the prompt:\n%s", prompt)
+	}
+}
+
+// A drafter that declines to approve still names the recommendation it declined
+// (an outdated one), so the run can say why: the name never approves by itself.
+func TestReviewDrafterKeepsTheRecommendationOfADecline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := json.Marshal(`{"comments":[],"general":[],"excluded":[],"approve":false,"approve_basis":" r1 "}`)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":` + string(b) + `}}]}`))
+	}))
+	defer srv.Close()
+	got, err := NewReviewDrafter(Config{Endpoint: srv.URL, Model: "m", Token: "t", Client: srv.Client()}).DraftReview(context.Background(), worklist.DraftInput{Item: worklist.WorkItem{GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Approve || got.ApproveBasis != "r1" {
+		t.Errorf("approve %v, basis %q; want a decline naming r1", got.Approve, got.ApproveBasis)
 	}
 }
 
