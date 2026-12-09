@@ -29,15 +29,28 @@ func (i *Ingestor) LastRefresh(ownerID string) (whole time.Time, items map[strin
 // no refresh in flight: the owner's run is past its deadline with its outcome unknown
 // and the backend is being asked, or may still be (finalProbe; at most maxFinalReads
 // lookups). A page that shows the times and does not watch refreshes (an idle thread)
-// watches until it is false, then stops.
+// watches until it is false, then stops. A lookup outstanding past settleCutoff (a
+// backend that ignores cancellation) no longer counts, though it is still the one
+// every caller shares, so a page never watches a stalled one for good.
 func (i *Ingestor) LastRefreshSettling(ownerID string) bool {
 	key := ingestKey(ownerID)
 	now := time.Now()
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	cur := i.runs[key]
-	return cur != nil && cur.outcomeUnknown(now, key) && (cur.final != nil || cur.finalReads < maxFinalReads)
+	if cur == nil || !cur.outcomeUnknown(now, key) {
+		return false
+	}
+	if cur.final != nil {
+		return now.Before(cur.finalAt.Add(settleCutoff * i.finalProbeWait))
+	}
+	return cur.finalReads < maxFinalReads
 }
+
+// settleCutoff is how many final lookup bounds (finalProbeWait) an outstanding lookup
+// counts as settling (LastRefreshSettling): one that has not ended by then ignored
+// its context, and may never end.
+const settleCutoff = 2
 
 // noteSucceededLocked records that r, an ingest run of ownerID's, succeeded
 // (LastRefresh), and reports whether that changed anything. The caller holds i.mu.

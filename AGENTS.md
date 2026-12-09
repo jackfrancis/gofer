@@ -1173,9 +1173,16 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`Ingestor.LastRefreshSettling`, read after the refresh state and before the
   times): at the busy pace, stopping once idle (`WatchStopIdle`), while each poll's
   `settling` keeps it going until the lookup has settled; nothing is disabled and
-  nothing reloads without script. A swap copies the render's times onto the refresh
-  buttons it keeps (reload.js's `stamps`: a focused toolbar form, a held row), so a
-  kept button never says an older time than the rest of the page. A whole refresh drops the item
+  nothing reloads without script. A lookup still outstanding after `settleCutoff`
+  lookup bounds (a backend ignoring its context) no longer counts as settling, though
+  it stays the one lookup callers share. A stop ends only the watch it was for
+  (reload.js's `watchKey`: version, in flight, stop-idle, refresh times): a later
+  render watching another refresh polls again, while the reply poll's re-render of
+  the same watch stays stopped. A swap copies the render's times onto the refresh
+  buttons it keeps (a focused toolbar form, a held row, one moved into another
+  section), read from the render before the swap takes a kept row's place in it
+  (`stampsOf`, `putStamps`), so a kept button never says an older time than the rest
+  of the page. A whole refresh drops the item
   times it covers, so they hold only items refreshed alone since, at most
   `maxItemRefreshTimes`. All of it is kept in the run ledger (migration 4:
   `ingest_runs.refreshed_at`, `items_refreshed`, and the current run's `run_started`

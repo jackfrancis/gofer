@@ -88,6 +88,13 @@
     stopIdle = el.getAttribute("data-stop-idle") === "1";
     watching = el.getAttribute("data-watch") !== "0";
   }
+  // watchKey names what a render watches: a stop (data-stop-idle) ends that watch
+  // alone, so a later render watching another (another refresh in flight, a new
+  // version or other refresh times) polls again, while one that re-renders the same
+  // watch, as a thread's reply poll does every few seconds, stays stopped.
+  function watchKey() {
+    return [done, active ? 1 : 0, stopIdle ? 1 : 0, history].join(" ");
+  }
   readConfig();
   var view = document.body ? document.body.getAttribute("data-view") : "";
   var swappable = !!window.DOMParser && (view === "worklist" || view === "thread");
@@ -213,7 +220,7 @@
   // which would otherwise keep a check (and so a finished refresh's buttons) waiting
   // until the reply landed.
   var statusTimer = 0, statusDue = 0;
-  var stopped = false; // data-stop-idle: the refresh this page watched for gave up
+  var stopped = null; // data-stop-idle: the watch (watchKey) whose refresh gave up, or none
   // renders counts the renders swapped in: a status answer asked for under an earlier
   // one is dropped, since the render now on screen (and what it watches) is newer
   // than the question, and a late answer must not disable the buttons it freed.
@@ -545,26 +552,31 @@
       };
     });
   }
-  // stamps copies the render's last refresh times onto the refresh buttons now on the
-  // page: one the swap kept as it was (a focused toolbar form, a held row) would
-  // otherwise go on saying the old time while the rest of the page, and the history
-  // name the next poll sends (data-history), say the new. Every copy of an item's
-  // button carries the same time. Only the attribute and the tooltip change, so focus
-  // stays where it is.
-  function stamps(doc) {
-    function key(b) {
-      if (b.hasAttribute("data-refresh-all")) {
-        return "*";
-      }
-      var f = b.form, field = f && f.querySelector('input[name="id"]');
-      return field ? "#" + field.value : "";
+  // The render's last refresh times go onto the refresh buttons on the page after the
+  // swap: one the swap kept as it was (a focused toolbar form, a held row, moved into
+  // another section in place of the render's copy) would otherwise go on saying the
+  // old time while the rest of the page, and the history name the next poll sends
+  // (data-history), say the new. They are read from the render BEFORE the swap, which
+  // takes a kept row's place in it (stampsOf), and put on after (putStamps). Every
+  // copy of an item's button carries the same time. Only the attribute and the
+  // tooltip change, so focus stays where it is.
+  function stampKey(b) {
+    if (b.hasAttribute("data-refresh-all")) {
+      return "*";
     }
+    var f = b.form, field = f && f.querySelector('input[name="id"]');
+    return field ? "#" + field.value : "";
+  }
+  function stampsOf(doc) {
     var at = {};
     Array.prototype.forEach.call(doc.querySelectorAll("button[data-last-refresh]"), function (b) {
-      at[key(b)] = b.getAttribute("data-last-refresh");
+      at[stampKey(b)] = b.getAttribute("data-last-refresh");
     });
+    return at;
+  }
+  function putStamps(at) {
     Array.prototype.forEach.call(document.querySelectorAll("button[data-last-refresh]"), function (b) {
-      var k = key(b);
+      var k = stampKey(b);
       if (k && Object.prototype.hasOwnProperty.call(at, k) && b.getAttribute("data-last-refresh") !== at[k]) {
         b.setAttribute("data-last-refresh", at[k]);
         b.title = titled(b, baseTitle(b));
@@ -586,9 +598,10 @@
     islands = Array.prototype.slice.call(root.querySelectorAll("[data-swap-keep]"));
     moving = [];
     kept = [];
+    var at = stampsOf(doc);
     moveMarks(doc, next);
     syncChildren(root, next);
-    stamps(doc);
+    putStamps(at);
     // The body names what the page shows (its account and bulk selection): it must
     // describe the render now on screen, which the next swap compares with.
     syncAttrs(document.body, doc.body);
@@ -1109,7 +1122,7 @@
     }
     clearTimeout(timer);
     timer = 0;
-    if (watching && !stopped) {
+    if (watching && stopped !== watchKey()) {
       var due = Date.now() + (active ? poll : idle) * 1000;
       if (!statusTimer || due < statusDue) {
         clearTimeout(statusTimer);
@@ -1171,7 +1184,7 @@
         if (!active && stopIdle && !s.settling) {
           // The refresh this page watched for gave up, or the backend has said how an
           // expired one went (settling): stop.
-          stopped = true;
+          stopped = watchKey();
           return;
         }
         schedule();

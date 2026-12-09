@@ -430,3 +430,39 @@ func TestFinalLookupsBounded(t *testing.T) {
 		t.Fatal("a run of unknown outcome was recorded")
 	}
 }
+
+// A final lookup the backend never answers (ignoring cancellation) stops counting as
+// settling after settleCutoff lookup bounds, so an idle thread stops watching it,
+// while it stays the one lookup every caller shares: no second status read starts.
+func TestStalledLookupStopsSettling(t *testing.T) {
+	ctx := context.Background()
+	const owner = "github:1"
+	d := &blockedStatus{gateDispatcher: &gateDispatcher{phase: "Running"}}
+	ig := New(d, "", "", nil, "", "")
+	ig.finalProbeWait = 20 * time.Millisecond
+	if err := ig.Refresh(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	d.set("Succeeded")
+	expireRun(ig, owner)
+	d.smu.Lock()
+	d.gate = make(chan struct{})
+	d.smu.Unlock()
+	defer close(d.gate)
+	ig.LocalRefreshState(owner) // the thread's render starts the lookup
+	if !ig.LastRefreshSettling(owner) {
+		t.Fatal("not settling while the lookup is outstanding")
+	}
+	time.Sleep(settleCutoff*ig.finalProbeWait + 20*time.Millisecond)
+	if ig.LastRefreshSettling(owner) {
+		t.Fatal("still settling on a lookup past its cutoff")
+	}
+	for range 3 {
+		if _, active, _ := ig.RefreshState(ctx, owner); active {
+			t.Fatal("a stalled lookup counts as a refresh in flight")
+		}
+	}
+	if n := d.count(); n != 1 {
+		t.Fatalf("%d status reads, want the stalled one alone", n)
+	}
+}

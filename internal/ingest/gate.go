@@ -65,6 +65,7 @@ type run struct {
 	// shares the outstanding one, so a backend that ignores cancellation never has
 	// more than one status read per run outstanding.
 	final      chan struct{}
+	finalAt    time.Time // when the outstanding final lookup started
 	finalReads int
 	// prev is the run this reservation replaced, restored if Submit fails. It is kept
 	// only until this reservation's Submit returns.
@@ -144,7 +145,7 @@ func (i *Ingestor) startFinalProbe(key runKey) <-chan struct{} {
 		return nil
 	}
 	ch := make(chan struct{})
-	cur.final = ch
+	cur.final, cur.finalAt = ch, now
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), i.finalProbeWait)
 		defer cancel()
