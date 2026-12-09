@@ -12,6 +12,7 @@ import (
 func fastFollowUps(d Dispatcher, giveUp time.Duration) *Ingestor {
 	ig := New(d, "", "", nil, "", "")
 	ig.followUpPoll, ig.followUpMaxWait, ig.followUpGiveUp = 5*time.Millisecond, 20*time.Millisecond, giveUp
+	ig.finalProbeWait = 20 * time.Millisecond
 	return ig
 }
 

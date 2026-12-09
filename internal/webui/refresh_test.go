@@ -87,7 +87,7 @@ func (x *harness) page() string {
 	return rec.Body.String()
 }
 
-var watcherTag = regexp.MustCompile(`<script src="/static/reload.js" data-done="(\d+)" data-active="([01])" data-poll-secs="3" data-idle-poll-secs="30" defer></script>`)
+var watcherTag = regexp.MustCompile(`<script src="/static/reload.js" data-done="(\d+)" data-active="([01])" data-poll-secs="3" data-idle-poll-secs="30"(?: data-history="[0-9a-z]+")? defer></script>`)
 
 // watcher is the refresh state a rendered page carries for reload.js.
 type watcher struct{ done, active string }

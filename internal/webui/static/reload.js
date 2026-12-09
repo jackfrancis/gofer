@@ -15,7 +15,8 @@
 // started in another tab, say), since a click would start nothing, and back to idle
 // once none is, whoever disabled them (a run the render saw pending may have been
 // refused, which ends nothing and so updates nothing); each answer's status (the
-// notice, the buttons) shows at once.
+// notice, the buttons) shows at once. Every refresh button's tooltip ends with when
+// the last refresh started (data-last-refresh), worded here in the viewer's time.
 //
 // On the radar and a thread (body data-view "worklist" or "thread") the update is a
 // background swap: the script fetches the page again and morphs the new render into
@@ -70,18 +71,29 @@
   // What the page watches, from this script's attributes: read at load and again
   // after each swap, which updates them from the new render (a thread starts or stops
   // watching a refresh as its item's state changes).
-  var done = "0", active = false, poll = 3, idle = 30, stopIdle = false, watching = true;
+  // history names the last refresh times the render shows (data-history), which every
+  // poll sends back: a success learned late changes them without the version, and the
+  // poll then asks for the page as a finished refresh does.
+  var done = "0", history = null, active = false, poll = 3, idle = 30, stopIdle = false, watching = true;
   // The items whose refresh buttons spin, from the latest poll (its "items"), or null
   // until a poll since the page's render says: the render's own spinning stands.
   var running = null;
   function readConfig() {
     running = null; // a new render shows its own
     done = el.getAttribute("data-done") || done;
+    history = el.getAttribute("data-history");
     active = el.getAttribute("data-active") === "1";
     poll = parseInt(el.getAttribute("data-poll-secs"), 10) || 3;
     idle = parseInt(el.getAttribute("data-idle-poll-secs"), 10) || 30;
     stopIdle = el.getAttribute("data-stop-idle") === "1";
     watching = el.getAttribute("data-watch") !== "0";
+  }
+  // watchKey names what a render watches: a stop (data-stop-idle) ends that watch
+  // alone, so a later render watching another (another refresh in flight, a new
+  // version or other refresh times) polls again, while one that re-renders the same
+  // watch, as a thread's reply poll does every few seconds, stays stopped.
+  function watchKey() {
+    return [done, active ? 1 : 0, stopIdle ? 1 : 0, history].join(" ");
   }
   readConfig();
   var view = document.body ? document.body.getAttribute("data-view") : "";
@@ -91,6 +103,64 @@
   var IDLE_TITLE = "Refresh this item from GitHub";
   var RUNNING_TITLE = "Refreshing this item from GitHub…";
   var RUNNING_LABEL = "Refreshing this item from GitHub";
+  var ALL_TITLE = "Pull in newly created or updated work from GitHub";
+
+  // The refresh buttons' tooltips end with when the last refresh started
+  // (data-last-refresh: Unix milliseconds, empty when none has finished). The server
+  // words it in UTC, relative to the render; this words it in the viewer's time zone,
+  // relative to now, whenever the pointer or focus reaches a button (and on every
+  // poll), so a page left open never says "just now" an hour later.
+  function ago(ms) {
+    var m = Math.floor(ms / 60000);
+    function plural(n, unit) {
+      return n + " " + unit + (n === 1 ? "" : "s") + " ago";
+    }
+    if (m < 1) {
+      return "just now";
+    }
+    if (m < 60) {
+      return plural(m, "minute");
+    }
+    var h = Math.floor(m / 60);
+    if (h < 48) {
+      return plural(h, "hour");
+    }
+    return plural(Math.floor(h / 24), "day");
+  }
+  function titled(b, base) {
+    if (!b.hasAttribute("data-last-refresh")) {
+      return base;
+    }
+    var at = parseInt(b.getAttribute("data-last-refresh"), 10);
+    if (!at) {
+      return base + "\nLast refresh: none finished yet";
+    }
+    var when;
+    try {
+      when = new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    } catch (e) {
+      when = new Date(at).toString();
+    }
+    return base + "\nLast refresh: " + ago(Math.max(0, Date.now() - at)) + " (" + when + ")";
+  }
+  // baseTitle is what a click on b does now, as showButtons sets it.
+  function baseTitle(b) {
+    if (b.hasAttribute("data-refresh-all")) {
+      return ALL_TITLE;
+    }
+    if (b.classList.contains("zz-refresh--running")) {
+      return RUNNING_TITLE;
+    }
+    return b.disabled ? BUSY_TITLE : IDLE_TITLE;
+  }
+  function retitle(e) {
+    var b = e.target && e.target.closest ? e.target.closest("button[data-last-refresh]") : null;
+    if (b) {
+      b.title = titled(b, baseTitle(b));
+    }
+  }
+  document.addEventListener("pointerover", retitle);
+  document.addEventListener("focusin", retitle);
 
   function busy() {
     if (document.querySelector("details[open], [data-comment-item]:checked")) {
@@ -150,7 +220,7 @@
   // which would otherwise keep a check (and so a finished refresh's buttons) waiting
   // until the reply landed.
   var statusTimer = 0, statusDue = 0;
-  var stopped = false; // data-stop-idle: the refresh this page watched for gave up
+  var stopped = null; // data-stop-idle: the watch (watchKey) whose refresh gave up, or none
   // renders counts the renders swapped in: a status answer asked for under an earlier
   // one is dropped, since the render now on screen (and what it watches) is newer
   // than the question, and a late answer must not disable the buttons it freed.
@@ -188,7 +258,13 @@
   // of the items an item refresh covers spinning (the poll's items; as rendered until
   // a poll says), and all back to idle once none is. A refresh owed after a post can
   // be reserved only after the page rendered, so its items start spinning on a poll.
+  // The radar's Refresh button takes no state from a poll (a click during a run
+  // starts nothing, as the server decides), only its tooltip's time.
   function showButtons() {
+    var all = document.querySelector("button[data-refresh-all]");
+    if (all) {
+      all.title = titled(all, ALL_TITLE);
+    }
     var buttons = document.querySelectorAll("button[data-refresh-item]");
     for (var i = 0; i < buttons.length; i++) {
       var b = buttons[i];
@@ -199,12 +275,12 @@
           on = !!field && running.indexOf(field.value) >= 0;
         }
         b.classList.toggle("zz-refresh--running", on);
-        b.title = on ? RUNNING_TITLE : BUSY_TITLE;
+        b.title = titled(b, on ? RUNNING_TITLE : BUSY_TITLE);
         b.setAttribute("aria-label", on ? RUNNING_LABEL : IDLE_TITLE);
         b.disabled = true;
       } else {
         b.classList.remove("zz-refresh--running");
-        b.title = IDLE_TITLE;
+        b.title = titled(b, IDLE_TITLE);
         b.setAttribute("aria-label", IDLE_TITLE);
         b.disabled = false;
       }
@@ -476,6 +552,37 @@
       };
     });
   }
+  // The render's last refresh times go onto the refresh buttons on the page after the
+  // swap: one the swap kept as it was (a focused toolbar form, a held row, moved into
+  // another section in place of the render's copy) would otherwise go on saying the
+  // old time while the rest of the page, and the history name the next poll sends
+  // (data-history), say the new. They are read from the render BEFORE the swap, which
+  // takes a kept row's place in it (stampsOf), and put on after (putStamps). Every
+  // copy of an item's button carries the same time. Only the attribute and the
+  // tooltip change, so focus stays where it is.
+  function stampKey(b) {
+    if (b.hasAttribute("data-refresh-all")) {
+      return "*";
+    }
+    var f = b.form, field = f && f.querySelector('input[name="id"]');
+    return field ? "#" + field.value : "";
+  }
+  function stampsOf(doc) {
+    var at = {};
+    Array.prototype.forEach.call(doc.querySelectorAll("button[data-last-refresh]"), function (b) {
+      at[stampKey(b)] = b.getAttribute("data-last-refresh");
+    });
+    return at;
+  }
+  function putStamps(at) {
+    Array.prototype.forEach.call(document.querySelectorAll("button[data-last-refresh]"), function (b) {
+      var k = stampKey(b);
+      if (k && Object.prototype.hasOwnProperty.call(at, k) && b.getAttribute("data-last-refresh") !== at[k]) {
+        b.setAttribute("data-last-refresh", at[k]);
+        b.title = titled(b, baseTitle(b));
+      }
+    });
+  }
   function apply(doc) {
     var root = document.querySelector(".zz-container");
     var next = doc.querySelector(".zz-container");
@@ -491,8 +598,10 @@
     islands = Array.prototype.slice.call(root.querySelectorAll("[data-swap-keep]"));
     moving = [];
     kept = [];
+    var at = stampsOf(doc);
     moveMarks(doc, next);
     syncChildren(root, next);
+    putStamps(at);
     // The body names what the page shows (its account and bulk selection): it must
     // describe the render now on screen, which the next swap compares with.
     syncAttrs(document.body, doc.body);
@@ -1013,7 +1122,7 @@
     }
     clearTimeout(timer);
     timer = 0;
-    if (watching && !stopped) {
+    if (watching && stopped !== watchKey()) {
       var due = Date.now() + (active ? poll : idle) * 1000;
       if (!statusTimer || due < statusDue) {
         clearTimeout(statusTimer);
@@ -1051,7 +1160,11 @@
       return;
     }
     var asked = renders;
-    fetch("/items/refresh-status?done=" + encodeURIComponent(done), { credentials: "same-origin", cache: "no-store" })
+    var q = "/items/refresh-status?done=" + encodeURIComponent(done);
+    if (history !== null) {
+      q += "&history=" + encodeURIComponent(history);
+    }
+    fetch(q, { credentials: "same-origin", cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (s) {
         if (asked !== renders || leaving) {
@@ -1068,8 +1181,10 @@
           update();
           return;
         }
-        if (!active && stopIdle) {
-          stopped = true; // the refresh this page watched for gave up: stop
+        if (!active && stopIdle && !s.settling) {
+          // The refresh this page watched for gave up, or the backend has said how an
+          // expired one went (settling): stop.
+          stopped = watchKey();
           return;
         }
         schedule();

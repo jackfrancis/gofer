@@ -10,7 +10,7 @@
   {{if eq .View "worklist"}}<script src="/static/projects.js" defer></script><script src="/static/search.js" defer></script>{{end}}
   {{if and (eq .View "worklist") .CommentConnected}}<script src="/static/comment.js" defer></script>{{end}}
   {{if and (eq .View "thread") .ThreadComment}}{{if .ThreadComment.Offered}}<script src="/static/comment.js" defer></script>{{end}}{{end}}
-  {{if .WatchRefresh}}{{if and .Refreshing (or (eq .View "worklist") (and (eq .View "thread") (not .RefreshSecs) (not .HoldRefresh) .FallbackURL))}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}"{{if .WatchStopIdle}} data-stop-idle="1"{{end}} defer></script>{{else if eq .View "thread"}}{{/* The thread's background swap lives in reload.js: loaded on every thread, watching no refresh here. */}}<script src="/static/reload.js" data-watch="0" defer></script>{{end}}
+  {{if .WatchRefresh}}{{if and .Refreshing (or (eq .View "worklist") (and (eq .View "thread") (not .RefreshSecs) (not .HoldRefresh) .FallbackURL))}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}"{{if .RefreshHistory}} data-history="{{.RefreshHistoryRev}}"{{end}}{{if .WatchStopIdle}} data-stop-idle="1"{{end}} defer></script>{{else if eq .View "thread"}}{{/* The thread's background swap lives in reload.js: loaded on every thread, watching no refresh here. */}}<script src="/static/reload.js" data-watch="0" defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
@@ -500,7 +500,7 @@
         </div>
         <div class="zz-toolbar-actions">
           <form method="post" action="/items/refresh">
-            <button class="btn btn-sm" type="submit" title="Pull in newly created or updated work from GitHub">Refresh</button>
+            <button class="btn btn-sm" type="submit" data-refresh-all title="{{.RefreshAllTitle}}"{{if .RefreshHistory}} data-last-refresh="{{refreshStamp .LastRefresh}}"{{end}}>Refresh</button>
           </form>
           {{if and .ConvEnabled .ReviewCount}}
             {{if .ReviewModelOptions}}
@@ -710,12 +710,12 @@
 {{define "projectScope"}}{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}{{end}}
 {{/* Words naming what a bulk action covers under the page's filters, for its tooltip. */}}
 {{define "filterScope"}}{{if .ProjectsFiltered}} in the selected projects{{end}}{{if .LabelsFiltered}} with the selected labels{{end}}{{if .AuthorsFiltered}} by the selected authors{{end}}{{end}}
-{{/* An item's refresh button (refreshControl): GitHub's sync icon, posting a refresh of that item alone. Disabled while any refresh runs (the page says so and reloads once it ends; reload.js makes every poll decide it, disabled while a run is in flight, idle once none is); spinning while that refresh is this item's. */}}
+{{/* An item's refresh button (refreshControl): GitHub's sync icon, posting a refresh of that item alone. Disabled while any refresh runs (the page says so and reloads once it ends; reload.js makes every poll decide it, disabled while a run is in flight, idle once none is); spinning while that refresh is this item's. Its tooltip ends with when the item was last refreshed (data-last-refresh, which reload.js words in the viewer's time zone). */}}
 {{define "refreshItem"}}<form method="post" action="/items/refresh-item">
                 <input type="hidden" name="id" value="{{.ID}}">{{with .Back}}
                 <input type="hidden" name="back" value="{{.}}">{{end}}{{with .Via}}
                 <input type="hidden" name="via" value="{{.}}">{{end}}
-                <button class="btn btn-sm zz-refresh{{if .Running}} zz-refresh--running{{end}}" type="submit" data-refresh-item{{if .Busy}} disabled{{end}} title="{{if .Running}}Refreshing this item from GitHub…{{else if .Busy}}A refresh from GitHub is already running{{else}}Refresh this item from GitHub{{end}}" aria-label="{{if .Running}}Refreshing this item from GitHub{{else}}Refresh this item from GitHub{{end}}">{{syncIcon}}</button>
+                <button class="btn btn-sm zz-refresh{{if .Running}} zz-refresh--running{{end}}" type="submit" data-refresh-item{{if .Busy}} disabled{{end}} title="{{.Title}}"{{if .History}} data-last-refresh="{{refreshStamp .Last}}"{{end}} aria-label="{{if .Running}}Refreshing this item from GitHub{{else}}Refresh this item from GitHub{{end}}">{{syncIcon}}</button>
               </form>{{end}}
 {{/* An item's row with the rows of the items it references attached below it, no gap between them (itemRow.Attachments): on the radar, and atop its thread (Thread). The title search matches the item's own title and shows or hides the whole group. */}}
 {{define "group"}}{{$refs := .Attachments}}

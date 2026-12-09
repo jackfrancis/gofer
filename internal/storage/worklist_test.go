@@ -633,9 +633,18 @@ func TestMigrationStripsHiddenItems(t *testing.T) {
 	if err := s.Upsert(ctx, "u1", hidden, closed, visible); err != nil {
 		t.Fatal(err)
 	}
-	// Replay migration 3 over these rows.
-	if _, err := db.sql.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
-		t.Fatal(err)
+	// Replay migration 3 over these rows, and the later ones after it, undoing what
+	// they added first.
+	for _, q := range []string{
+		"ALTER TABLE ingest_runs DROP COLUMN run_items", // migration 4
+		"ALTER TABLE ingest_runs DROP COLUMN run_started",
+		"ALTER TABLE ingest_runs DROP COLUMN items_refreshed",
+		"ALTER TABLE ingest_runs DROP COLUMN refreshed_at",
+		"PRAGMA user_version = 2",
+	} {
+		if _, err := db.sql.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := db.migrate(ctx); err != nil {
 		t.Fatal(err)

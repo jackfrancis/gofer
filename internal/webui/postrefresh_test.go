@@ -220,7 +220,7 @@ func TestReloadStopsIdleOnlyWhenTold(t *testing.T) {
 		t.Fatal(err)
 	}
 	js := string(b)
-	for _, want := range []string{`getAttribute("data-stop-idle") === "1"`, "if (!active && stopIdle) {"} {
+	for _, want := range []string{`getAttribute("data-stop-idle") === "1"`, "if (!active && stopIdle && !s.settling) {"} {
 		if !strings.Contains(js, want) {
 			t.Errorf("reload.js lacks %q", want)
 		}

@@ -1123,8 +1123,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   baseline score, highest first, ties in first-insertion order, as a full refresh
   ranks, since it stops starting model calls near its deadline, and at most its top
   N). While any refresh runs the buttons are disabled and those of the items an item
-  refresh covers spin (`Ingestor.LocalItemRefresh`, in memory, so a run restored
-  after a restart counts as a whole refresh); `reload.js` makes every poll decide
+  refresh covers spin (`Ingestor.LocalItemRefresh`; a run restored after a
+  restart keeps its items from the ledger, and counts as a whole refresh only when its
+  record kept none); `reload.js` makes every poll decide
   them: disabled while a run is in flight, spinning for the items the poll names
   (`refresh-status`'s `items`: the run owed after a post may be reserved only after
   the page rendered; a swap's render shows its own until the next poll), all back
@@ -1143,6 +1144,57 @@ Wired on the web-tier side; they define what a runtime must respect:
   Neither poller reloads over a control the user changed without submitting it, and
   `reload.js` shows each poll's status at once (it frees and stops the buttons) even
   while its reload waits.
+- The refresh buttons' tooltips say when the last refresh started: the radar's
+  Refresh the latest whole refresh, an item's button (radar, attached copy, thread)
+  the later of that and the latest refresh of that item alone
+  (`ingest.Ingestor.LastRefresh`, read through `webui.RefreshHistory` with the rest
+  of the refresh state, before the items). Only a run the backend reported
+  `Succeeded` counts (`noteSucceededLocked`, in `probeRun`), timed from its
+  reservation just before dispatch (`run.started`, never the acceptance's arrival,
+  which a slow answer delays past the workload's first GitHub read); a failed run, or
+  one that ended without gofer learning how, counts for nothing. A success need not
+  be watched: an accepted ingest run past its deadline whose outcome gofer never read
+  (`run.outcomeUnknown`, as between two scheduled ticks with no page polling) is asked
+  about (`finalProbe`) before the gate replaces it, by the status poll (bounded by its
+  own timeout, never counting the run in flight), and, without waiting, by the render
+  (`LocalRefreshState` starts the lookup the page's first poll waits on), so a radar
+  opened after the run expired learns of the success with no new refresh. One run has
+  at most one lookup outstanding, shared by every caller (`run.final`, detached from
+  them and bounded by `finalProbeWait`, so a backend that ignores its context, or
+  replacements it refuses, which restore the run, never stack status reads), and
+  after `maxFinalReads` lookups that learned nothing it is no longer asked. A run that
+  expired across a restart is restored, holding nothing, for that read. A success
+  learned this way can change the times without the refresh version (which the
+  run's expiry already raised), so the page names the times it rendered
+  (`webui.historyRev`, reload.js's `data-history`), each status poll sends that name
+  back, and `RefreshStatus` asks for a reload when the times differ (a page that sends
+  none is not reloaded for them). A thread, which watches no refresh while none runs,
+  watches such a lookup while the times may still change
+  (`Ingestor.LastRefreshSettling`, read after the refresh state and before the
+  times): at the busy pace, stopping once idle (`WatchStopIdle`), while each poll's
+  `settling` keeps it going until the lookup has settled; nothing is disabled and
+  nothing reloads without script. A lookup still outstanding after `settleCutoff`
+  lookup bounds (a backend ignoring its context) no longer counts as settling, though
+  it stays the one lookup callers share. A stop ends only the watch it was for
+  (reload.js's `watchKey`: version, in flight, stop-idle, refresh times): a later
+  render watching another refresh polls again, while the reply poll's re-render of
+  the same watch stays stopped. A swap copies the render's times onto the refresh
+  buttons it keeps (a focused toolbar form, a held row, one moved into another
+  section), read from the render before the swap takes a kept row's place in it
+  (`stampsOf`, `putStamps`), so a kept button never says an older time than the rest
+  of the page. A whole refresh drops the item
+  times it covers, so they hold only items refreshed alone since, at most
+  `maxItemRefreshTimes`. All of it is kept in the run ledger (migration 4:
+  `ingest_runs.refreshed_at`, `items_refreshed`, and the current run's `run_started`
+  and `run_items`), so a restart keeps it; a restored run keeps its items, so its
+  success records only them, and one from a record that kept no scope (`run_items`
+  NULL) records nothing, never a whole refresh. The server words the time in UTC
+  (`webui.lastRefreshNote`, a second line of the `title`); each button carries it as
+  `data-last-refresh` (Unix ms, empty for none), and `reload.js` rewords it in the
+  viewer's time zone, relative to now, whenever the pointer or focus reaches the
+  button and on every poll (the radar's Refresh included, which takes no other state
+  from a poll), so a page left open never says "just now" an hour later. Keep
+  `agoText` and reload.js's `ago` in step.
 - The page's CSP admits one third-party origin, GitHub's avatar host, for images
   only, for the header's avatar and each item's author's (`webui.AvatarOrigin`).
   Rendered Markdown never emits an `<img>` (`internal/markdown` renders images as

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -24,7 +25,17 @@ func TestIngestRunsPersist(t *testing.T) {
 	if err := s.PutIngestRun(ctx, "github:1", ingest.IngestRecord{Gen: 2, Done: 1, RunGen: 2, RunID: "run-2", RunAt: at.Add(time.Minute), RunUntil: at.Add(11 * time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PutIngestRun(ctx, "github:2", ingest.IngestRecord{Gen: 7, Done: 7}); err != nil {
+	if err := s.PutIngestRun(ctx, "github:2", ingest.IngestRecord{Gen: 7, Done: 7, Refreshed: at.Add(2 * time.Minute),
+		ItemsRefreshed: map[string]time.Time{"github:o/r#1": at.Add(3 * time.Minute)}}); err != nil {
+		t.Fatal(err)
+	}
+	// The current run's scope: an item refresh, a whole refresh (known, no items).
+	if err := s.PutIngestRun(ctx, "github:3", ingest.IngestRecord{Gen: 1, RunGen: 1, RunID: "run-3", RunAt: at,
+		RunStarted: at.Add(-time.Second), RunItems: []string{"github:o/r#1", "github:o/r#2"}, RunScopeKnown: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutIngestRun(ctx, "github:4", ingest.IngestRecord{Gen: 1, RunGen: 1, RunID: "run-4", RunAt: at,
+		RunStarted: at.Add(-time.Second), RunScopeKnown: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.PutIngestRun(ctx, "", ingest.IngestRecord{Gen: 1}); err == nil {
@@ -40,15 +51,24 @@ func TestIngestRunsPersist(t *testing.T) {
 	}
 	want := map[string]ingest.IngestRecord{
 		"github:1": {Gen: 2, Done: 1, RunGen: 2, RunID: "run-2", RunAt: at.Add(time.Minute), RunUntil: at.Add(11 * time.Minute)},
-		"github:2": {Gen: 7, Done: 7},
+		"github:3": {Gen: 1, RunGen: 1, RunID: "run-3", RunAt: at, RunStarted: at.Add(-time.Second), RunItems: []string{"github:o/r#1", "github:o/r#2"}, RunScopeKnown: true},
+		"github:4": {Gen: 1, RunGen: 1, RunID: "run-4", RunAt: at, RunStarted: at.Add(-time.Second), RunScopeKnown: true},
+		"github:2": {Gen: 7, Done: 7, Refreshed: at.Add(2 * time.Minute), ItemsRefreshed: map[string]time.Time{"github:o/r#1": at.Add(3 * time.Minute)}},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v", got)
 	}
 	for o, w := range want {
 		g := got[o]
-		if g.Gen != w.Gen || g.Done != w.Done || g.RunGen != w.RunGen || g.RunID != w.RunID || g.Pending != w.Pending || !g.RunAt.Equal(w.RunAt) || !g.RunUntil.Equal(w.RunUntil) {
+		if g.Gen != w.Gen || g.Done != w.Done || g.RunGen != w.RunGen || g.RunID != w.RunID || g.Pending != w.Pending || !g.RunAt.Equal(w.RunAt) || !g.RunUntil.Equal(w.RunUntil) ||
+			!g.Refreshed.Equal(w.Refreshed) || len(g.ItemsRefreshed) != len(w.ItemsRefreshed) ||
+			g.RunScopeKnown != w.RunScopeKnown || !g.RunStarted.Equal(w.RunStarted) || !slices.Equal(g.RunItems, w.RunItems) {
 			t.Fatalf("%s: got %+v, want %+v", o, g, w)
+		}
+		for id, at := range w.ItemsRefreshed {
+			if !g.ItemsRefreshed[id].Equal(at) {
+				t.Fatalf("%s: item %s refreshed at %v, want %v", o, id, g.ItemsRefreshed[id], at)
+			}
 		}
 	}
 }

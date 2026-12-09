@@ -228,6 +228,11 @@ type Ingestor struct {
 	// to have ended (failed, succeeded, or past its deadline): the refresh version a
 	// worklist page compares to notice results it does not show (RefreshState).
 	gens, dones map[string]uint64
+	// refreshed and itemsRefreshed are when each owner's latest successful whole
+	// refresh, and latest successful refresh of each item alone since, started
+	// (LastRefresh, lastrefresh.go).
+	refreshed      map[string]time.Time
+	itemsRefreshed map[string]map[string]time.Time
 	// followUps holds, per owner, an ingest run still owed to a change the next run
 	// must see (RefreshFollowUp), with the worker that drives it. In memory only.
 	followUps map[string]*followUp
@@ -235,8 +240,11 @@ type Ingestor struct {
 	// how often it retries (doubling after a refusal, up to followUpMaxWait), and how
 	// long it tries before giving up. Fields, not constants, so tests run it fast.
 	followUpPoll, followUpMaxWait, followUpGiveUp time.Duration
-	ledger                                        RunLedger  // nil: all of this is lost on restart (ledger.go)
-	persistMu                                     sync.Mutex // serializes ledger writes (persist)
+	// finalProbeWait bounds reserve's last status read of an expired run
+	// (finalProbe); a field, not a constant, so tests run it fast.
+	finalProbeWait time.Duration
+	ledger         RunLedger  // nil: all of this is lost on restart (ledger.go)
+	persistMu      sync.Mutex // serializes ledger writes (persist)
 }
 
 var (
@@ -254,7 +262,9 @@ func New(d Dispatcher, audience, sinkURL string, log *slog.Logger, aiEndpoint, a
 		log = slog.Default()
 	}
 	return &Ingestor{d: d, audience: audience, sinkURL: sinkURL, aiEndpoint: aiEndpoint, aiModel: aiModel, log: log, runs: map[runKey]*run{}, gens: map[string]uint64{}, dones: map[string]uint64{},
-		followUps: map[string]*followUp{}, followUpPoll: followUpPoll, followUpMaxWait: followUpMaxWait, followUpGiveUp: followUpGiveUp}
+		refreshed: map[string]time.Time{}, itemsRefreshed: map[string]map[string]time.Time{},
+		followUps: map[string]*followUp{}, followUpPoll: followUpPoll, followUpMaxWait: followUpMaxWait, followUpGiveUp: followUpGiveUp,
+		finalProbeWait: finalProbeTimeout}
 }
 
 // UseModelGateway marks every run this Ingestor dispatches as reaching the chat model
@@ -398,6 +408,7 @@ func (i *Ingestor) RefreshItem(ctx context.Context, ownerID, itemID string) erro
 // (RefreshItem's one, or the items a follow-up was owed for), as far as gofer knows
 // without asking the backend (like LocalRefreshState), or nil when the ingest run in
 // flight, if any, is a whole refresh. A run restored from the ledger after a restart
+// keeps its items, unless its record kept none (written before they were), when it
 // counts as a whole refresh.
 func (i *Ingestor) LocalItemRefresh(ownerID string) []string {
 	now := time.Now()
@@ -669,9 +680,16 @@ func (i *Ingestor) ScheduledRefresh(ctx context.Context, ownerID string) (bool, 
 // The run, the debt and the version are read together, under one lock, after the
 // probe: while a status read waits on run A, A may end, the debt's worker start run B
 // and B pay the debt, and A's answer alone would say nothing is in flight.
+//
+// An accepted run past its deadline whose outcome gofer never learned (no page
+// watched it end, a restart) counts as ended, but the poll also asks the backend how
+// it went (finalProbe, sharing a lookup the render started), within ctx, so a success
+// still counts (LastRefresh) by the time the page next reads it. It never counts the
+// run as in flight.
 func (i *Ingestor) RefreshState(ctx context.Context, ownerID string) (done uint64, active bool, err error) {
 	active, err = i.Active(ctx, ownerID)
 	key := ingestKey(ownerID)
+	i.finalProbe(ctx, key)
 	now := time.Now()
 	i.mu.Lock()
 	cur := i.runs[key]
@@ -686,8 +704,10 @@ func (i *Ingestor) RefreshState(ctx context.Context, ownerID string) (done uint6
 // counts as in flight (the page's first poll asks the backend), until its deadline,
 // when it counts as ended. A run still owed (RefreshFollowUp) counts as in flight, as
 // RefreshState counts it. Every run up to done ended before this returned, so items
-// read after it hold everything those runs wrote.
+// read after it hold everything those runs wrote. For an expired run whose outcome is
+// unknown it starts the backend lookup RefreshState waits on, without waiting itself.
 func (i *Ingestor) LocalRefreshState(ownerID string) (done uint64, active bool) {
+	defer i.startFinalProbe(ingestKey(ownerID))
 	key := ingestKey(ownerID)
 	now := time.Now()
 	i.mu.Lock()
@@ -832,6 +852,14 @@ func (i *Ingestor) dispatchIngestScoped(ctx context.Context, ownerID string, g g
 func (i *Ingestor) probeRun(ctx context.Context, key runKey) (failed, succeeded bool, message string, err error) {
 	i.mu.Lock()
 	cur := i.runs[key]
+	i.mu.Unlock()
+	return i.probeOf(ctx, key, cur)
+}
+
+// probeOf is probeRun of cur, the run tracked for key when the caller read it, which
+// may since have been replaced: its outcome is recorded on it all the same.
+func (i *Ingestor) probeOf(ctx context.Context, key runKey, cur *run) (failed, succeeded bool, message string, err error) {
+	i.mu.Lock()
 	var (
 		id                      string
 		curFailed, curSucceeded bool
@@ -876,6 +904,9 @@ func (i *Ingestor) probeRun(ctx context.Context, key runKey) (failed, succeeded 
 	case "Succeeded":
 		i.mu.Lock()
 		changed := i.markDoneLocked(key, cur)
+		if key.task == taskIngest && i.noteSucceededLocked(key.owner, cur) {
+			changed = true
+		}
 		if i.runs[key] == cur {
 			cur.succeeded = true
 		}
