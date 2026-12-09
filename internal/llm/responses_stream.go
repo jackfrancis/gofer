@@ -247,9 +247,11 @@ const streamBufSize = 64 << 10
 // blank: a JSON reply opens with "{", and an event stream with a field name or a
 // comment (":"). It reads only what has arrived, one byte at a time, so a stream whose
 // first event is slow is never held up waiting for a fixed prefix. The blank space it
-// skipped counts against the reply's limits, so the caller is told how much: past
-// maxBody it is errStreamTooLarge, since neither a reply within maxBody nor a
-// stream's event fits behind it.
+// skipped counts against the limit of the format it opens, so the caller is told how
+// much: a JSON reply's maxBody, the skip included (at maxBody or more no reply fits
+// behind it), or a stream's maxStreamBytes (its blank lines are separators, not part
+// of an event, so they count toward the whole stream only). Past maxStreamBytes it is
+// errStreamTooLarge whatever follows.
 func sniffBody(r *bufio.Reader) (isJSON bool, skipped int, err error) {
 	for {
 		b, rerr := r.ReadByte()
@@ -259,12 +261,15 @@ func sniffBody(r *bufio.Reader) (isJSON bool, skipped int, err error) {
 		switch b {
 		case ' ', '\t', '\r', '\n':
 			skipped++
-			if skipped > maxBody {
+			if skipped > maxStreamBytes {
 				return false, skipped, errStreamTooLarge
 			}
 			continue
 		}
 		_ = r.UnreadByte()
+		if b == '{' && skipped >= maxBody {
+			return true, skipped, errStreamTooLarge
+		}
 		return b == '{', skipped, nil
 	}
 }

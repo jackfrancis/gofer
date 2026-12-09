@@ -360,7 +360,7 @@ func TestResponsesStreamErrorsBounded(t *testing.T) {
 
 // However much blank space a reply opens with, its first other byte decides: a JSON
 // reply behind 4 KiB, or 100 KiB, of newlines is still read, and so is a stream
-// behind blank lines. Blank space past maxBody fits neither and is refused.
+// behind blank lines.
 func TestResponsesSniffPastBlankSpace(t *testing.T) {
 	jsonReply, _ := json.Marshal(map[string]any{"output": []any{streamMessage}})
 	completed, _ := json.Marshal(map[string]any{"type": "response.completed", "response": map[string]any{"output": []any{streamMessage}}})
@@ -382,12 +382,32 @@ func TestResponsesSniffPastBlankSpace(t *testing.T) {
 		})
 	}
 
-	srv := streamServer(t, nil, func(w http.ResponseWriter) {
-		_, _ = w.Write([]byte(strings.Repeat(" ", maxBody+1) + string(jsonReply)))
-	})
-	if _, err := responsesChat(context.Background(), srv.Client(), srv.URL+"/responses", "tok",
-		chatRequest{Model: "m", Messages: []chatMessage{{Role: "user", Content: "hi"}}}); !errors.Is(err, errStreamTooLarge) {
-		t.Fatalf("blank space past maxBody: err = %v, want errStreamTooLarge", err)
+	// Each format's own limit holds: a stream's blank lines are separators counted
+	// toward the whole stream, so a small stream behind more than maxBody of them is
+	// read; a JSON reply behind as much fits nowhere; nothing does past maxStreamBytes.
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"stream behind 2 MiB of blank lines", strings.Repeat("\n", 2<<20) + "data: " + string(completed) + "\n\n", false},
+		{"JSON behind maxBody of blank space", strings.Repeat(" ", maxBody) + string(jsonReply), true},
+		{"anything past maxStreamBytes", strings.Repeat("\n", maxStreamBytes+1) + "data: " + string(completed) + "\n\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := streamServer(t, nil, func(w http.ResponseWriter) { _, _ = w.Write([]byte(tc.body)) })
+			msg, err := responsesChat(context.Background(), srv.Client(), srv.URL+"/responses", "tok",
+				chatRequest{Model: "m", Messages: []chatMessage{{Role: "user", Content: "hi"}}})
+			if tc.wantErr {
+				if !errors.Is(err, errStreamTooLarge) {
+					t.Fatalf("err = %v, want errStreamTooLarge", err)
+				}
+				return
+			}
+			if err != nil || msg.Content != `{"comments":[]}` {
+				t.Fatalf("err %v, content %q", err, msg.Content)
+			}
+		})
 	}
 }
 
