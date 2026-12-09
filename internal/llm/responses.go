@@ -50,6 +50,10 @@ type responsesRequest struct {
 	ToolChoice   string              `json:"tool_choice,omitempty"`
 	Text         *responsesText      `json:"text,omitempty"`
 	Reasoning    *responsesReasoning `json:"reasoning,omitempty"`
+	// Stream is always set: a reply arrives as events from the start, so a slow
+	// model's connection is never silent long enough for a front end to give up
+	// (responses_stream.go).
+	Stream bool `json:"stream,omitempty"`
 }
 
 // responsesReasoning carries the model's reasoning effort (chatRequest's
@@ -154,7 +158,7 @@ func inputMentionsJSON(items []responsesItem) bool {
 // chat-completions path returns — so the ranker and the converser's tool loop are
 // oblivious to which transport answered.
 func responsesChat(ctx context.Context, httpClient *http.Client, endpoint, token string, body chatRequest) (chatMessage, error) {
-	rr := responsesRequest{Model: body.Model, ToolChoice: body.ToolChoice}
+	rr := responsesRequest{Model: body.Model, ToolChoice: body.ToolChoice, Stream: true}
 	if body.ReasoningEffort != "" {
 		rr.Reasoning = &responsesReasoning{Effort: body.ReasoningEffort}
 	}
@@ -216,18 +220,26 @@ func responsesChat(ctx context.Context, httpClient *http.Client, endpoint, token
 		return chatMessage{}, err
 	}
 	setAuthHeaders(req, endpoint, token)
+	req.Header.Set("Accept", "text/event-stream, application/json")
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return chatMessage{}, fmt.Errorf("responses request: %w", err)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+		return chatMessage{}, fmt.Errorf("responses status %d: %s", resp.StatusCode, errorExcerpt(raw))
+	}
+	var raw []byte
+	if isEventStream(resp.Header.Get("Content-Type")) {
+		raw, err = readResponsesStream(resp.Body)
+	} else {
+		// A provider that does not stream answers with the response object itself.
+		raw, err = io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	}
 	if err != nil {
 		return chatMessage{}, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return chatMessage{}, fmt.Errorf("responses status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var rres responsesResponse
 	if err := json.Unmarshal(raw, &rres); err != nil {

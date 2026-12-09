@@ -43,10 +43,14 @@ type upstreamCall struct {
 	// Effort is the reasoning effort the request carried, in either API's shape
 	// (reasoning_effort, or reasoning.effort on the Responses API), or "".
 	Effort string
+	// Stream is whether the request asked for an event stream (gofer streams every
+	// Responses call).
+	Stream bool
 }
 
 // fakeProvider answers chat-completions and Responses requests the way a provider
-// does, and records each call: the path (which API), the model, and the bearer.
+// does, a Responses request that asks for a stream as an event stream, and records
+// each call: the path (which API), the model, and the bearer.
 type fakeProvider struct {
 	mu    sync.Mutex
 	calls []upstreamCall
@@ -59,6 +63,7 @@ func (p *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Reasoning       struct {
 			Effort string `json:"effort"`
 		} `json:"reasoning"`
+		Stream bool `json:"stream"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	effort := body.ReasoningEffort
@@ -66,7 +71,7 @@ func (p *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		effort = body.Reasoning.Effort
 	}
 	p.mu.Lock()
-	p.calls = append(p.calls, upstreamCall{Path: r.URL.Path, Model: body.Model, Auth: r.Header.Get("Authorization"), Effort: effort})
+	p.calls = append(p.calls, upstreamCall{Path: r.URL.Path, Model: body.Model, Auth: r.Header.Get("Authorization"), Effort: effort, Stream: body.Stream})
 	p.mu.Unlock()
 	if r.Header.Get("Authorization") != "Bearer "+upstreamKey {
 		http.Error(w, `{"error":{"message":"bad key"}}`, http.StatusUnauthorized)
@@ -83,12 +88,28 @@ func (p *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"usage": map[string]int{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
 		})
 	case strings.HasSuffix(r.URL.Path, "/responses"):
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		item := map[string]any{"type": "message", "id": "msg-1", "status": "completed", "role": "assistant",
+			"content": []map[string]any{{"type": "output_text", "text": text, "annotations": []any{}}}}
+		resp := map[string]any{
 			"id": "resp-1", "object": "response", "created_at": time.Now().Unix(), "status": "completed", "model": body.Model,
-			"output": []map[string]any{{"type": "message", "id": "msg-1", "status": "completed", "role": "assistant",
-				"content": []map[string]any{{"type": "output_text", "text": text, "annotations": []any{}}}}},
-			"usage": map[string]int{"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
-		})
+			"output": []map[string]any{item},
+			"usage":  map[string]int{"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+		}
+		if !body.Stream {
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		inProgress := map[string]any{"id": "resp-1", "object": "response", "status": "in_progress", "model": body.Model, "output": []any{}}
+		for i, ev := range []map[string]any{
+			{"type": "response.created", "response": inProgress},
+			{"type": "response.output_item.done", "output_index": 0, "item": item},
+			{"type": "response.completed", "response": resp},
+		} {
+			ev["sequence_number"] = i
+			b, _ := json.Marshal(ev)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev["type"], b)
+		}
 	default:
 		http.NotFound(w, r)
 	}
@@ -270,6 +291,10 @@ func TestModelGateway(t *testing.T) {
 		seen[c.Path+" "+c.Model] = true
 		if want := efforts[c.Model][worklist.EffortMax]; c.Effort != want {
 			t.Errorf("provider got effort %q for %s on %s, want %q: the gateway must pass it through", c.Effort, c.Model, c.Path, want)
+		}
+		// gofer streams every Responses call, and the gateway relays the stream.
+		if want := strings.HasSuffix(c.Path, "/responses"); c.Stream != want {
+			t.Errorf("provider got stream=%v on %s, want %v", c.Stream, c.Path, want)
 		}
 	}
 	// 3: the second opinion reached the other model, on its own API.

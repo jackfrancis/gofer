@@ -1918,7 +1918,16 @@ Wired on the web-tier side; they define what a runtime must respect:
   reserved for twice; outside a run a caller's deadline stands, and with none it is
   `defaultModelTimeout`. The default model client has no client timeout, which
   would cap a call however much of the run is left (a draft of a large diff at max
-  effort can take over five minutes before its first byte).
+  effort can take over five minutes before its first byte). Every Responses API call
+  streams (`stream: true`, `internal/llm/responses_stream.go`): GitHub Copilot's
+  front end ends a request that has sent nothing back for about ten minutes (a 504),
+  and a call that is not streamed sends nothing until the model is done, while a
+  stream sends a progress event every few seconds. gofer still reads only the final
+  `response.completed` event's response (output items reported done stand in for an
+  empty output); a failed, incomplete or cut-off stream is an error, and a reply
+  that is not a stream is read as before. A streamed reply is held to
+  `maxStreamBytes`, its final response to `maxBody`, and an error body is cut to an
+  excerpt (`errorExcerpt`; an HTML page by its title). Chat completions do not stream.
 - The conversation's tool loop is capped at `maxToolIterations` rounds
   (`internal/llm/converse.go`); the model's GitHub tools are in `internal/agent/tools.go`,
   and the whole-repository tools (`repo_checkout`/`repo_search`/`repo_list`/`repo_read`)
