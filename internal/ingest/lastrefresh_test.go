@@ -325,6 +325,9 @@ func TestStatusPollRecordsAnUnwatchedSuccess(t *testing.T) {
 	if whole, _ := ig.LastRefresh(owner); !whole.IsZero() {
 		t.Fatal("recorded before the backend answered")
 	}
+	if !ig.LastRefreshSettling(owner) {
+		t.Fatal("not settling while the backend is asked")
+	}
 	for wait := time.Now().Add(5 * time.Second); d.count() == 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(wait) {
 			t.Fatal("the render did not start the lookup")
@@ -336,6 +339,9 @@ func TestStatusPollRecordsAnUnwatchedSuccess(t *testing.T) {
 	}
 	if whole, _ := ig.LastRefresh(owner); whole.IsZero() {
 		t.Fatal("the poll did not record the unwatched success")
+	}
+	if ig.LastRefreshSettling(owner) {
+		t.Fatal("still settling once the outcome was learned")
 	}
 	if n := d.count(); n != 1 {
 		t.Fatalf("%d status reads, want the render's one, shared by the poll", n)
@@ -402,7 +408,13 @@ func TestFinalLookupsBounded(t *testing.T) {
 	if err := ig.Refresh(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
+	if ig.LastRefreshSettling(owner) {
+		t.Fatal("a run within its deadline counts as settling")
+	}
 	expireRun(ig, owner) // still "Running" as the backend tells it
+	if !ig.LastRefreshSettling(owner) {
+		t.Fatal("an expired run of unknown outcome is not settling")
+	}
 	for range maxFinalReads + 3 {
 		if _, active, _ := ig.RefreshState(ctx, owner); active {
 			t.Fatal("an expired run counts as in flight")
@@ -410,6 +422,9 @@ func TestFinalLookupsBounded(t *testing.T) {
 	}
 	if n := d.count(); n != maxFinalReads {
 		t.Fatalf("%d status reads, want %d", n, maxFinalReads)
+	}
+	if ig.LastRefreshSettling(owner) {
+		t.Fatal("still settling once gofer stopped asking")
 	}
 	if whole, _ := ig.LastRefresh(owner); !whole.IsZero() {
 		t.Fatal("a run of unknown outcome was recorded")

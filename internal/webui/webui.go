@@ -75,8 +75,14 @@ type RefreshProber interface {
 // refreshed alone since. The refresh buttons' tooltips say it (lastRefreshNote): the
 // radar's Refresh the whole refresh's, an item's button the later of that and the
 // item's own. Without it the tooltips say nothing about it.
+//
+// LastRefreshSettling reports whether those times may still change with no refresh
+// in flight (ingest.Ingestor.LastRefreshSettling: the backend is being asked how an
+// expired run went): a thread, which watches only while a refresh runs, watches that
+// lookup until it settles.
 type RefreshHistory interface {
 	LastRefresh(ownerID string) (whole time.Time, items map[string]time.Time)
+	LastRefreshSettling(ownerID string) bool
 }
 
 // FollowUpRefresher is a Pipeline that can owe the owner a refresh: RefreshFollowUp
@@ -696,6 +702,9 @@ type refreshRead struct {
 	history   bool
 	whole     time.Time
 	itemTimes map[string]time.Time
+	// settling says the times may still change with no refresh in flight
+	// (LastRefreshSettling), read before them: when false, they are final.
+	settling bool
 }
 
 // setHistory puts rr's last refresh times on the page, for the refresh buttons'
@@ -731,6 +740,10 @@ func (h *Handler) readRefresh(r *http.Request, user *session.User) refreshRead {
 	}
 	if rh, ok := h.pipeline.(RefreshHistory); ok {
 		rr.history = true
+		// After the refresh state, whose read starts the lookup of an expired run, and
+		// before the times: a lookup that ends between the two reads leaves the
+		// watch on, never the times stale with it off.
+		rr.settling = rh.LastRefreshSettling(user.ID)
 		rr.whole, rr.itemTimes = rh.LastRefresh(user.ID)
 	}
 	return rr
@@ -750,7 +763,20 @@ func threadRefreshState(r *http.Request, rr refreshRead, data *pageData) {
 	}
 	data.ItemRefresh = true
 	rr.setHistory(data)
-	if !rr.watch || !rr.active {
+	if !rr.watch {
+		return
+	}
+	if !rr.active {
+		if rr.settling && !data.WatchRefresh {
+			// No refresh runs, but the backend is being asked how an expired one went
+			// (its lookup started by this render): watch, at the busy pace, until the
+			// lookup settles (the poll's settling), so the refresh button's time
+			// arrives as a fresh render shows it, then stop (WatchStopIdle). The run
+			// is not in flight: nothing is disabled, and without script nothing
+			// reloads.
+			data.WatchRefresh, data.RefreshDone, data.WatchStopIdle = true, rr.done, true
+			data.PollSecs, data.IdlePollSecs = pollSecs, pollSecs
+		}
 		return
 	}
 	data.Refreshing, data.RefreshingItems = true, rr.items
@@ -2159,6 +2185,10 @@ func (h *Handler) RefreshStatus(w http.ResponseWriter, r *http.Request) {
 		// (ItemRefresher.LocalItemRefresh): the run owed after a post may be reserved
 		// only after the page rendered, so each poll says, not the render alone.
 		Items []string `json:"items"`
+		// Settling says the last refresh times may still change with no refresh in
+		// flight (RefreshHistory.LastRefreshSettling): a watcher that stops when idle
+		// (data-stop-idle) keeps polling until it is false.
+		Settling bool `json:"settling,omitempty"`
 	}
 	resp.Items = []string{}
 	if p, ok := h.pipeline.(RefreshProber); ok {
@@ -2172,8 +2202,9 @@ func (h *Handler) RefreshStatus(w http.ResponseWriter, r *http.Request) {
 		// learned only after the run's deadline had counted it ended (RefreshState's
 		// final lookup). A page that rendered them sends their name (historyRev); one
 		// that sends none (rendered before it was named) is not reloaded for it.
-		if rh, ok := h.pipeline.(RefreshHistory); ok && r.URL.Query().Has("history") {
-			if historyRev(rh.LastRefresh(user.ID)) != r.URL.Query().Get("history") {
+		if rh, ok := h.pipeline.(RefreshHistory); ok {
+			resp.Settling = rh.LastRefreshSettling(user.ID) // before the times, as a render reads them
+			if r.URL.Query().Has("history") && historyRev(rh.LastRefresh(user.ID)) != r.URL.Query().Get("history") {
 				resp.Reload = true
 			}
 		}

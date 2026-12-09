@@ -1168,7 +1168,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   run's expiry already raised), so the page names the times it rendered
   (`webui.historyRev`, reload.js's `data-history`), each status poll sends that name
   back, and `RefreshStatus` asks for a reload when the times differ (a page that sends
-  none is not reloaded for them). A whole refresh drops the item
+  none is not reloaded for them). A thread, which watches no refresh while none runs,
+  watches such a lookup while the times may still change
+  (`Ingestor.LastRefreshSettling`, read after the refresh state and before the
+  times): at the busy pace, stopping once idle (`WatchStopIdle`), while each poll's
+  `settling` keeps it going until the lookup has settled; nothing is disabled and
+  nothing reloads without script. A swap copies the render's times onto the refresh
+  buttons it keeps (reload.js's `stamps`: a focused toolbar form, a held row), so a
+  kept button never says an older time than the rest of the page. A whole refresh drops the item
   times it covers, so they hold only items refreshed alone since, at most
   `maxItemRefreshTimes`. All of it is kept in the run ledger (migration 4:
   `ingest_runs.refreshed_at`, `items_refreshed`, and the current run's `run_started`

@@ -545,6 +545,32 @@
       };
     });
   }
+  // stamps copies the render's last refresh times onto the refresh buttons now on the
+  // page: one the swap kept as it was (a focused toolbar form, a held row) would
+  // otherwise go on saying the old time while the rest of the page, and the history
+  // name the next poll sends (data-history), say the new. Every copy of an item's
+  // button carries the same time. Only the attribute and the tooltip change, so focus
+  // stays where it is.
+  function stamps(doc) {
+    function key(b) {
+      if (b.hasAttribute("data-refresh-all")) {
+        return "*";
+      }
+      var f = b.form, field = f && f.querySelector('input[name="id"]');
+      return field ? "#" + field.value : "";
+    }
+    var at = {};
+    Array.prototype.forEach.call(doc.querySelectorAll("button[data-last-refresh]"), function (b) {
+      at[key(b)] = b.getAttribute("data-last-refresh");
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("button[data-last-refresh]"), function (b) {
+      var k = key(b);
+      if (k && Object.prototype.hasOwnProperty.call(at, k) && b.getAttribute("data-last-refresh") !== at[k]) {
+        b.setAttribute("data-last-refresh", at[k]);
+        b.title = titled(b, baseTitle(b));
+      }
+    });
+  }
   function apply(doc) {
     var root = document.querySelector(".zz-container");
     var next = doc.querySelector(".zz-container");
@@ -562,6 +588,7 @@
     kept = [];
     moveMarks(doc, next);
     syncChildren(root, next);
+    stamps(doc);
     // The body names what the page shows (its account and bulk selection): it must
     // describe the render now on screen, which the next swap compares with.
     syncAttrs(document.body, doc.body);
@@ -1141,8 +1168,10 @@
           update();
           return;
         }
-        if (!active && stopIdle) {
-          stopped = true; // the refresh this page watched for gave up: stop
+        if (!active && stopIdle && !s.settling) {
+          // The refresh this page watched for gave up, or the backend has said how an
+          // expired one went (settling): stop.
+          stopped = true;
           return;
         }
         schedule();

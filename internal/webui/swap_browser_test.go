@@ -69,6 +69,9 @@ type browserPage struct {
 	members fakeMembers // the Kubernetes org roster this render reads; nil: the mark is off
 	// lastRefresh, when set, is the scenario's lastRefresh for this render alone.
 	lastRefresh time.Duration
+	// settling says the render's refresh times may still change with no refresh in
+	// flight (LastRefreshSettling), as the status poll then says too.
+	settling bool
 }
 
 // swapScenario is a radar before and after a refresh, and what a user does across
@@ -193,13 +196,11 @@ const noReload = `T.expect("the page is updated in place, never reloaded", false
 
 var testResult = regexp.MustCompile(`data-test-result="([^"]*)"`)
 
-// historyAttr is the refresh times' name a render gives its poll (data-history).
-var historyAttr = regexp.MustCompile(`data-history="([^"]*)"`)
-
 // runSwapScenario serves sc and runs Chrome on it, failing t on every expectation
 // the scenario recorded as unmet.
 func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	now := time.Now()
+	var revs []string // each render's refresh times, named as RefreshStatus names them
 	render := func(p browserPage, done uint64) []byte {
 		user := p.user
 		if user == "" {
@@ -211,7 +212,9 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		if sc.itemRefresh {
 			pipe = browserItemPipe{browserPipe{&recordPipeline{}, done}}
 			if last := cmp.Or(p.lastRefresh, sc.lastRefresh); last != 0 {
-				pipe = browserHistoryPipe{browserItemPipe{browserPipe{&recordPipeline{}, done}}, time.Now().Add(-last)}
+				at := time.Now().Add(-last)
+				revs = append(revs, historyRev(at, nil))
+				pipe = browserHistoryPipe{browserItemPipe{browserPipe{&recordPipeline{}, done}}, at, p.settling}
 			}
 		}
 		h := New(fakeSessions{&session.User{ID: user, Provider: "github", Login: "octocat"}}, store,
@@ -335,13 +338,13 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		done, _ := strconv.Atoi(r.URL.Query().Get("done"))
-		reload := v > done
+		reload, settling := v > done, false
 		if sc.lateSuccess {
 			// As RefreshStatus judges it: the page's refresh times against the current.
-			m := historyAttr.FindSubmatch(pages[v-1])
-			reload = m != nil && r.URL.Query().Has("history") && r.URL.Query().Get("history") != string(m[1])
+			reload = r.URL.Query().Has("history") && r.URL.Query().Get("history") != revs[v-1]
+			settling = []browserPage{sc.before, sc.after}[min(v, 2)-1].settling
 		}
-		fmt.Fprintf(w, `{"active":false,"reload":%t}`, reload)
+		fmt.Fprintf(w, `{"active":false,"reload":%t,"settling":%t}`, reload, settling)
 	})
 	mux.Handle("GET /static/", assets.Static())
 	mux.HandleFunc("GET /test/avatars/", func(w http.ResponseWriter, r *http.Request) {
@@ -428,12 +431,15 @@ func (browserItemPipe) LocalItemRefresh(string) []string                  { retu
 // started.
 type browserHistoryPipe struct {
 	browserItemPipe
-	at time.Time
+	at       time.Time
+	settling bool // the times may still change with no refresh in flight
 }
 
 var _ RefreshHistory = browserHistoryPipe{}
 
 func (p browserHistoryPipe) LastRefresh(string) (time.Time, map[string]time.Time) { return p.at, nil }
+
+func (p browserHistoryPipe) LastRefreshSettling(string) bool { return p.settling }
 
 func (p browserPipe) RefreshState(context.Context, string) (uint64, bool, error) {
 	return p.done, false, nil
@@ -874,13 +880,13 @@ func TestRadarSwapInBrowser(t *testing.T) {
 		js: `
 			var all = T.q("button[data-refresh-all]");
 			var first = all.getAttribute("data-last-refresh");
+			all.focus(); // the swap keeps the focused toolbar form as it is
 			await T.wait(2500);
 			T.expect("polls with nothing new leave the page", T.swaps() === 0);
 			T.next(); // the backend's late answer: the same version, newer times
 			T.expect("a poll brings the new times in", await T.swapped(4000));
-			all = T.q("button[data-refresh-all]");
-			all.dispatchEvent(new PointerEvent("pointerover", {bubbles: true}));
-			T.expect("the radar's Refresh says it", all.getAttribute("data-last-refresh") !== first && /\nLast refresh: 11 minutes ago \(/.test(all.title));
+			T.expect("the focused Refresh keeps the focus", document.activeElement === all && T.q("button[data-refresh-all]") === all);
+			T.expect("and takes the new time, unhovered", all.getAttribute("data-last-refresh") !== first && /\nLast refresh: 11 minutes ago \(/.test(all.title));
 			var swaps = T.swaps();
 			await T.wait(2500);
 			T.expect("and stops asking once shown", T.swaps() === swaps);
@@ -925,6 +931,10 @@ func TestThreadSwapInBrowser(t *testing.T) {
 		return []worklist.WorkItem{it}
 	}
 	pending, answered := browserPage{items: item(false)}, browserPage{items: item(true)}
+	settling := answered
+	settling.lastRefresh, settling.settling = 3*time.Hour, true
+	settled := answered
+	settled.lastRefresh = 11 * time.Minute
 
 	// A pull request whose CI gofer read at head (none: gofer vouches for no revision),
 	// for a GitHub account with Approve PR, its reply pending.
@@ -1214,6 +1224,27 @@ var n = await T.statusChecks();
 T.expect("the reply poll swapped meanwhile", T.swaps() >= 3);
 T.expect("the status was still checked every 5s", n - n0 >= 2);
 T.expect("the page is never loaded again", T.same());
+`,
+	}, {
+		name:        "an idle thread watches the lookup of an expired refresh until it settles",
+		before:      settling,
+		after:       settled,
+		thread:      id,
+		itemRefresh: true,
+		lateSuccess: true,
+		js: `
+var btn = function () { return T.q("button[data-refresh-item]"); };
+T.expect("the lookup is no refresh in flight", !!btn() && !btn().disabled);
+var first = btn().getAttribute("data-last-refresh");
+await T.wait(7000);
+T.expect("the thread keeps polling while the lookup settles", (await T.statusChecks()) >= 2 && T.swaps() === 0);
+T.next(); // the backend's answer: a success, with nothing left to ask
+T.expect("a poll brings the time in", await T.swapped(5000));
+T.expect("the button says it", btn().getAttribute("data-last-refresh") !== first && /\nLast refresh: 11 minutes ago \(/.test(btn().title));
+var n = await T.statusChecks();
+await T.wait(8000);
+T.expect("then the thread stops polling", (await T.statusChecks()) === n);
+T.expect("without reloading", T.same());
 `,
 	}}
 	scenarios := []swapScenario{{

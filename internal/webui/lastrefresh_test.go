@@ -118,8 +118,15 @@ func TestLastRefreshNote(t *testing.T) {
 // version stands.
 type lateHistory struct {
 	*ingest.Ingestor
-	mu    sync.Mutex
-	whole time.Time
+	mu       sync.Mutex
+	whole    time.Time
+	settling bool
+}
+
+func (p *lateHistory) LastRefreshSettling(string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.settling
 }
 
 func (p *lateHistory) LastRefresh(string) (time.Time, map[string]time.Time) {
@@ -177,5 +184,59 @@ func TestStatusPollReloadsForNewRefreshTimes(t *testing.T) {
 	}
 	if poll("done=" + done2 + "&history=" + url.QueryEscape(history2)) {
 		t.Fatal("reloaded again after rendering the new times")
+	}
+}
+
+// A thread watches no refresh while none runs, but while the backend is being asked
+// how an expired run went (LastRefreshSettling) it watches that lookup: polling at
+// the busy pace, stopping once idle, with nothing disabled and no no-script reload,
+// and each poll says whether it has settled, so the page keeps asking until then.
+func TestIdleThreadWatchesASettlingLookup(t *testing.T) {
+	store := worklist.NewMemoryStore()
+	item := ghItem(1, "First PR")
+	store.Seed(owner, item)
+	p := &lateHistory{Ingestor: ingest.New(&specDispatcher{phase: "Running"}, "", "", nil, "", ""), settling: true}
+	h := New(fakeSessions{&session.User{ID: owner}}, store, p, nil, true, nil)
+	thread := func() string {
+		rec := httptest.NewRecorder()
+		h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?id="+url.QueryEscape(item.ID), nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("thread: %d", rec.Code)
+		}
+		return rec.Body.String()
+	}
+	poll := func() (settling bool) {
+		rec := httptest.NewRecorder()
+		h.RefreshStatus(rec, httptest.NewRequest(http.MethodGet, "/items/refresh-status?done=0", nil))
+		var st struct {
+			Active   bool `json:"active"`
+			Settling bool `json:"settling"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil || st.Active {
+			t.Fatalf("status %s (err %v): a settling lookup is not a refresh in flight", rec.Body, err)
+		}
+		return st.Settling
+	}
+	page := thread()
+	tag := regexp.MustCompile(`<script src="/static/reload.js"[^>]*>`).FindString(page)
+	for _, want := range []string{`data-done="0"`, `data-active="0"`, `data-poll-secs="3"`, `data-idle-poll-secs="3"`, `data-stop-idle="1"`, `data-history="`} {
+		if !strings.Contains(tag, want) {
+			t.Fatalf("the thread's watcher %q lacks %s", tag, want)
+		}
+	}
+	if strings.Contains(page, `http-equiv="refresh"`) || strings.Contains(page, "data-refresh-item disabled") {
+		t.Fatal("a settling lookup reloads without script or disables the button")
+	}
+	if !poll() {
+		t.Fatal("the poll does not say the lookup is settling")
+	}
+	p.mu.Lock()
+	p.settling = false
+	p.mu.Unlock()
+	if poll() {
+		t.Fatal("the poll still says settling")
+	}
+	if tag := regexp.MustCompile(`<script src="/static/reload.js"[^>]*>`).FindString(thread()); !strings.Contains(tag, `data-watch="0"`) {
+		t.Fatalf("a settled thread still watches: %q", tag)
 	}
 }

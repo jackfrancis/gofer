@@ -25,6 +25,20 @@ func (i *Ingestor) LastRefresh(ownerID string) (whole time.Time, items map[strin
 	return i.refreshed[ownerID], maps.Clone(i.itemsRefreshed[ownerID])
 }
 
+// LastRefreshSettling reports whether LastRefresh may still change for ownerID with
+// no refresh in flight: the owner's run is past its deadline with its outcome unknown
+// and the backend is being asked, or may still be (finalProbe; at most maxFinalReads
+// lookups). A page that shows the times and does not watch refreshes (an idle thread)
+// watches until it is false, then stops.
+func (i *Ingestor) LastRefreshSettling(ownerID string) bool {
+	key := ingestKey(ownerID)
+	now := time.Now()
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	cur := i.runs[key]
+	return cur != nil && cur.outcomeUnknown(now, key) && (cur.final != nil || cur.finalReads < maxFinalReads)
+}
+
 // noteSucceededLocked records that r, an ingest run of ownerID's, succeeded
 // (LastRefresh), and reports whether that changed anything. The caller holds i.mu.
 func (i *Ingestor) noteSucceededLocked(ownerID string, r *run) bool {
