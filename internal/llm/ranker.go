@@ -35,9 +35,10 @@ const (
 	maxBody              = 1 << 20 // 1 MiB; ranking responses are tiny
 )
 
-// defaultModelTimeout bounds a single model HTTP call. It is a SAFETY NET against a
-// hung connection, NOT the work budget: the caller's context — in the runtime, the
-// run deadline — is what actually bounds a turn, and it is far larger (minutes).
+// defaultModelTimeout bounds a single model HTTP call made under a context with no
+// deadline. It is a SAFETY NET against a hung connection, NOT the work budget: under
+// a deadline (in the runtime, every run has one) the call is bounded by it instead
+// (callContext), never by this.
 //
 // It is deliberately generous. A reasoning model re-reading a whole tool-call
 // transcript (up to maxToolIterations rounds, each carrying up to maxToolResultBytes
@@ -47,6 +48,27 @@ const (
 // so net/http cannot take its "known transport" path — it surfaces as a bare
 // "context deadline exceeded" that reads exactly like a run-deadline failure.
 const defaultModelTimeout = 5 * time.Minute
+
+// callContext bounds one model call. In a run (worklist.RunDeadline) the call may run
+// until replyReserve before the RUN's deadline, so the run still has time to post
+// what follows (a reply, a draft, write-backs) once the model answers, or until the
+// caller's own deadline if that is earlier: a stage that already keeps time back for
+// its write-back (the turn reading's turnReadReserve) is not reserved for twice, which
+// would leave it no time it actually has. A fixed per-call cap shorter than the run's
+// time would end a slow call (a draft of a large diff at max effort routinely takes
+// over five minutes before its first byte) while most of the run is left, and the run
+// would post nothing. Outside a run a caller's deadline bounds the call as it is, and
+// with none it is defaultModelTimeout.
+func callContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if runEnd, ok := worklist.RunDeadline(ctx); ok {
+		// WithDeadline never extends ctx's own deadline: the earlier of the two holds.
+		return context.WithDeadline(ctx, runEnd.Add(-replyReserve))
+	}
+	if _, ok := ctx.Deadline(); ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, defaultModelTimeout)
+}
 
 // Config configures the chat-model ranker.
 type Config struct {
@@ -79,14 +101,16 @@ type Ranker struct {
 var _ worklist.AxisRanker = (*Ranker)(nil)
 
 // modelClient returns the HTTP client every model call shares: the caller's when it
-// supplied one, otherwise a default bounded by defaultModelTimeout. Either way it is
+// supplied one, otherwise a default with no client timeout, since each call is
+// bounded by its context (callContext), which a client timeout would override with a
+// fixed cap however much of the run is left. Either way it is
 // routed through httpretry, so a 429 (rate limit) is retried with Retry-After-aware,
 // jittered backoff instead of failing the run — and the jitter spreads a concurrent
 // burst (e.g. "Review all PRs") across the retry window.
 func modelClient(cfg Config) *http.Client {
 	c := cfg.Client
 	if c == nil {
-		c = &http.Client{Timeout: defaultModelTimeout}
+		c = &http.Client{}
 	}
 	return httpretry.Wrap(c)
 }
@@ -269,8 +293,14 @@ func chatComplete(ctx context.Context, httpClient *http.Client, endpoint, token 
 //
 // Every call, on either transport and whether or not it succeeds, is recorded on the
 // context's Collector (a no-op without one), so the run reports its model time.
+//
+// The call is bounded by callContext: in a run it ends replyReserve before the run's
+// deadline (or at the caller's, if earlier), with no deadline at all after
+// defaultModelTimeout.
 func chat(ctx context.Context, httpClient *http.Client, endpoint, token string, body chatRequest) (chatMessage, error) {
 	defer beginModelCall(ctx)()
+	ctx, cancel := callContext(ctx)
+	defer cancel()
 	if isResponsesEndpoint(endpoint) {
 		return responsesChat(ctx, httpClient, endpoint, token, body)
 	}

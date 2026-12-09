@@ -1289,3 +1289,38 @@ func TestRunIngestStaleHitReconcilesReviewRequest(t *testing.T) {
 		check(t, sink, true)
 	})
 }
+
+// deadlineRanker records the run deadline its context carries.
+type deadlineRanker struct {
+	mu   sync.Mutex
+	seen []time.Time
+}
+
+func (r *deadlineRanker) Propose(ctx context.Context, _ worklist.WorkItem) (worklist.AxisProposal, error) {
+	if d, ok := worklist.RunDeadline(ctx); ok {
+		r.mu.Lock()
+		r.seen = append(r.seen, d)
+		r.mu.Unlock()
+	}
+	return worklist.AxisProposal{}, fmt.Errorf("recorded")
+}
+
+// Run records the run's own deadline on the context its passes and model calls get,
+// so a model call reserves the time to post its result against the run's deadline,
+// not again against a stage's shorter one (llm.callContext).
+func TestRunRecordsTheRunDeadline(t *testing.T) {
+	runEnd := time.Now().Add(10 * time.Minute)
+	ctx, cancel := context.WithDeadline(context.Background(), runEnd)
+	defer cancel()
+	sink := &memSink{items: []worklist.WorkItem{{
+		ID:      "github:o/r#1",
+		Signals: worklist.Signals{Reasons: []worklist.Reason{worklist.ReasonReviewRequested}},
+	}}}
+	rr := &deadlineRanker{}
+	if err := Run(ctx, Params{JobType: JobRank, Ranker: rr}, fakeVendor{}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if len(rr.seen) != 1 || !rr.seen[0].Equal(runEnd) {
+		t.Fatalf("the model call saw run deadlines %v, want the run's (%v)", rr.seen, runEnd)
+	}
+}

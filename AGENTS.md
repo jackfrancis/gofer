@@ -1911,6 +1911,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   reserve of its own (a checkout, `checkoutBudget`; a CI log fetch, through
   `prow.WithoutReserve`) spends up to it rather than reserving the answer's time
   twice. Each model call's duration and effort are logged ("converse model turn").
+  Every model call (`llm.chat`) is bounded by its context (`llm.callContext`): in a
+  run it may run until `replyReserve` before the run's own deadline
+  (`worklist.WithRunDeadline`, recorded by `agent.Run`), or the caller's deadline if
+  earlier, so a stage that already keeps time back (the turn reading) is never
+  reserved for twice; outside a run a caller's deadline stands, and with none it is
+  `defaultModelTimeout`. The default model client has no client timeout, which
+  would cap a call however much of the run is left (a draft of a large diff at max
+  effort can take over five minutes before its first byte).
 - The conversation's tool loop is capped at `maxToolIterations` rounds
   (`internal/llm/converse.go`); the model's GitHub tools are in `internal/agent/tools.go`,
   and the whole-repository tools (`repo_checkout`/`repo_search`/`repo_list`/`repo_read`)
