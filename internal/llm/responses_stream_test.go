@@ -254,3 +254,106 @@ func TestResponsesErrorExcerpt(t *testing.T) {
 		t.Fatalf("excerpt of a long body = %d bytes %q..., want it cut on a character boundary", len(got), got[:20])
 	}
 }
+
+// A JSON reply labelled as an event stream (agentgateway relays a provider that
+// ignores the stream request this way) is read as the response object it is: the
+// body, not its label, decides. Leading blank space changes nothing.
+func TestResponsesJSONLabelledAsStream(t *testing.T) {
+	srv := streamServer(t, nil, func(w http.ResponseWriter) {
+		b, _ := json.Marshal(map[string]any{"output": []any{streamMessage}})
+		_, _ = w.Write(append([]byte("\n  "), b...))
+	})
+	msg, err := responsesChat(context.Background(), srv.Client(), srv.URL+"/responses", "tok",
+		chatRequest{Model: "m", Messages: []chatMessage{{Role: "user", Content: "hi"}}})
+	if err != nil || msg.Content != `{"comments":[]}` {
+		t.Fatalf("err %v, content %q", err, msg.Content)
+	}
+}
+
+// A completion whose response is null is no answer, with or without the items the
+// stream reported done: an error, never a panic or an empty reply.
+func TestResponsesStreamNullCompletion(t *testing.T) {
+	for name, withDone := range map[string]bool{"with done items": true, "without": false} {
+		t.Run(name, func(t *testing.T) {
+			srv := streamServer(t, nil, func(w http.ResponseWriter) {
+				if withDone {
+					sse(w, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": streamMessage})
+				}
+				sse(w, map[string]any{"type": "response.completed", "response": nil})
+			})
+			_, err := responsesChat(context.Background(), srv.Client(), srv.URL+"/responses", "tok",
+				chatRequest{Model: "m", Messages: []chatMessage{{Role: "user", Content: "hi"}}})
+			if err == nil || !strings.Contains(err.Error(), "no response object") {
+				t.Fatalf("err = %v, want no response object", err)
+			}
+		})
+	}
+}
+
+// Output rebuilt from done items is held to maxBody like any reply, though each item
+// alone fits: it is kept and replayed on the next model call.
+func TestResponsesStreamRebuiltOutputBounded(t *testing.T) {
+	big := func(i int) map[string]any {
+		return map[string]any{"type": "reasoning", "id": fmt.Sprint("rs_", i), "encrypted_content": strings.Repeat("z", 600<<10)}
+	}
+	srv := streamServer(t, nil, func(w http.ResponseWriter) {
+		sse(w, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": big(0)})
+		sse(w, map[string]any{"type": "response.output_item.done", "output_index": 1, "item": big(1)})
+		sse(w, map[string]any{"type": "response.completed", "response": map[string]any{"status": "completed"}})
+	})
+	if _, err := responsesChat(context.Background(), srv.Client(), srv.URL+"/responses", "tok",
+		chatRequest{Model: "m", Messages: []chatMessage{{Role: "user", Content: "hi"}}}); !errors.Is(err, errStreamTooLarge) {
+		t.Fatalf("err = %v, want errStreamTooLarge for 1.2 MiB of rebuilt output", err)
+	}
+
+	// An item reported done twice counts once, at its latest size.
+	srv = streamServer(t, nil, func(w http.ResponseWriter) {
+		sse(w, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": big(0)})
+		sse(w, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": streamMessage})
+		sse(w, map[string]any{"type": "response.output_item.done", "output_index": 1, "item": big(1)})
+		sse(w, map[string]any{"type": "response.completed", "response": map[string]any{"status": "completed"}})
+	})
+	if _, err := responsesChat(context.Background(), srv.Client(), srv.URL+"/responses", "tok",
+		chatRequest{Model: "m", Messages: []chatMessage{{Role: "user", Content: "hi"}}}); err != nil {
+		t.Fatalf("an item replaced by a smaller one: err = %v, want the 600 KiB output accepted", err)
+	}
+}
+
+// An HTML page's title is found at its own offsets: text whose Unicode lowercase is
+// longer (İ) or that is not valid UTF-8 before the title moves nothing, and nothing
+// panics.
+func TestErrorExcerptHTMLTitleOffsets(t *testing.T) {
+	page := "<!DOCTYPE HTML><html lang=tr><head><meta name=x content=\"" + strings.Repeat("İ", 40) + "\xff\xfe\">" +
+		"<TITLE>Hata &middot; Sunucu</TITLE></head><body>" + strings.Repeat("İ", 400) + "</body></html>"
+	got := errorExcerpt([]byte(page))
+	if !strings.Contains(got, `titled "Hata &middot; Sunucu"`) {
+		t.Fatalf("excerpt = %q, want the page's own title", got)
+	}
+	if got := errorExcerpt([]byte("<html><title>" + strings.Repeat("İ", 10))); !strings.HasPrefix(got, "an HTML page (") {
+		t.Fatalf("an unclosed title: %q", got)
+	}
+}
+
+// A streamed failure's diagnostic is cut to an excerpt like an HTTP error's, keeping
+// the event type and the code.
+func TestResponsesStreamErrorsBounded(t *testing.T) {
+	long := strings.Repeat("diagnostic ", 2000)
+	for _, tc := range []struct {
+		name  string
+		event map[string]any
+		want  string
+	}{
+		{"error event", map[string]any{"type": "error", "code": "server_error", "message": long}, "responses stream error: server_error: diagnostic"},
+		{"failed", map[string]any{"type": "response.failed", "response": map[string]any{
+			"error": map[string]any{"code": "server_error", "message": long}}}, "response.failed: server_error: diagnostic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := streamServer(t, nil, func(w http.ResponseWriter) { sse(w, tc.event) })
+			_, err := responsesChat(context.Background(), srv.Client(), srv.URL+"/responses", "tok",
+				chatRequest{Model: "m", Messages: []chatMessage{{Role: "user", Content: "hi"}}})
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(err.Error()) > maxErrorExcerpt+100 {
+				t.Fatalf("err (%d bytes) = %.120q..., want it bounded and to start with %q", len(fmt.Sprint(err)), fmt.Sprint(err), tc.want)
+			}
+		})
+	}
+}

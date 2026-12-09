@@ -68,11 +68,12 @@ type streamedResponse struct {
 // answer and its reasoning items. response.failed, response.incomplete and an error
 // event are errors, and so is a stream that ends without completing.
 func readResponsesStream(body io.Reader) ([]byte, error) {
-	r := bufio.NewReaderSize(body, 64<<10)
+	r := bufio.NewReaderSize(body, streamBufSize)
 	var (
-		data  bytes.Buffer // the current event's data lines, joined
-		done  = map[int]json.RawMessage{}
-		total int
+		data      bytes.Buffer // the current event's data lines, joined
+		done      = map[int]json.RawMessage{}
+		doneBytes int // the size of the items in done, which may stand in for the output
+		total     int
 	)
 	dispatch := func() ([]byte, bool, error) {
 		defer data.Reset()
@@ -86,13 +87,16 @@ func readResponsesStream(body io.Reader) ([]byte, error) {
 		switch ev.Type {
 		case "response.output_item.done":
 			if ev.OutputIndex != nil && len(ev.Item) > 0 {
+				doneBytes += len(ev.Item) - len(done[*ev.OutputIndex])
 				done[*ev.OutputIndex] = append(json.RawMessage(nil), ev.Item...)
 			}
 		case "response.completed":
-			if len(ev.Response) == 0 {
-				return nil, false, errors.New("responses stream: response.completed carried no response")
+			// A missing response, or JSON null (a non-empty RawMessage), is no answer.
+			if !isJSONObject(ev.Response) {
+				return nil, false, errors.New("responses stream: response.completed carried no response object")
 			}
-			return withStreamedOutput(ev.Response, done), true, nil
+			out, err := withStreamedOutput(ev.Response, done, doneBytes)
+			return out, err == nil, err
 		case "response.failed", "response.incomplete":
 			return nil, false, streamFailure(ev.Type, ev.Response)
 		case "error":
@@ -100,7 +104,7 @@ func readResponsesStream(body io.Reader) ([]byte, error) {
 			if ev.Error != nil {
 				msg, code = ev.Error.Message, ev.Error.Code
 			}
-			return nil, false, fmt.Errorf("responses stream error: %s", joinNonEmpty(code, msg))
+			return nil, false, fmt.Errorf("responses stream error: %s", errorExcerpt([]byte(joinNonEmpty(code, msg))))
 		}
 		return nil, false, nil
 	}
@@ -157,18 +161,23 @@ func readResponsesStream(body io.Reader) ([]byte, error) {
 }
 
 // withStreamedOutput returns the completed response, with the output items the stream
-// reported done standing in for its output when that is empty.
-func withStreamedOutput(resp json.RawMessage, done map[int]json.RawMessage) []byte {
+// reported done (doneBytes in all) standing in for its output when that is empty. The
+// response returned, rebuilt or not, is held to maxBody, as a reply that is not
+// streamed is: it is kept and replayed on the next model call.
+func withStreamedOutput(resp json.RawMessage, done map[int]json.RawMessage, doneBytes int) ([]byte, error) {
 	if len(done) == 0 {
-		return resp
+		return resp, nil
 	}
 	var obj map[string]json.RawMessage
-	if json.Unmarshal(resp, &obj) != nil {
-		return resp
+	if err := json.Unmarshal(resp, &obj); err != nil || obj == nil {
+		return nil, errors.New("responses stream: response.completed carried no response object")
 	}
 	var out []json.RawMessage
 	if json.Unmarshal(obj["output"], &out) == nil && len(out) > 0 {
-		return resp
+		return resp, nil
+	}
+	if doneBytes > maxBody {
+		return nil, errStreamTooLarge
 	}
 	idx := make([]int, 0, len(done))
 	for i := range done {
@@ -181,14 +190,23 @@ func withStreamedOutput(resp json.RawMessage, done map[int]json.RawMessage) []by
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
-		return resp
+		return nil, fmt.Errorf("responses stream: rebuild output: %w", err)
 	}
 	obj["output"] = b
 	merged, err := json.Marshal(obj)
 	if err != nil {
-		return resp
+		return nil, fmt.Errorf("responses stream: rebuild response: %w", err)
 	}
-	return merged
+	if len(merged) > maxBody {
+		return nil, errStreamTooLarge
+	}
+	return merged, nil
+}
+
+// isJSONObject reports whether raw is a JSON object (not null, an array or a scalar).
+func isJSONObject(raw json.RawMessage) bool {
+	t := bytes.TrimLeft(raw, " \t\r\n")
+	return len(t) > 0 && t[0] == '{' && json.Valid(raw)
 }
 
 // streamFailure words a response.failed or response.incomplete event.
@@ -205,13 +223,35 @@ func streamFailure(kind string, resp json.RawMessage) error {
 	if why == "" {
 		return fmt.Errorf("responses stream: %s", kind)
 	}
-	return fmt.Errorf("responses stream: %s: %s", kind, why)
+	return fmt.Errorf("responses stream: %s: %s", kind, errorExcerpt([]byte(why)))
 }
 
-// isEventStream reports whether a Content-Type names a server-sent event stream.
-func isEventStream(contentType string) bool {
-	mt, _, _ := strings.Cut(contentType, ";")
-	return strings.EqualFold(strings.TrimSpace(mt), "text/event-stream")
+// streamBufSize is the read buffer for a Responses reply; a longer line is still read
+// whole (readResponsesStream).
+const streamBufSize = 64 << 10
+
+// maxSniffSpace bounds the blank space isJSONBody skips before deciding.
+const maxSniffSpace = 4 << 10
+
+// isJSONBody reports whether a reply's body is a JSON object rather than an event
+// stream, from its first byte that is not blank space (skipped, at most
+// maxSniffSpace): a JSON reply opens with "{", and an event stream with a field name
+// or a comment (":"). It reads only what has arrived, one byte at a time, so a stream
+// whose first event is slow to come is never held up waiting for a fixed prefix.
+func isJSONBody(r *bufio.Reader) bool {
+	for range maxSniffSpace {
+		b, err := r.ReadByte()
+		if err != nil {
+			return true // empty: the JSON path reports it, as before
+		}
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		}
+		_ = r.UnreadByte()
+		return b == '{'
+	}
+	return false
 }
 
 // maxErrorExcerpt bounds how much of an error response's body an error carries: a
@@ -219,15 +259,19 @@ func isEventStream(contentType string) bool {
 // than its status, and would otherwise fill the run's log.
 const maxErrorExcerpt = 512
 
-// errorExcerpt is an error response's body, trimmed, cut to maxErrorExcerpt bytes on
-// a character boundary, with an HTML page replaced by its title.
+// errorExcerpt is an error message or response body, trimmed, cut to
+// maxErrorExcerpt bytes on a character boundary, with an HTML page replaced by its
+// title.
 func errorExcerpt(raw []byte) string {
 	s := strings.TrimSpace(string(raw))
-	if lower := strings.ToLower(s); strings.HasPrefix(lower, "<!doctype html") || strings.HasPrefix(lower, "<html") {
+	if hasPrefixFoldASCII(s, "<!doctype html") || hasPrefixFoldASCII(s, "<html") {
 		title := ""
-		if i := strings.Index(lower, "<title>"); i >= 0 {
-			if j := strings.Index(lower[i:], "</title>"); j > 0 {
-				title = strings.Join(strings.Fields(s[i+len("<title>"):i+j]), " ")
+		// The tags are matched ignoring ASCII case only, so every offset is one into
+		// s itself: Unicode case mapping can change a string's length.
+		if i := indexFoldASCII(s, "<title>"); i >= 0 {
+			rest := s[i+len("<title>"):]
+			if j := indexFoldASCII(rest, "</title>"); j > 0 {
+				title = strings.Join(strings.Fields(rest[:j]), " ")
 			}
 		}
 		if title == "" {
@@ -243,6 +287,35 @@ func errorExcerpt(raw []byte) string {
 		cut--
 	}
 	return s[:cut] + "…"
+}
+
+// lowerASCII lowers an ASCII letter and leaves every other byte as it is.
+func lowerASCII(b byte) byte {
+	if 'A' <= b && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+// hasPrefixFoldASCII reports whether s starts with prefix, an ASCII string, ignoring
+// ASCII case.
+func hasPrefixFoldASCII(s, prefix string) bool {
+	return len(s) >= len(prefix) && indexFoldASCII(s[:len(prefix)], prefix) == 0
+}
+
+// indexFoldASCII is the byte offset in s of the first match of sub, an ASCII string,
+// ignoring ASCII case, or -1.
+func indexFoldASCII(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		j := 0
+		for j < len(sub) && lowerASCII(s[i+j]) == lowerASCII(sub[j]) {
+			j++
+		}
+		if j == len(sub) {
+			return i
+		}
+	}
+	return -1
 }
 
 func joinNonEmpty(parts ...string) string {

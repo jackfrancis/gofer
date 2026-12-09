@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,11 +50,13 @@ type upstreamCall struct {
 }
 
 // fakeProvider answers chat-completions and Responses requests the way a provider
-// does, a Responses request that asks for a stream as an event stream, and records
-// each call: the path (which API), the model, and the bearer.
+// does, a Responses request that asks for a stream as an event stream (unless
+// jsonOnly: a provider that ignores the stream request), and records each call: the
+// path (which API), the model, and the bearer.
 type fakeProvider struct {
-	mu    sync.Mutex
-	calls []upstreamCall
+	mu       sync.Mutex
+	calls    []upstreamCall
+	jsonOnly atomic.Bool
 }
 
 func (p *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -95,7 +98,7 @@ func (p *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"output": []map[string]any{item},
 			"usage":  map[string]int{"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
 		}
-		if !body.Stream {
+		if !body.Stream || p.jsonOnly.Load() {
 			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
@@ -216,7 +219,7 @@ func TestModelGateway(t *testing.T) {
 	if err := os.WriteFile(keyFile, []byte(upstreamKey), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	const burst = 3
+	const burst = 4
 	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
 	cfg := renderConfig(t, upstream.URL, strings.TrimPrefix(gofer.URL, "http://"), burst, gwPort, readyPort, statsPort, keyFile)
 	if err := os.WriteFile(cfgFile, []byte(cfg), 0o600); err != nil {
@@ -308,7 +311,20 @@ func TestModelGateway(t *testing.T) {
 		}
 	}
 
-	// 2: one budget. burst is 3 and two calls are spent, so run A's next call takes
+	// 4: a provider that ignores the stream request answers with the response object
+	// itself, which the gateway relays labelled text/event-stream: the answer still
+	// reaches the run.
+	provider.jsonOnly.Store(true)
+	replyJSON, errJSON := review(responses, "model-b", credB)
+	provider.jsonOnly.Store(false)
+	if errJSON != nil || !strings.Contains(replyJSON, "model-b") {
+		t.Fatalf("a review through a provider that does not stream: %q, %v", replyJSON, errJSON)
+	}
+	if calls := provider.snapshot(); len(calls) != 3 || !calls[2].Stream {
+		t.Fatalf("provider calls = %+v, want a third, on /responses, that asked for a stream", calls)
+	}
+
+	// 2: one budget. burst is 4 and three calls are spent, so run A's next call takes
 	// the last token, and then neither run gets another: had each run its own
 	// bucket, run B would still have two.
 	raw := func(cred, endpoint, model string) int {

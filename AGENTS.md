@@ -1923,11 +1923,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   front end ends a request that has sent nothing back for about ten minutes (a 504),
   and a call that is not streamed sends nothing until the model is done, while a
   stream sends a progress event every few seconds. gofer still reads only the final
-  `response.completed` event's response (output items reported done stand in for an
-  empty output); a failed, incomplete or cut-off stream is an error, and a reply
-  that is not a stream is read as before. A streamed reply is held to
-  `maxStreamBytes`, its final response to `maxBody`, and an error body is cut to an
-  excerpt (`errorExcerpt`; an HTML page by its title). Chat completions do not stream.
+  `response.completed` event's response, which must be a JSON object (output items
+  reported done stand in for an empty output); a failed, incomplete or cut-off stream
+  is an error. The body decides which it is, never its Content-Type (`isJSONBody`):
+  a provider that ignores the stream request answers with the response object, and
+  agentgateway relays that labelled `text/event-stream`. A streamed reply is held to
+  `maxStreamBytes`, its final response, rebuilt or not, to `maxBody`, and every error
+  text, streamed or HTTP, is cut to an excerpt (`errorExcerpt`; an HTML page by its
+  title, matched ignoring ASCII case only so offsets stay in the original). Chat
+  completions do not stream.
 - The conversation's tool loop is capped at `maxToolIterations` rounds
   (`internal/llm/converse.go`); the model's GitHub tools are in `internal/agent/tools.go`,
   and the whole-repository tools (`repo_checkout`/`repo_search`/`repo_list`/`repo_read`)

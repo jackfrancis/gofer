@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -231,12 +232,15 @@ func responsesChat(ctx context.Context, httpClient *http.Client, endpoint, token
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 		return chatMessage{}, fmt.Errorf("responses status %d: %s", resp.StatusCode, errorExcerpt(raw))
 	}
+	// The body, not its label, says which it is: a provider that ignores the stream
+	// request answers with the response object itself, and a gateway in front of it
+	// may still label that text/event-stream (agentgateway does).
+	reply := bufio.NewReaderSize(resp.Body, streamBufSize)
 	var raw []byte
-	if isEventStream(resp.Header.Get("Content-Type")) {
-		raw, err = readResponsesStream(resp.Body)
+	if isJSONBody(reply) {
+		raw, err = io.ReadAll(io.LimitReader(reply, maxBody))
 	} else {
-		// A provider that does not stream answers with the response object itself.
-		raw, err = io.ReadAll(io.LimitReader(resp.Body, maxBody))
+		raw, err = readResponsesStream(reply)
 	}
 	if err != nil {
 		return chatMessage{}, err
