@@ -39,11 +39,11 @@ func TestRankerRetriesRateLimit(t *testing.T) {
 	}
 }
 
-// Every model client shares the same generous safety-net timeout, and a
-// caller-supplied client is honored as-is. A tight default here is the regression
-// this guards: it aborts a slow reasoning turn (a tool-calling round re-reads the
-// whole transcript) while the run still has minutes of deadline left, and reports
-// it as a bare "context deadline exceeded" — see defaultModelTimeout.
+// The default model clients carry no client timeout, and a caller-supplied client
+// is honored as-is. A client timeout is the regression this guards: it is a fixed
+// cap whatever the run has left, so a slow call (a draft of a large diff at max
+// effort) ended at five minutes with ten of the run's fifteen left, and the run
+// posted nothing. Each call is bounded by its context instead (callContext).
 func TestModelClientTimeout(t *testing.T) {
 	if defaultModelTimeout < 2*time.Minute {
 		t.Fatalf("defaultModelTimeout = %v; a tool-calling reasoning turn needs minutes", defaultModelTimeout)
@@ -53,14 +53,63 @@ func TestModelClientTimeout(t *testing.T) {
 		"ranker":         NewRanker(cfg).client,
 		"converser":      NewConverser(cfg).client,
 		"researchRanker": NewResearchRanker(cfg).client,
+		"turnReader":     NewTurnReader(cfg).client,
+		"reviewDrafter":  NewReviewDrafter(cfg).client,
 	} {
-		if c.Timeout != defaultModelTimeout {
-			t.Errorf("%s default client timeout = %v, want %v", name, c.Timeout, defaultModelTimeout)
+		if c.Timeout != 0 {
+			t.Errorf("%s default client timeout = %v, want none (the call's context bounds it)", name, c.Timeout)
 		}
 	}
 
 	own := &http.Client{Timeout: 7 * time.Second}
 	if got := modelClient(Config{Client: own}).Timeout; got != 7*time.Second {
 		t.Fatalf("a caller-supplied client's timeout = %v, want 7s", got)
+	}
+}
+
+// callContext gives a call under a deadline until replyReserve before it, however
+// far off that is, and a call with no deadline defaultModelTimeout.
+func TestCallContext(t *testing.T) {
+	runEnd := time.Now().Add(15 * time.Minute)
+	ctx, cancel := context.WithDeadline(context.Background(), runEnd)
+	defer cancel()
+	cctx, ccancel := callContext(ctx)
+	defer ccancel()
+	if got, _ := cctx.Deadline(); !got.Equal(runEnd.Add(-replyReserve)) {
+		t.Fatalf("call deadline = %v, want the run's less replyReserve (%v)", got, runEnd.Add(-replyReserve))
+	}
+
+	before := time.Now()
+	nctx, ncancel := callContext(context.Background())
+	defer ncancel()
+	got, ok := nctx.Deadline()
+	if !ok || got.Before(before.Add(defaultModelTimeout)) || got.After(time.Now().Add(defaultModelTimeout)) {
+		t.Fatalf("call deadline with no run deadline = %v (set %v), want defaultModelTimeout from now", got, ok)
+	}
+}
+
+// A model call that never answers ends replyReserve before the run's deadline, not
+// at it, so the run is left time to fail cleanly (or post what it has).
+func TestChatEndsBeforeRunDeadline(t *testing.T) {
+	shrinkReserves(t, 0, time.Second)
+	stop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select { // never answers
+		case <-r.Context().Done():
+		case <-stop:
+		}
+	}))
+	defer srv.Close()
+	defer close(stop) // before Close, which waits for the handler
+
+	runEnd := time.Now().Add(1500 * time.Millisecond)
+	ctx, cancel := context.WithDeadline(context.Background(), runEnd)
+	defer cancel()
+	d := NewReviewDrafter(Config{Endpoint: srv.URL, Model: "m", Token: "t"})
+	if _, err := d.DraftReview(ctx, worklist.DraftInput{Item: worklist.WorkItem{ID: "x"}}); err == nil {
+		t.Fatal("DraftReview succeeded against a model that never answered")
+	}
+	if left := time.Until(runEnd); left < 700*time.Millisecond {
+		t.Fatalf("the call ended %v before the run's deadline, want about replyReserve (1s)", left)
 	}
 }

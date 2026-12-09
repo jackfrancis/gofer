@@ -50,7 +50,8 @@ const timeShortNote = "\n\n*(Answered early because my time for this item was ru
 // answerReserveMin and replyReserve size the time a forced answer needs before the
 // run's deadline (timeRunsShort): the answer round itself, at least
 // answerReserveMin or twice the slowest model call so far, plus replyReserve to post
-// the reply. Variables so tests can shrink them.
+// the reply. replyReserve is also what every model call leaves before the deadline
+// (callContext). Variables so tests can shrink them.
 var (
 	answerReserveMin = 90 * time.Second
 	replyReserve     = 30 * time.Second
