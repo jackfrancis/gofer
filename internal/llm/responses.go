@@ -236,11 +236,16 @@ func responsesChat(ctx context.Context, httpClient *http.Client, endpoint, token
 	// request answers with the response object itself, and a gateway in front of it
 	// may still label that text/event-stream (agentgateway does).
 	reply := bufio.NewReaderSize(resp.Body, streamBufSize)
+	isJSON, skipped, err := sniffBody(reply)
+	if err != nil {
+		return chatMessage{}, err
+	}
 	var raw []byte
-	if isJSONBody(reply) {
-		raw, err = io.ReadAll(io.LimitReader(reply, maxBody))
+	if isJSON {
+		// The blank space skipped counts against the reply's maxBody.
+		raw, err = io.ReadAll(io.LimitReader(reply, int64(maxBody-skipped)))
 	} else {
-		raw, err = readResponsesStream(reply)
+		raw, err = readResponsesStream(reply, skipped)
 	}
 	if err != nil {
 		return chatMessage{}, err

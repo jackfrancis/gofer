@@ -357,3 +357,73 @@ func TestResponsesStreamErrorsBounded(t *testing.T) {
 		})
 	}
 }
+
+// However much blank space a reply opens with, its first other byte decides: a JSON
+// reply behind 4 KiB, or 100 KiB, of newlines is still read, and so is a stream
+// behind blank lines. Blank space past maxBody fits neither and is refused.
+func TestResponsesSniffPastBlankSpace(t *testing.T) {
+	jsonReply, _ := json.Marshal(map[string]any{"output": []any{streamMessage}})
+	completed, _ := json.Marshal(map[string]any{"type": "response.completed", "response": map[string]any{"output": []any{streamMessage}}})
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"JSON behind 4 KiB", strings.Repeat("\n", 4<<10) + string(jsonReply)},
+		{"JSON behind 100 KiB", strings.Repeat("\r\n", 50<<10) + string(jsonReply)},
+		{"stream behind blank lines", strings.Repeat("\n", 8<<10) + "data: " + string(completed) + "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := streamServer(t, nil, func(w http.ResponseWriter) { _, _ = w.Write([]byte(tc.body)) })
+			msg, err := responsesChat(context.Background(), srv.Client(), srv.URL+"/responses", "tok",
+				chatRequest{Model: "m", Messages: []chatMessage{{Role: "user", Content: "hi"}}})
+			if err != nil || msg.Content != `{"comments":[]}` {
+				t.Fatalf("err %v, content %q", err, msg.Content)
+			}
+		})
+	}
+
+	srv := streamServer(t, nil, func(w http.ResponseWriter) {
+		_, _ = w.Write([]byte(strings.Repeat(" ", maxBody+1) + string(jsonReply)))
+	})
+	if _, err := responsesChat(context.Background(), srv.Client(), srv.URL+"/responses", "tok",
+		chatRequest{Model: "m", Messages: []chatMessage{{Role: "user", Content: "hi"}}}); !errors.Is(err, errStreamTooLarge) {
+		t.Fatalf("blank space past maxBody: err = %v, want errStreamTooLarge", err)
+	}
+}
+
+// Once the done items outgrow maxBody none is kept any longer, since they could never
+// stand in for the output: a completion that carries its own output still answers,
+// and one that leaves it out is refused as too large.
+func TestResponsesStreamDropsOversizedFallback(t *testing.T) {
+	big := func(i int) map[string]any {
+		return map[string]any{"type": "reasoning", "id": fmt.Sprint("rs_", i), "encrypted_content": strings.Repeat("z", 600<<10)}
+	}
+	for _, tc := range []struct {
+		name     string
+		response map[string]any
+		wantErr  error
+	}{
+		{"completion with its own output", map[string]any{"output": []any{streamMessage}}, nil},
+		{"completion without output", map[string]any{"status": "completed"}, errStreamTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := streamServer(t, nil, func(w http.ResponseWriter) {
+				for i := range 4 { // 2.4 MiB of items, each within maxBody
+					sse(w, map[string]any{"type": "response.output_item.done", "output_index": i, "item": big(i)})
+				}
+				sse(w, map[string]any{"type": "response.completed", "response": tc.response})
+			})
+			msg, err := responsesChat(context.Background(), srv.Client(), srv.URL+"/responses", "tok",
+				chatRequest{Model: "m", Messages: []chatMessage{{Role: "user", Content: "hi"}}})
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || msg.Content != `{"comments":[]}` {
+				t.Fatalf("err %v, content %q", err, msg.Content)
+			}
+		})
+	}
+}

@@ -67,13 +67,17 @@ type streamedResponse struct {
 // stand in for it, so a provider that leaves the final output out still yields the
 // answer and its reasoning items. response.failed, response.incomplete and an error
 // event are errors, and so is a stream that ends without completing.
-func readResponsesStream(body io.Reader) ([]byte, error) {
+//
+// already is how much of the body the caller has read before (sniffBody's blank
+// space), which counts against maxStreamBytes.
+func readResponsesStream(body io.Reader, already int) ([]byte, error) {
 	r := bufio.NewReaderSize(body, streamBufSize)
 	var (
 		data      bytes.Buffer // the current event's data lines, joined
 		done      = map[int]json.RawMessage{}
-		doneBytes int // the size of the items in done, which may stand in for the output
-		total     int
+		doneBytes int  // the size of the items in done, which may stand in for the output
+		overflow  bool // the done items outgrew maxBody: none is kept, and none can stand in
+		total     = already
 	)
 	dispatch := func() ([]byte, bool, error) {
 		defer data.Reset()
@@ -86,16 +90,23 @@ func readResponsesStream(body io.Reader) ([]byte, error) {
 		}
 		switch ev.Type {
 		case "response.output_item.done":
-			if ev.OutputIndex != nil && len(ev.Item) > 0 {
+			if ev.OutputIndex != nil && len(ev.Item) > 0 && !overflow {
 				doneBytes += len(ev.Item) - len(done[*ev.OutputIndex])
 				done[*ev.OutputIndex] = append(json.RawMessage(nil), ev.Item...)
+				if doneBytes > maxBody {
+					// They could never stand in for the output (withStreamedOutput holds
+					// it to maxBody): stop keeping them rather than hold up to the
+					// stream's whole allowance. A completion with its own output still
+					// answers.
+					overflow, done, doneBytes = true, nil, 0
+				}
 			}
 		case "response.completed":
 			// A missing response, or JSON null (a non-empty RawMessage), is no answer.
 			if !isJSONObject(ev.Response) {
 				return nil, false, errors.New("responses stream: response.completed carried no response object")
 			}
-			out, err := withStreamedOutput(ev.Response, done, doneBytes)
+			out, err := withStreamedOutput(ev.Response, done, doneBytes, overflow)
 			return out, err == nil, err
 		case "response.failed", "response.incomplete":
 			return nil, false, streamFailure(ev.Type, ev.Response)
@@ -161,11 +172,12 @@ func readResponsesStream(body io.Reader) ([]byte, error) {
 }
 
 // withStreamedOutput returns the completed response, with the output items the stream
-// reported done (doneBytes in all) standing in for its output when that is empty. The
-// response returned, rebuilt or not, is held to maxBody, as a reply that is not
-// streamed is: it is kept and replayed on the next model call.
-func withStreamedOutput(resp json.RawMessage, done map[int]json.RawMessage, doneBytes int) ([]byte, error) {
-	if len(done) == 0 {
+// reported done (doneBytes in all) standing in for its output when that is empty;
+// overflow says they outgrew maxBody and were dropped. The response returned, rebuilt
+// or not, is held to maxBody, as a reply that is not streamed is: it is kept and
+// replayed on the next model call.
+func withStreamedOutput(resp json.RawMessage, done map[int]json.RawMessage, doneBytes int, overflow bool) ([]byte, error) {
+	if len(done) == 0 && !overflow {
 		return resp, nil
 	}
 	var obj map[string]json.RawMessage
@@ -176,7 +188,7 @@ func withStreamedOutput(resp json.RawMessage, done map[int]json.RawMessage, done
 	if json.Unmarshal(obj["output"], &out) == nil && len(out) > 0 {
 		return resp, nil
 	}
-	if doneBytes > maxBody {
+	if overflow || doneBytes > maxBody {
 		return nil, errStreamTooLarge
 	}
 	idx := make([]int, 0, len(done))
@@ -230,28 +242,31 @@ func streamFailure(kind string, resp json.RawMessage) error {
 // whole (readResponsesStream).
 const streamBufSize = 64 << 10
 
-// maxSniffSpace bounds the blank space isJSONBody skips before deciding.
-const maxSniffSpace = 4 << 10
-
-// isJSONBody reports whether a reply's body is a JSON object rather than an event
-// stream, from its first byte that is not blank space (skipped, at most
-// maxSniffSpace): a JSON reply opens with "{", and an event stream with a field name
-// or a comment (":"). It reads only what has arrived, one byte at a time, so a stream
-// whose first event is slow to come is never held up waiting for a fixed prefix.
-func isJSONBody(r *bufio.Reader) bool {
-	for range maxSniffSpace {
-		b, err := r.ReadByte()
-		if err != nil {
-			return true // empty: the JSON path reports it, as before
+// sniffBody skips the blank space a reply's body opens with and reports whether the
+// body is a JSON object rather than an event stream, from the first byte that is not
+// blank: a JSON reply opens with "{", and an event stream with a field name or a
+// comment (":"). It reads only what has arrived, one byte at a time, so a stream whose
+// first event is slow is never held up waiting for a fixed prefix. The blank space it
+// skipped counts against the reply's limits, so the caller is told how much: past
+// maxBody it is errStreamTooLarge, since neither a reply within maxBody nor a
+// stream's event fits behind it.
+func sniffBody(r *bufio.Reader) (isJSON bool, skipped int, err error) {
+	for {
+		b, rerr := r.ReadByte()
+		if rerr != nil {
+			return true, skipped, nil // empty: the JSON path reports it, as before
 		}
 		switch b {
 		case ' ', '\t', '\r', '\n':
+			skipped++
+			if skipped > maxBody {
+				return false, skipped, errStreamTooLarge
+			}
 			continue
 		}
 		_ = r.UnreadByte()
-		return b == '{'
+		return b == '{', skipped, nil
 	}
-	return false
 }
 
 // maxErrorExcerpt bounds how much of an error response's body an error carries: a

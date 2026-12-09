@@ -1925,7 +1925,7 @@ Wired on the web-tier side; they define what a runtime must respect:
   stream sends a progress event every few seconds. gofer still reads only the final
   `response.completed` event's response, which must be a JSON object (output items
   reported done stand in for an empty output); a failed, incomplete or cut-off stream
-  is an error. The body decides which it is, never its Content-Type (`isJSONBody`):
+  is an error. The body decides which it is, never its Content-Type (`sniffBody`, past any blank space, which counts against the limits):
   a provider that ignores the stream request answers with the response object, and
   agentgateway relays that labelled `text/event-stream`. A streamed reply is held to
   `maxStreamBytes`, its final response, rebuilt or not, to `maxBody`, and every error
