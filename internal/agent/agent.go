@@ -230,6 +230,9 @@ func writeBack(ctx context.Context, sink Sink, items []worklist.WorkItem) error 
 // in-process launcher and the standalone runtime both call it, so the runtime
 // behaves identically regardless of substrate.
 func Run(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
+	// The run's own deadline, against which every model call keeps the time to post
+	// its result, however much earlier a stage's context ends (llm.callContext).
+	ctx = worklist.WithRunDeadline(ctx)
 	// Make the runtime's outbound HTTP resilient to transient connectivity blips
 	// (flaky cluster DNS, a provider hiccup) with a bounded, conservative retry.
 	if p.Client == nil {

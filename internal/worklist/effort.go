@@ -1,6 +1,9 @@
 package worklist
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Reasoning-effort levels: how hard the model works on a turn. They are gofer's own
 // names; each connection maps them to what its models accept (config.AIConnection's
@@ -66,4 +69,26 @@ func WithAnswerReserved(ctx context.Context) context.Context {
 func AnswerReserved(ctx context.Context) bool {
 	v, _ := ctx.Value(answerReservedKey{}).(bool)
 	return v
+}
+
+type runDeadlineKey struct{}
+
+// WithRunDeadline records ctx's deadline as the run's own, so a model call made under
+// a stage context that already ends earlier (a pass that keeps time back for its
+// write-back) can still tell how long the run has: the call reserves the time to post
+// its result against the run's deadline, never again against the stage's
+// (llm.callContext). The runtime calls it once, at the top of a run (agent.Run).
+// Without a deadline it returns ctx unchanged.
+func WithRunDeadline(ctx context.Context) context.Context {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ctx
+	}
+	return context.WithValue(ctx, runDeadlineKey{}, deadline)
+}
+
+// RunDeadline returns the run's deadline WithRunDeadline recorded on ctx.
+func RunDeadline(ctx context.Context) (time.Time, bool) {
+	d, ok := ctx.Value(runDeadlineKey{}).(time.Time)
+	return d, ok
 }
