@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"html/template"
+	"regexp"
 
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/yuin/goldmark"
@@ -17,6 +18,7 @@ import (
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/renderer"
 	"github.com/yuin/goldmark/renderer/html"
+	"github.com/yuin/goldmark/text"
 	"github.com/yuin/goldmark/util"
 )
 
@@ -27,7 +29,10 @@ import (
 // makes the browser fetch anything.
 var md = goldmark.New(
 	goldmark.WithExtensions(extension.GFM),
-	goldmark.WithRendererOptions(renderer.WithNodeRenderers(util.Prioritized(imagesAsLinks{}, 100))),
+	goldmark.WithRendererOptions(renderer.WithNodeRenderers(
+		util.Prioritized(imagesAsLinks{}, 100),
+		util.Prioritized(companionLinks{}, 100),
+	)),
 )
 
 // imagesAsLinks renders a Markdown image as a link to its source, with the alt text
@@ -122,21 +127,119 @@ func inLink(n ast.Node) bool {
 	return false
 }
 
+// CompanionClass is the class of a companion link (Companion), the only class the
+// sanitizer keeps on a link. Raw HTML in the source is escaped, so no text can
+// produce it: only a Companion does.
+const CompanionClass = "zz-thread-link"
+
+// Companion decides, for a link's destination, a second link placed right after it:
+// href (an absolute or relative URL), its text, and its title (empty for none).
+// ok false places none.
+type Companion func(dest string) (href, label, title string, ok bool)
+
+// kindCompanion is the inline node a Companion places after a link.
+var kindCompanion = ast.NewNodeKind("CompanionLink")
+
+type companionLink struct {
+	ast.BaseInline
+	href, label, title string
+}
+
+func (n *companionLink) Kind() ast.NodeKind { return kindCompanion }
+
+func (n *companionLink) Dump(source []byte, level int) {
+	ast.DumpHelper(n, source, level, map[string]string{"Href": n.href}, nil)
+}
+
+// companionLinks renders a companionLink as a space and an <a> of CompanionClass.
+type companionLinks struct{}
+
+func (companionLinks) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
+	reg.Register(kindCompanion, renderCompanion)
+}
+
+func renderCompanion(w util.BufWriter, _ []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
+	if !entering {
+		return ast.WalkContinue, nil
+	}
+	n := node.(*companionLink)
+	_, _ = w.WriteString(` <a class="` + CompanionClass + `" href="`)
+	_, _ = w.Write(util.EscapeHTML(util.URLEscape([]byte(n.href), true)))
+	_ = w.WriteByte('"')
+	if n.title != "" {
+		_, _ = w.WriteString(` title="`)
+		_, _ = w.Write(util.EscapeHTML([]byte(n.title)))
+		_ = w.WriteByte('"')
+	}
+	_ = w.WriteByte('>')
+	_, _ = w.Write(util.EscapeHTML([]byte(n.label)))
+	_, _ = w.WriteString("</a>")
+	return ast.WalkSkipChildren, nil
+}
+
+// addCompanions places, after every link and URL autolink in doc that c names a
+// companion for, that companion. A link inside another link gets none: anchors
+// cannot nest, and the outer link's destination decides.
+func addCompanions(doc ast.Node, source []byte, c Companion) {
+	type place struct {
+		after ast.Node
+		dest  string
+	}
+	var places []place
+	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch v := n.(type) {
+		case *ast.Link:
+			places = append(places, place{v, string(v.Destination)})
+			return ast.WalkSkipChildren, nil
+		case *ast.AutoLink:
+			if v.AutoLinkType == ast.AutoLinkURL && !inLink(v) {
+				places = append(places, place{v, string(v.URL(source))})
+			}
+		case *ast.Image:
+			return ast.WalkSkipChildren, nil // its text is a label, never a link
+		}
+		return ast.WalkContinue, nil
+	})
+	for _, p := range places {
+		href, label, title, ok := c(p.dest)
+		if !ok || href == "" || label == "" {
+			continue
+		}
+		p.after.Parent().InsertAfter(p.after.Parent(), p.after, &companionLink{href: href, label: label, title: title})
+	}
+}
+
 // policy is the sanitizer applied to the rendered HTML. UGCPolicy is bluemonday's
 // allow-list for user-generated content: it permits common formatting, drops
-// scripts/handlers/styles, and confines link and image URLs to safe schemes.
+// scripts/handlers/styles, and confines link and image URLs to safe schemes. A
+// link keeps one class, a companion's.
 var policy = func() *bluemonday.Policy {
 	p := bluemonday.UGCPolicy()
 	p.AddTargetBlankToFullyQualifiedLinks(true)
 	p.RequireNoReferrerOnFullyQualifiedLinks(true)
+	p.AllowAttrs("class").Matching(regexp.MustCompile(`^` + regexp.QuoteMeta(CompanionClass) + `$`)).OnElements("a")
 	return p
 }()
 
 // ToSafeHTML renders Markdown and sanitizes the result. On a render error it
 // falls back to escaped plain text, so output is always safe to embed as HTML.
 func ToSafeHTML(src string) template.HTML {
+	return ToSafeHTMLWith(src, nil)
+}
+
+// ToSafeHTMLWith is ToSafeHTML with a companion link after every link (and URL
+// autolink) that c names one for. A nil c places none.
+func ToSafeHTMLWith(src string, c Companion) template.HTML {
+	b := []byte(src)
+	doc := md.Parser().Parse(text.NewReader(b))
+	if c != nil {
+		addCompanions(doc, b, c)
+	}
 	var buf bytes.Buffer
-	if err := md.Convert([]byte(src), &buf); err != nil {
+	if err := md.Renderer().Render(&buf, b, doc); err != nil {
 		return template.HTML(template.HTMLEscapeString(src))
 	}
 	return template.HTML(policy.SanitizeBytes(buf.Bytes()))

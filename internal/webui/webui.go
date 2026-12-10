@@ -357,6 +357,7 @@ type pageData struct {
 	LabelCSS                 string                    // the stylesheet coloring the shown items' GitHub labels, if any
 	Item                     worklist.WorkItem         // the single item, for the thread view
 	RefIndex                 *refView                  // the owner's references as the page knows them, for the rows references attach (itemRow.Attachments)
+	ThreadLinks              *threadLinks              // thread: the owner's items a turn's GitHub links get a link to the gofer thread of (threadlinks.go)
 	ConvEnabled              bool                      // whether the assistive conversation is available
 	ModelOptions             []ModelOption             // conversation picker options (default first)
 	SecondOpinionEnabled     bool                      // whether a second-opinion model is configured
@@ -497,6 +498,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			// The header is the item's radar row, scored as the radar scores it at read
 			// time (worklist.Resolve), with its labels in their colors.
 			data.Item.Meta = worklist.Rescore(it, h.now())
+			data.ThreadLinks = newThreadLinks(it, items)
 			if !it.IsHidden() { // a hidden item's labels are drawn without color
 				// Its references are attached below the header row, as on the radar:
 				// those on the radar scored as the radar scores them.
@@ -2253,6 +2255,8 @@ var funcs = template.FuncMap{
 	"pctBucket":              pctBucket,
 	"axis2":                  axis2,
 	"markdown":               markdown.ToSafeHTML,
+	"turnMarkdown":           turnMarkdown,
+	"turnText":               turnText,
 	"discussBadge":           discussBadge,
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,

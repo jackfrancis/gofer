@@ -138,7 +138,8 @@
           </div>
           {{else}}
           <div class="zz-msg zz-msg--{{$m.Role}}" data-key="turn-{{$.Item.TurnKey $i}}">
-            {{if eq $m.Role "agent"}}{{markdown $m.Content}}{{else if eq $m.Role "comment"}}{{template "postedComment" (postedTurn $.Item $m)}}{{else}}{{$m.Content}}{{end}}
+            {{/* A link to a GitHub item the owner has is followed by a link to its gofer thread (threadlinks.go). */}}
+            {{if eq $m.Role "agent"}}{{turnMarkdown $.ThreadLinks $m.Content}}{{else if eq $m.Role "comment"}}{{template "postedComment" (postedTurn $.Item $m $.ThreadLinks)}}{{else}}{{turnText $.ThreadLinks $m.Content}}{{end}}
             {{if and $.Draft $m.Draft (eq $i $.Draft.Index)}}
             {{with $.Draft.Receipt}}
             {{/* Already confirmed: say what happened; never offer to create it again. */}}
@@ -862,7 +863,7 @@
 {{end}}{{end}}{{end}}
 {{/* A RoleComment turn: the owner's comment as posted on GitHub, and its approval's outcome. */}}
 {{define "postedComment"}}
-            <div class="zz-posted-body">{{.Content}}</div>
+            <div class="zz-posted-body">{{turnText .Links .Content}}</div>
             {{$dest := .Dest}}
             {{/* "Posted on" only for a comment GitHub confirmed; otherwise only where it was sent is known. */}}
             {{if .Elsewhere}}<p class="zz-posted"><span class="zz-posted-unknown">{{if or .Comment.Pending .Comment.Unknown}}Sent to{{else}}Posted on{{end}} {{.Dest}}, which is not the GitHub item this conversation is about now.</span></p>{{end}}

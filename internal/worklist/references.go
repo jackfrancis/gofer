@@ -748,3 +748,70 @@ func (p *prose) inline(n ast.Node, src []byte) {
 		p.inline(c, src)
 	}
 }
+
+// ItemLinkRef is the issue or pull request a link destination names: a github.com
+// issue or pull request URL, anything after its number allowed (a comment's
+// fragment, a pull request's /files). Anything else names none.
+func ItemLinkRef(dest string) (RefKey, bool) {
+	m := refDestRE.FindStringSubmatch(dest)
+	if m == nil {
+		return RefKey{}, false
+	}
+	return itemRef(m[1], m[2], m[3])
+}
+
+func itemRef(owner, name, num string) (RefKey, bool) {
+	v, err := strconv.Atoi(num)
+	if err != nil {
+		return RefKey{}, false
+	}
+	r := RefKey{Repo: owner + "/" + name, Number: v}
+	if !validRefKey(r) {
+		return RefKey{}, false
+	}
+	return r, true
+}
+
+// ItemURL is a github.com issue or pull request URL found in plain text: text[Start:End]
+// is the whole URL (anything after the number up to a space, less trailing
+// punctuation), naming Ref.
+type ItemURL struct {
+	Start, End int
+	Ref        RefKey
+}
+
+// ItemURLs finds the github.com issue and pull request URLs in plain text, in order.
+// A URL whose number runs on into more digits or letters names none.
+func ItemURLs(text string) []ItemURL {
+	var out []ItemURL
+	for _, m := range refURLRE.FindAllStringSubmatchIndex(text, -1) {
+		end := m[1]
+		if end < len(text) {
+			if c := text[end]; c != '/' && c != '?' && c != '#' && !urlEnds(c) {
+				continue // "…/pull/12x": not that item
+			}
+			for end < len(text) && !isSpace(text[end]) && text[end] != '<' && text[end] != '>' {
+				end++
+			}
+			// Sentence punctuation after a URL is not part of it.
+			for end > m[1] && strings.IndexByte(".,;:!?)]}'\"", text[end-1]) >= 0 {
+				end--
+			}
+		}
+		r, ok := itemRef(text[m[2]:m[3]], text[m[4]:m[5]], text[m[6]:m[7]])
+		if !ok {
+			continue
+		}
+		out = append(out, ItemURL{Start: m[0], End: end, Ref: r})
+	}
+	return out
+}
+
+// urlEnds reports whether c may follow a URL's last character without joining it.
+func urlEnds(c byte) bool {
+	return isSpace(c) || strings.IndexByte(".,;:!?)]}'\"<>", c) >= 0
+}
+
+func isSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+}

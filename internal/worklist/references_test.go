@@ -521,3 +521,50 @@ func TestApplyRefUpdatesSharesSummaries(t *testing.T) {
 		t.Fatal("a write over MaxRefEntries was accepted")
 	}
 }
+
+// A link destination names an item only as a github.com issue or pull request URL,
+// whatever follows its number.
+func TestItemLinkRef(t *testing.T) {
+	for _, tc := range []struct {
+		dest string
+		want RefKey
+		ok   bool
+	}{
+		{"https://github.com/o/r/pull/42", RefKey{"o/r", 42}, true},
+		{"https://github.com/O/R.go/issues/7#issuecomment-1", RefKey{"O/R.go", 7}, true},
+		{"http://github.com/o/r/pull/42/files?w=1", RefKey{"o/r", 42}, true},
+		{"https://github.com/o/r/pull/42x", RefKey{}, false},
+		{"https://github.com/o/r/commit/abc", RefKey{}, false},
+		{"https://example.com/o/r/pull/42", RefKey{}, false},
+		{"https://github.com/o/../pull/1", RefKey{}, false},
+		{"https://github.com/o/r/pull/0", RefKey{}, false},
+		{"/items/thread?id=github:o/r%2342", RefKey{}, false},
+	} {
+		got, ok := ItemLinkRef(tc.dest)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("ItemLinkRef(%q) = %v, %v; want %v, %v", tc.dest, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// URLs in plain text end at a space or markup, less sentence punctuation; one whose
+// number runs on names nothing.
+func TestItemURLs(t *testing.T) {
+	text := "See https://github.com/o/r/pull/42. Also (https://github.com/o/r/issues/7#issuecomment-9), " +
+		"https://github.com/o/r/pull/8/files, not https://github.com/o/r/pull/9x or https://github.com/o/r/pull/1?\n" +
+		"<https://github.com/a/b/issues/3>"
+	var got []string
+	for _, u := range ItemURLs(text) {
+		got = append(got, text[u.Start:u.End]+" → "+u.Ref.ID())
+	}
+	want := []string{
+		"https://github.com/o/r/pull/42 → github:o/r#42",
+		"https://github.com/o/r/issues/7#issuecomment-9 → github:o/r#7",
+		"https://github.com/o/r/pull/8/files → github:o/r#8",
+		"https://github.com/o/r/pull/1 → github:o/r#1",
+		"https://github.com/a/b/issues/3 → github:a/b#3",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("ItemURLs:\n got %q\nwant %q", got, want)
+	}
+}

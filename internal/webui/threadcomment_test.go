@@ -36,9 +36,6 @@ func threadOf(t *testing.T, h *Handler, target string) string {
 	return rec.Body.String()
 }
 
-// threadURL is the thread page of item id.
-func threadURL(id string) string { return "/items/thread?id=" + url.QueryEscape(id) }
-
 // threadCommentForm is the thread composer's form in comment mode for item id, as the
 // thread page renders it now.
 func threadCommentForm(t *testing.T, h *Handler, id, body string) url.Values {
