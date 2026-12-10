@@ -75,7 +75,7 @@
       </div>
 
     {{else if eq .View "draft-review-result"}}
-      <p><a href="/items/thread?id={{.Item.ID | urlquery}}">&larr; Back to the conversation</a></p>
+      <p><a href="{{if and .DraftResult .DraftResult.Back}}{{.DraftResult.Back}}{{else}}/items/thread?id={{.Item.ID | urlquery}}{{end}}">&larr; Back to the conversation</a></p>
       <div class="zz-comment-page">
         {{with .DraftResult}}
         <h1>{{if .Submitted}}Review submitted{{else if .Created}}Pending review created{{else if .Unknown}}Pending review: unknown{{else}}No pending review created{{end}}</h1>

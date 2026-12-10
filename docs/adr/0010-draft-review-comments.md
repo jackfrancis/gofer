@@ -469,17 +469,20 @@ lands on the saved text to check (`draft_edit=held`). Text that passes unchanged
 what was typed, so it is sent at once. A form whose text is as stored saves nothing
 (`webui.draftUnchanged`: no store write). A Create that saved its page's edit records
 the digest the page named on its claim (`DraftReceipt.Form`, carried through
-`SettleDraft` and archive merges), so a browser's retry of that request after a lost
-answer is shown the receipt and sends nothing, rather than refused as a stale page.
+`SettleDraft` and archive merges), so a browser's retry of that request, after a
+lost answer or overlapping it (its save then finds the draft changed), is shown the
+receipt and sends nothing, rather than refused as a stale page. A request naming no
+revision never matches a receipt that records none.
 
 - **Only the text.** Where each comment is anchored (path, line, side), the pull
   request, revision and patch digests it is pinned to, and the approval are not
   editable; an emptied comment is removed (with its patch digest), and a summary may
   be added where the draft had none. An edit that would leave nothing to post is
   refused: unchecking leaves a part out.
-- **Bounded as drafted text is.** The edit passes `BoundDraft`: trimmed of what
-  means nothing in Markdown (`trimDraftText`: leading blank lines and trailing space,
-  never the first line's indentation, which makes a code block), LF line endings, cut to its bound, and every bot-command line made inert. The approval
+- **Bounded as drafted text is.** The edit passes `BoundDraft`: trimmed only of the
+  blank lines around it (`trimDraftText`: never the first line's indentation, which
+  makes a code block, nor the last line's trailing space, which can be data in one),
+  LF line endings, cut to its bound, and every bot-command line made inert. The approval
   commands still come from the checkbox alone, so a typed `/approve` cannot skip the
   revision check that guards them. When gofer stored anything other than what was
   typed, the thread says so (`draft_edit=adjusted` after Save edits, `held` after a
@@ -493,8 +496,9 @@ answer is shown the receipt and sends nothing, rather than refused as a stale pa
   never checks the approval again. On a landing, the selection and the save's notice
   (`draft_edit`) apply only while the query names the offered draft (turn key and
   digest), so reopening an old landing after another save shows neither. Every way
-  back to the thread from Create, its error pages' "Try again" included, carries the
-  choices and the revision they name.
+  back to the thread from Create, its error pages' "Try again" and the result page's
+  "Back to the conversation" after a refusal included, carries the choices and the
+  revision they name.
 - **Each edit is a new draft.** `DraftReview.Edited` counts saved edits and is part of
   the `Digest`, so a page rendered before an edit can neither confirm nor edit (the
   `OfferedDraft` check), and an edit that changes nothing writes nothing. Only the web

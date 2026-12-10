@@ -615,6 +615,9 @@ func (h *Handler) ReviewAgain(w http.ResponseWriter, r *http.Request) {
 
 // draftResult is the result view's data.
 type draftResult struct {
+	// Back is where "Back to the conversation" goes: the thread with the choices the
+	// confirmation was made with (CreateDraftReview's way back), or, empty, the thread.
+	Back string
 	Item worklist.WorkItem
 	// The pull request the confirmed draft was pinned to (pin), which the page names
 	// and links: a write-back may have pointed the item at another one since.
@@ -735,19 +738,13 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 			fail(http.StatusConflict, "This pull request is no longer on your radar, so gofer created nothing.")
 			return false
 		}
-		if j := it.LatestDraft(); j >= 0 && it.TurnKey(j) == key && it.Thread[j].Draft.For(it) {
-			named := it.Thread[j].Draft.Digest() == digest
-			// Confirmed before, under whatever rules: nothing is sent. That includes a
-			// retry of a confirmation that saved its page's edit first (the claim keeps
-			// the digest the page named, DraftReceipt.Form), whose answer was lost.
-			if prior := it.Thread[j].DraftReceipt; prior != nil && (named || prior.Form == digest) {
-				http.Redirect(w, r, draftReceiptURL(id, key, prior.At, true), http.StatusSeeOther)
-				return false
-			}
-			if named && !it.Thread[j].Draft.Current() {
-				fail(http.StatusConflict, outdatedDraft)
-				return false
-			}
+		if prior := confirmedAs(it, key, digest); prior != nil {
+			http.Redirect(w, r, draftReceiptURL(id, key, prior.At, true), http.StatusSeeOther)
+			return false
+		}
+		if j := it.LatestDraft(); j >= 0 && it.TurnKey(j) == key && it.Thread[j].Draft.For(it) && it.Thread[j].Draft.Digest() == digest && !it.Thread[j].Draft.Current() {
+			fail(http.StatusConflict, outdatedDraft)
+			return false
 		}
 		if i, ok = it.OfferedDraft(key, digest); !ok {
 			fail(http.StatusConflict, notOffered)
@@ -769,11 +766,19 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 		// Saved first, before the grant is checked, so a reconnect loses no edit.
 		res, err := worklist.EditDraft(r.Context(), h.store, user.ID, id, key, digest, edit)
 		switch {
-		case errors.Is(err, worklist.ErrDraftConfirmed):
-			// Confirmed in another tab since the read: show what that did.
-			if read(digest) {
-				fail(http.StatusConflict, notOffered)
+		case errors.Is(err, worklist.ErrDraftConfirmed), errors.Is(err, worklist.ErrDraftNotOffered):
+			// Confirmed since the read, or saved by another request: when it was this
+			// very page's (an identical request overlapping this one, its receipt
+			// naming the page's revision), show what that did, never "nothing was
+			// created".
+			if again, ok, gerr := h.store.Get(r.Context(), user.ID, id); gerr == nil && ok {
+				if prior := confirmedAs(again, key, digest); prior != nil {
+					http.Redirect(w, r, draftReceiptURL(id, key, prior.At, true), http.StatusSeeOther)
+					return
+				}
 			}
+			status, msg := draftEditFailure(err, true)
+			fail(status, msg)
 			return
 		case err != nil:
 			status, msg := draftEditFailure(err, true)
@@ -890,7 +895,7 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, draftReceiptURL(id, key, claimedAt, false), http.StatusSeeOther)
 		return
 	}
-	view := draftResult{Item: it, Sent: true, Created: res.Created, Unknown: res.Unknown, URL: res.URL, Comments: len(rv.Comments), Summary: summary != "", Approve: approve, Body: rv.Body, Redraft: res.Stale, Key: key, Digest: digest, Error: res.Error}
+	view := draftResult{Back: back, Item: it, Sent: true, Created: res.Created, Unknown: res.Unknown, URL: res.URL, Comments: len(rv.Comments), Summary: summary != "", Approve: approve, Body: rv.Body, Redraft: res.Stale, Key: key, Digest: digest, Error: res.Error}
 	view.pin(draft)
 	status := http.StatusOK
 	if !res.Created && !res.Unknown {
@@ -957,6 +962,23 @@ func draftEditForm(form url.Values) (worklist.DraftEdit, bool) {
 		edit.Summary = &v[0]
 	}
 	return edit, len(edit.Comments) > 0 || edit.Summary != nil
+}
+
+// confirmedAs returns the receipt of item it's offered draft (turn key) when a
+// confirmation of the page revision digest already claimed it: the draft is that
+// revision, or the claim saved that page's edit first (DraftReceipt.Form, never
+// matched by a request naming no revision). Such a request is shown the receipt and
+// sends nothing.
+func confirmedAs(it worklist.WorkItem, key, digest string) *worklist.DraftReceipt {
+	j := it.LatestDraft()
+	if j < 0 || it.TurnKey(j) != key || !it.Thread[j].Draft.For(it) {
+		return nil
+	}
+	prior := it.Thread[j].DraftReceipt
+	if prior == nil || !(it.Thread[j].Draft.Digest() == digest || prior.Form != "" && prior.Form == digest) {
+		return nil
+	}
+	return prior
 }
 
 // draftUnchanged reports whether edit leaves d's text as it is, as a browser posts

@@ -1655,9 +1655,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   `formaction` of the same form) saves the text as the draft
   (`worklist.EditDraft`: comment bodies and the summary only, never an anchor, the pin
   or the approval; an emptied comment goes; bounded by `BoundDraft`, so a typed
-  command line is made inert, and trimmed only of what means nothing in Markdown
-  (`trimDraftText`: leading blank lines and trailing space; the first line's
-  indentation, a code block, is kept); `DraftReview.Edited` counts edits and is in the digest,
+  command line is made inert, and trimmed only of the blank lines around it
+  (`trimDraftText`: the first line's indentation, a code block, and the last line's
+  trailing space, data in one, are kept); `DraftReview.Edited` counts edits and is in the digest,
   so an older page confirms nothing; `AppendReply` clears it from a run; an edited
   draft is never `RedraftRedundant`, since drafting again is how a removed comment
   comes back; a confirmed draft is not editable; of two copies of a turn the draft of
@@ -1667,7 +1667,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   whose text is as stored, `webui.draftUnchanged`, costs no store write), then
   creates from the stored draft, so confirmation still reads only the store, and
   records on its claim the digest the page named (`DraftReceipt.Form`), so a retry
-  of the same request after a lost answer is shown its receipt, never refused; when
+  of the same request, after a lost answer or overlapping it, is shown its receipt
+  (`webui.confirmedAs`; an empty `Form` matches no request), never refused; when
   gofer stored other text than typed (`EditResult.Adjusted`), or cannot map
   positions (`EditResult.Kept` nil, which is never nil otherwise), it creates
   nothing and lands on the saved text to check (`draft_edit=held`), so what is sent
@@ -1675,7 +1676,7 @@ Wired on the web-tier side; they define what a runtime must respect:
   comment across an edit (`webui.draftSelection`, re-mapped by `EditResult.Kept`;
   the summary's checkbox is always shown and kept as set), so an edit never checks
   the approval again, and every way back from Create (its error pages' Try again
-  included) carries it; on a landing it and the save's notice apply only while the
+  and the result page's way back, `draftResult.Back`, included) carries it; on a landing it and the save's notice apply only while the
   query names the offered draft (`msg`, `digest`). While a draft is offered, even
   with a reply pending, the `<noscript>` timed refreshes are held (`HoldRefresh`)
   and a manual reload is offered. The agent reply's text keeps what was drafted.

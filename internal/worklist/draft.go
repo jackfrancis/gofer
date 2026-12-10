@@ -415,12 +415,18 @@ func boundDraftText(s string, max int) string {
 	return cutText(NeutralizeCommands(trimDraftText(s)), max)
 }
 
-// trimDraftText drops the space around a draft text that means nothing in
-// Markdown: trailing space and blank lines, and leading blank lines. The first
-// line's indentation is kept: four spaces make it a code block. Its line endings
-// are left as they are.
+// trimDraftText drops the blank lines around a draft text, which mean nothing in
+// Markdown. The rest of the first and last lines is kept: four spaces of
+// indentation make a code block, and the trailing tab of a TSV example in one is
+// data. A text of space alone is empty. Its line endings are left as they are.
 func trimDraftText(s string) string {
-	s = strings.TrimRightFunc(s, unicode.IsSpace)
+	body := strings.TrimRightFunc(s, unicode.IsSpace)
+	if body == "" {
+		return ""
+	}
+	if tail := s[len(body):]; strings.ContainsAny(tail, "\r\n") {
+		s = body + tail[:strings.IndexAny(tail, "\r\n")]
+	}
 	lead := s[:len(s)-len(strings.TrimLeftFunc(s, unicode.IsSpace))]
 	if i := strings.LastIndexAny(lead, "\r\n"); i >= 0 {
 		s = s[i+1:]

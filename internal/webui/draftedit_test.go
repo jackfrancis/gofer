@@ -411,3 +411,82 @@ func TestCreateWithNothingCheckedKeepsTheChoices(t *testing.T) {
 		t.Errorf("Try again (%s) checked again what was left out", link)
 	}
 }
+
+// afterGet is a store whose next Get, once armed, runs then after reading: what
+// lands between a request's read of the item and the rest of it.
+type afterGet struct {
+	worklist.Store
+	then func()
+}
+
+func (s *afterGet) Get(ctx context.Context, owner, id string) (worklist.WorkItem, bool, error) {
+	it, ok, err := s.Store.Get(ctx, owner, id)
+	if f := s.then; f != nil {
+		s.then = nil
+		f()
+	}
+	return it, ok, err
+}
+
+// Two identical edited Creates overlapping (a double click, a browser retry while
+// the first is in flight): both read the page's revision, the first saves and
+// creates, and the second, whose save then finds the draft changed, is shown the
+// first's receipt, never told that nothing was created.
+func TestOverlappingEditedCreatesShareTheReceipt(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true, URL: "https://github.com/o/r/pull/1#pullrequestreview-9"}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	h, _, mem := draftFixture(t, c, th)
+	store := &afterGet{Store: mem}
+	h.store = store
+	form := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "sel": {"1"}, "c": {"0"}, "summary": {"1"},
+		"body-0": {"Rename x to count."}, "body-1": {"Why remove this?"}, "summary-text": {"- Add a test."}}
+	var first *httptest.ResponseRecorder
+	store.then = func() { first = postCreate(h, form, "Sec-Fetch-Site", "same-origin") }
+	second := postCreate(h, form, "Sec-Fetch-Site", "same-origin")
+	toThread(t, h, first, false)
+	toThread(t, h, second, true)
+	if len(c.reviews) != 1 {
+		t.Fatalf("%d reviews created", len(c.reviews))
+	}
+}
+
+// When GitHub refuses the creation, the result page's way back to the conversation
+// keeps the saved text and the owner's choices: an approval left out stays out.
+func TestRefusedCreateReturnsWithTheChoices(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Error: "You already have a pending review on this pull request."}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	th[3].Draft.Approve, th[3].Draft.Diff = true, draftDiff
+	h, _, store := draftFixture(t, c, th)
+	form := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "sel": {"1"}, "c": {"0", "1"}, "summary": {"1"},
+		"body-0": {"Rename x to count."}, "body-1": {"Why remove this?"}, "summary-text": {"- Add a test."}}
+	rec := postCreate(h, form, "Sec-Fetch-Site", "same-origin")
+	body := rec.Body.String()
+	if rec.Code != http.StatusConflict || !strings.Contains(body, "already have a pending review") {
+		t.Fatalf("status %d:\n%s", rec.Code, body)
+	}
+	i := strings.Index(body, `">&larr; Back to the conversation`)
+	j := strings.LastIndex(body[:max(i, 0)], `href="`)
+	if i < 0 || j < 0 {
+		t.Fatalf("no way back:\n%s", body)
+	}
+	link := html.UnescapeString(body[j+len(`href="`) : i])
+	target, _, _ := strings.Cut(link, "#")
+	page := getThread(h, target).Body.String()
+	stored, _, _ := store.Get(context.Background(), "github:42", draftItemID)
+	if !strings.Contains(page, `name="digest" value="`+stored.Thread[3].Draft.Digest()+`"`) || !strings.Contains(page, `>Rename x to count.</textarea>`) ||
+		!strings.Contains(page, `name="c" value="1" checked`) || strings.Contains(page, `name="approve" value="1" checked`) {
+		t.Errorf("back to the conversation (%s) lost the text or checked the approval again", link)
+	}
+}
+
+// A confirmation naming no revision is refused, even once an unedited confirmation
+// (whose receipt records no page revision) claimed the draft.
+func TestCreateNamingNoRevisionIsNoRetry(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	h, _, _ := draftFixture(t, c, th)
+	toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "c": {"0"}}, "Sec-Fetch-Site", "same-origin"), false)
+	if rec := postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "c": {"0"}}, "Sec-Fetch-Site", "same-origin"); rec.Code != http.StatusConflict {
+		t.Errorf("no digest: status %d, Location %q", rec.Code, rec.Header().Get("Location"))
+	}
+}
