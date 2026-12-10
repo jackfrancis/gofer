@@ -1714,7 +1714,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   marks the receipt whose review the sent or the stored ID names
   (`worklist.SettleSubmittedReceipts`: each is evidence, whatever order runs land
   in); a receipt still being created records every ID refreshes see meanwhile
-  (`DraftReceipt.Seen`, at most `MaxSeenSubmitted`, kept across archive merges), and
+  (`DraftReceipt.Seen`, at most `MaxSeenSubmitted`; an archive merge keeps every
+  copy's on a receipt still being created, and marks a created one whose review is
+  among them, `mergeReceipt`), and
   `SettleDraft` matches the created review against those and the stored ID, since a
   refresh can see the review submitted, and a later one, before gofer records
   creating it. Never infer it from times: a review
