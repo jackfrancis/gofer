@@ -178,6 +178,45 @@ func TestSubmitDraftReviewRefusalsAndOutcomes(t *testing.T) {
 	}
 }
 
+// A receipt recorded as submitted on GitHub (the merge's SettleSubmittedReceipts,
+// matching its review's ID) is kept on the thread only as a record: nothing to
+// submit, open as pending, paste or redraft from it, and a stale form's POST sends
+// nothing and lands on it. Another review of the owner's seen submitted (submitted
+// while gofer created this one, or after they discarded it) changes nothing, so
+// Submit stays offered.
+func TestReceiptRecordOfAReviewSubmittedOnGitHub(t *testing.T) {
+	at := time.Now().Add(-time.Hour)
+	c := &fakeSubmitCommenter{fakeReviewCommenter: fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}, submitResult: comment.SubmitResult{Submitted: true, URL: submitLink}}
+
+	h, _, store := draftFixture(t, c, createdThread(at))
+	it, _, _ := store.Get(context.Background(), "github:42", draftItemID)
+	it.GitHub.SubmittedReview = 55 // another review of the owner's, seen submitted
+	store.(*worklist.MemoryStore).Seed("github:42", it)
+	if page, _ := threadPage(t, h); !strings.Contains(page, ">Submit and approve</button>") || !strings.Contains(page, "Before you submit on GitHub") {
+		t.Error("another review of the owner's retired the pending one")
+	}
+
+	th := createdThread(at)
+	th[3].DraftReceipt.Submitted = worklist.SubmittedElsewhere
+	h, _, store = draftFixture(t, c, th)
+	page, _ := threadPage(t, h)
+	for _, gone := range []string{"/items/draft-review/submit", "Open pending review on GitHub", "Before you submit on GitHub", "Pending review created on GitHub", "draft the comments again", "post it as a comment"} {
+		if strings.Contains(page, gone) {
+			t.Errorf("a review submitted on GitHub still shows %q", gone)
+		}
+	}
+	if !strings.Contains(page, "already submitted on GitHub") || !strings.Contains(page, "Open review on GitHub") || !strings.Contains(page, "The text gofer saved") {
+		t.Errorf("a review submitted on GitHub lost its record:\n%s", page)
+	}
+	rec := postSubmit(h, submitForm(at), "Sec-Fetch-Site", "same-origin")
+	if rec.Code != http.StatusSeeOther || len(c.submits) != 0 {
+		t.Errorf("a stale submit form: status %d, submits %+v", rec.Code, c.submits)
+	}
+	if loc, _ := receiptLocation(t, rec, false); !strings.Contains(loc, "receipt=a") {
+		t.Errorf("Location %q", loc)
+	}
+}
+
 // A confirmed draft stored under older rules (DraftReview.Current) keeps a
 // read-only receipt: no submit button, and the POST refuses it.
 func TestSubmitRefusesAnOutdatedDraft(t *testing.T) {

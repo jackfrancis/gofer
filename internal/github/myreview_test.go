@@ -63,10 +63,10 @@ func TestItemActivityMyReviewEvidence(t *testing.T) {
 		want ReviewEvidence
 	}{
 		{"whole timeline", false, ActivityOptions{Author: "owner", PullRequest: true},
-			ReviewEvidence{Applies: true, Complete: true, Commit: shaB, At: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}},
+			ReviewEvidence{Applies: true, Complete: true, Commit: shaB, At: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), ID: 2}},
 		// The latest may be unread: the display pass reads the review list.
 		{"timeline cut short", true, ActivityOptions{Author: "owner", PullRequest: true},
-			ReviewEvidence{Applies: true, Commit: shaB, At: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}},
+			ReviewEvidence{Applies: true, Commit: shaB, At: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), ID: 2}},
 		// Replying inline on one's own pull request makes a review; it is not one.
 		{"own pull request", false, ActivityOptions{Author: "me", PullRequest: true}, ReviewEvidence{}},
 		{"issue", false, ActivityOptions{Author: "owner"}, ReviewEvidence{}},
@@ -112,7 +112,7 @@ func reviewPages(t *testing.T, n int, mine map[int]string, withLast bool, calls 
 		day := time.Date(2026, 1, page, 0, 0, 0, 0, time.UTC)
 		body := `[{"user":{"login":"bob"},"state":"APPROVED","commit_id":"` + shaC + `","submitted_at":"` + day.Format(time.RFC3339) + `"}`
 		if sha, ok := mine[page]; ok {
-			body += `,{"user":{"login":"me"},"state":"COMMENTED","commit_id":"` + sha + `","submitted_at":"` + day.Add(time.Hour).Format(time.RFC3339) + `"}` +
+			body += `,{"id":` + strconv.Itoa(page*10) + `,"user":{"login":"me"},"state":"COMMENTED","commit_id":"` + sha + `","submitted_at":"` + day.Add(time.Hour).Format(time.RFC3339) + `"}` +
 				`,{"user":{"login":"me"},"state":"PENDING","commit_id":"` + shaC + `"}`
 		}
 		_, _ = w.Write([]byte(body + "]"))
@@ -143,9 +143,18 @@ func TestLatestReviewReadsNewestPagesFirst(t *testing.T) {
 			var calls []int
 			srv := reviewPages(t, tc.pages, tc.mine, !tc.noLast, &calls)
 			defer srv.Close()
-			commit, _, ok := NewClient(srv.Client(), srv.URL).LatestReview(context.Background(), "tok", "o/r", 1, "me")
+			commit, _, id, ok := NewClient(srv.Client(), srv.URL).LatestReview(context.Background(), "tok", "o/r", 1, "me")
 			if commit != tc.commit || ok != tc.ok {
 				t.Fatalf("LatestReview = %q, %v; want %q, %v", commit, ok, tc.commit, tc.ok)
+			}
+			// Each page's review of the user's has ID page*10.
+			for page, sha := range tc.mine {
+				if sha == commit && id != int64(page*10) {
+					t.Errorf("LatestReview's ID = %d, want %d", id, page*10)
+				}
+			}
+			if len(tc.mine) == 0 && id != 0 {
+				t.Errorf("no review, but ID %d", id)
 			}
 			if fmt.Sprint(calls) != fmt.Sprint(tc.requests) {
 				t.Fatalf("read pages %v, want %v", calls, tc.requests)
@@ -165,5 +174,64 @@ func TestCIStatusForPRReportsHead(t *testing.T) {
 	}
 	if st.Head != shaB {
 		t.Fatalf("Head = %q, want %q", st.Head, shaB)
+	}
+}
+
+// Only a review GitHub answers with a submitted state and a submission time names
+// a submitted review for draft receipts: no state, an unknown one, pending or no
+// time names none, and the newest such review is the largest ID, apart from the
+// review the button reads.
+func TestSubmittedReviewID(t *testing.T) {
+	at := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	me := &struct {
+		Login string `json:"login"`
+	}{"me"}
+	for name, tc := range map[string]struct {
+		reviews []pullReview
+		want    int64
+	}{
+		"submitted": {[]pullReview{{ID: 7, User: me, State: "CHANGES_REQUESTED", CommitID: shaA, SubmittedAt: at}}, 7},
+		"dismissed": {[]pullReview{{ID: 7, User: me, State: "DISMISSED", CommitID: shaA, SubmittedAt: at}}, 7},
+		"no state":  {[]pullReview{{ID: 7, User: me, CommitID: shaA, SubmittedAt: at}}, 0},
+		"no time":   {[]pullReview{{ID: 7, User: me, State: "COMMENTED", CommitID: shaA}}, 0},
+		"unknown":   {[]pullReview{{ID: 7, User: me, State: "SOMETHING", CommitID: shaA, SubmittedAt: at}}, 0},
+		"pending":   {[]pullReview{{ID: 7, User: me, State: "PENDING", CommitID: shaA}}, 0},
+		"another's": {[]pullReview{{ID: 7, User: &struct {
+			Login string `json:"login"`
+		}{"bob"}, State: "APPROVED", CommitID: shaA, SubmittedAt: at}}, 0},
+		"newest kept": {[]pullReview{{ID: 9, User: me, State: "APPROVED", SubmittedAt: at}, {ID: 7, User: me, State: "COMMENTED", CommitID: shaA, SubmittedAt: at.Add(time.Hour)}}, 9},
+	} {
+		if _, _, id := latestBy(tc.reviews, "me"); id != tc.want {
+			t.Errorf("%s: ID %d, want %d", name, id, tc.want)
+		}
+	}
+
+	timeline := `[
+		{"event":"reviewed","id":5,"state":"commented","commit_id":"` + shaA + `","submitted_at":"2026-01-01T00:00:00Z","user":{"login":"me"}},
+		{"event":"reviewed","id":6,"commit_id":"` + shaB + `","submitted_at":"2026-01-02T00:00:00Z","user":{"login":"me"}},
+		{"event":"reviewed","id":8,"state":"approved","commit_id":"` + shaB + `","user":{"login":"me"}}
+	]`
+	srv, _ := pathRecorder(timeline, false)
+	defer srv.Close()
+	a, err := NewClient(srv.Client(), srv.URL).ItemActivityFor(context.Background(), "tok", "o/r", 1, "me", ActivityOptions{Author: "owner", PullRequest: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.MyReview.ID != 5 {
+		t.Errorf("timeline ID %d, want 5: a review with no state or no time names none", a.MyReview.ID)
+	}
+}
+
+// When the budget runs out before the latest review is found, the reviews the
+// pages read showed submitted still name one: on a long list whose owner's only
+// review is on the first page, every refresh would otherwise leave a draft's
+// receipt pending.
+func TestLatestReviewKeepsSubmittedIDPastBudget(t *testing.T) {
+	var calls []int
+	srv := reviewPages(t, 20, map[int]string{1: shaA}, true, &calls)
+	defer srv.Close()
+	commit, _, id, ok := NewClient(srv.Client(), srv.URL).LatestReview(context.Background(), "tok", "o/r", 1, "me")
+	if commit != "" || ok || id != 10 {
+		t.Errorf("LatestReview = %q, %v, ID %d; want unknown, with ID 10 from page 1", commit, ok, id)
 	}
 }

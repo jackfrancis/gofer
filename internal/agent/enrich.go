@@ -188,6 +188,14 @@ func runEnrich(ctx context.Context, p Params, vendor Vendor, sink Sink, carried 
 			items[i].GitHub.MyReview = mark
 			changed[i], reviewChanged[i] = true, true
 		}
+		// The newest review either read saw submitted settles a draft's receipt
+		// (worklist.SettleSubmittedReceipts), whether or not a head was read for the
+		// button. Sent only when newer than the stored one; the merge keeps the
+		// larger, so the copy read never lowers it.
+		if id := max(evidence[i].ID, display[i].ID); id > items[i].GitHub.SubmittedReview {
+			items[i].GitHub.SubmittedReview = id
+			changed[i] = true
+		}
 	}
 	refsChanged := make([]bool, len(items))
 	for i := range items {
@@ -371,10 +379,12 @@ func applyActivity(s *worklist.Signals, act github.Activity, carried bool) bool 
 type displayRead struct {
 	Head string // the head the CI read observed; "" when not read
 	// ReviewRead says the review list was read (the timeline was cut short), and
-	// Commit/At/Known are its answer as LatestReview gives it.
+	// Commit/At/ID/Known are its answer as LatestReview gives it (ID: the newest
+	// review it saw submitted, for draft receipts).
 	ReviewRead bool
 	Commit     string
 	At         time.Time
+	ID         int64
 	Known      bool
 }
 
@@ -396,7 +406,7 @@ func readDisplay(ctx context.Context, gh *github.Client, token, login string, re
 		// The latest review may be among the timeline events left unread.
 		rctx, rcancel := context.WithTimeout(cctx, reviewLookupBudget(cctx))
 		d.ReviewRead = true
-		d.Commit, d.At, d.Known = gh.LatestReview(rctx, token, ref.Repo, ref.Number, login)
+		d.Commit, d.At, d.ID, d.Known = gh.LatestReview(rctx, token, ref.Repo, ref.Number, login)
 		rcancel()
 	}
 	st, err := gh.CIStatusForPR(cctx, token, ref.Repo, ref.Number)

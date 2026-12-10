@@ -210,6 +210,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			read, readBase, readRev := carriedCIRead(&it)
 			SettleCI(&it, WorkItem{}, read, readBase, readRev)
 			KeepReviewMark(&it, WorkItem{}) // a mark made over one never stored is dropped
+			KeepSubmittedReview(&it, WorkItem{})
 			KeepReferences(&it, WorkItem{})
 			out = append(out, it)
 			continue
@@ -218,7 +219,12 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			continue // the item stays as stored
 		}
 		restoreProjected(&it, old)
-		it.Thread = old.Thread
+		// The owner's newest review seen submitted, the run's and the stored one
+		// (which keeps the larger): submitted stays submitted, so each is evidence
+		// whatever order the runs land in.
+		sent := it.GitHub.SubmittedReview
+		KeepSubmittedReview(&it, old)
+		it.Thread = SettleSubmittedReceipts(old.Thread, sent, it.GitHub.SubmittedReview)
 		it.ThreadReadAt = old.ThreadReadAt
 		it.ThreadReadThrough = old.ThreadReadThrough
 		it.Meta.HiddenAt = old.Meta.HiddenAt

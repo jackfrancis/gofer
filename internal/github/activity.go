@@ -206,6 +206,7 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	// (gofer creates them, ADR 0010) is not submitted, and only its author sees it.
 	var myReview *timelineEvent
 	var myReviewAt time.Time
+	var mySubmitted int64 // login's newest review known submitted (submitted), by ID
 	teamRequests := make(map[string]teamRequest)
 	// answeredAt is the latest force-push or ready-for-review, which GitHub dates, on
 	// an item login did not author: the author's answer, which takes the last word from
@@ -260,6 +261,9 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 				lastActivityAt, lastActor, lastEvent = at, l, &events[i]
 				lastActivityDecisive = decisive(e.State)
 			}
+			if l == login && submitted(e.State, e.SubmittedAt) {
+				mySubmitted = max(mySubmitted, e.ID)
+			}
 			if l == login && e.CommitID != "" && !strings.EqualFold(e.State, "pending") && !at.Before(myReviewAt) {
 				myReview, myReviewAt = &events[i], at
 			}
@@ -310,7 +314,7 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	a.References = commentRefs(events, repo, number, isBot)
 	a.Commented = !myLastActivityAt.IsZero()
 	if opts.PullRequest && !isAuthor {
-		a.MyReview = ReviewEvidence{Applies: true, Complete: complete}
+		a.MyReview = ReviewEvidence{Applies: true, Complete: complete, ID: mySubmitted}
 		if myReview != nil {
 			a.MyReview.Commit, a.MyReview.At = myReview.CommitID, myReviewAt
 		}
