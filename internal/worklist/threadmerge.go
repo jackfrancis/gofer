@@ -308,6 +308,9 @@ func mergeReceipt(a, b *DraftReceipt) *DraftReceipt {
 	if out.Body == "" {
 		out.Body = b.Body
 	}
+	if out.Form == "" {
+		out.Form = b.Form
+	}
 	if out.Submitted == "" || out.Submitted == SubmittedElsewhere && b.Submitted != "" {
 		out.Submitted = b.Submitted
 	}

@@ -106,7 +106,7 @@ func TestOwnerStateOfKeepsASubmittedReceipt(t *testing.T) {
 	pr := draftPR(Message{ID: "q", Role: RoleUser, Kind: KindDraftReviewRequest, Content: "draft"}, Message{ID: "a", Role: RoleAgent, ReplyTo: "q", Content: "drafted", Draft: pinned("the body")})
 	s := NewMemoryStore()
 	s.Seed("o", pr)
-	if _, _, err := ClaimDraft(ctx, s, "o", pr.ID, "a", pr.Thread[1].Draft.Digest(), "the body", at); err != nil {
+	if _, _, err := ClaimDraft(ctx, s, "o", pr.ID, "a", pr.Thread[1].Draft.Digest(), "", "the body", at); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := SettleDraft(ctx, s, "o", pr.ID, "a", at, &DraftReceipt{State: DraftCreated, At: at, Body: "the body", URL: "https://github.com/o/r/pull/1#pullrequestreview-77"}); err != nil || !ok {

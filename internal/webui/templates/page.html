@@ -75,7 +75,7 @@
       </div>
 
     {{else if eq .View "draft-review-result"}}
-      <p><a href="/items/thread?id={{.Item.ID | urlquery}}">&larr; Back to the conversation</a></p>
+      <p><a href="{{if and .DraftResult .DraftResult.Back}}{{.DraftResult.Back}}{{else}}/items/thread?id={{.Item.ID | urlquery}}{{end}}">&larr; Back to the conversation</a></p>
       <div class="zz-comment-page">
         {{with .DraftResult}}
         <h1>{{if .Submitted}}Review submitted{{else if .Created}}Pending review created{{else if .Unknown}}Pending review: unknown{{else}}No pending review created{{end}}</h1>
@@ -143,7 +143,7 @@
             {{with $.Draft.Receipt}}
             {{/* Already confirmed: say what happened; never offer to create it again. */}}
             <div class="zz-draft-receipt"{{if not $.ReceiptNote}} id="pending-review"{{end}}>
-              {{if $.Draft.Replay}}<p class="zz-meta" role="status">This draft was already confirmed, so gofer sent nothing to GitHub now: the selection you just submitted was not used. This is what the earlier confirmation did.</p>{{end}}
+              {{if $.Draft.Replay}}<p class="zz-meta" role="status">This draft was already confirmed, so gofer sent nothing to GitHub now: the selection and text you just submitted were not used. This is what the earlier confirmation did.</p>{{end}}
               {{if eq .State "created"}}
               {{if .Submitted}}
               {{template "submittedReceipt" (submittedView .Submitted .URL .Body $.Draft.PRURL)}}
@@ -172,78 +172,42 @@
               {{end}}
               {{if not .Submitted}}{{template "reviewBody" .Body}}{{end}}
             </div>
-            {{else}}{{if $.Draft.Editing}}
-            {{/* The offered draft's text, to edit. Saving stores it as the draft (worklist.EditDraft) and sends nothing; the selection then shows exactly what Create sends. Only the text is editable: anchors, the pinned revision and the approval are not. */}}
-            {{/* data-key names this draft (its turn and digest), so a background swap never puts a held selection of one draft under another draft's reply: both take the anchor id. A held form the render no longer has (the draft was edited or replaced since) is kept to read, without its id and with its buttons disabled (data-swap-retire, reload.js). */}}<form class="zz-draft-form" id="draft-review" data-key="draft-edit-{{$.Item.TurnKey $i}}-{{$.Draft.Digest}}" data-swap-retire="This draft has changed since this page showed it. Your text stays here to copy, but it cannot be saved: reload to edit the current draft." method="post" action="/items/draft-review/edit">
-              <input type="hidden" name="id" value="{{$.Item.ID}}">
-              <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
-              <input type="hidden" name="digest" value="{{$.Draft.Digest}}">
-              {{/* The selection, carried across the save (draftSelection): an edit never checks again what was left out. */}}
-              {{with $.Draft.Sel}}<input type="hidden" name="sel" value="1">{{range $j, $c := $m.Draft.Comments}}{{if $.Draft.PickComment $j}}<input type="hidden" name="c" value="{{$j}}">{{end}}{{end}}{{if $.Draft.PickSummary}}<input type="hidden" name="summary" value="1">{{end}}{{if $.Draft.PickApprove}}<input type="hidden" name="approve" value="1">{{end}}{{end}}
-              <fieldset>
-                <legend>Edit the pending review on {{$m.Draft.Repo}} #{{$m.Draft.Number}}, at commit <code>{{shortSHA $m.Draft.Commit}}</code> against <code>{{$m.Draft.BaseRef}}</code>:</legend>
-                {{range $j, $c := $m.Draft.Comments}}
-                <div class="zz-draft-pick">
-                  <label for="draft-body-{{$j}}">{{add1 $j}}. <code>{{$c.Path}}</code> line {{$c.Line}}{{if eq $c.Side "LEFT"}} (removed line){{end}}</label>
-                  <textarea class="zz-draft-edit" id="draft-body-{{$j}}" name="body-{{$j}}" rows="4" maxlength="{{draftCommentMax}}">{{$c.Body}}</textarea>
-                </div>
-                {{end}}
-                <div class="zz-draft-pick">
-                  <label for="draft-summary">Review summary</label>
-                  <textarea class="zz-draft-edit" id="draft-summary" name="summary-text" rows="4" maxlength="{{draftBodyMax}}">{{$m.Draft.Body}}</textarea>
-                </div>
-                {{if $m.Draft.Approve}}
-                <div class="zz-draft-pick">
-                  <span>Approval (a general comment, after the summary): kept or left out with its checkbox, not edited</span>
-                  <pre class="zz-draft-text">{{approvalCommands}}</pre>
-                </div>
-                {{end}}
-              </fieldset>
-              <div class="zz-actions">
-                <button class="btn btn-sm btn-primary" type="submit" title="Saves your text as this draft. Nothing is sent to GitHub.">Save edits</button>
-                <a class="btn btn-sm" href="{{$.Draft.CancelURL}}">Cancel</a>
-              </div>
-              {{if and $.HoldRefresh $.FallbackURL}}<noscript><p class="zz-meta">This page does not reload by itself while you edit. <a href="{{$.FallbackURL}}">Reload</a> to see what landed since (unsaved edits are lost).</p></noscript>{{end}}
-              <p class="zz-meta">Saving sends nothing to GitHub: you check the saved text, then create the pending review. Empty a comment to remove it. A line starting with a bot command (/lgtm, /hold, &hellip;) is saved as code, so it does nothing on GitHub: the approval checkbox is the only way to send /lgtm and /approve. The assistant&rsquo;s reply above keeps what it drafted.</p>
-            </form>
             {{else}}
-            {{/* The offered draft: choose what goes into the pending review. Each checkbox shows the exact text it sends. The server reads the draft itself from the store; the form only names it (msg, digest) and what to leave out. */}}
-            <form class="zz-draft-form" id="draft-review" data-key="draft-{{$.Item.TurnKey $i}}-{{$.Draft.Digest}}" data-swap-retire="This draft has changed since you began choosing. Your choices stay here to see, but this copy cannot be sent: use the current draft." method="post" action="/items/draft-review/create">
+            {{/* The offered draft: choose what goes into the pending review, and edit its text in place. Each checkbox keeps or leaves out the text in its box; only the text is editable (anchors, the pinned revision and the approval are not). Create first saves any edit as the draft (worklist.EditDraft), then creates the review from the stored draft, never from the form; when gofer would store other text than typed (a command line made inert, text cut), it saves, sends nothing, and shows the saved text to check (draft_edit=held). Save edits only saves. */}}
+            {{/* data-key names this draft (its turn and digest), so a background swap never puts a held form of one draft under another draft's reply: both take the anchor id. A held form the render no longer has (the draft was edited or replaced since) is kept to read, without its id and with its buttons disabled (data-swap-retire, reload.js). */}}<form class="zz-draft-form" id="draft-review" data-key="draft-{{$.Item.TurnKey $i}}-{{$.Draft.Digest}}" data-swap-retire="This draft has changed since this page showed it. Your text and choices stay here to copy, but this copy cannot be saved or sent: use the current draft." method="post" action="/items/draft-review/create">
               <input type="hidden" name="id" value="{{$.Item.ID}}">
               <input type="hidden" name="msg" value="{{$.Item.TurnKey $i}}">
               <input type="hidden" name="digest" value="{{$.Draft.Digest}}">
               <input type="hidden" name="sel" value="1">
               {{with $.Draft.EditNote}}<p class="zz-meta" role="status">{{.}}</p>{{end}}
-              {{if $.Draft.EditStale}}<p class="zz-meta" role="alert">This draft changed since the page you chose Edit text on was shown (it was edited in another tab, perhaps), so gofer did not open it for editing: what you had checked there may not fit it. Below is the draft as it stands now, with every part checked. Check the selection again, then choose Edit text.</p>{{end}}
               <fieldset>
-                <legend>Pending review on {{$m.Draft.Repo}} #{{$m.Draft.Number}}, at commit <code>{{shortSHA $m.Draft.Commit}}</code> against <code>{{$m.Draft.BaseRef}}</code>{{if $m.Draft.Edited}}, as you edited it{{end}}. Exactly this text is sent:</legend>
+                <legend>Pending review on {{$m.Draft.Repo}} #{{$m.Draft.Number}}, at commit <code>{{shortSHA $m.Draft.Commit}}</code> against <code>{{$m.Draft.BaseRef}}</code>{{if $m.Draft.Edited}}, as you edited it{{end}}. Edit the text here before you create it:</legend>
                 {{range $j, $c := $m.Draft.Comments}}
                 <div class="zz-draft-pick">
                   <label><input type="checkbox" name="c" value="{{$j}}"{{if $.Draft.PickComment $j}} checked{{end}}> {{add1 $j}}. <code>{{$c.Path}}</code> line {{$c.Line}}{{if eq $c.Side "LEFT"}} (removed line){{end}}</label>
-                  <pre class="zz-draft-text">{{$c.Body}}</pre>
+                  <textarea class="zz-draft-edit" name="body-{{$j}}" rows="4" maxlength="{{draftCommentMax}}" aria-label="Text of comment {{add1 $j}}">{{$c.Body}}</textarea>
                 </div>
                 {{end}}
-                {{if $m.Draft.Body}}
+                {{/* Always offered, so a summary can be written where the draft has none. */}}
                 <div class="zz-draft-pick">
                   <label><input type="checkbox" name="summary" value="1"{{if $.Draft.PickSummary}} checked{{end}}> Review summary</label>
-                  <pre class="zz-draft-text">{{$m.Draft.Body}}</pre>
+                  <textarea class="zz-draft-edit" name="summary-text" rows="4" maxlength="{{draftBodyMax}}" aria-label="Text of the review summary">{{$m.Draft.Body}}</textarea>
                 </div>
-                {{end}}
                 {{if $m.Draft.Approve}}
                 <div class="zz-draft-pick">
-                  <label><input type="checkbox" name="approve" value="1"{{if $.Draft.PickApprove}} checked{{end}}> Approval (a general comment, after the summary)</label>
+                  <label><input type="checkbox" name="approve" value="1"{{if $.Draft.PickApprove}} checked{{end}}> Approval (a general comment, after the summary; not editable)</label>
                   <pre class="zz-draft-text">{{approvalCommands}}</pre>
                 </div>
                 {{end}}
               </fieldset>
               <div class="zz-actions">
-                <button class="btn btn-sm btn-primary" type="submit" title="Creates a pending review on GitHub as you. It is a draft only you can see until you submit it on GitHub.">Create pending review on GitHub</button>
-                {{/* Opens the edit mode with this form's selection in the query, so the save keeps what is unchecked. */}}
-                <button class="btn btn-sm" type="submit" formmethod="get" formaction="/items/thread#draft-review" name="edit_draft" value="1" title="Edit the text of the comments and the summary first. Nothing is sent to GitHub.">Edit text</button>
+                <button class="btn btn-sm btn-primary" type="submit" title="Saves your edits, then creates a pending review on GitHub as you. It is a draft only you can see until you submit it.">Create pending review on GitHub</button>
+                <button class="btn btn-sm" type="submit" formaction="/items/draft-review/edit" title="Saves your text as this draft. Nothing is sent to GitHub.">Save edits</button>
               </div>
-              <p class="zz-meta">gofer creates the review as a draft (pending) on GitHub, as you{{with userHandle $.User}} ({{.}}){{end}}, once per draft. Nothing is submitted: open the pull request on GitHub to edit, submit or discard it.</p>
+              {{if and $.HoldRefresh $.FallbackURL}}<noscript><p class="zz-meta">This page does not reload by itself while a draft is offered, so your edits are not lost. <a href="{{$.FallbackURL}}">Reload</a> to see a reply or anything else that landed since (unsaved edits are lost).</p></noscript>{{end}}
+              <p class="zz-meta">gofer creates the review as a draft (pending) on GitHub, as you{{with userHandle $.User}} ({{.}}){{end}}, once per draft, with exactly the checked text. Nothing is submitted: open the pull request on GitHub to edit, submit or discard it. Empty a comment to remove it. A line starting with a bot command (/lgtm, /hold, &hellip;) is saved as code, so it does nothing on GitHub (gofer then shows you the saved text before creating anything): the approval checkbox is the only way to send /lgtm and /approve. The assistant&rsquo;s reply above keeps what it drafted.</p>
             </form>
-            {{end}}{{end}}
+            {{end}}
             {{end}}
             <div class="zz-msgfoot">
               {{if $m.Model}}<span class="zz-model">via {{$m.Model}}</span>{{end}}

@@ -1207,6 +1207,9 @@ func TestThreadSwapInBrowser(t *testing.T) {
 	claimed := drafted(false, false)
 	claimed.items[0].Thread[3].DraftReceipt = &worklist.DraftReceipt{State: worklist.DraftCreating, At: now}
 	released := drafted(false, false)
+	// The question answered, the draft unchanged.
+	draftAnswered := drafted(false, false)
+	draftAnswered.items[0].Thread = append(draftAnswered.items[0].Thread, worklist.Message{ID: "r3", ReplyTo: "u3", Role: worklist.RoleAgent, Content: "Two are missing.", At: now})
 
 	// The item awaits a refresh (after Unhide), so the thread watches one, while its
 	// reply poll swaps every few seconds.
@@ -1353,6 +1356,29 @@ T.expect("exactly one selection is offered", T.all('form[action="/items/draft-re
 T.expect("the page is never loaded again", T.same());
 `,
 	}, {
+		name:      "text typed into the offered draft is kept, and still sends, across a swap",
+		before:    drafted(false, false),
+		after:     draftAnswered,
+		thread:    draftItemID,
+		commenter: &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}},
+		js: `
+var formA = T.q('form[action="/items/draft-review/create"]');
+var box = formA.querySelector("textarea[name=body-0]");
+T.expect("the draft's text is offered in a box to edit", !!box && box.value === "Rename x.");
+box.focus();
+box.value = "Rename x to count.";
+box.dispatchEvent(new Event("input", { bubbles: true }));
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r3"));
+T.expect("the typed text stays in its box", box.isConnected && formA.contains(box) && box.value === "Rename x to count.");
+T.expect("the box keeps the focus", document.activeElement === box);
+T.expect("the form is still the draft's, and can be sent", formA.isConnected && !formA.hasAttribute("data-swap-retired") && formA.getAttribute("id") === "draft-review" &&
+  Array.prototype.every.call(formA.querySelectorAll("button[type=submit]"), function (b) { return !b.disabled; }));
+T.expect("exactly one draft form is offered", T.all('form[action="/items/draft-review/create"]').length === 1);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
 		name:      "a held selection of a draft edited since is kept to see, not to send",
 		before:    drafted(false, false),
 		after:     drafted(false, true),
@@ -1363,12 +1389,17 @@ var formA = T.q('form[action="/items/draft-review/create"]');
 var cb = formA.querySelector("input[type=checkbox]");
 cb.checked = !cb.checked;
 cb.dispatchEvent(new Event("change", { bubbles: true }));
+var box = formA.querySelector("textarea[name=summary-text]");
+box.value = "My own summary.";
+box.dispatchEvent(new Event("input", { bubbles: true }));
 await T.next();
 var ok = await T.swapped(15000);
 T.expect("the reply is swapped in", ok && !!T.turn("r3"));
 var forms = T.all('form[action="/items/draft-review/create"]');
 var live = forms.filter(function (f) { return !f.hasAttribute("data-swap-retired"); });
 T.expect("the held selection stays, as the user left it", formA.isConnected && cb.isConnected && cb.checked !== cb.defaultChecked);
+T.expect("the typed text stays, to copy", box.isConnected && formA.contains(box) && box.value === "My own summary.");
+T.expect("the edited draft's form shows its saved text", live.length === 1 && live[0].querySelector("textarea[name=summary-text]").value === "- Add a test, please.");
 T.expect("it is marked as out of date, its buttons disabled", formA.hasAttribute("data-swap-retired") && !!formA.querySelector(".zz-stalled") &&
   Array.prototype.every.call(formA.querySelectorAll("button"), function (b) { return b.disabled; }));
 T.expect("exactly one form can be sent: the edited draft's", live.length === 1 && live[0] !== formA && Array.prototype.every.call(live[0].querySelectorAll("button[type=submit]"), function (b) { return !b.disabled; }));
