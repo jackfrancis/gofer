@@ -224,7 +224,7 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 		// whatever order the runs land in.
 		sent := it.GitHub.SubmittedReview
 		KeepSubmittedReview(&it, old)
-		it.Thread = SettleSubmittedReceipts(SettleSubmittedReceipts(old.Thread, sent), it.GitHub.SubmittedReview)
+		it.Thread = SettleSubmittedReceipts(old.Thread, sent, it.GitHub.SubmittedReview)
 		it.ThreadReadAt = old.ThreadReadAt
 		it.ThreadReadThrough = old.ThreadReadThrough
 		it.Meta.HiddenAt = old.Meta.HiddenAt

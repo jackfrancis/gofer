@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1372,5 +1373,57 @@ func TestSettleDraftSeesAReviewAlreadySubmitted(t *testing.T) {
 		if r := got.Thread[1].DraftReceipt; r.State != DraftCreated || r.Submitted != tc.want {
 			t.Errorf("%s: receipt %+v, want submitted %q", name, r, tc.want)
 		}
+	}
+}
+
+// A receipt still being created keeps every submitted-review ID refreshes see
+// meanwhile, so a later review's ID landing before creation is recorded cannot hide
+// its own review's: SettleDraft matches the created review against them all, and
+// the created receipt keeps none.
+func TestSettleDraftSeesSubmissionsWhileCreating(t *testing.T) {
+	ctx := context.Background()
+	claimed := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	store := NewMemoryStore()
+	it := draftPR(
+		Message{ID: "d", Role: RoleUser, Kind: KindDraftReviewRequest, Content: "draft"},
+		Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "drafted", Draft: pinned("x"), DraftReceipt: &DraftReceipt{State: DraftCreating, Body: "x", At: claimed}},
+	)
+	store.Seed("o", it)
+	for _, id := range []int64{77, 99} { // two refreshes, while GitHub answers
+		run := draftPR()
+		run.GitHub.SubmittedReview = id
+		if err := store.Update(ctx, "o", func(cur []WorkItem) ([]WorkItem, error) { return MergeRunItems(cur, []WorkItem{run}), nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mid, _, _ := store.Get(ctx, "o", it.ID)
+	if r := mid.Thread[1].DraftReceipt; r.State != DraftCreating || !slices.Equal(r.Seen, []int64{77, 99}) || mid.GitHub.SubmittedReview != 99 {
+		t.Fatalf("while creating: receipt %+v, item's ID %d", r, mid.GitHub.SubmittedReview)
+	}
+	ok, err := SettleDraft(ctx, store, "o", it.ID, "a", claimed, &DraftReceipt{State: DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-77", Body: "x", At: claimed})
+	if !ok || err != nil {
+		t.Fatalf("settle %v %v", ok, err)
+	}
+	got, _, _ := store.Get(ctx, "o", it.ID)
+	if r := got.Thread[1].DraftReceipt; r.State != DraftCreated || r.Submitted != SubmittedElsewhere || r.Seen != nil {
+		t.Errorf("receipt %+v, want created, submitted elsewhere, nothing seen kept", r)
+	}
+}
+
+// Seen is ascending, without repeats or zero, and keeps only the newest
+// MaxSeenSubmitted IDs.
+func TestAddSeen(t *testing.T) {
+	if got := addSeen([]int64{5}, 3, 0, 5, 9); !slices.Equal(got, []int64{3, 5, 9}) {
+		t.Errorf("addSeen = %v", got)
+	}
+	if addSeen(nil, 0) != nil {
+		t.Error("nothing to keep is nil")
+	}
+	var many []int64
+	for id := int64(1); id <= MaxSeenSubmitted+5; id++ {
+		many = append(many, id)
+	}
+	if got := addSeen(nil, many...); len(got) != MaxSeenSubmitted || got[0] != 6 || got[len(got)-1] != MaxSeenSubmitted+5 {
+		t.Errorf("capped: %v", got)
 	}
 }

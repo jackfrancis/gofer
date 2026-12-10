@@ -153,7 +153,7 @@ func TestLatestReviewReadsNewestPagesFirst(t *testing.T) {
 					t.Errorf("LatestReview's ID = %d, want %d", id, page*10)
 				}
 			}
-			if commit == "" && id != 0 {
+			if len(tc.mine) == 0 && id != 0 {
 				t.Errorf("no review, but ID %d", id)
 			}
 			if fmt.Sprint(calls) != fmt.Sprint(tc.requests) {
@@ -219,5 +219,19 @@ func TestSubmittedReviewID(t *testing.T) {
 	}
 	if a.MyReview.ID != 5 {
 		t.Errorf("timeline ID %d, want 5: a review with no state or no time names none", a.MyReview.ID)
+	}
+}
+
+// When the budget runs out before the latest review is found, the reviews the
+// pages read showed submitted still name one: on a long list whose owner's only
+// review is on the first page, every refresh would otherwise leave a draft's
+// receipt pending.
+func TestLatestReviewKeepsSubmittedIDPastBudget(t *testing.T) {
+	var calls []int
+	srv := reviewPages(t, 20, map[int]string{1: shaA}, true, &calls)
+	defer srv.Close()
+	commit, _, id, ok := NewClient(srv.Client(), srv.URL).LatestReview(context.Background(), "tok", "o/r", 1, "me")
+	if commit != "" || ok || id != 10 {
+		t.Errorf("LatestReview = %q, %v, ID %d; want unknown, with ID 10 from page 1", commit, ok, id)
 	}
 }

@@ -310,5 +310,9 @@ func mergeReceipt(a, b *DraftReceipt) *DraftReceipt {
 	if out.Submitted == "" || out.Submitted == SubmittedElsewhere && b.Submitted != "" {
 		out.Submitted = b.Submitted
 	}
+	out.Seen = nil // only a receipt being created keeps them, every copy's
+	if out.State == DraftCreating {
+		out.Seen = addSeen(a.Seen, b.Seen...)
+	}
 	return &out
 }

@@ -45,37 +45,42 @@ type ReviewEvidence struct {
 
 // LatestReview returns the commit and submission time of login's latest submitted
 // review of the pull request that names a commit (commit is "" when there is none),
-// and the GitHub ID of login's newest review submitted (submitted) on the page that
-// held it, or 0.
-// The reviews are listed oldest first, so it reads the first page (for the number
-// of the last), then the pages from the last backwards, stopping at the first that
-// holds one of login's: at most timelineMaxPages requests. ok is false when that
-// budget ran out first, or a page could not be read.
+// and the GitHub ID of login's newest review submitted (submitted) on any page it
+// read, or 0. The reviews are listed oldest first, so it reads the first page (for
+// the number of the last), then the pages from the last backwards, stopping at the
+// first that holds one of login's: at most timelineMaxPages requests. ok is false
+// when that budget ran out first, or a page could not be read: the latest review is
+// then unknown, but id still holds what the pages read showed, since a review seen
+// submitted settles a draft's receipt whether or not it is the latest.
 func (c *Client) LatestReview(ctx context.Context, token, repo string, number int, login string) (commit string, at time.Time, id int64, ok bool) {
 	first, header, err := c.reviewPage(ctx, token, repo, number, 1)
 	if err != nil {
 		return "", time.Time{}, 0, false
 	}
+	_, _, id = latestBy(first, login)
 	last := 1
 	if hasNextPage(header) {
 		if last = lastPage(header); last < 2 {
-			return "", time.Time{}, 0, false // more pages, but how many is unknown
+			return "", time.Time{}, id, false // more pages, but how many is unknown
 		}
 	}
 	for page, reads := last, 1; page > 1; page-- {
 		if reads == timelineMaxPages {
-			return "", time.Time{}, 0, false // none of the newest pages read is login's
+			return "", time.Time{}, id, false // none of the newest pages read is login's
 		}
 		reviews, _, err := c.reviewPage(ctx, token, repo, number, page)
 		reads++
 		if err != nil {
-			return "", time.Time{}, 0, false
+			return "", time.Time{}, id, false
 		}
-		if commit, at, id = latestBy(reviews, login); commit != "" {
+		var pageID int64
+		commit, at, pageID = latestBy(reviews, login)
+		id = max(id, pageID)
+		if commit != "" {
 			return commit, at, id, true
 		}
 	}
-	commit, at, id = latestBy(first, login)
+	commit, at, _ = latestBy(first, login)
 	return commit, at, id, true
 }
 

@@ -175,7 +175,20 @@ type DraftReceipt struct {
 	// SubmittedCommented), or found it already submitted on GitHub
 	// (SubmittedElsewhere). Empty while it is, as far as gofer knows, pending.
 	Submitted string `json:"submitted,omitempty"`
+	// Seen holds, on a receipt still being created (DraftCreating), the GitHub IDs
+	// of the owner's reviews refreshes saw submitted meanwhile (GitHubRef.
+	// SubmittedReview, as each write-back sent or kept it), ascending, at most
+	// MaxSeenSubmitted, the newest kept. The review's own ID is unknown until
+	// GitHub answers, and the owner may submit it on GitHub, and a later review
+	// besides, before SettleDraft records it: the item keeps only the newest ID,
+	// so SettleDraft matches the created review against these too.
+	Seen []int64 `json:"seen_submitted,omitempty"`
 }
+
+// MaxSeenSubmitted bounds DraftReceipt.Seen. A creation is in flight for at most
+// draftReviewTimeout, and refreshes of one owner never overlap, so a handful is
+// the most a receipt sees.
+const MaxSeenSubmitted = 32
 
 // DraftReceipt states.
 const (
@@ -221,36 +234,71 @@ func (r *DraftReceipt) Submittable() bool {
 	return r != nil && r.State == DraftCreated && r.Submitted == "" && strings.TrimSpace(r.Body) != "" && r.ReviewID() > 0
 }
 
-// SettleSubmittedReceipts returns thread with the receipt of the review GitHub ID
-// id names marked submitted elsewhere (SubmittedElsewhere): a created review gofer
-// still records as pending, which enrich saw submitted (GitHubRef.SubmittedReview).
-// Only that review's own ID proves it: a review submitted after the confirmation's
-// claim may be another one (submitted while gofer created this one, or after the
-// owner discarded it), and a review ID names one review on all of GitHub, so it
-// never matches another pull request's receipt. The mark is stored on the receipt,
-// so it stands whatever the item's evidence says later. thread is never changed in
-// place: a changed one is a copy, and an id of 0 changes nothing. The merge applies
-// it to every write-back, and SettleDraft to the receipt it stores, since the
-// review may be seen submitted before gofer has recorded creating it.
-func SettleSubmittedReceipts(thread []Message, id int64) []Message {
-	if id <= 0 {
+// SettleSubmittedReceipts returns thread with the receipts the review GitHub IDs
+// ids name settled: a created review gofer still records as pending, which enrich
+// saw submitted (GitHubRef.SubmittedReview), is marked submitted elsewhere
+// (SubmittedElsewhere), and a receipt still being created records the IDs (Seen)
+// for SettleDraft to match once GitHub names its review. Only that review's own ID
+// proves it: a review submitted after the confirmation's claim may be another one
+// (submitted while gofer created this one, or after the owner discarded it), and
+// a review ID names one review on all of GitHub, so it never matches another pull
+// request's receipt. The mark is stored on the receipt, so it stands whatever the
+// item's evidence says later. thread is never changed in place: a changed one is a
+// copy, and IDs of 0 change nothing. The merge applies it to every write-back, and
+// SettleDraft to the receipt it stores.
+func SettleSubmittedReceipts(thread []Message, ids ...int64) []Message {
+	ids = slices.DeleteFunc(slices.Clone(ids), func(id int64) bool { return id <= 0 })
+	if len(ids) == 0 {
 		return thread
 	}
 	var out []Message
 	for i, m := range thread {
 		rec := m.DraftReceipt
-		if rec == nil || rec.Submitted != "" || rec.ReviewID() != id {
+		if rec == nil || rec.Submitted != "" {
+			continue
+		}
+		var v DraftReceipt
+		switch {
+		case rec.State == DraftCreated && slices.Contains(ids, rec.ReviewID()):
+			v = *rec
+			v.Submitted = SubmittedElsewhere
+		case rec.State == DraftCreating:
+			seen := addSeen(rec.Seen, ids...)
+			if slices.Equal(seen, rec.Seen) {
+				continue
+			}
+			v = *rec
+			v.Seen = seen
+		default:
 			continue
 		}
 		if out == nil {
 			out = slices.Clone(thread)
 		}
-		v := *rec
-		v.Submitted = SubmittedElsewhere
 		out[i].DraftReceipt = &v
 	}
 	if out == nil {
 		return thread
+	}
+	return out
+}
+
+// addSeen returns seen (a DraftReceipt.Seen) with ids added: a new slice,
+// ascending, without repeats or IDs of 0, at most MaxSeenSubmitted, the newest
+// (largest) kept.
+func addSeen(seen []int64, ids ...int64) []int64 {
+	out := slices.Clone(seen)
+	for _, id := range ids {
+		if id > 0 && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	if len(out) > MaxSeenSubmitted {
+		out = out[len(out)-MaxSeenSubmitted:]
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -878,10 +926,16 @@ func SettleDraft(ctx context.Context, store Store, ownerID, itemID, key string, 
 			if r == nil || r.State != DraftCreating || !r.At.Equal(claimedAt) {
 				return nil, nil
 			}
-			current[n].Thread[i].DraftReceipt = receipt
+			current[n].Thread[i].DraftReceipt = receipt // nil releases the claim
+			if receipt != nil {
+				stored := *receipt
+				stored.Seen = nil // only a receipt being created keeps them
+				current[n].Thread[i].DraftReceipt = &stored
+			}
 			// The owner may have submitted the review on GitHub, and a refresh seen
-			// it, before this receipt recorded the review's ID to match.
-			current[n].Thread = SettleSubmittedReceipts(current[n].Thread, current[n].GitHub.SubmittedReview)
+			// it, before this receipt recorded the review's ID to match: the item's
+			// newest ID, and every ID the claim saw while it was in flight.
+			current[n].Thread = SettleSubmittedReceipts(current[n].Thread, append([]int64{current[n].GitHub.SubmittedReview}, r.Seen...)...)
 			settled = true
 			return current[n : n+1], nil
 		}

@@ -1707,13 +1707,17 @@ Wired on the web-tier side; they define what a runtime must respect:
   the GitHub ID of the owner's newest review it saw submitted
   (`GitHubRef.SubmittedReview`, from the timeline or the review list; a state GitHub
   gives a submitted review, as the Submit button recognizes them, and a submission
-  time, `github.submitted`; anything less names none), apart from the review
-  button's mark, so it needs no head, and sends it only when larger than the stored
-  one. Review IDs grow, so the merge keeps the larger (`KeepSubmittedReview`), and
+  time, `github.submitted`; anything less names none; every page the review list
+  read counts, even when its budget ran out before the latest review was found),
+  apart from the review button's mark, so it needs no head, and sends it only when
+  larger than the stored one. Review IDs grow, so the merge keeps the larger (`KeepSubmittedReview`), and
   marks the receipt whose review the sent or the stored ID names
   (`worklist.SettleSubmittedReceipts`: each is evidence, whatever order runs land
-  in); `SettleDraft` checks the stored ID too, since a refresh can see the review
-  submitted before gofer records creating it. Never infer it from times: a review
+  in); a receipt still being created records every ID refreshes see meanwhile
+  (`DraftReceipt.Seen`, at most `MaxSeenSubmitted`, kept across archive merges), and
+  `SettleDraft` matches the created review against those and the stored ID, since a
+  refresh can see the review submitted, and a later one, before gofer records
+  creating it. Never infer it from times: a review
   submitted after the claim may be another (submitted while gofer created this one,
   or after the owner discarded it), and a review ID names one review on all of
   GitHub, so no other pull request's evidence matches. The receipt keeps it
