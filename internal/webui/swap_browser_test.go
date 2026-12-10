@@ -230,6 +230,10 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 // swapAttempt serves sc and runs Chrome on it once, returning the results the
 // scenario recorded, or why Chrome recorded none (it crashed or hung).
 func swapAttempt(t *testing.T, chrome string, sc swapScenario) (map[string]bool, error) {
+	// The slot first: the pages are stamped with the time, and the scenario expects
+	// what they say then, not after a wait for Chrome.
+	slot := takeChromeSlot()
+	defer slot.release()
 	now := time.Now()
 	var revs []string // each render's refresh times, named as RefreshStatus names them
 	render := func(p browserPage, done uint64) []byte {
@@ -417,7 +421,7 @@ func swapAttempt(t *testing.T, chrome string, sc swapScenario) (map[string]bool,
 	if window == "" {
 		window = "1280,900"
 	}
-	out, stderr, err := runChrome(chrome, "--headless", "--disable-gpu", "--no-first-run",
+	out, stderr, err := runChrome(slot, chrome, "--headless", "--disable-gpu", "--no-first-run",
 		"--no-default-browser-check", "--disable-extensions", "--window-size="+window,
 		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=60000", "--dump-dom", srv.URL+start)
 	// The scenario sets its result once, when it is done, and Chrome dumps the page
@@ -426,7 +430,7 @@ func swapAttempt(t *testing.T, chrome string, sc swapScenario) (map[string]bool,
 	m := testResult.FindSubmatch(out)
 	if m == nil {
 		if err != nil {
-			return nil, fmt.Errorf("chrome: %v, with no result recorded; its stderr:\n%s", err, tail(stderr, 4000))
+			return nil, fmt.Errorf("chrome: %v, with no result recorded; its stderr:\n%s", err, stderr)
 		}
 		t.Fatalf("the scenario recorded no result; page:\n%.2000s", out)
 	}

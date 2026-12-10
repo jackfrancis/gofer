@@ -12,14 +12,20 @@ package webui
 //     re-run under chromeSuperviseEnv, see TestMain), which kills the whole group
 //     once Chrome exits, and also as soon as its stdin closes: the test binary
 //     holds the other end, so the group dies with the test binary even when it is
-//     killed (go test -timeout, ^C), when no cleanup of its own can run;
+//     killed (go test -timeout, ^C), when no cleanup of its own can run. The
+//     supervisor has a process group of its own too, apart from the test
+//     binary's, so a signal to that group (^C, a SIGTERM to the group) leaves it
+//     to clean up;
 //   - at most chromeParallel at a time, since dozens of Chromes at once are what
-//     stall its shutdown;
+//     stall its shutdown. A test takes its slot (takeChromeSlot) before it builds
+//     anything time-dependent for Chrome to show, so waiting for one never ages
+//     what the test expects;
 //   - within chromeTimeout, after which the group is killed.
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -65,14 +71,13 @@ func superviseChrome(chrome string, args []string) int {
 		fmt.Fprintln(os.Stderr, "start chrome:", err)
 		return 127
 	}
-	group := cmd.Process.Pid
 	go func() {
 		io.Copy(io.Discard, os.Stdin) // returns once the test binary closes it or exits
-		killGroup(group)
+		endChrome(cmd.Process)
 		os.Exit(124)
 	}()
 	cmd.Wait()
-	killGroup(group) // whatever Chrome left behind
+	endLeftovers(cmd.Process.Pid) // whatever Chrome left behind
 	if code := cmd.ProcessState.ExitCode(); code >= 0 {
 		return code
 	}
@@ -90,13 +95,35 @@ func chromeParallel() int {
 
 var chromeSlots = make(chan struct{}, chromeParallel())
 
-// runChrome runs Chrome (supervised) with args and returns what it wrote. err is
-// non-nil when it did not exit 0, or did not finish within chromeTimeout; out may
-// still hold everything it wrote first.
-func runChrome(chrome string, args ...string) (out []byte, stderr string, err error) {
-	chromeSlots <- struct{}{}
-	defer func() { <-chromeSlots }()
+// chromeSlot is the right to run one Chrome now (runChrome takes one).
+type chromeSlot struct{ held *bool }
 
+// takeChromeSlot waits for a slot. Take it before building what Chrome will show:
+// anything stamped with the time while waiting would be old by the time Chrome
+// reads it.
+func takeChromeSlot() chromeSlot {
+	chromeSlots <- struct{}{}
+	return chromeSlot{new(true)}
+}
+
+// release gives the slot back; it is safe to call more than once.
+func (s chromeSlot) release() {
+	if *s.held {
+		*s.held = false
+		<-chromeSlots
+	}
+}
+
+// chromeStderrMax is how much of the end of Chrome's stderr runChrome keeps.
+const chromeStderrMax = 4000
+
+// runChrome runs Chrome (supervised) with args and returns what it wrote, and the
+// end of its stderr. err is non-nil when it did not exit 0, or did not finish
+// within chromeTimeout; out may still hold everything it wrote first.
+func runChrome(slot chromeSlot, chrome string, args ...string) (out []byte, stderr string, err error) {
+	if !*slot.held {
+		return nil, "", errors.New("runChrome: no Chrome slot held")
+	}
 	r, w, err := os.Pipe()
 	if err != nil {
 		return nil, "", err
@@ -107,8 +134,10 @@ func runChrome(chrome string, args ...string) (out []byte, stderr string, err er
 	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{chrome}, args...)...)
 	cmd.Env = append(os.Environ(), chromeSuperviseEnv+"=1")
 	cmd.Stdin = r
-	var stdout, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &errb
+	ownGroup(cmd) // apart from the test binary's group, so a signal to it spares the supervisor
+	var stdout bytes.Buffer
+	errb := &tailBuffer{max: chromeStderrMax}
+	cmd.Stdout, cmd.Stderr = &stdout, errb
 	// On timeout the supervisor kills the group when its stdin closes; it is killed
 	// itself only if it has not exited by WaitDelay.
 	cmd.Cancel = w.Close
@@ -125,10 +154,57 @@ func runChrome(chrome string, args ...string) (out []byte, stderr string, err er
 	return stdout.Bytes(), errb.String(), err
 }
 
-// tail is the end of s, at most n bytes.
-func tail(s string, n int) string {
-	if len(s) <= n {
-		return s
+// tailBuffer keeps the last max bytes written to it, so a Chrome that logs
+// without end costs bounded memory.
+type tailBuffer struct {
+	max  int
+	buf  []byte
+	lost bool // whether anything before buf was dropped
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if len(p) >= b.max {
+		b.lost = b.lost || len(b.buf) > 0 || len(p) > b.max
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return n, nil
 	}
-	return "…" + s[len(s)-n:]
+	if over := len(b.buf) + len(p) - b.max; over > 0 {
+		b.lost = true
+		b.buf = append(b.buf[:0], b.buf[over:]...)
+	}
+	b.buf = append(b.buf, p...)
+	return n, nil
+}
+
+func (b *tailBuffer) String() string {
+	if b.lost {
+		return "…" + string(b.buf)
+	}
+	return string(b.buf)
+}
+
+func TestTailBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		writes []string
+		want   string
+	}{
+		{nil, ""},
+		{[]string{"ab", "c"}, "abc"},
+		{[]string{"abcd"}, "abcd"},
+		{[]string{"abcdef"}, "…cdef"},
+		{[]string{"ab", "cd", "e"}, "…bcde"},
+		{[]string{"ab", "cdef"}, "…cdef"},
+		{[]string{"abc", "defghi", "j"}, "…ghij"},
+	} {
+		b := &tailBuffer{max: 4}
+		for _, w := range tc.writes {
+			if n, err := b.Write([]byte(w)); n != len(w) || err != nil {
+				t.Fatalf("Write(%q) = %d, %v", w, n, err)
+			}
+		}
+		if got := b.String(); got != tc.want {
+			t.Errorf("%q: %q, want %q", tc.writes, got, tc.want)
+		}
+	}
 }

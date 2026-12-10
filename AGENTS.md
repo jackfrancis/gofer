@@ -1008,9 +1008,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   the real handler, an injected script acts as the user and records expectations,
   and Go reads them back. Chrome runs through `internal/webui/chrome_test.go`
   (`runChrome`): in its own process group, which a supervisor (the test binary
-  re-run, `TestMain`) kills when Chrome exits and when the test binary dies
-  (`-timeout`, ^C), since Chrome can leave a copy of itself holding stdout; at most
-  `GOFER_CHROME_PARALLEL` at once (a third of the CPUs, at least 2). A result in the
+  re-run, `TestMain`, in a group of its own too, so a signal to the test's group
+  spares it) kills when Chrome exits and when the test binary dies (`-timeout`,
+  ^C, SIGTERM), since Chrome can leave a copy of itself holding stdout; at most
+  `GOFER_CHROME_PARALLEL` at once (a third of the CPUs, at least 2), each scenario
+  taking its slot (`takeChromeSlot`) before it renders, since the pages are stamped
+  with the time and a wait would age them. A result in the
   dump is judged whatever Chrome's exit (its teardown watchdog can exit 2 after
   dumping); only a Chrome that crashed or hung before the scenario recorded one is
   run again, up to `chromeAttempts`, so an unmet expectation always fails. Add a

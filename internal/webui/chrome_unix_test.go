@@ -3,12 +3,17 @@
 package webui
 
 import (
+	"os"
 	"os/exec"
 	"syscall"
 )
 
-// ownGroup starts cmd in a process group of its own, which killGroup ends.
+// ownGroup starts cmd in a process group of its own, led by it.
 func ownGroup(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
 
-// killGroup kills every process in the group led by pid.
-func killGroup(pid int) { _ = syscall.Kill(-pid, syscall.SIGKILL) }
+// endChrome kills Chrome and every process in its group.
+func endChrome(p *os.Process) { _ = syscall.Kill(-p.Pid, syscall.SIGKILL) }
+
+// endLeftovers kills whatever is left in the group of Chrome, which exited: the
+// group outlives its leader while any member does.
+func endLeftovers(pid int) { _ = syscall.Kill(-pid, syscall.SIGKILL) }
