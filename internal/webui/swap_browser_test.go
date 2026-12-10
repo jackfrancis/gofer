@@ -325,6 +325,16 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Write(page)
 	})
+	// A Hide or Unhide is the next render, reached as the real handler reaches it: a
+	// redirect to the radar.
+	mux.HandleFunc("POST /items/hide", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if version < len(pages) {
+			version++
+		}
+		mu.Unlock()
+		http.Redirect(w, r, radarReturn(r.FormValue("place")), http.StatusSeeOther)
+	})
 	mux.HandleFunc("GET /test/next", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		if version < len(pages) {
@@ -476,6 +486,23 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			Meta:   worklist.Metadata{Origin: worklist.OriginUser, Rank: rank, Rationale: "r"},
 		}
 	}
+	hidden := func(it worklist.WorkItem) worklist.WorkItem {
+		worklist.HideItem(&it, now)
+		return it
+	}
+	// hiddenRows is eight hidden PRs in repo, hidden a minute apart; all but shown,
+	// which is on the radar (unhidden).
+	hiddenRows := func(repo string, shown int) []worklist.WorkItem {
+		var out []worklist.WorkItem
+		for i := 1; i <= 8; i++ {
+			it := pr(repo, i, fmt.Sprintf("Hidden %d", i), 0.2)
+			if i != shown {
+				worklist.HideItem(&it, now.Add(-time.Duration(i)*time.Minute))
+			}
+			out = append(out, it)
+		}
+		return out
+	}
 	closed := func(it worklist.WorkItem) worklist.WorkItem {
 		it.GitHub.State = "closed"
 		it.Meta.CompletedAt = now
@@ -612,6 +639,173 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the row stays, with one Hide", T.row("o/b", 4) === row && row.querySelectorAll('form[action="/items/hide"]').length === 1 && document.activeElement === hide);
 			T.expect("one Hide per row", T.all('form[action="/items/hide"]').length === T.all(".zz-item").length);
 			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		// Hide reloads the radar (a redirect); the row after the hidden one opens where
+		// the hidden one was, not the page's top.
+		name:   "Hide keeps the radar's place",
+		before: browserPage{items: append(many("gen1"), waits()...)},
+		after:  browserPage{items: append(append(without(many("gen1"), "github:o/b#6"), hidden(pr("o/b", 6, "PR 6 gen1", 1-6.0/30, "bug"))), waits()...)},
+		js: `
+			var row = T.row("o/b", 6);
+			window.scrollBy(0, row.getBoundingClientRect().top - 300);
+			sessionStorage.setItem("gofer-test-top", String(row.getBoundingClientRect().top));
+			sessionStorage.setItem("gofer-test-y", String(window.scrollY));
+			T.expect("the page is scrolled", window.scrollY > 0);
+			// click() is a click with no pointer (detail 0), as Enter or Space on the button.
+			var hide = row.querySelector('form[action="/items/hide"] button'); hide.focus(); hide.click();
+			await T.wait(10000);
+			T.expect("Hide reloads the radar", false);`,
+		onReload: `
+			await T.wait(100);
+			var top = Number(sessionStorage.getItem("gofer-test-top"));
+			T.expect("the item is hidden", !T.row("o/b", 6) && T.q('[data-key="hidden-github:o/b#6"]'));
+			T.expect("the page is not at its top", window.scrollY > 0);
+			T.expect("the next row is where the hidden one was", Math.abs(T.row("o/c", 7).getBoundingClientRect().top - top) < 1);
+			var f = document.activeElement;
+			T.expect("a keyboard Hide leaves focus on the next row's Hide", f && f.closest(".zz-item") === T.row("o/c", 7) && !!f.closest('form[action="/items/hide"]'));`,
+	}, {
+		// The post failed and the error page's "Try again" came back: nothing was
+		// hidden, so the row itself stays where it was.
+		name:   "a failed Hide keeps its row in place",
+		before: browserPage{items: append(many("gen1"), waits()...)},
+		after:  browserPage{items: append(many("gen1"), waits()...)},
+		js: `
+			var row = T.row("o/b", 6);
+			window.scrollBy(0, row.getBoundingClientRect().top - 300);
+			sessionStorage.setItem("gofer-test-top", String(row.getBoundingClientRect().top));
+			row.querySelector('form[action="/items/hide"] button').dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+			await T.wait(10000);
+			T.expect("Hide reloads the radar", false);`,
+		onReload: `
+			await T.wait(100);
+			var top = Number(sessionStorage.getItem("gofer-test-top"));
+			T.expect("the row is still there, where it was", T.row("o/b", 6) && Math.abs(T.row("o/b", 6).getBoundingClientRect().top - top) < 1);
+			T.expect("a pointer's Hide moves no focus", document.activeElement === document.body);`,
+	}, {
+		// A keyboard Hide of an attached reference failed and "Try again" came back:
+		// focus goes back to that reference's own Hide, never its parent's.
+		name:   "a failed Hide of a reference keeps focus on the reference",
+		before: browserPage{items: append(many("gen1"), parent("o/c", 3))},
+		after:  browserPage{items: append(many("gen1"), parent("o/c", 3))},
+		js: `
+			var copy = T.q('.zz-item--attached [aria-label="Select o/c #3 for a comment"]').closest(".zz-item");
+			sessionStorage.setItem("gofer-test-row", copy.getAttribute("id"));
+			var hide = copy.querySelector('form[action="/items/hide"] button'); hide.focus(); hide.click();
+			await T.wait(10000);
+			T.expect("Hide reloads the radar", false);`,
+		onReload: `
+			await T.wait(100);
+			var f = document.activeElement, row = f && f.closest(".zz-item");
+			T.expect("focus is on the reference's own Hide", row && row.getAttribute("id") === sessionStorage.getItem("gofer-test-row") && !!f.closest('form[action="/items/hide"]'));
+			T.expect("the place token is dropped from the address", location.search === "");`,
+	}, {
+		// A keyboard Hide of the reference between two others: it leaves the group, and
+		// focus goes to the reference that moved into its place, not the parent's title
+		// far above it.
+		name:   "hiding a reference keeps focus near it",
+		before: browserPage{items: append(many("gen1"), parent("o/c", 1, 3, 5))},
+		after:  browserPage{items: append(append(without(many("gen1"), "github:o/c#3"), hidden(pr("o/c", 3, "PR 3 gen1", 1-3.0/30, "bug"))), parent("o/c", 1, 3, 5))},
+		js: `
+			var copy = function (n) { return T.q('.zz-item--attached [aria-label="Select o/c #' + n + ' for a comment"]').closest(".zz-item"); };
+			sessionStorage.setItem("gofer-test-row", copy(5).getAttribute("id"));
+			var hide = copy(3).querySelector('form[action="/items/hide"] button'); hide.focus(); hide.click();
+			await T.wait(10000);
+			T.expect("Hide reloads the radar", false);`,
+		onReload: `
+			await T.wait(100);
+			var f = document.activeElement, row = f && f.closest(".zz-item");
+			T.expect("the reference is gone from the group", !T.q('.zz-item--attached [aria-label="Select o/c #3 for a comment"]'));
+			T.expect("focus is on the next reference's title", row && row.getAttribute("id") === sessionStorage.getItem("gofer-test-row") && f.matches(".zz-title a"));`,
+	}, {
+		// The last ranked row's next row is the first hidden one: a keyboard Hide
+		// leaves focus on its title, never on its Unhide, which a second Enter would
+		// press.
+		name:   "hiding the last ranked row keeps focus off Unhide",
+		before: browserPage{items: append(many("gen1"), hiddenRows("o/h", 0)...)},
+		after:  browserPage{items: append(append(without(many("gen1"), "github:o/b#14"), hidden(pr("o/b", 14, "PR 14 gen1", 1-14.0/30, "bug"))), hiddenRows("o/h", 0)...)},
+		js: `
+			var row = T.row("o/b", 14), units = T.all('[data-key^="group-"], [data-key^="hidden-"]'), group = row.closest(".zz-group");
+			var next = units[units.indexOf(group) + 1];
+			T.expect("the next row is a hidden one", next && next.getAttribute("data-key").indexOf("hidden-") === 0);
+			sessionStorage.setItem("gofer-test-next", next.getAttribute("data-key"));
+			var hide = row.querySelector('form[action="/items/hide"] button'); hide.focus(); hide.click();
+			await T.wait(10000);
+			T.expect("Hide reloads the radar", false);`,
+		onReload: `
+			await T.wait(100);
+			var f = document.activeElement, next = T.q('[data-key="' + sessionStorage.getItem("gofer-test-next") + '"]');
+			T.expect("the item is hidden", !T.row("o/b", 14));
+			T.expect("focus is on the next row's title, not its Unhide", next && f && next.contains(f) && f.matches(".zz-title a"));`,
+	}, {
+		// A keyboard Unhide failed and "Try again" came back: focus goes back to that
+		// row's Unhide (a hidden row has no id), so Enter retries.
+		name:   "a failed Unhide keeps focus on its Unhide",
+		before: browserPage{items: append(many("gen1"), hiddenRows("o/h", 0)...)},
+		after:  browserPage{items: append(many("gen1"), hiddenRows("o/h", 0)...)},
+		js: `
+			var hide = T.q('[data-key="hidden-github:o/h#3"] form[action="/items/hide"] button'); hide.focus(); hide.click();
+			await T.wait(10000);
+			T.expect("Unhide reloads the radar", false);`,
+		onReload: `
+			await T.wait(100);
+			var f = document.activeElement;
+			T.expect("focus is on the row's own Unhide", f && f.closest('[data-key="hidden-github:o/h#3"]') && !!f.closest('form[action="/items/hide"]'));`,
+	}, {
+		// The search shows one item; hiding it leaves it the only row shown, in the
+		// hidden section, and focus on its title rather than the page's top.
+		name:   "hiding the only search match keeps focus on it",
+		before: browserPage{items: append(many("gen1"), waits()...)},
+		after:  browserPage{items: append(append(without(many("gen1"), "github:o/b#6"), hidden(pr("o/b", 6, "PR 6 gen1", 1-6.0/30, "bug"))), waits()...)},
+		js: `
+			var q = T.q("[data-search-input]"); q.value = "PR 6 gen1"; q.dispatchEvent(new Event("input", { bubbles: true }));
+			var hide = T.row("o/b", 6).querySelector('form[action="/items/hide"] button'); hide.focus(); hide.click();
+			await T.wait(10000);
+			T.expect("Hide reloads the radar", false);`,
+		onReload: `
+			await T.wait(100);
+			var f = document.activeElement;
+			T.expect("focus is on the hidden item's title", f && f.closest('[data-key="hidden-github:o/b#6"]') && f.matches(".zz-title a"));`,
+	}, {
+		// A Hide whose post the user stopped (here: never sent), then a later visit:
+		// nothing is restored.
+		name:   "a stopped Hide restores nothing on a later visit",
+		before: browserPage{items: append(many("gen1"), waits()...)},
+		after:  browserPage{items: append(many("gen1"), waits()...)},
+		js: `
+			var row = T.row("o/b", 6);
+			window.scrollBy(0, row.getBoundingClientRect().top - 300);
+			// A synthetic submit event runs the page's handlers but sends nothing.
+			row.querySelector('form[action="/items/hide"]').dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+			location.href = "/?later=1";
+			await T.wait(10000);
+			T.expect("the radar is visited again", false);`,
+		onReload: `
+			await T.wait(100);
+			T.expect("the radar opens at its top", window.scrollY === 0);`,
+	}, {
+		// Unhide, from the hidden section at the bottom, stays there too.
+		name:   "Unhide keeps the radar's place",
+		before: browserPage{items: append(append(many("gen1"), waits()...), hiddenRows("o/h", 0)...)},
+		after:  browserPage{items: append(append(many("gen1"), waits()...), hiddenRows("o/h", 3)...)},
+		js: `
+			var rows = T.all(".zz-item--hidden"), row = T.q('[data-key="hidden-github:o/h#3"]'), next = rows[rows.indexOf(row) + 1];
+			window.scrollBy(0, row.getBoundingClientRect().top - 300);
+			sessionStorage.setItem("gofer-test-top", String(row.getBoundingClientRect().top));
+			sessionStorage.setItem("gofer-test-next", next.getAttribute("data-key"));
+			// The post takes a minute (Unhide waits on a refresh dispatch): the page's
+			// clock reads a minute earlier while it submits than when it leaves.
+			var real = Date.now; Date.now = function () { return real.call(Date) - 60000; };
+			row.querySelector('form[action="/items/hide"] button').dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+			Date.now = real;
+			await T.wait(10000);
+			T.expect("Unhide reloads the radar", false);`,
+		onReload: `
+			await T.wait(100);
+			var top = Number(sessionStorage.getItem("gofer-test-top"));
+			var next = T.q('[data-key="' + sessionStorage.getItem("gofer-test-next") + '"]');
+			T.expect("the item is back", !!T.row("o/h", 3) && !T.q('[data-key="hidden-github:o/h#3"]'));
+			T.expect("the next hidden row is where the unhidden one was, however long the post took", next && Math.abs(next.getBoundingClientRect().top - top) < 1);
+			T.expect("a pointer's Unhide moves no focus", document.activeElement === document.body);`,
 	}, {
 		name:   "a held row moves with its section",
 		before: browserPage{items: append(many("gen1"), waits()...)},
