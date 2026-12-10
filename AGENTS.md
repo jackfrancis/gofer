@@ -1012,8 +1012,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   spares it) kills when Chrome exits and when the test binary dies (`-timeout`,
   ^C, SIGTERM), since Chrome can leave a copy of itself holding stdout; at most
   `GOFER_CHROME_PARALLEL` at once (a third of the CPUs, at least 2), each scenario
-  taking its slot (`takeChromeSlot`) before it renders, since the pages are stamped
-  with the time and a wait would age them. A result in the
+  taking its slot (`takeChromeSlot`) before it renders. A wait must age nothing:
+  the handler's clock is the time the test built its items at (`fixedAt`), and the
+  refresh times the browser rewords against its own clock are stamped after the
+  slot is taken. A result in the
   dump is judged whatever Chrome's exit (its teardown watchdog can exit 2 after
   dumping); only a Chrome that crashed or hung before the scenario recorded one is
   run again, up to `chromeAttempts`, so an unmet expectation always fails. Add a

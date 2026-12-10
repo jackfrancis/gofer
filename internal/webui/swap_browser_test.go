@@ -203,12 +203,13 @@ var testResult = regexp.MustCompile(`data-test-result="([^"]*)"`)
 const chromeAttempts = 3
 
 // runSwapScenario serves sc and runs Chrome on it, failing t on every expectation
-// the scenario recorded as unmet. Only a Chrome that crashed before the scenario
+// the scenario recorded as unmet. fixedAt is the time sc's items were built
+// against: the handler's clock, however long the scenario waited to run. Only a Chrome that crashed before the scenario
 // recorded its result is run again (on a fresh server): a result, met or not, is
 // judged as it is, whatever Chrome did after writing it.
-func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
+func runSwapScenario(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario) {
 	for attempt := 1; ; attempt++ {
-		results, crash := swapAttempt(t, chrome, sc)
+		results, crash := swapAttempt(t, chrome, fixedAt, sc)
 		if crash == nil {
 			if len(results) == 0 {
 				t.Fatal("the scenario checked nothing")
@@ -229,12 +230,14 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 
 // swapAttempt serves sc and runs Chrome on it once, returning the results the
 // scenario recorded, or why Chrome recorded none (it crashed or hung).
-func swapAttempt(t *testing.T, chrome string, sc swapScenario) (map[string]bool, error) {
-	// The slot first: the pages are stamped with the time, and the scenario expects
-	// what they say then, not after a wait for Chrome.
+func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario) (map[string]bool, error) {
+	// Two clocks. The items were built against fixedAt, so the handler judges them
+	// at that time (a turn asked 10s before stays pending, whenever the scenario
+	// runs). The refresh times the browser rewords against its own clock are
+	// stamped from the real one, after the slot is taken, so waiting for Chrome
+	// never ages them.
 	slot := takeChromeSlot()
 	defer slot.release()
-	now := time.Now()
 	var revs []string // each render's refresh times, named as RefreshStatus names them
 	render := func(p browserPage, done uint64) []byte {
 		user := p.user
@@ -263,7 +266,7 @@ func swapAttempt(t *testing.T, chrome string, sc swapScenario) (map[string]bool,
 		if p.members != nil {
 			h.UseMemberships(p.members)
 		}
-		h.now = func() time.Time { return now }
+		h.now = func() time.Time { return fixedAt }
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		if sc.thread != "" {
@@ -1140,7 +1143,7 @@ func TestRadarSwapInBrowser(t *testing.T) {
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
-			runSwapScenario(t, chrome, sc)
+			runSwapScenario(t, chrome, now, sc)
 		})
 	}
 }
@@ -1596,7 +1599,7 @@ T.expect("the page is never loaded again", T.same());
 	for _, sc := range append(scenarios, custom...) {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
-			runSwapScenario(t, chrome, sc)
+			runSwapScenario(t, chrome, now, sc)
 		})
 	}
 }
