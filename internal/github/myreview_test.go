@@ -176,3 +176,48 @@ func TestCIStatusForPRReportsHead(t *testing.T) {
 		t.Fatalf("Head = %q, want %q", st.Head, shaB)
 	}
 }
+
+// Only a review GitHub answers with a submitted state and a submission time names
+// a submitted review for draft receipts: no state, an unknown one, pending or no
+// time names none, and the newest such review is the largest ID, apart from the
+// review the button reads.
+func TestSubmittedReviewID(t *testing.T) {
+	at := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	me := &struct {
+		Login string `json:"login"`
+	}{"me"}
+	for name, tc := range map[string]struct {
+		reviews []pullReview
+		want    int64
+	}{
+		"submitted": {[]pullReview{{ID: 7, User: me, State: "CHANGES_REQUESTED", CommitID: shaA, SubmittedAt: at}}, 7},
+		"dismissed": {[]pullReview{{ID: 7, User: me, State: "DISMISSED", CommitID: shaA, SubmittedAt: at}}, 7},
+		"no state":  {[]pullReview{{ID: 7, User: me, CommitID: shaA, SubmittedAt: at}}, 0},
+		"no time":   {[]pullReview{{ID: 7, User: me, State: "COMMENTED", CommitID: shaA}}, 0},
+		"unknown":   {[]pullReview{{ID: 7, User: me, State: "SOMETHING", CommitID: shaA, SubmittedAt: at}}, 0},
+		"pending":   {[]pullReview{{ID: 7, User: me, State: "PENDING", CommitID: shaA}}, 0},
+		"another's": {[]pullReview{{ID: 7, User: &struct {
+			Login string `json:"login"`
+		}{"bob"}, State: "APPROVED", CommitID: shaA, SubmittedAt: at}}, 0},
+		"newest kept": {[]pullReview{{ID: 9, User: me, State: "APPROVED", SubmittedAt: at}, {ID: 7, User: me, State: "COMMENTED", CommitID: shaA, SubmittedAt: at.Add(time.Hour)}}, 9},
+	} {
+		if _, _, id := latestBy(tc.reviews, "me"); id != tc.want {
+			t.Errorf("%s: ID %d, want %d", name, id, tc.want)
+		}
+	}
+
+	timeline := `[
+		{"event":"reviewed","id":5,"state":"commented","commit_id":"` + shaA + `","submitted_at":"2026-01-01T00:00:00Z","user":{"login":"me"}},
+		{"event":"reviewed","id":6,"commit_id":"` + shaB + `","submitted_at":"2026-01-02T00:00:00Z","user":{"login":"me"}},
+		{"event":"reviewed","id":8,"state":"approved","commit_id":"` + shaB + `","user":{"login":"me"}}
+	]`
+	srv, _ := pathRecorder(timeline, false)
+	defer srv.Close()
+	a, err := NewClient(srv.Client(), srv.URL).ItemActivityFor(context.Background(), "tok", "o/r", 1, "me", ActivityOptions{Author: "owner", PullRequest: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.MyReview.ID != 5 {
+		t.Errorf("timeline ID %d, want 5: a review with no state or no time names none", a.MyReview.ID)
+	}
+}

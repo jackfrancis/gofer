@@ -117,6 +117,15 @@ type GitHubRef struct {
 	// refresh keeps the stored one (KeepReviewMark).
 	MyReview *ReviewMark `json:"my_review,omitempty"`
 
+	// SubmittedReview is the GitHub ID of the user's newest review of a pull request
+	// enrich saw submitted (a state GitHub gives a submitted review, and a
+	// submission time), or 0: the evidence that settles a draft's receipt whose
+	// review it names (SettleSubmittedReceipts). Kept apart from MyReview, which
+	// needs a head to judge: this needs none. GitHub's review IDs grow over time, so
+	// the merge keeps the larger (KeepSubmittedReview) and no older copy a run read
+	// lowers it.
+	SubmittedReview int64 `json:"submitted_review,omitempty"`
+
 	// BodyRefs are the issues and pull requests the item's body refers to, found by
 	// the refresh from the search hit; CommentRefs those its comments and reviews
 	// refer to, found by enrich from the timeline; RefInfo what enrich last read of

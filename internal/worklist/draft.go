@@ -221,16 +221,17 @@ func (r *DraftReceipt) Submittable() bool {
 	return r != nil && r.State == DraftCreated && r.Submitted == "" && strings.TrimSpace(r.Body) != "" && r.ReviewID() > 0
 }
 
-// SettleSubmittedReceipts returns thread with every receipt of the review GitHub ID
+// SettleSubmittedReceipts returns thread with the receipt of the review GitHub ID
 // id names marked submitted elsewhere (SubmittedElsewhere): a created review gofer
-// still records as pending, which a read showed submitted (submittedReview: the
-// owner's latest submitted review, as enrich read it). Only that review's own ID
-// proves it: a review submitted after the confirmation's claim may be another one
-// (submitted while gofer created this one, or after the owner discarded it), and
-// a review ID names one review on all of GitHub, so it never matches another pull
-// request's receipt. The mark is stored on the receipt, so it outlives the review
-// mark (a later review, an unhide that clears it). thread is never changed in
-// place: a changed one is a copy, and an id of 0 changes nothing.
+// still records as pending, which enrich saw submitted (GitHubRef.SubmittedReview).
+// Only that review's own ID proves it: a review submitted after the confirmation's
+// claim may be another one (submitted while gofer created this one, or after the
+// owner discarded it), and a review ID names one review on all of GitHub, so it
+// never matches another pull request's receipt. The mark is stored on the receipt,
+// so it stands whatever the item's evidence says later. thread is never changed in
+// place: a changed one is a copy, and an id of 0 changes nothing. The merge applies
+// it to every write-back, and SettleDraft to the receipt it stores, since the
+// review may be seen submitted before gofer has recorded creating it.
 func SettleSubmittedReceipts(thread []Message, id int64) []Message {
 	if id <= 0 {
 		return thread
@@ -254,13 +255,17 @@ func SettleSubmittedReceipts(thread []Message, id int64) []Message {
 	return out
 }
 
-// submittedReview is the GitHub ID of the owner's submitted review a write-back's
-// review mark names (ReviewMark.ReviewID), or 0: none, or not a pull request.
-func submittedReview(it WorkItem) int64 {
-	if it.Type != TypePullRequest || it.GitHub.MyReview == nil {
-		return 0
+// KeepSubmittedReview settles a write-back's GitHubRef.SubmittedReview in the
+// merge, inside the store's update: the larger of the stored and the sent, since
+// review IDs grow and each is a review seen submitted, so a run that read an older
+// copy, or sends none, lowers nothing. An item that is not a pull request keeps
+// none.
+func KeepSubmittedReview(incoming *WorkItem, stored WorkItem) {
+	if incoming.Type != TypePullRequest {
+		incoming.GitHub.SubmittedReview = 0
+		return
 	}
-	return it.GitHub.MyReview.ReviewID
+	incoming.GitHub.SubmittedReview = max(incoming.GitHub.SubmittedReview, stored.GitHub.SubmittedReview, 0)
 }
 
 // SubmitsApproval reports whether submitting the review the receipt's confirmation
@@ -874,6 +879,9 @@ func SettleDraft(ctx context.Context, store Store, ownerID, itemID, key string, 
 				return nil, nil
 			}
 			current[n].Thread[i].DraftReceipt = receipt
+			// The owner may have submitted the review on GitHub, and a refresh seen
+			// it, before this receipt recorded the review's ID to match.
+			current[n].Thread = SettleSubmittedReceipts(current[n].Thread, current[n].GitHub.SubmittedReview)
 			settled = true
 			return current[n : n+1], nil
 		}

@@ -95,7 +95,7 @@ func TestUnhideClearsReviewMark(t *testing.T) {
 // place, unconfirmed, so it never shows as current against a head it was not judged
 // with; a head the mark already names changes nothing.
 func TestReviewMarkObserve(t *testing.T) {
-	m := NewReviewMark(reviewA, time.Time{}, reviewA).Of(7)
+	m := NewReviewMark(reviewA, time.Time{}, reviewA)
 	if m.Observe(reviewA) != nil || m.Observe(strings.ToUpper(reviewA)) != nil {
 		t.Fatal("the head the mark names changes nothing")
 	}
@@ -103,7 +103,7 @@ func TestReviewMarkObserve(t *testing.T) {
 		t.Fatal("no mark, or no commit observed, changes nothing")
 	}
 	o := m.Observe(reviewB)
-	if o == nil || !o.Unconfirmed || o.Commit != reviewA || o.ReviewID != 7 || o.Head != reviewB || o.Equal(m) {
+	if o == nil || !o.Unconfirmed || o.Commit != reviewA || o.Head != reviewB || o.Equal(m) {
 		t.Fatalf("Observe = %+v, want the last known review against the new head, unconfirmed", o)
 	}
 	if st := reviewedPR(o).ReviewState(); st != ReviewNone {
@@ -151,13 +151,13 @@ func TestMergeRunItemsAppliesHeadObservationToStoredMark(t *testing.T) {
 // A review of another commit confirmed with no head read means the stored review is
 // no longer the latest: the new one is kept unconfirmed until a head judges it.
 func TestReviewMarkSupersede(t *testing.T) {
-	m := NewReviewMark(reviewA, time.Time{}, reviewA).Of(7)
-	if m.Supersede(reviewA, time.Now(), 8) != nil || (*ReviewMark)(nil).Supersede(reviewB, time.Time{}, 8) != nil || m.Supersede("main", time.Time{}, 8) != nil {
+	m := NewReviewMark(reviewA, time.Time{}, reviewA)
+	if m.Supersede(reviewA, time.Now()) != nil || (*ReviewMark)(nil).Supersede(reviewB, time.Time{}) != nil || m.Supersede("main", time.Time{}) != nil {
 		t.Fatal("the same review, no stored mark, or no commit changes nothing")
 	}
 	at := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	s := m.Supersede(reviewB, at, 8)
-	if s == nil || !s.Unconfirmed || s.Commit != reviewB || !s.At.Equal(at) || s.ReviewID != 8 || s.Head != reviewA || s.Over == nil || !s.Over.Equal(m) {
+	s := m.Supersede(reviewB, at)
+	if s == nil || !s.Unconfirmed || s.Commit != reviewB || !s.At.Equal(at) || s.Head != reviewA || s.Over == nil || !s.Over.Equal(m) {
 		t.Fatalf("Supersede = %+v, want the review of B unconfirmed, made over the stored mark", s)
 	}
 	if st := reviewedPR(s).ReviewState(); st != ReviewNone {
@@ -428,22 +428,5 @@ func TestSettleCIBaseIsPartOfTheRevision(t *testing.T) {
 	}
 	if held.Base == "" {
 		t.Fatal("Apply changed the caller's summary in place")
-	}
-}
-
-// A mark names its review's GitHub ID: compared, so a mark stored before IDs is
-// written again once a read names its review, and kept by the policy's bound, on
-// the mark and on the one it was made over.
-func TestReviewMarkID(t *testing.T) {
-	m := NewReviewMark(reviewA, time.Time{}, reviewA)
-	if m.Equal(NewReviewMark(reviewA, time.Time{}, reviewA).Of(7)) {
-		t.Error("a mark with no ID equals one naming its review")
-	}
-	if NewReviewMark(reviewA, time.Time{}, reviewA).Of(-1).ReviewID != 0 || (*ReviewMark)(nil).Of(7) != nil {
-		t.Error("a negative ID, or a nil mark")
-	}
-	b := boundReviewMark(NewReviewMark(reviewB, time.Time{}, reviewB).Of(8).OverRead(m.Of(7)))
-	if b == nil || b.ReviewID != 8 || b.Over == nil || b.Over.ReviewID != 7 {
-		t.Fatalf("bounded %+v", b)
 	}
 }

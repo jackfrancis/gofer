@@ -20,12 +20,6 @@ type ReviewMark struct {
 	Commit string    `json:"commit"`       // the commit the user's latest review was made on
 	At     time.Time `json:"at,omitempty"` // when that review was submitted
 	Head   string    `json:"head"`         // the pull request's head commit when read
-	// ReviewID is that review's GitHub ID, or 0 when the read that recorded it named
-	// none (a mark stored before gofer recorded it). A submitted review stays
-	// submitted, so a mark naming the review a draft's confirmation created proves it
-	// is no longer pending, whichever review is the latest now: the merge records it
-	// on the receipt (SettleSubmittedReceipts), where it stays.
-	ReviewID int64 `json:"review_id,omitempty"`
 	// Unconfirmed says Head was observed after Commit was last confirmed as the
 	// user's latest review, and has moved since: the review list could not be read
 	// with it. The user may have reviewed the new head meanwhile, so the button shows
@@ -74,28 +68,19 @@ func (m *ReviewMark) Observe(head string) *ReviewMark {
 	if !m.Valid() || !validSHA(head) || strings.EqualFold(m.Head, head) {
 		return nil
 	}
-	return (&ReviewMark{Commit: m.Commit, At: m.At, ReviewID: m.ReviewID, Head: strings.ToLower(head), Unconfirmed: true}).OverRead(m)
+	return (&ReviewMark{Commit: m.Commit, At: m.At, Head: strings.ToLower(head), Unconfirmed: true}).OverRead(m)
 }
 
 // Supersede returns the mark to store when a read confirmed the user's latest review
-// (GitHub ID id) was made on commit, at at, but read no head to judge it against, or
-// nil when m needs no change. A review of another commit than m's means m's is no longer the
+// was made on commit, at at, but read no head to judge it against, or nil when m
+// needs no change. A review of another commit than m's means m's is no longer the
 // latest, so it must not stay current: the new review is kept, Unconfirmed against
 // m's head, until a head read judges it. The result is made over m (OverRead).
-func (m *ReviewMark) Supersede(commit string, at time.Time, id int64) *ReviewMark {
+func (m *ReviewMark) Supersede(commit string, at time.Time) *ReviewMark {
 	if !m.Valid() || !validSHA(commit) || strings.EqualFold(m.Commit, commit) {
 		return nil
 	}
-	return (&ReviewMark{Commit: strings.ToLower(commit), At: at.UTC(), ReviewID: max(id, 0), Head: m.Head, Unconfirmed: true}).OverRead(m)
-}
-
-// Of returns m naming the review's GitHub ID (ReviewID; a negative one is none), or
-// nil for a nil m.
-func (m *ReviewMark) Of(id int64) *ReviewMark {
-	if m != nil {
-		m.ReviewID = max(id, 0)
-	}
-	return m
+	return (&ReviewMark{Commit: strings.ToLower(commit), At: at.UTC(), Head: m.Head, Unconfirmed: true}).OverRead(m)
 }
 
 // OverRead returns m as a conditional write-back made over read, the mark the run
@@ -138,14 +123,12 @@ func (m *ReviewMark) Valid() bool {
 
 // Equal reports whether m and o record the same review and head, confirmed or not
 // (nil only equals nil). Over, which only travels in a write-back, is not compared.
-// The review's ID is, so a mark stored before gofer recorded IDs is written again
-// once a read names its review.
 func (m *ReviewMark) Equal(o *ReviewMark) bool {
 	if m == nil || o == nil {
 		return m == o
 	}
 	return strings.EqualFold(m.Commit, o.Commit) && strings.EqualFold(m.Head, o.Head) && m.At.Equal(o.At) &&
-		m.ReviewID == o.ReviewID && m.Unconfirmed == o.Unconfirmed
+		m.Unconfirmed == o.Unconfirmed
 }
 
 // ReviewState says whether the user's latest review covers the pull request's
@@ -231,13 +214,13 @@ func boundReviewMark(m *ReviewMark) *ReviewMark {
 	if m == nil {
 		return nil
 	}
-	b := NewReviewMark(m.Commit, m.At, m.Head).Of(m.ReviewID)
+	b := NewReviewMark(m.Commit, m.At, m.Head)
 	if b == nil {
 		return nil
 	}
 	b.Unconfirmed = m.Unconfirmed
 	if o := m.Over; o != nil {
-		switch over := NewReviewMark(o.Commit, o.At, o.Head).Of(o.ReviewID); {
+		switch over := NewReviewMark(o.Commit, o.At, o.Head); {
 		case o.Commit == "" && o.Head == "":
 			b.Over = &ReviewMark{} // made over no mark
 		case over == nil:

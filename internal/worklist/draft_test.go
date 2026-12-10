@@ -1299,10 +1299,10 @@ func TestSettleSubmittedReceipts(t *testing.T) {
 	}
 }
 
-// The merge records a review a run read as submitted on the receipt that created
-// it, whether or not the run's mark is the one stored (submitted stays submitted),
-// and the receipt keeps it after a later review replaces the mark and across hide
-// and unhide, which clear the mark.
+// The merge records a review a run saw submitted on the receipt that created it,
+// even when a later review's larger ID is stored already (each is evidence), keeps
+// the larger ID whatever a run sends, and the receipt keeps what it learned after
+// a later review and across hide and unhide.
 func TestMergeRecordsASubmittedReceipt(t *testing.T) {
 	claimed := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
 	receipt := &DraftReceipt{State: DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-77", Body: "x", At: claimed}
@@ -1310,37 +1310,67 @@ func TestMergeRecordsASubmittedReceipt(t *testing.T) {
 		Message{ID: "d", Role: RoleUser, Kind: KindDraftReviewRequest, Content: "draft"},
 		Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "drafted", Draft: pinned("x"), DraftReceipt: receipt},
 	)
-	head := strings.Repeat("c", 40)
-	run := func(id int64, over *ReviewMark) WorkItem {
+	run := func(id int64) WorkItem {
 		w := draftPR()
-		w.GitHub.MyReview = NewReviewMark(head, claimed.Add(time.Minute), head).Of(id).OverRead(over)
+		w.GitHub.SubmittedReview = id
 		return w
 	}
 	submitted := func(items []WorkItem) string { return items[0].Thread[1].DraftReceipt.Submitted }
 
-	// The race: another review, submitted after the claim, is not this one.
-	if got := MergeRunItems([]WorkItem{stored}, []WorkItem{run(55, nil)}); submitted(got) != "" {
-		t.Fatal("another review marked the receipt submitted")
+	// The race: another review, submitted while gofer created this one, is not it.
+	if got := MergeRunItems([]WorkItem{stored}, []WorkItem{run(55)}); submitted(got) != "" || got[0].GitHub.SubmittedReview != 55 {
+		t.Fatalf("another review: receipt %+v, stored %d", got[0].Thread[1].DraftReceipt, got[0].GitHub.SubmittedReview)
 	}
-	// A mark that loses to one stored meanwhile is still evidence of its review.
-	other := stored
-	other.GitHub.MyReview = NewReviewMark(head, claimed, head).Of(55)
-	got := MergeRunItems([]WorkItem{other}, []WorkItem{run(77, nil)})
-	if submitted(got) != SubmittedElsewhere || got[0].GitHub.MyReview.ReviewID != 55 {
-		t.Fatalf("receipt %+v, mark %+v", got[0].Thread[1].DraftReceipt, got[0].GitHub.MyReview)
+	// A run that saw this review lands after one that saw a later review.
+	later := stored
+	later.GitHub.SubmittedReview = 99
+	got := MergeRunItems([]WorkItem{later}, []WorkItem{run(77)})
+	if submitted(got) != SubmittedElsewhere || got[0].GitHub.SubmittedReview != 99 {
+		t.Fatalf("receipt %+v, stored %d", got[0].Thread[1].DraftReceipt, got[0].GitHub.SubmittedReview)
 	}
 	if stored.Thread[1].DraftReceipt.Submitted != "" {
 		t.Fatal("the stored thread was changed in place")
 	}
-	// A later review replaces the mark; the receipt keeps what it learned.
-	got = MergeRunItems(got, []WorkItem{run(99, got[0].GitHub.MyReview)})
-	if submitted(got) != SubmittedElsewhere || got[0].GitHub.MyReview.ReviewID != 99 {
-		t.Fatalf("after a later review: receipt %+v, mark %+v", got[0].Thread[1].DraftReceipt, got[0].GitHub.MyReview)
+	// The stored ID alone settles a receipt (a write carrying none, an older copy).
+	if got := MergeRunItems([]WorkItem{func() WorkItem { w := stored; w.GitHub.SubmittedReview = 77; return w }()}, []WorkItem{run(0)}); submitted(got) != SubmittedElsewhere || got[0].GitHub.SubmittedReview != 77 {
+		t.Fatalf("stored evidence: receipt %+v, stored %d", got[0].Thread[1].DraftReceipt, got[0].GitHub.SubmittedReview)
 	}
 	it := got[0]
 	HideItem(&it, claimed.Add(time.Hour))
 	UnhideItem(&it)
-	if it.GitHub.MyReview != nil || it.Thread[1].DraftReceipt.Submitted != SubmittedElsewhere {
-		t.Errorf("after hide and unhide: mark %+v, receipt %+v", it.GitHub.MyReview, it.Thread[1].DraftReceipt)
+	if it.Thread[1].DraftReceipt.Submitted != SubmittedElsewhere {
+		t.Errorf("after hide and unhide: receipt %+v", it.Thread[1].DraftReceipt)
+	}
+}
+
+// A receipt stored after the owner's submission was already seen (the refresh
+// landed while gofer was still recording the creation) is stored as submitted.
+func TestSettleDraftSeesAReviewAlreadySubmitted(t *testing.T) {
+	ctx := context.Background()
+	claimed := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	link := "https://github.com/o/r/pull/1#pullrequestreview-77"
+	for name, tc := range map[string]struct {
+		seen int64
+		want string
+	}{
+		"seen submitted": {77, SubmittedElsewhere},
+		"another review": {55, ""},
+		"none seen":      {0, ""},
+	} {
+		store := NewMemoryStore()
+		it := draftPR(
+			Message{ID: "d", Role: RoleUser, Kind: KindDraftReviewRequest, Content: "draft"},
+			Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "drafted", Draft: pinned("x"), DraftReceipt: &DraftReceipt{State: DraftCreating, Body: "x", At: claimed}},
+		)
+		it.GitHub.SubmittedReview = tc.seen
+		store.Seed("o", it)
+		ok, err := SettleDraft(ctx, store, "o", it.ID, "a", claimed, &DraftReceipt{State: DraftCreated, URL: link, Body: "x", At: claimed})
+		if !ok || err != nil {
+			t.Fatalf("%s: settle %v %v", name, ok, err)
+		}
+		got, _, _ := store.Get(ctx, "o", it.ID)
+		if r := got.Thread[1].DraftReceipt; r.State != DraftCreated || r.Submitted != tc.want {
+			t.Errorf("%s: receipt %+v, want submitted %q", name, r, tc.want)
+		}
 	}
 }

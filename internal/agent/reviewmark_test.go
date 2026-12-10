@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackfrancis/gofer/internal/github"
 	"github.com/jackfrancis/gofer/internal/github/githubtest"
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
@@ -48,8 +47,7 @@ func TestRunEnrichRecordsReviewMark(t *testing.T) {
 		fakeVendor{token: "t"}, sink); err != nil {
 		t.Fatal(err)
 	}
-	// Named by the review's GitHub ID, which matches a draft's receipt once submitted.
-	want := worklist.NewReviewMark(markA, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), markB).Of(1)
+	want := worklist.NewReviewMark(markA, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), markB)
 	if got := sink.items[0].GitHub.MyReview; !got.Equal(want) {
 		t.Errorf("pr1 mark = %+v, want %+v", got, want)
 	}
@@ -821,25 +819,37 @@ func TestRunEnrichSettlesTheContestItRead(t *testing.T) {
 	}
 }
 
-// Every mark resolveReviewMark returns names the review it records by GitHub ID:
-// the timeline's, the review list's, a superseding review's, and the stored review's
-// when only a new head was observed.
-func TestResolveReviewMarkNamesTheReview(t *testing.T) {
-	at := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	stored := worklist.NewReviewMark(markA, at, markA).Of(7)
-	for name, tc := range map[string]struct {
-		ev   github.ReviewEvidence
-		d    displayRead
-		want int64
-	}{
-		"timeline":    {github.ReviewEvidence{Applies: true, Complete: true, Commit: markB, At: at, ID: 8}, displayRead{Head: markB}, 8},
-		"review list": {github.ReviewEvidence{Applies: true}, displayRead{Head: markB, ReviewRead: true, Known: true, Commit: markB, At: at, ID: 9}, 9},
-		"superseded":  {github.ReviewEvidence{Applies: true}, displayRead{ReviewRead: true, Known: true, Commit: markB, At: at, ID: 10}, 10},
-		"observed":    {github.ReviewEvidence{Applies: true}, displayRead{Head: markB, ReviewRead: true}, 7},
-	} {
-		got := resolveReviewMark(stored, tc.ev, tc.d)
-		if got == nil || got.ReviewID != tc.want {
-			t.Errorf("%s: %+v, want review %d", name, got, tc.want)
+// The newest review enrich saw submitted settles a draft's receipt even when no
+// head could be read for the button (no mark is written): it travels apart from
+// the mark (GitHubRef.SubmittedReview), and the merge marks the receipt.
+func TestRunEnrichSettlesAReceiptWithoutAHead(t *testing.T) {
+	review := `[{"event":"reviewed","id":77,"state":"changes_requested","commit_id":"` + markA + `","submitted_at":"2026-01-02T00:00:00Z","user":{"login":"me"}}]`
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case strings.HasSuffix(r.URL.Path, "/timeline"):
+			_, _ = w.Write([]byte(review))
+		case r.URL.Path == "/repos/o/r/pulls/1":
+			http.NotFound(w, r) // no head
+		default:
+			_, _ = w.Write([]byte(`[]`))
 		}
+	}))
+	defer srv.Close()
+
+	receipt := &worklist.DraftReceipt{State: worklist.DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-77", Body: "x", At: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	sink := &memSink{items: []worklist.WorkItem{{
+		ID: "pr1", Source: "github", Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Author: "owner"},
+		Thread: []worklist.Message{{ID: "a", Role: worklist.RoleAgent, Content: "drafted", DraftReceipt: receipt}},
+	}}}
+	if err := Run(context.Background(),
+		Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()},
+		fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	got := sink.items[0]
+	if got.GitHub.MyReview != nil || got.GitHub.SubmittedReview != 77 || got.Thread[0].DraftReceipt.Submitted != worklist.SubmittedElsewhere {
+		t.Errorf("mark %+v, submitted review %d, receipt %+v", got.GitHub.MyReview, got.GitHub.SubmittedReview, got.Thread[0].DraftReceipt)
 	}
 }

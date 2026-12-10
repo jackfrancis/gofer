@@ -30,9 +30,10 @@ type ReviewEvidence struct {
 	// submitted, and only its author sees it.
 	Commit string
 	At     time.Time
-	// ID is that review's GitHub ID (0 when Commit is ""), which names the pending
-	// review a draft's confirmation created once it is submitted
-	// (worklist.ReviewMark.ReviewID).
+	// ID is the GitHub ID of login's newest review seen submitted (submitted), or 0,
+	// for draft receipts (worklist.GitHubRef.SubmittedReview): it names the pending
+	// review a confirmation created once it is submitted. It is judged apart from
+	// Commit and At, which the review button reads, and needs no head.
 	ID int64
 	// Head is the pull request's head commit when the timeline pass happened to read
 	// it (to tell whether a push answered login's last word); "" when it did not. No
@@ -42,9 +43,10 @@ type ReviewEvidence struct {
 	Head string
 }
 
-// LatestReview returns the commit, submission time and GitHub ID of login's latest
-// submitted review of the pull request that names a commit; commit is "" when there
-// is none.
+// LatestReview returns the commit and submission time of login's latest submitted
+// review of the pull request that names a commit (commit is "" when there is none),
+// and the GitHub ID of login's newest review submitted (submitted) on the page that
+// held it, or 0.
 // The reviews are listed oldest first, so it reads the first page (for the number
 // of the last), then the pages from the last backwards, stopping at the first that
 // holds one of login's: at most timelineMaxPages requests. ok is false when that
@@ -100,18 +102,41 @@ func (c *Client) reviewPage(ctx context.Context, token, repo string, number, pag
 	return reviews, header, nil
 }
 
-// latestBy returns login's latest submitted review in reviews that names a commit:
-// its commit, submission time and ID.
+// latestBy returns login's latest submitted review in reviews that names a commit
+// (its commit and submission time), and the ID of login's newest review there that
+// submitted recognizes, or 0.
 func latestBy(reviews []pullReview, login string) (commit string, at time.Time, id int64) {
 	for _, r := range reviews {
-		if r.User == nil || r.User.Login != login || r.CommitID == "" || strings.EqualFold(r.State, "pending") {
+		if r.User == nil || r.User.Login != login {
+			continue
+		}
+		if submitted(r.State, r.SubmittedAt) {
+			id = max(id, r.ID)
+		}
+		if r.CommitID == "" || strings.EqualFold(r.State, "pending") {
 			continue
 		}
 		if commit == "" || !r.SubmittedAt.Before(at) {
-			commit, at, id = r.CommitID, r.SubmittedAt, r.ID
+			commit, at = r.CommitID, r.SubmittedAt
 		}
 	}
 	return commit, at, id
+}
+
+// submitted reports whether a review GitHub answered with is known submitted: a
+// state GitHub gives a submitted review, the ones the web tier's Submit button
+// recognizes (ghcomment), and a submission time. Anything less (no state, an
+// unknown one, no time) proves nothing, so a draft's receipt stays retryable.
+// GitHub's review IDs grow over time, so the newest is the largest.
+func submitted(state string, at time.Time) bool {
+	if at.IsZero() {
+		return false
+	}
+	switch strings.ToUpper(state) {
+	case "APPROVED", "COMMENTED", "CHANGES_REQUESTED", "DISMISSED":
+		return true
+	}
+	return false
 }
 
 // lastPage returns the page number of the Link header's rel="last" entry, or 0.

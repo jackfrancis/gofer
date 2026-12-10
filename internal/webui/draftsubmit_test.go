@@ -181,16 +181,16 @@ func TestSubmitDraftReviewRefusalsAndOutcomes(t *testing.T) {
 // A receipt recorded as submitted on GitHub (the merge's SettleSubmittedReceipts,
 // matching its review's ID) is kept on the thread only as a record: nothing to
 // submit, open as pending, paste or redraft from it, and a stale form's POST sends
-// nothing and lands on it. The page infers nothing from the owner's review mark: a
-// later review of theirs may be another one (submitted while gofer created this
-// one, or after they discarded it), so Submit stays offered.
+// nothing and lands on it. Another review of the owner's seen submitted (submitted
+// while gofer created this one, or after they discarded it) changes nothing, so
+// Submit stays offered.
 func TestReceiptRecordOfAReviewSubmittedOnGitHub(t *testing.T) {
 	at := time.Now().Add(-time.Hour)
 	c := &fakeSubmitCommenter{fakeReviewCommenter: fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}, submitResult: comment.SubmitResult{Submitted: true, URL: submitLink}}
 
 	h, _, store := draftFixture(t, c, createdThread(at))
 	it, _, _ := store.Get(context.Background(), "github:42", draftItemID)
-	it.GitHub.MyReview = worklist.NewReviewMark(draftCommit, at.Add(time.Minute), draftCommit).Of(55)
+	it.GitHub.SubmittedReview = 55 // another review of the owner's, seen submitted
 	store.(*worklist.MemoryStore).Seed("github:42", it)
 	if page, _ := threadPage(t, h); !strings.Contains(page, ">Submit and approve</button>") || !strings.Contains(page, "Before you submit on GitHub") {
 		t.Error("another review of the owner's retired the pending one")
