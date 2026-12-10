@@ -651,7 +651,8 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			sessionStorage.setItem("gofer-test-top", String(row.getBoundingClientRect().top));
 			sessionStorage.setItem("gofer-test-y", String(window.scrollY));
 			T.expect("the page is scrolled", window.scrollY > 0);
-			row.querySelector('form[action="/items/hide"] button').click();
+			// click() is a click with no pointer (detail 0), as Enter or Space on the button.
+			var hide = row.querySelector('form[action="/items/hide"] button'); hide.focus(); hide.click();
 			await T.wait(10000);
 			T.expect("Hide reloads the radar", false);`,
 		onReload: `
@@ -659,7 +660,27 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			var top = Number(sessionStorage.getItem("gofer-test-top"));
 			T.expect("the item is hidden", !T.row("o/b", 6) && T.q('[data-key="hidden-github:o/b#6"]'));
 			T.expect("the page is not at its top", window.scrollY > 0);
-			T.expect("the next row is where the hidden one was", Math.abs(T.row("o/c", 7).getBoundingClientRect().top - top) < 1);`,
+			T.expect("the next row is where the hidden one was", Math.abs(T.row("o/c", 7).getBoundingClientRect().top - top) < 1);
+			var f = document.activeElement;
+			T.expect("a keyboard Hide leaves focus on the next row's Hide", f && f.closest(".zz-item") === T.row("o/c", 7) && !!f.closest('form[action="/items/hide"]'));`,
+	}, {
+		// The post failed and the error page's "Try again" came back: nothing was
+		// hidden, so the row itself stays where it was.
+		name:   "a failed Hide keeps its row in place",
+		before: browserPage{items: append(many("gen1"), waits()...)},
+		after:  browserPage{items: append(many("gen1"), waits()...)},
+		js: `
+			var row = T.row("o/b", 6);
+			window.scrollBy(0, row.getBoundingClientRect().top - 300);
+			sessionStorage.setItem("gofer-test-top", String(row.getBoundingClientRect().top));
+			row.querySelector('form[action="/items/hide"] button').dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+			await T.wait(10000);
+			T.expect("Hide reloads the radar", false);`,
+		onReload: `
+			await T.wait(100);
+			var top = Number(sessionStorage.getItem("gofer-test-top"));
+			T.expect("the row is still there, where it was", T.row("o/b", 6) && Math.abs(T.row("o/b", 6).getBoundingClientRect().top - top) < 1);
+			T.expect("a pointer's Hide moves no focus", document.activeElement === document.body);`,
 	}, {
 		// Unhide, from the hidden section at the bottom, stays there too.
 		name:   "Unhide keeps the radar's place",
@@ -670,7 +691,11 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			window.scrollBy(0, row.getBoundingClientRect().top - 300);
 			sessionStorage.setItem("gofer-test-top", String(row.getBoundingClientRect().top));
 			sessionStorage.setItem("gofer-test-next", next.getAttribute("data-key"));
-			row.querySelector('form[action="/items/hide"] button').click();
+			// The post takes a minute (Unhide waits on a refresh dispatch): the page's
+			// clock reads a minute earlier while it submits than when it leaves.
+			var real = Date.now; Date.now = function () { return real.call(Date) - 60000; };
+			row.querySelector('form[action="/items/hide"] button').dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+			Date.now = real;
 			await T.wait(10000);
 			T.expect("Unhide reloads the radar", false);`,
 		onReload: `
@@ -678,7 +703,8 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			var top = Number(sessionStorage.getItem("gofer-test-top"));
 			var next = T.q('[data-key="' + sessionStorage.getItem("gofer-test-next") + '"]');
 			T.expect("the item is back", !!T.row("o/h", 3) && !T.q('[data-key="hidden-github:o/h#3"]'));
-			T.expect("the next hidden row is where the unhidden one was", next && Math.abs(next.getBoundingClientRect().top - top) < 1);`,
+			T.expect("the next hidden row is where the unhidden one was, however long the post took", next && Math.abs(next.getBoundingClientRect().top - top) < 1);
+			T.expect("a pointer's Unhide moves no focus", document.activeElement === document.body);`,
 	}, {
 		name:   "a held row moves with its section",
 		before: browserPage{items: append(many("gen1"), waits()...)},

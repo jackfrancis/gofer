@@ -780,10 +780,13 @@ Wired on the web-tier side; they define what a runtime must respect:
   Discuss: a hidden item takes no new turn, retry, 2nd opinion or turn hide/unhide
   (`appendTurn`, `ThreadRetry`, `HideMessage`), and its thread page is read-only.
   Hide and Unhide redirect to the radar, and `static/keepplace.js` keeps the page's
-  place across that load: before the post it notes the row that will take the
-  item's place (the next top-level row by `data-key`, else the previous) and where
-  it is on screen, and puts it there on the next load (sessionStorage, briefly;
-  `swap_browser_test.go` holds it). Unhide (`worklist.UnhideItem`) brings it back empty. Its pre-hide CI summary is
+  place across that load: before the post it notes the item's row and the row that
+  will take its place (the next top-level row by `data-key`, else the previous) and
+  where they are on screen, and on the next load puts back the item's row if it is
+  still there (the post failed), else its replacement; a keyboard press also moves
+  focus there (`preventScroll`). It is kept in sessionStorage, its expiry counted
+  from `pagehide`, never the submit, since Unhide waits on a refresh dispatch
+  (`swap_browser_test.go` holds it). Unhide (`worklist.UnhideItem`) brings it back empty. Its pre-hide CI summary is
   kept but marked `CISummary.Stale` (labeled as last known) until enrich reads the
   head; `Equal` compares the mark, so that read is written. An open item is flagged
   `Meta.AwaitingRefresh`: unscored by `Rescore` and by Discuss's ranking context,
