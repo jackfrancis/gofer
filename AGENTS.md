@@ -783,10 +783,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   place across that load: before the post it notes the item's row and the row that
   will take its place (the next top-level row by `data-key`, else the previous) and
   where they are on screen, and on the next load puts back the item's row if it is
-  still there (the post failed), else its replacement; a keyboard press also moves
-  focus there (`preventScroll`). It is kept in sessionStorage, its expiry counted
-  from `pagehide`, never the submit, since Unhide waits on a refresh dispatch
-  (`swap_browser_test.go` holds it). Unhide (`worklist.UnhideItem`) brings it back empty. Its pre-hide CI summary is
+  still there (the post failed), else its replacement, else the item's row in its
+  new section; a keyboard press also moves focus (`preventScroll`): to the pressed
+  button while its row (by id, an attached copy's own) survives, else the
+  replacement's, else a title link, never a button acting on another item. It is
+  tied to its submission: the script puts a one-time `place` token on the form, the
+  redirect and the error page's "Try again" name it (`webui.radarReturn`), and only
+  a load naming it restores, so a stopped post restores nothing later. It is kept
+  in sessionStorage, its expiry counted from `pagehide`, never the submit, since
+  Unhide waits on a refresh dispatch (`swap_browser_test.go` holds it). Unhide (`worklist.UnhideItem`) brings it back empty. Its pre-hide CI summary is
   kept but marked `CISummary.Stale` (labeled as last known) until enrich reads the
   head; `Equal` compares the mark, so that read is written. An open item is flagged
   `Meta.AwaitingRefresh`: unscored by `Rescore` and by Discuss's ranking context,

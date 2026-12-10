@@ -504,3 +504,22 @@ func TestRadarReadsWorklistOnce(t *testing.T) {
 		t.Fatalf("Reset count and the hidden section must still come from that one read, got:\n%s", out)
 	}
 }
+
+// Hide and Unhide on the radar name the form's place token in their redirect, and
+// drop any token that is not plain letters and digits, so it never reaches the
+// address unchecked.
+func TestRadarReturn(t *testing.T) {
+	for place, want := range map[string]string{
+		"":                                  "/",
+		"a1B2c3":                            "/?place=a1B2c3",
+		"0123456789abcdef0123456789abcdef":  "/?place=0123456789abcdef0123456789abcdef",
+		"0123456789abcdef0123456789abcdef0": "/",
+		"a&b=c":                             "/",
+		"x y":                               "/",
+		"é":                                 "/",
+	} {
+		if got := radarReturn(place); got != want {
+			t.Errorf("radarReturn(%q) = %q, want %q", place, got, want)
+		}
+	}
+}

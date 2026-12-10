@@ -1452,8 +1452,8 @@ func (h *Handler) HideAllMessages(w http.ResponseWriter, r *http.Request) {
 // refresh, which fills it in (FollowUpRefresher: while a run is already in flight,
 // one more follows it). Hiding a hidden item, or unhiding a visible one, changes
 // nothing. It redirects to the radar, or back to the item's thread when the form
-// says so ("back=thread"); on the radar static/keepplace.js puts the page back where
-// the user was. A failed write renders an error rather than redirecting
+// says so ("back=thread"); on the radar it names the form's place token
+// (radarReturn), and static/keepplace.js puts the page back where the user was. A failed write renders an error rather than redirecting
 // as if it had worked. SameSite=Lax cookies give baseline CSRF protection.
 func (h *Handler) HideItem(w http.ResponseWriter, r *http.Request) {
 	user := h.sessions.CurrentUser(r)
@@ -1463,7 +1463,7 @@ func (h *Handler) HideItem(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.FormValue("id")
 	hidden := r.FormValue("hidden") != "false"
-	back := "/"
+	back := radarReturn(r.FormValue("place"))
 	if r.FormValue("back") == "thread" && id != "" {
 		back = "/items/thread?id=" + url.QueryEscape(id) + threadEnd
 	}
@@ -1512,6 +1512,23 @@ func (h *Handler) HideItem(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// radarReturn is where Hide and Unhide on the radar redirect, and the error page's
+// "Try again" link after a failed write: the radar, naming the place token the
+// page's keepplace.js put on the form ("place"), so the script restores the page's
+// place only on the load this submission leads to, never on a later visit after the
+// post was stopped. A token that is not 1 to 32 letters and digits is dropped.
+func radarReturn(place string) string {
+	if place == "" || len(place) > 32 {
+		return "/"
+	}
+	for _, c := range place {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return "/"
+		}
+	}
+	return "/?place=" + place
 }
 
 // reviewPrompt is the review request (KindReviewRequest) that "Review all PRs" and
