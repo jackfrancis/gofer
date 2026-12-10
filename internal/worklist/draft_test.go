@@ -46,7 +46,7 @@ func TestBoundDraft(t *testing.T) {
 		}
 	}
 	d := pinned(strings.Repeat("b", MaxDraftBodyBytes+10),
-		DraftComment{Path: "a.go", Line: 3, Body: " keep "},
+		DraftComment{Path: "a.go", Line: 3, Body: "\n  \n    keep \n\n"},
 		DraftComment{Path: "a.go", Line: 0, Body: "line zero"},
 		DraftComment{Path: "/etc/passwd", Line: 1, Body: "absolute"},
 		DraftComment{Path: "a\n.go", Line: 1, Body: "control"},
@@ -62,7 +62,9 @@ func TestBoundDraft(t *testing.T) {
 	if len(d.Body) > MaxDraftBodyBytes || len(d.Comments) != 2 {
 		t.Fatalf("body %d bytes, %d comments: %+v", len(d.Body), len(d.Comments), d.Comments)
 	}
-	if c := d.Comments[0]; c.Body != "keep" || c.Side != SideRight {
+	// Leading blank lines and trailing space go; the first line's indentation, which
+	// makes a Markdown code block, stays.
+	if c := d.Comments[0]; c.Body != "    keep" || c.Side != SideRight {
 		t.Errorf("first comment = %+v", c)
 	}
 	if c := d.Comments[1]; c.Side != SideLeft || len(c.Body) > MaxDraftCommentBytes {
@@ -278,15 +280,15 @@ func TestClaimAndSettleDraft(t *testing.T) {
 	))
 	digest := draft.Digest()
 	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	if _, _, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", "stale", "", t1); !errors.Is(err, ErrDraftNotOffered) {
+	if _, _, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", "stale", "", "", t1); !errors.Is(err, ErrDraftNotOffered) {
 		t.Fatalf("a stale digest was claimed: %v", err)
 	}
-	it, prior, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", t1)
+	it, prior, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", "", t1)
 	if err != nil || prior != nil || it.Thread[1].DraftReceipt == nil || it.Thread[1].DraftReceipt.State != DraftCreating {
 		t.Fatalf("claim: %+v %v %v", it.Thread[1].DraftReceipt, prior, err)
 	}
 	// A replay while the claim stands writes nothing and gets it back.
-	if _, prior, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", t1.Add(time.Second)); err != nil || prior == nil || prior.State != DraftCreating {
+	if _, prior, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", "", t1.Add(time.Second)); err != nil || prior == nil || prior.State != DraftCreating {
 		t.Fatalf("replay: %+v %v", prior, err)
 	}
 	// Someone else's settle (another claim time) changes nothing, and says so.
@@ -298,7 +300,7 @@ func TestClaimAndSettleDraft(t *testing.T) {
 		t.Fatalf("release: %v %v", ok, err)
 	}
 	t2 := t1.Add(time.Minute)
-	if _, prior, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", t2); err != nil || prior != nil {
+	if _, prior, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", "", t2); err != nil || prior != nil {
 		t.Fatalf("reclaim after release: %+v %v", prior, err)
 	}
 	created := &DraftReceipt{State: DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-1", At: t2}
@@ -310,7 +312,7 @@ func TestClaimAndSettleDraft(t *testing.T) {
 		t.Fatalf("a second settle: %v %v", ok, err)
 	}
 	// Replayed after the review was submitted or discarded on GitHub: still the receipt.
-	if _, prior, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", t2.Add(time.Hour)); err != nil || prior == nil || prior.State != DraftCreated || prior.URL != created.URL {
+	if _, prior, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", "", t2.Add(time.Hour)); err != nil || prior == nil || prior.State != DraftCreated || prior.URL != created.URL {
 		t.Fatalf("replay after creation: %+v %v", prior, err)
 	}
 	// The item now names another pull request: the draft is not offered.
@@ -319,7 +321,7 @@ func TestClaimAndSettleDraft(t *testing.T) {
 		cur[0].Thread[1].DraftReceipt = nil
 		return cur, nil
 	})
-	if _, _, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", t2.Add(2*time.Hour)); !errors.Is(err, ErrDraftNotOffered) {
+	if _, _, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", digest, "", "", t2.Add(2*time.Hour)); !errors.Is(err, ErrDraftNotOffered) {
 		t.Fatalf("a retargeted item's draft was claimed: %v", err)
 	}
 }

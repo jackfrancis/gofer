@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/yuin/goldmark"
@@ -170,6 +171,11 @@ type DraftReceipt struct {
 	// shows it to copy into that dialog.
 	Body string    `json:"body,omitempty"`
 	At   time.Time `json:"at"`
+	// Form is the Digest the confirming page named, when the confirmation first saved
+	// that page's edit (so the draft it claimed has another Digest): a retry of the
+	// same request, whose answer was lost, names it again and is shown this receipt,
+	// sending nothing. Empty when the page named the draft as claimed.
+	Form string `json:"form,omitempty"`
 	// Submitted records what became of a created review, once gofer knows it is no
 	// longer pending: gofer submitted it on the owner's click (SubmittedApproved,
 	// SubmittedCommented), or found it already submitted on GitHub
@@ -386,7 +392,7 @@ func BoundDraft(d *DraftReview) *DraftReview {
 		if side == "" {
 			side = SideRight
 		}
-		body := strings.TrimSpace(c.Body)
+		body := trimDraftText(c.Body)
 		digest := d.Patches[c.Path]
 		if body == "" || c.Line < 1 || (side != SideRight && side != SideLeft) || !ValidDraftPath(c.Path) || !validDigest(digest) {
 			continue
@@ -403,10 +409,23 @@ func BoundDraft(d *DraftReview) *DraftReview {
 	return out
 }
 
-// boundDraftText is a draft text as BoundDraft stores it: trimmed, its command lines
-// neutralized (with its line endings LF), and cut to max bytes.
+// boundDraftText is a draft text as BoundDraft stores it: trimmed (trimDraftText),
+// its command lines neutralized (with its line endings LF), and cut to max bytes.
 func boundDraftText(s string, max int) string {
-	return cutText(NeutralizeCommands(strings.TrimSpace(s)), max)
+	return cutText(NeutralizeCommands(trimDraftText(s)), max)
+}
+
+// trimDraftText drops the space around a draft text that means nothing in
+// Markdown: trailing space and blank lines, and leading blank lines. The first
+// line's indentation is kept: four spaces make it a code block. Its line endings
+// are left as they are.
+func trimDraftText(s string) string {
+	s = strings.TrimRightFunc(s, unicode.IsSpace)
+	lead := s[:len(s)-len(strings.TrimLeftFunc(s, unicode.IsSpace))]
+	if i := strings.LastIndexAny(lead, "\r\n"); i >= 0 {
+		s = s[i+1:]
+	}
+	return s
 }
 
 // validDigest reports whether s is a hex SHA-256.
@@ -755,11 +774,12 @@ var ErrDraftNotOffered = errors.New("the draft is no longer offered")
 // at, in one Store.Update: it records a DraftCreating receipt carrying body (the
 // review body about to be sent, so an interrupted confirmation can still show it)
 // unless the draft already has a receipt, which it returns instead (prior), with
-// nothing written. It
+// nothing written. form, when not empty, is the Digest the confirming page named
+// (DraftReceipt.Form: the confirmation saved that page's edit first). It
 // returns the item as stored (with the claim when claimed) so the caller creates the
 // review from the stored draft. ErrDraftNotOffered when the draft is not offered or
 // the item is off the radar.
-func ClaimDraft(ctx context.Context, store Store, ownerID, itemID, key, digest, body string, at time.Time) (item WorkItem, prior *DraftReceipt, err error) {
+func ClaimDraft(ctx context.Context, store Store, ownerID, itemID, key, digest, form, body string, at time.Time) (item WorkItem, prior *DraftReceipt, err error) {
 	err = store.Update(ctx, ownerID, func(current []WorkItem) ([]WorkItem, error) {
 		item, prior = WorkItem{}, nil
 		for n := range current {
@@ -778,7 +798,10 @@ func ClaimDraft(ctx context.Context, store Store, ownerID, itemID, key, digest, 
 				prior, item = &cp, current[n]
 				return nil, nil
 			}
-			current[n].Thread[i].DraftReceipt = &DraftReceipt{State: DraftCreating, Body: body, At: at}
+			if form == digest {
+				form = ""
+			}
+			current[n].Thread[i].DraftReceipt = &DraftReceipt{State: DraftCreating, Body: body, At: at, Form: form}
 			item = current[n]
 			return current[n : n+1], nil
 		}
@@ -861,8 +884,8 @@ func EditDraft(ctx context.Context, store Store, ownerID, itemID, key, digest st
 					next.Patches[p] = v
 				}
 			}
-			typed := func(s string) string { // what the owner typed, as a browser and BoundDraft count it
-				return strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(s), "\r\n", "\n"), "\r", "\n")
+			typed := func(s string) string { // what the owner typed, but for what means nothing in Markdown (line endings, trimDraftText)
+				return trimDraftText(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"))
 			}
 			for j, body := range edit.Comments {
 				if j < 0 || j >= len(next.Comments) {
@@ -931,7 +954,8 @@ func SettleDraft(ctx context.Context, store Store, ownerID, itemID, key string, 
 			current[n].Thread[i].DraftReceipt = receipt // nil releases the claim
 			if receipt != nil {
 				stored := *receipt
-				stored.Seen = nil // only a receipt being created keeps them
+				stored.Seen = nil    // only a receipt being created keeps them
+				stored.Form = r.Form // the claim's: a retry of its request finds this receipt
 				current[n].Thread[i].DraftReceipt = &stored
 			}
 			// The owner may have submitted the review on GitHub, and a refresh seen

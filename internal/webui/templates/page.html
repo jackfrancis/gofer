@@ -204,7 +204,7 @@
                 <button class="btn btn-sm btn-primary" type="submit" title="Saves your edits, then creates a pending review on GitHub as you. It is a draft only you can see until you submit it.">Create pending review on GitHub</button>
                 <button class="btn btn-sm" type="submit" formaction="/items/draft-review/edit" title="Saves your text as this draft. Nothing is sent to GitHub.">Save edits</button>
               </div>
-              {{if and $.HoldRefresh $.FallbackURL}}<noscript><p class="zz-meta">This page does not reload by itself while a draft is offered, so your edits are not lost. <a href="{{$.FallbackURL}}">Reload</a> to see what landed since (unsaved edits are lost).</p></noscript>{{end}}
+              {{if and $.HoldRefresh $.FallbackURL}}<noscript><p class="zz-meta">This page does not reload by itself while a draft is offered, so your edits are not lost. <a href="{{$.FallbackURL}}">Reload</a> to see a reply or anything else that landed since (unsaved edits are lost).</p></noscript>{{end}}
               <p class="zz-meta">gofer creates the review as a draft (pending) on GitHub, as you{{with userHandle $.User}} ({{.}}){{end}}, once per draft, with exactly the checked text. Nothing is submitted: open the pull request on GitHub to edit, submit or discard it. Empty a comment to remove it. A line starting with a bot command (/lgtm, /hold, &hellip;) is saved as code, so it does nothing on GitHub (gofer then shows you the saved text before creating anything): the approval checkbox is the only way to send /lgtm and /approve. The assistant&rsquo;s reply above keeps what it drafted.</p>
             </form>
             {{end}}

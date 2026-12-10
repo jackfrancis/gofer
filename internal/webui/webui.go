@@ -437,7 +437,7 @@ type pageData struct {
 	DraftResult              *draftResult              // draft-review-result view
 	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
 	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
-	HoldRefresh              bool                      // thread: no <noscript> timed refresh (an editable draft is offered, no reply pending); a manual reload of FallbackURL instead
+	HoldRefresh              bool                      // thread: no <noscript> timed refresh (an editable draft is offered); a manual reload of FallbackURL instead
 	ReceiptReloadURL         string                    // thread: the no-script reload of a submitted receipt while its refresh runs (asks the backend whether it ended)
 	ThreadComment            *threadCommentData        // thread: the composer's comment mode and the last comment's outcome (threadcomment.go); nil when commenting is not configured
 	// Add Work (addwork.go): offered on the worklist when AddWorkEnabled; the notice
@@ -610,14 +610,11 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 							v.Sel = readDraftSelection(q)
 							v.EditNote = draftEditNote(q.Get("draft_edit"))
 						}
-						if !data.ReplyPending {
-							// The offered draft's text is editable in place: no timed reload over
-							// unsaved text. Without script, the page offers a manual one (the
-							// fallback's own URL) instead; while a reply is pending, the reply poll
-							// still reloads, since the owner is waiting on it. With script,
-							// thread.js and reload.js already wait while a box holds an edit.
-							data.HoldRefresh = true
-						}
+						// The offered draft's text is editable in place: no timed reload over
+						// unsaved text, even while a reply is pending. Without script, the page
+						// offers a manual one (the fallback's own URL) instead. With script,
+						// thread.js and reload.js already wait while a box holds an edit.
+						data.HoldRefresh = true
 					}
 				}
 				if data.Draft != nil && data.Draft.Index >= 0 {

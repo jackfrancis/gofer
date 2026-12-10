@@ -2,6 +2,7 @@ package webui
 
 import (
 	"context"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -222,9 +223,16 @@ func TestCreateWithUntouchedTextSavesNothing(t *testing.T) {
 	th := draftedThread(time.Now().Add(-time.Hour))
 	th[3].Draft.Comments[0].Body = "Fine.\n`/lgtm`" // a command line made inert when drafted
 	h, _, store := draftFixture(t, c, th)
+	counter := &updateCounter{Store: store}
+	h.store = counter
 	form := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "sel": {"1"}, "c": {"0", "1"}, "summary": {"1"},
 		"body-0": {"Fine.\r\n`/lgtm`"}, "body-1": {"Why remove this?"}, "summary-text": {"- Add a test."}}
-	toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"), false)
+	rec := postCreate(h, form, "Sec-Fetch-Site", "same-origin")
+	// The claim and its settling, and no edit transaction.
+	if counter.updates != 2 {
+		t.Errorf("%d store updates, want 2 (claim, settle)", counter.updates)
+	}
+	toThread(t, h, rec, false)
 	stored, _, _ := store.Get(context.Background(), "github:42", draftItemID)
 	if len(c.reviews) != 1 || len(c.reviews[0].Comments) != 2 || stored.Thread[3].Draft.Edited != 0 {
 		t.Fatalf("reviews %+v, edited %d", c.reviews, stored.Thread[3].Draft.Edited)
@@ -298,20 +306,19 @@ func TestDraftEditNoticeIsBoundToTheDraft(t *testing.T) {
 }
 
 // Without script, the thread offering an editable draft does not reload itself over
-// unsaved text (pageData.HoldRefresh; the manual reload it offers instead is shown
-// only where a refresh would run). While a reply is pending, the reply poll still
-// reloads.
+// unsaved text, not even while a reply is pending: it offers a manual reload instead.
 func TestDraftEditHoldsTheTimedRefresh(t *testing.T) {
 	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}
-	th := draftedThread(time.Now().Add(-time.Hour))
-	h, _, _ := draftFixture(t, c, th)
-	if page := threadWith(t, h, url.Values{}); strings.Contains(page, `http-equiv="refresh"`) || !strings.Contains(page, `action="/items/draft-review/create"`) {
-		t.Errorf("an offered draft:\n%s", page)
-	}
 	pending := append(draftedThread(time.Now().Add(-time.Hour)), worklist.Message{ID: "u", Role: worklist.RoleUser, Content: "And y?", At: time.Now()})
-	h, _, _ = draftFixture(t, c, pending)
-	if page := threadWith(t, h, url.Values{}); !strings.Contains(page, `http-equiv="refresh"`) || strings.Contains(page, "does not reload by itself") || !strings.Contains(page, `action="/items/draft-review/create"`) {
+	h, _, _ := draftFixture(t, c, pending)
+	if page := threadWith(t, h, url.Values{}); strings.Contains(page, `http-equiv="refresh"`) || !strings.Contains(page, "does not reload by itself while a draft is offered") ||
+		!strings.Contains(page, `name="body-0"`) || !strings.Contains(page, `data-refresh-secs="3"`) {
 		t.Errorf("an offered draft with a reply pending:\n%s", page)
+	}
+	// Without a draft to edit, the reply poll's refresh stands.
+	h, _, _ = draftFixture(t, c, append(draftedThread(time.Now().Add(-time.Hour))[:2], pending[4]))
+	if page := threadWith(t, h, url.Values{}); !strings.Contains(page, `http-equiv="refresh"`) {
+		t.Error("a pending reply with no draft offered sets no refresh: the fixture is wrong")
 	}
 }
 
@@ -327,5 +334,80 @@ func TestEditedDraftCanBeRedrafted(t *testing.T) {
 	postEdit(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "body-0": {""}}, "Sec-Fetch-Site", "same-origin")
 	if page, _ := threadPage(t, h); !strings.Contains(page, `action="/items/draft-review"`) {
 		t.Error("after removing a comment, drafting again is not offered")
+	}
+}
+
+// A Create that saved its page's edit records the digest the page named on its
+// claim, so a retry of the same request (its answer lost) is shown the receipt and
+// sends nothing, rather than told the draft is gone. A page of another revision is
+// still refused.
+func TestRetriedEditedCreateGetsItsReceipt(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true, URL: "https://github.com/o/r/pull/1#pullrequestreview-9"}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	h, _, store := draftFixture(t, c, th)
+	old := th[3].Draft.Digest()
+	form := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {old}, "sel": {"1"}, "c": {"0"}, "summary": {"1"},
+		"body-0": {"Rename x to count."}, "body-1": {"Why remove this?"}, "summary-text": {"- Add a test."}}
+	toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"), false)
+	stored, _, _ := store.Get(context.Background(), "github:42", draftItemID)
+	if rec := stored.Thread[3].DraftReceipt; rec == nil || rec.State != worklist.DraftCreated || rec.Form != old {
+		t.Fatalf("receipt %+v", rec)
+	}
+	toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"), true)
+	if len(c.reviews) != 1 {
+		t.Fatalf("a retry sent again: %d reviews", len(c.reviews))
+	}
+	other := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {"0" + old[1:]}, "c": {"0"}}
+	if rec := postCreate(h, other, "Sec-Fetch-Site", "same-origin"); rec.Code != http.StatusConflict || len(c.reviews) != 1 {
+		t.Errorf("another revision's page: status %d, reviews %d", rec.Code, len(c.reviews))
+	}
+}
+
+// A comment whose first line is indented four spaces is a Markdown code block:
+// Create keeps the indentation, so what is sent is what was typed.
+func TestCreateKeepsIndentedCode(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	h, _, _ := draftFixture(t, c, th)
+	form := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "sel": {"1"}, "c": {"0"},
+		"body-0": {"    x := count()\r\n    return x\r\n"}, "body-1": {"Why remove this?"}, "summary-text": {"- Add a test."}}
+	toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"), false)
+	if len(c.reviews) != 1 || len(c.reviews[0].Comments) != 1 || c.reviews[0].Comments[0].Body != "    x := count()\n    return x" {
+		t.Fatalf("reviews %+v", c.reviews)
+	}
+}
+
+// A Create whose saved edit leaves nothing checked creates nothing, and its "Try
+// again" returns to the saved draft with the owner's choices, never checking again
+// what they left out.
+func TestCreateWithNothingCheckedKeepsTheChoices(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	th[3].Draft.Approve, th[3].Draft.Diff = true, draftDiff
+	h, _, store := draftFixture(t, c, th)
+	// Only comment 0 checked, and emptied; comment 1, the summary and the approval
+	// unchecked.
+	form := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "sel": {"1"}, "c": {"0"},
+		"body-0": {""}, "body-1": {"Why remove this?"}, "summary-text": {"- Add a test."}}
+	rec := postCreate(h, form, "Sec-Fetch-Site", "same-origin")
+	if rec.Code != http.StatusBadRequest || len(c.reviews) != 0 {
+		t.Fatalf("status %d, reviews %d", rec.Code, len(c.reviews))
+	}
+	stored, _, _ := store.Get(context.Background(), "github:42", draftItemID)
+	d := stored.Thread[3].Draft
+	if len(d.Comments) != 1 {
+		t.Fatalf("the edit was not saved: %+v", d.Comments)
+	}
+	body := rec.Body.String()
+	i := strings.Index(body, `href="/items/thread?`)
+	if i < 0 {
+		t.Fatalf("no Try again link:\n%s", body)
+	}
+	link := html.UnescapeString(body[i+len(`href="`) : i+strings.Index(body[i:], `">Try again`)])
+	target, _, _ := strings.Cut(link, "#")
+	page := getThread(h, target).Body.String()
+	if !strings.Contains(page, `name="digest" value="`+d.Digest()+`"`) || !strings.Contains(page, `name="c" value="0">`) ||
+		strings.Contains(page, `name="c" value="0" checked`) || strings.Contains(page, `name="summary" value="1" checked`) || strings.Contains(page, `name="approve" value="1" checked`) {
+		t.Errorf("Try again (%s) checked again what was left out", link)
 	}
 }

@@ -735,13 +735,16 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 			fail(http.StatusConflict, "This pull request is no longer on your radar, so gofer created nothing.")
 			return false
 		}
-		if j := it.LatestDraft(); j >= 0 && it.TurnKey(j) == key && it.Thread[j].Draft.Digest() == digest && it.Thread[j].Draft.For(it) {
-			if prior := it.Thread[j].DraftReceipt; prior != nil {
-				// Confirmed before, under whatever rules: nothing is sent.
+		if j := it.LatestDraft(); j >= 0 && it.TurnKey(j) == key && it.Thread[j].Draft.For(it) {
+			named := it.Thread[j].Draft.Digest() == digest
+			// Confirmed before, under whatever rules: nothing is sent. That includes a
+			// retry of a confirmation that saved its page's edit first (the claim keeps
+			// the digest the page named, DraftReceipt.Form), whose answer was lost.
+			if prior := it.Thread[j].DraftReceipt; prior != nil && (named || prior.Form == digest) {
 				http.Redirect(w, r, draftReceiptURL(id, key, prior.At, true), http.StatusSeeOther)
 				return false
 			}
-			if !it.Thread[j].Draft.Current() {
+			if named && !it.Thread[j].Draft.Current() {
 				fail(http.StatusConflict, outdatedDraft)
 				return false
 			}
@@ -752,11 +755,17 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 		}
 		return true
 	}
+	posted := digest // the revision the page showed
 	if !read(digest) {
 		return
 	}
+	// Every way back to the thread carries the page's choices, so nothing the owner
+	// left unchecked is checked again (they apply only to the revision named).
 	picks := postedPicks(r.PostForm)
-	if edit, ok := draftEditForm(r.PostForm); ok {
+	back = draftThreadURL(id, draftQuery(key, digest, picks, nil))
+	// A form whose text is as stored (every rendered form posts its boxes) saves
+	// nothing: no store write for it. ClaimDraft still checks the digest atomically.
+	if edit, ok := draftEditForm(r.PostForm); ok && !draftUnchanged(it.Thread[i].Draft, edit) {
 		// Saved first, before the grant is checked, so a reconnect loses no edit.
 		res, err := worklist.EditDraft(r.Context(), h.store, user.ID, id, key, digest, edit)
 		switch {
@@ -778,6 +787,7 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		picks = picks.across(res)
+		back = draftThreadURL(id, draftQuery(key, res.Digest, picks, nil))
 		if res.Changed {
 			digest = res.Digest
 			if !read(digest) {
@@ -817,7 +827,7 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), draftReviewTimeout)
 	defer cancel()
 	claimedAt := h.now().UTC()
-	it, prior, err := worklist.ClaimDraft(ctx, h.store, user.ID, id, key, digest, rv.Body, claimedAt)
+	it, prior, err := worklist.ClaimDraft(ctx, h.store, user.ID, id, key, digest, posted, rv.Body, claimedAt)
 	switch {
 	case errors.Is(err, worklist.ErrDraftNotOffered):
 		fail(http.StatusConflict, notOffered)
@@ -947,6 +957,19 @@ func draftEditForm(form url.Values) (worklist.DraftEdit, bool) {
 		edit.Summary = &v[0]
 	}
 	return edit, len(edit.Comments) > 0 || edit.Summary != nil
+}
+
+// draftUnchanged reports whether edit leaves d's text as it is, as a browser posts
+// a box (its line endings CRLF): then there is nothing to save. A position d does
+// not have changes nothing, as EditDraft ignores it.
+func draftUnchanged(d *worklist.DraftReview, edit worklist.DraftEdit) bool {
+	lf := func(s string) string { return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n") }
+	for j, body := range edit.Comments {
+		if j < len(d.Comments) && lf(body) != d.Comments[j].Body {
+			return false
+		}
+	}
+	return edit.Summary == nil || lf(*edit.Summary) == d.Body
 }
 
 // draftEditFailure is the status and message for an edit worklist.EditDraft refused;

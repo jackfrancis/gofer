@@ -38,7 +38,7 @@ func TestEditDraftReplacesOnlyTheText(t *testing.T) {
 	ctx := context.Background()
 	store, draft := draftEditFixture(t)
 	summary := "Please add a test.\r\nThanks."
-	res, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), DraftEdit{Comments: map[int]string{1: "  Why remove this line?\r\n", 7: "ignored", -1: "ignored"}, Summary: &summary})
+	res, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), DraftEdit{Comments: map[int]string{1: "\r\nWhy remove this line?  \r\n", 7: "ignored", -1: "ignored"}, Summary: &summary})
 	if err != nil || !res.Changed || res.Adjusted {
 		t.Fatalf("edit: %+v %v", res, err)
 	}
@@ -117,7 +117,7 @@ func TestEditDraftRefusesAConfirmedOrUnofferedDraft(t *testing.T) {
 	ctx := context.Background()
 	store, draft := draftEditFixture(t)
 	s := "x"
-	if _, _, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), "body", time.Now()); err != nil {
+	if _, _, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), "", "body", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), DraftEdit{Summary: &s}); !errors.Is(err, ErrDraftConfirmed) {
@@ -218,5 +218,20 @@ func TestReconcileTurnKeepsTheDraftOfTheKeptConfirmation(t *testing.T) {
 		if got.Draft != late || got.DraftReceipt == nil || !got.DraftReceipt.At.Equal(r2.At) {
 			t.Errorf("kept draft %q with receipt %+v", got.Draft.Body, got.DraftReceipt)
 		}
+	}
+}
+
+// An edit keeps the first line's indentation, which makes a Markdown code block, so
+// gofer never sends prose for code without saying so; space around the text that
+// means nothing in Markdown goes without counting as an adjustment.
+func TestEditDraftKeepsIndentation(t *testing.T) {
+	ctx := context.Background()
+	store, draft := draftEditFixture(t)
+	res, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), DraftEdit{Comments: map[int]string{0: "\r\n    x := 1\r\n  \r\n"}})
+	if err != nil || !res.Changed || res.Adjusted {
+		t.Fatalf("edit: %+v %v", res, err)
+	}
+	if got := storedDraft(t, store); got.Comments[0].Body != "    x := 1" || !got.Current() {
+		t.Errorf("stored %q", got.Comments[0].Body)
 	}
 }
