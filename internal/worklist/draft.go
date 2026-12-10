@@ -812,7 +812,8 @@ type DraftEdit struct {
 // cut; line endings and surrounding space do not count).
 //
 // Kept maps each comment of the draft now to its position before the edit (an
-// emptied comment is gone, so later ones move up), and HadSummary says whether the
+// emptied comment is gone, so later ones move up; empty when none is left, nil only
+// when the positions are unknown), and HadSummary says whether the
 // draft had a summary before it, so the caller can carry the owner's selection
 // across the edit.
 type EditResult struct {
@@ -879,6 +880,7 @@ func EditDraft(ctx context.Context, store Store, ownerID, itemID, key, digest st
 				return nil, ErrDraftEditEmpty
 			}
 			res.HadSummary = d.Body != ""
+			res.Kept = []int{} // non-nil: nil means the positions are unknown
 			for j, c := range next.Comments {
 				if strings.TrimSpace(c.Body) != "" { // as BoundDraft drops an emptied comment; a stored one is otherwise valid
 					res.Kept = append(res.Kept, j)

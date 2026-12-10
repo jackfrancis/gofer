@@ -291,8 +291,9 @@ func TestThreadShowsDraftSelection(t *testing.T) {
 		`action="/items/draft-review/create"`, `name="msg" value="a"`, `name="digest" value="` + th[3].Draft.Digest() + `"`,
 		`name="c" value="0" checked`, `name="c" value="1" checked`, `<code>b.go</code> line 9 (removed line)`, `name="summary" value="1" checked`,
 		"asked for draft review comments",
-		// The exact stored text each checkbox sends, and where it goes.
-		`<pre class="zz-draft-text">Rename x.</pre>`, `<pre class="zz-draft-text">Why remove this?</pre>`, `<pre class="zz-draft-text">- Add a test.</pre>`,
+		// The exact stored text each checkbox sends, editable in place, and where it goes.
+		`name="body-0" rows="4" maxlength="4096" aria-label="Text of comment 1">Rename x.</textarea>`, `name="body-1" rows="4" maxlength="4096" aria-label="Text of comment 2">Why remove this?</textarea>`,
+		`name="summary-text" rows="4" maxlength="8192" aria-label="Text of the review summary">- Add a test.</textarea>`,
 		`Pending review on o/r #1, at commit <code>0123456</code> against <code>main</code>`,
 	} {
 		if !strings.Contains(page, want) {
@@ -715,7 +716,8 @@ func TestCreateDraftReviewApprovalOnly(t *testing.T) {
 	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true}}
 	h, _, _ := draftFixture(t, c, th)
 	page, _ := threadPage(t, h)
-	if !strings.Contains(page, `name="approve" value="1" checked`) || strings.Contains(page, `name="summary"`) {
+	// The summary's box is offered empty, to write one in.
+	if !strings.Contains(page, `name="approve" value="1" checked`) || strings.Contains(page, `name="body-0"`) || !strings.Contains(page, `aria-label="Text of the review summary"></textarea>`) {
 		t.Fatalf("approval-only draft not offered as such")
 	}
 	toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "approve": {"1"}}, "Sec-Fetch-Site", "same-origin"), false)
