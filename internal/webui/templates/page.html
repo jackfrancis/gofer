@@ -13,6 +13,7 @@
   {{if .WatchRefresh}}{{if and .Refreshing (or (eq .View "worklist") (and (eq .View "thread") (not .RefreshSecs) (not .HoldRefresh) .FallbackURL))}}<noscript><meta http-equiv="refresh" content="{{.PollSecs}}; url={{.FallbackURL}}"></noscript>{{end}}<script src="/static/reload.js" data-done="{{.RefreshDone}}" data-active="{{if .Refreshing}}1{{else}}0{{end}}" data-poll-secs="{{.PollSecs}}" data-idle-poll-secs="{{.IdlePollSecs}}"{{if .RefreshHistory}} data-history="{{.RefreshHistoryRev}}"{{end}}{{if .WatchStopIdle}} data-stop-idle="1"{{end}} defer></script>{{else if eq .View "thread"}}{{/* The thread's background swap lives in reload.js: loaded on every thread, watching no refresh here. */}}<script src="/static/reload.js" data-watch="0" defer></script>{{end}}
   {{if or (eq .View "thread") (eq .View "draft-review-result")}}<script src="/static/copy.js" defer></script>{{end}}
   {{if or (avatarURL .User) (eq .View "worklist" "thread")}}<script src="/static/avatar.js" defer></script>{{end}}
+  {{if eq .View "worklist"}}<script src="/static/keepplace.js" defer></script>{{end}}
   {{if eq .View "thread"}}<script src="/static/thread.js"{{with .RefreshSecs}} data-refresh-secs="{{.}}"{{end}} defer></script>{{end}}
 </head>
 <body data-view="{{.View}}"{{with .User}} data-account="{{.ID}}"{{end}}{{if eq .View "worklist"}} data-scope="{{template "scopeSig" .}}"{{end}}{{if eq .View "thread"}} data-thread-item="{{itemIdentity .Item}} {{.Item.GitHub.Repo}}#{{.Item.GitHub.Number}}"{{end}}>

@@ -325,6 +325,16 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Write(page)
 	})
+	// A Hide or Unhide is the next render, reached as the real handler reaches it: a
+	// redirect to the radar.
+	mux.HandleFunc("POST /items/hide", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if version < len(pages) {
+			version++
+		}
+		mu.Unlock()
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	})
 	mux.HandleFunc("GET /test/next", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		if version < len(pages) {
@@ -476,6 +486,23 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			Meta:   worklist.Metadata{Origin: worklist.OriginUser, Rank: rank, Rationale: "r"},
 		}
 	}
+	hidden := func(it worklist.WorkItem) worklist.WorkItem {
+		worklist.HideItem(&it, now)
+		return it
+	}
+	// hiddenRows is eight hidden PRs in repo, hidden a minute apart; all but shown,
+	// which is on the radar (unhidden).
+	hiddenRows := func(repo string, shown int) []worklist.WorkItem {
+		var out []worklist.WorkItem
+		for i := 1; i <= 8; i++ {
+			it := pr(repo, i, fmt.Sprintf("Hidden %d", i), 0.2)
+			if i != shown {
+				worklist.HideItem(&it, now.Add(-time.Duration(i)*time.Minute))
+			}
+			out = append(out, it)
+		}
+		return out
+	}
 	closed := func(it worklist.WorkItem) worklist.WorkItem {
 		it.GitHub.State = "closed"
 		it.Meta.CompletedAt = now
@@ -612,6 +639,46 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the row stays, with one Hide", T.row("o/b", 4) === row && row.querySelectorAll('form[action="/items/hide"]').length === 1 && document.activeElement === hide);
 			T.expect("one Hide per row", T.all('form[action="/items/hide"]').length === T.all(".zz-item").length);
 			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		// Hide reloads the radar (a redirect); the row after the hidden one opens where
+		// the hidden one was, not the page's top.
+		name:   "Hide keeps the radar's place",
+		before: browserPage{items: append(many("gen1"), waits()...)},
+		after:  browserPage{items: append(append(without(many("gen1"), "github:o/b#6"), hidden(pr("o/b", 6, "PR 6 gen1", 1-6.0/30, "bug"))), waits()...)},
+		js: `
+			var row = T.row("o/b", 6);
+			window.scrollBy(0, row.getBoundingClientRect().top - 300);
+			sessionStorage.setItem("gofer-test-top", String(row.getBoundingClientRect().top));
+			sessionStorage.setItem("gofer-test-y", String(window.scrollY));
+			T.expect("the page is scrolled", window.scrollY > 0);
+			row.querySelector('form[action="/items/hide"] button').click();
+			await T.wait(10000);
+			T.expect("Hide reloads the radar", false);`,
+		onReload: `
+			await T.wait(100);
+			var top = Number(sessionStorage.getItem("gofer-test-top"));
+			T.expect("the item is hidden", !T.row("o/b", 6) && T.q('[data-key="hidden-github:o/b#6"]'));
+			T.expect("the page is not at its top", window.scrollY > 0);
+			T.expect("the next row is where the hidden one was", Math.abs(T.row("o/c", 7).getBoundingClientRect().top - top) < 1);`,
+	}, {
+		// Unhide, from the hidden section at the bottom, stays there too.
+		name:   "Unhide keeps the radar's place",
+		before: browserPage{items: append(append(many("gen1"), waits()...), hiddenRows("o/h", 0)...)},
+		after:  browserPage{items: append(append(many("gen1"), waits()...), hiddenRows("o/h", 3)...)},
+		js: `
+			var rows = T.all(".zz-item--hidden"), row = T.q('[data-key="hidden-github:o/h#3"]'), next = rows[rows.indexOf(row) + 1];
+			window.scrollBy(0, row.getBoundingClientRect().top - 300);
+			sessionStorage.setItem("gofer-test-top", String(row.getBoundingClientRect().top));
+			sessionStorage.setItem("gofer-test-next", next.getAttribute("data-key"));
+			row.querySelector('form[action="/items/hide"] button').click();
+			await T.wait(10000);
+			T.expect("Unhide reloads the radar", false);`,
+		onReload: `
+			await T.wait(100);
+			var top = Number(sessionStorage.getItem("gofer-test-top"));
+			var next = T.q('[data-key="' + sessionStorage.getItem("gofer-test-next") + '"]');
+			T.expect("the item is back", !!T.row("o/h", 3) && !T.q('[data-key="hidden-github:o/h#3"]'));
+			T.expect("the next hidden row is where the unhidden one was", next && Math.abs(next.getBoundingClientRect().top - top) < 1);`,
 	}, {
 		name:   "a held row moves with its section",
 		before: browserPage{items: append(many("gen1"), waits()...)},
