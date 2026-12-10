@@ -1717,7 +1717,33 @@ Wired on the web-tier side; they define what a runtime must respect:
   racing tab can record first) and the receipt stops offering it, on the thread and
   the fallback result page alike (`submittedReceipt`), keeping the saved body
   copyable after a submission elsewhere; a lost answer records nothing, and the next
-  click reads the review again.
+  click reads the review again. A review the owner submitted on GitHub itself is
+  recorded the same way (`SubmittedElsewhere`), only by its own ID: enrich records
+  the GitHub ID of the owner's newest review it saw submitted
+  (`GitHubRef.SubmittedReview`, from the timeline or the review list; a state GitHub
+  gives a submitted review, as the Submit button recognizes them, and a submission
+  time, `github.submitted`; anything less names none; every page the review list
+  read counts, even when its budget ran out before the latest review was found),
+  apart from the review button's mark, so it needs no head, and sends it only when
+  larger than the stored one. Review IDs grow, so the merge keeps the larger (`KeepSubmittedReview`), and
+  marks the receipt whose review the sent or the stored ID names
+  (`worklist.SettleSubmittedReceipts`: each is evidence, whatever order runs land
+  in); a receipt still being created records every ID refreshes see meanwhile
+  (`DraftReceipt.Seen`, at most `MaxSeenSubmitted`; an archive merge keeps every
+  copy's on a receipt still being created, and marks a created one whose review is
+  among them, `mergeReceipt`), and
+  `SettleDraft` matches the created review against those and the stored ID, since a
+  refresh can see the review submitted, and a later one, before gofer records
+  creating it. Never infer it from times: a review
+  submitted after the claim may be another (submitted while gofer created this one,
+  or after the owner discarded it), and a review ID names one review on all of
+  GitHub, so no other pull request's evidence matches. The receipt keeps it
+  whatever the item's evidence says later. The thread then keeps only the record
+  (no Submit, pending link, paste prompt or redraft hint). A receipt whose review
+  is never seen submitted (discarded, or another review submitted before a refresh
+  read this one) stays as it is until a Submit click reads it. Enrich reads no
+  review on the owner's own pull requests, so those receipts learn it only from
+  that click. An older runtime sends no ID, so it settles nothing.
 - Every post gofer makes to GitHub for the user starts a GitHub refresh in the
   background (`webui.Handler.refreshAfterPost`): a comment or Approve PR batch,
   from the radar or an item's thread (ADR 0013, both through `runBatch`), that

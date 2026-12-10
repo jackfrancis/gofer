@@ -104,3 +104,39 @@ func (w WorkItem) turnPositionIn(src WorkItem, key string) int {
 	}
 	return -1
 }
+
+// Two archived copies hold one confirmation: one recorded review 77 created, the
+// other was still creating it and saw 77 submitted (DraftReceipt.Seen). Restoring
+// the thread marks the created receipt submitted elsewhere, whichever copy comes
+// first, and keeps no Seen; a review it did not see changes nothing. (Reproduced
+// in the PR #104 review.)
+func TestOwnerStateOfSettlesAReceiptAnotherCopySawSubmitted(t *testing.T) {
+	at := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	copyOf := func(r DraftReceipt) WorkItem {
+		return draftPR(
+			Message{ID: "d", Role: RoleUser, Kind: KindDraftReviewRequest, Content: "draft", At: at},
+			Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "drafted", Draft: pinned("x"), DraftReceipt: &r, At: at},
+		)
+	}
+	created := copyOf(DraftReceipt{State: DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-77", Body: "x", At: at})
+	for name, tc := range map[string]struct {
+		seen []int64
+		want string
+	}{
+		"saw it submitted":   {[]int64{55, 77}, SubmittedElsewhere},
+		"saw another review": {[]int64{55}, ""},
+	} {
+		creating := copyOf(DraftReceipt{State: DraftCreating, Body: "x", At: at, Seen: tc.seen})
+		for order, rows := range [][2]WorkItem{{created, creating}, {creating, created}} {
+			got := OwnerStateOf(rows[0], rows[1:])
+			i, ok := got.TurnIndex("a")
+			if !ok {
+				t.Fatalf("%s, order %d: lost the draft turn", name, order)
+			}
+			r := got.Thread[i].DraftReceipt
+			if r.State != DraftCreated || r.Submitted != tc.want || r.Seen != nil {
+				t.Errorf("%s, order %d: receipt %+v, want created, submitted %q, nothing seen kept", name, order, r, tc.want)
+			}
+		}
+	}
+}

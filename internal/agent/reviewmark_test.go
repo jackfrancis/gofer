@@ -818,3 +818,38 @@ func TestRunEnrichSettlesTheContestItRead(t *testing.T) {
 		t.Fatalf("badge %q, want Reviewed once the contest is settled", st)
 	}
 }
+
+// The newest review enrich saw submitted settles a draft's receipt even when no
+// head could be read for the button (no mark is written): it travels apart from
+// the mark (GitHubRef.SubmittedReview), and the merge marks the receipt.
+func TestRunEnrichSettlesAReceiptWithoutAHead(t *testing.T) {
+	review := `[{"event":"reviewed","id":77,"state":"changes_requested","commit_id":"` + markA + `","submitted_at":"2026-01-02T00:00:00Z","user":{"login":"me"}}]`
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+		case strings.HasSuffix(r.URL.Path, "/timeline"):
+			_, _ = w.Write([]byte(review))
+		case r.URL.Path == "/repos/o/r/pulls/1":
+			http.NotFound(w, r) // no head
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	receipt := &worklist.DraftReceipt{State: worklist.DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-77", Body: "x", At: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	sink := &memSink{items: []worklist.WorkItem{{
+		ID: "pr1", Source: "github", Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, Author: "owner"},
+		Thread: []worklist.Message{{ID: "a", Role: worklist.RoleAgent, Content: "drafted", DraftReceipt: receipt}},
+	}}}
+	if err := Run(context.Background(),
+		Params{JobType: JobEnrich, Provider: "github", GitHubBaseURL: srv.URL, Client: srv.Client()},
+		fakeVendor{token: "t"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	got := sink.items[0]
+	if got.GitHub.MyReview != nil || got.GitHub.SubmittedReview != 77 || got.Thread[0].DraftReceipt.Submitted != worklist.SubmittedElsewhere {
+		t.Errorf("mark %+v, submitted review %d, receipt %+v", got.GitHub.MyReview, got.GitHub.SubmittedReview, got.Thread[0].DraftReceipt)
+	}
+}

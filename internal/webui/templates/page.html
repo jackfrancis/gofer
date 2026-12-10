@@ -686,16 +686,16 @@
 </form>{{end}}{{end}}
 
 {{define "copyIcons"}}<svg class="zz-icon zz-icon-copy" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="5.5" y="5.5" width="9" height="9" rx="1.75"/><path d="M3.5 10.5h-.25A1.75 1.75 0 0 1 1.5 8.75v-5.5A1.75 1.75 0 0 1 3.25 1.5h5.5a1.75 1.75 0 0 1 1.75 1.75v.25"/></svg><svg class="zz-icon zz-icon-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 8.5l3.25 3.25L13 5"/></svg><svg class="zz-icon zz-icon-fail" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v3.5M8 11.25h.01"/></svg><span class="zz-copy-fail" aria-hidden="true">Copy failed</span>{{end}}
-{{/* submittedReceipt is a created review gofer knows is no longer pending (a submittedView), on the thread's receipt and the result page alike. */}}
+{{/* submittedReceipt is a created review gofer knows is no longer pending (a submittedView), on the thread's receipt and the result page alike: a record, offering nothing to do but open it. */}}
 {{define "submittedReceipt"}}{{if eq .Submitted "approved" "commented"}}
   <p role="status">gofer submitted this review on GitHub {{if eq .Submitted "approved"}}as an approval{{else}}as a comment{{end}}, with the summary below. It is no longer a draft: everyone who can see the pull request can see it.</p>
   <div class="zz-actions"><a class="btn btn-sm" href="{{with .URL}}{{.}}{{else}}{{$.PRURL}}{{end}}" target="_blank" rel="noopener noreferrer">Open review on GitHub</a></div>
   <pre class="zz-draft-text">{{.Body}}</pre>
 {{else}}
-  <p role="status">This review was already submitted on GitHub, perhaps without its summary: GitHub's "Finish your review" dialog can open empty and replace it. If the summary is missing there, post it as a comment on the pull request. To start over, draft the comments again.</p>
+  <p role="status">This review was already submitted on GitHub: it is no longer a draft.</p>
   <div class="zz-actions"><a class="btn btn-sm" href="{{with .URL}}{{.}}{{else}}{{$.PRURL}}{{end}}" target="_blank" rel="noopener noreferrer">Open review on GitHub</a></div>
   {{with .Body}}<div class="zz-review-body">
-    <p>The text gofer saved when it created the review (not necessarily what GitHub published):</p>
+    <p>The text gofer saved when it created the review (GitHub's submit dialog can replace the summary, so not necessarily what GitHub published):</p>
     <pre class="zz-draft-text">{{.}}</pre>
     <button class="zz-iconbtn zz-copy" type="button" data-copy="{{.}}" title="Copy" aria-label="Copy the saved review summary" hidden>{{template "copyIcons"}}</button>
   </div>{{end}}

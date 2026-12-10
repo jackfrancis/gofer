@@ -284,7 +284,8 @@ func sameAttempt(a, b *DraftReceipt) bool {
 // review) are one record, kept as far as either got: created over unknown over
 // creating, with the review's link, and a submission over none (a confirmed one over
 // "elsewhere", as MarkDraftSubmitted records it), so a submitted review is never
-// offered for submission again. Receipts of different attempts are not merged: the
+// offered for submission again, including one a copy still being created saw
+// submitted (DraftReceipt.Seen). Receipts of different attempts are not merged: the
 // later claim's stands, as the turn records only its latest attempt.
 func mergeReceipt(a, b *DraftReceipt) *DraftReceipt {
 	switch {
@@ -309,6 +310,18 @@ func mergeReceipt(a, b *DraftReceipt) *DraftReceipt {
 	}
 	if out.Submitted == "" || out.Submitted == SubmittedElsewhere && b.Submitted != "" {
 		out.Submitted = b.Submitted
+	}
+	// The IDs a copy still being created saw submitted (Seen) are evidence about the
+	// review the other copy records created, as SettleDraft would have matched them:
+	// a pending receipt whose review is among them was submitted. Only a receipt
+	// being created keeps them, every copy's.
+	seen := addSeen(a.Seen, b.Seen...)
+	out.Seen = nil
+	switch {
+	case out.State == DraftCreating:
+		out.Seen = seen
+	case out.State == DraftCreated && out.Submitted == "" && slices.Contains(seen, out.ReviewID()):
+		out.Submitted = SubmittedElsewhere
 	}
 	return &out
 }

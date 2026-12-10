@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1262,5 +1263,167 @@ func TestRefusedAttemptIsNotPending(t *testing.T) {
 	it.Restamp(0, now)
 	if !it.ReplyPending(now, StaleAfter(5*time.Minute)) || it.Ended("q") {
 		t.Error("a retry's new attempt is covered by the earlier refusal")
+	}
+}
+
+// A receipt is marked submitted elsewhere only by its own review's ID: another
+// review (submitted while gofer created this one, or after the owner discarded it)
+// changes nothing, nor does a receipt gofer submitted or never saw created. The
+// thread given is never changed in place.
+func TestSettleSubmittedReceipts(t *testing.T) {
+	claimed := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	link := func(id string) string { return "https://github.com/o/r/pull/1#pullrequestreview-" + id }
+	thread := []Message{
+		{ID: "a", Role: RoleAgent, DraftReceipt: &DraftReceipt{State: DraftCreated, URL: link("77"), Body: "x", At: claimed}},
+		{ID: "b", Role: RoleAgent, DraftReceipt: &DraftReceipt{State: DraftCreated, URL: link("78"), Body: "x", At: claimed, Submitted: SubmittedApproved}},
+		{ID: "c", Role: RoleAgent, DraftReceipt: &DraftReceipt{State: DraftUnknown, Body: "x", At: claimed}},
+		{ID: "d", Role: RoleUser, Content: "q"},
+	}
+	for name, tc := range map[string]struct {
+		id   int64
+		want [3]string
+	}{
+		"none":            {0, [3]string{"", SubmittedApproved, ""}},
+		"another review":  {99, [3]string{"", SubmittedApproved, ""}},
+		"this review":     {77, [3]string{SubmittedElsewhere, SubmittedApproved, ""}},
+		"gofer submitted": {78, [3]string{"", SubmittedApproved, ""}},
+	} {
+		got := SettleSubmittedReceipts(thread, tc.id)
+		for i, want := range tc.want {
+			if got[i].DraftReceipt.Submitted != want {
+				t.Errorf("%s: turn %d submitted %q, want %q", name, i, got[i].DraftReceipt.Submitted, want)
+			}
+		}
+		if thread[0].DraftReceipt.Submitted != "" {
+			t.Fatalf("%s: the thread given was changed", name)
+		}
+	}
+}
+
+// The merge records a review a run saw submitted on the receipt that created it,
+// even when a later review's larger ID is stored already (each is evidence), keeps
+// the larger ID whatever a run sends, and the receipt keeps what it learned after
+// a later review and across hide and unhide.
+func TestMergeRecordsASubmittedReceipt(t *testing.T) {
+	claimed := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	receipt := &DraftReceipt{State: DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-77", Body: "x", At: claimed}
+	stored := draftPR(
+		Message{ID: "d", Role: RoleUser, Kind: KindDraftReviewRequest, Content: "draft"},
+		Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "drafted", Draft: pinned("x"), DraftReceipt: receipt},
+	)
+	run := func(id int64) WorkItem {
+		w := draftPR()
+		w.GitHub.SubmittedReview = id
+		return w
+	}
+	submitted := func(items []WorkItem) string { return items[0].Thread[1].DraftReceipt.Submitted }
+
+	// The race: another review, submitted while gofer created this one, is not it.
+	if got := MergeRunItems([]WorkItem{stored}, []WorkItem{run(55)}); submitted(got) != "" || got[0].GitHub.SubmittedReview != 55 {
+		t.Fatalf("another review: receipt %+v, stored %d", got[0].Thread[1].DraftReceipt, got[0].GitHub.SubmittedReview)
+	}
+	// A run that saw this review lands after one that saw a later review.
+	later := stored
+	later.GitHub.SubmittedReview = 99
+	got := MergeRunItems([]WorkItem{later}, []WorkItem{run(77)})
+	if submitted(got) != SubmittedElsewhere || got[0].GitHub.SubmittedReview != 99 {
+		t.Fatalf("receipt %+v, stored %d", got[0].Thread[1].DraftReceipt, got[0].GitHub.SubmittedReview)
+	}
+	if stored.Thread[1].DraftReceipt.Submitted != "" {
+		t.Fatal("the stored thread was changed in place")
+	}
+	// The stored ID alone settles a receipt (a write carrying none, an older copy).
+	if got := MergeRunItems([]WorkItem{func() WorkItem { w := stored; w.GitHub.SubmittedReview = 77; return w }()}, []WorkItem{run(0)}); submitted(got) != SubmittedElsewhere || got[0].GitHub.SubmittedReview != 77 {
+		t.Fatalf("stored evidence: receipt %+v, stored %d", got[0].Thread[1].DraftReceipt, got[0].GitHub.SubmittedReview)
+	}
+	it := got[0]
+	HideItem(&it, claimed.Add(time.Hour))
+	UnhideItem(&it)
+	if it.Thread[1].DraftReceipt.Submitted != SubmittedElsewhere {
+		t.Errorf("after hide and unhide: receipt %+v", it.Thread[1].DraftReceipt)
+	}
+}
+
+// A receipt stored after the owner's submission was already seen (the refresh
+// landed while gofer was still recording the creation) is stored as submitted.
+func TestSettleDraftSeesAReviewAlreadySubmitted(t *testing.T) {
+	ctx := context.Background()
+	claimed := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	link := "https://github.com/o/r/pull/1#pullrequestreview-77"
+	for name, tc := range map[string]struct {
+		seen int64
+		want string
+	}{
+		"seen submitted": {77, SubmittedElsewhere},
+		"another review": {55, ""},
+		"none seen":      {0, ""},
+	} {
+		store := NewMemoryStore()
+		it := draftPR(
+			Message{ID: "d", Role: RoleUser, Kind: KindDraftReviewRequest, Content: "draft"},
+			Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "drafted", Draft: pinned("x"), DraftReceipt: &DraftReceipt{State: DraftCreating, Body: "x", At: claimed}},
+		)
+		it.GitHub.SubmittedReview = tc.seen
+		store.Seed("o", it)
+		ok, err := SettleDraft(ctx, store, "o", it.ID, "a", claimed, &DraftReceipt{State: DraftCreated, URL: link, Body: "x", At: claimed})
+		if !ok || err != nil {
+			t.Fatalf("%s: settle %v %v", name, ok, err)
+		}
+		got, _, _ := store.Get(ctx, "o", it.ID)
+		if r := got.Thread[1].DraftReceipt; r.State != DraftCreated || r.Submitted != tc.want {
+			t.Errorf("%s: receipt %+v, want submitted %q", name, r, tc.want)
+		}
+	}
+}
+
+// A receipt still being created keeps every submitted-review ID refreshes see
+// meanwhile, so a later review's ID landing before creation is recorded cannot hide
+// its own review's: SettleDraft matches the created review against them all, and
+// the created receipt keeps none.
+func TestSettleDraftSeesSubmissionsWhileCreating(t *testing.T) {
+	ctx := context.Background()
+	claimed := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	store := NewMemoryStore()
+	it := draftPR(
+		Message{ID: "d", Role: RoleUser, Kind: KindDraftReviewRequest, Content: "draft"},
+		Message{ID: "a", ReplyTo: "d", Role: RoleAgent, Content: "drafted", Draft: pinned("x"), DraftReceipt: &DraftReceipt{State: DraftCreating, Body: "x", At: claimed}},
+	)
+	store.Seed("o", it)
+	for _, id := range []int64{77, 99} { // two refreshes, while GitHub answers
+		run := draftPR()
+		run.GitHub.SubmittedReview = id
+		if err := store.Update(ctx, "o", func(cur []WorkItem) ([]WorkItem, error) { return MergeRunItems(cur, []WorkItem{run}), nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mid, _, _ := store.Get(ctx, "o", it.ID)
+	if r := mid.Thread[1].DraftReceipt; r.State != DraftCreating || !slices.Equal(r.Seen, []int64{77, 99}) || mid.GitHub.SubmittedReview != 99 {
+		t.Fatalf("while creating: receipt %+v, item's ID %d", r, mid.GitHub.SubmittedReview)
+	}
+	ok, err := SettleDraft(ctx, store, "o", it.ID, "a", claimed, &DraftReceipt{State: DraftCreated, URL: "https://github.com/o/r/pull/1#pullrequestreview-77", Body: "x", At: claimed})
+	if !ok || err != nil {
+		t.Fatalf("settle %v %v", ok, err)
+	}
+	got, _, _ := store.Get(ctx, "o", it.ID)
+	if r := got.Thread[1].DraftReceipt; r.State != DraftCreated || r.Submitted != SubmittedElsewhere || r.Seen != nil {
+		t.Errorf("receipt %+v, want created, submitted elsewhere, nothing seen kept", r)
+	}
+}
+
+// Seen is ascending, without repeats or zero, and keeps only the newest
+// MaxSeenSubmitted IDs.
+func TestAddSeen(t *testing.T) {
+	if got := addSeen([]int64{5}, 3, 0, 5, 9); !slices.Equal(got, []int64{3, 5, 9}) {
+		t.Errorf("addSeen = %v", got)
+	}
+	if addSeen(nil, 0) != nil {
+		t.Error("nothing to keep is nil")
+	}
+	var many []int64
+	for id := int64(1); id <= MaxSeenSubmitted+5; id++ {
+		many = append(many, id)
+	}
+	if got := addSeen(nil, many...); len(got) != MaxSeenSubmitted || got[0] != 6 || got[len(got)-1] != MaxSeenSubmitted+5 {
+		t.Errorf("capped: %v", got)
 	}
 }
