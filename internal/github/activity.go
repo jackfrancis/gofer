@@ -312,7 +312,7 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	if opts.PullRequest && !isAuthor {
 		a.MyReview = ReviewEvidence{Applies: true, Complete: complete}
 		if myReview != nil {
-			a.MyReview.Commit, a.MyReview.At = myReview.CommitID, myReviewAt
+			a.MyReview.Commit, a.MyReview.At, a.MyReview.ID = myReview.CommitID, myReviewAt, myReview.ID
 		}
 	}
 	if !complete {

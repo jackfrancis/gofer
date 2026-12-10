@@ -218,7 +218,10 @@ func MergeRunItems(current, incoming []WorkItem) []WorkItem {
 			continue // the item stays as stored
 		}
 		restoreProjected(&it, old)
-		it.Thread = old.Thread
+		// The review the run read as the owner's latest submitted one, before
+		// KeepReviewMark settles which mark is stored: submitted stays submitted, so
+		// it is evidence whatever order the runs land in.
+		it.Thread = SettleSubmittedReceipts(old.Thread, submittedReview(it))
 		it.ThreadReadAt = old.ThreadReadAt
 		it.ThreadReadThrough = old.ThreadReadThrough
 		it.Meta.HiddenAt = old.Meta.HiddenAt

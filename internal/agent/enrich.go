@@ -371,10 +371,11 @@ func applyActivity(s *worklist.Signals, act github.Activity, carried bool) bool 
 type displayRead struct {
 	Head string // the head the CI read observed; "" when not read
 	// ReviewRead says the review list was read (the timeline was cut short), and
-	// Commit/At/Known are its answer as LatestReview gives it.
+	// Commit/At/ID/Known are its answer as LatestReview gives it.
 	ReviewRead bool
 	Commit     string
 	At         time.Time
+	ID         int64
 	Known      bool
 }
 
@@ -396,7 +397,7 @@ func readDisplay(ctx context.Context, gh *github.Client, token, login string, re
 		// The latest review may be among the timeline events left unread.
 		rctx, rcancel := context.WithTimeout(cctx, reviewLookupBudget(cctx))
 		d.ReviewRead = true
-		d.Commit, d.At, d.Known = gh.LatestReview(rctx, token, ref.Repo, ref.Number, login)
+		d.Commit, d.At, d.ID, d.Known = gh.LatestReview(rctx, token, ref.Repo, ref.Number, login)
 		rcancel()
 	}
 	st, err := gh.CIStatusForPR(cctx, token, ref.Repo, ref.Number)
@@ -430,28 +431,28 @@ func readDisplay(ctx context.Context, gh *github.Client, token, login string, re
 // it only while read is still the mark stored: an overlapping run may have stored a
 // reading of a head read later, and arrival order is not observation order.
 func resolveReviewMark(read *worklist.ReviewMark, ev github.ReviewEvidence, d displayRead) *worklist.ReviewMark {
-	commit, at, known := ev.Commit, ev.At, ev.Applies && ev.Complete
+	commit, at, id, known := ev.Commit, ev.At, ev.ID, ev.Applies && ev.Complete
 	var head string
 	switch {
 	case d.Head != "":
 		head = d.Head
 		if d.ReviewRead {
-			commit, at, known = d.Commit, d.At, d.Known
+			commit, at, id, known = d.Commit, d.At, d.ID, d.Known
 		}
 	case ev.Head != "":
 		head = ev.Head
 	default:
 		if d.ReviewRead {
-			commit, at, known = d.Commit, d.At, d.Known
+			commit, at, id, known = d.Commit, d.At, d.ID, d.Known
 		}
 		if known && commit != "" {
-			return read.Supersede(commit, at)
+			return read.Supersede(commit, at, id)
 		}
 		return nil
 	}
 	switch {
 	case known && commit != "":
-		return worklist.NewReviewMark(commit, at, head).OverRead(read)
+		return worklist.NewReviewMark(commit, at, head).Of(id).OverRead(read)
 	case known:
 		return nil // the user has submitted no review
 	default:

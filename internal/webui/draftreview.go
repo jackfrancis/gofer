@@ -380,9 +380,7 @@ func (h *Handler) draftThreadView(ctx context.Context, user *session.User, it wo
 		v.Index = i
 		v.Digest = it.Thread[i].Draft.Digest()
 		v.PRURL = draftPRURL(it.Thread[i].Draft, it)
-		// As GitHub reads it: a review the owner submitted there is no longer
-		// offered to submit, only kept as a record (SeenReceipt).
-		v.Receipt = it.SeenReceipt(i)
+		v.Receipt = it.Thread[i].DraftReceipt
 		v.Interrupted = v.Receipt != nil && v.Receipt.State == worklist.DraftCreating && now.Sub(v.Receipt.At) > draftReviewTimeout
 		// A draft stored under older rules still shows its receipt, read-only: gofer
 		// will not send text today's rules would change.
@@ -1015,7 +1013,7 @@ func (h *Handler) SubmitDraftReview(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusConflict, notOffered)
 		return
 	}
-	rec, draft := it.SeenReceipt(j), it.Thread[j].Draft
+	rec, draft := it.Thread[j].DraftReceipt, it.Thread[j].Draft
 	if rec.Submitted != "" {
 		// Already done (another tab, a resubmitted form): the receipt says what.
 		http.Redirect(w, r, draftReceiptURL(id, key, rec.At, false), http.StatusSeeOther)
@@ -1212,7 +1210,7 @@ func submittedReceipt(it worklist.WorkItem, q url.Values) bool {
 // renderReceipt renders the result page for the recorded confirmation on turn j.
 // replay marks a confirmation that sent nothing now and found this one.
 func (h *Handler) renderReceipt(w http.ResponseWriter, user *session.User, it worklist.WorkItem, j int, replay bool, now time.Time) {
-	rec := it.SeenReceipt(j)
+	rec := it.Thread[j].DraftReceipt
 	view := draftResult{Item: it, Repeat: replay, Created: rec.State == worklist.DraftCreated, URL: rec.URL, Body: rec.Body, Submitted: rec.Submitted}
 	view.pin(it.Thread[j].Draft)
 	if !view.Created {

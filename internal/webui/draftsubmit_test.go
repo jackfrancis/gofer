@@ -178,30 +178,29 @@ func TestSubmitDraftReviewRefusalsAndOutcomes(t *testing.T) {
 	}
 }
 
-// A pending review the owner submitted on GitHub (their latest submitted review,
-// as enrich read it, is later than the confirmation) is kept on the thread only as
-// a record: nothing to submit, open as pending or paste, and a stale form's POST
-// sends nothing and lands on that record. A review submitted before the
-// confirmation changes nothing.
-func TestReceiptRetiresAReviewSubmittedOnGitHub(t *testing.T) {
+// A receipt recorded as submitted on GitHub (the merge's SettleSubmittedReceipts,
+// matching its review's ID) is kept on the thread only as a record: nothing to
+// submit, open as pending, paste or redraft from it, and a stale form's POST sends
+// nothing and lands on it. The page infers nothing from the owner's review mark: a
+// later review of theirs may be another one (submitted while gofer created this
+// one, or after they discarded it), so Submit stays offered.
+func TestReceiptRecordOfAReviewSubmittedOnGitHub(t *testing.T) {
 	at := time.Now().Add(-time.Hour)
-	seed := func(mark *worklist.ReviewMark) (*Handler, *fakeSubmitCommenter, worklist.Store) {
-		c := &fakeSubmitCommenter{fakeReviewCommenter: fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}, submitResult: comment.SubmitResult{Submitted: true, URL: submitLink}}
-		h, _, store := draftFixture(t, c, createdThread(at))
-		it, _, _ := store.Get(context.Background(), "github:42", draftItemID)
-		it.GitHub.MyReview = mark
-		store.(*worklist.MemoryStore).Seed("github:42", it)
-		return h, c, store
-	}
+	c := &fakeSubmitCommenter{fakeReviewCommenter: fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}}, submitResult: comment.SubmitResult{Submitted: true, URL: submitLink}}
 
-	h, _, _ := seed(&worklist.ReviewMark{Commit: draftCommit, Head: draftCommit, At: at.Add(-time.Minute)})
+	h, _, store := draftFixture(t, c, createdThread(at))
+	it, _, _ := store.Get(context.Background(), "github:42", draftItemID)
+	it.GitHub.MyReview = worklist.NewReviewMark(draftCommit, at.Add(time.Minute), draftCommit).Of(55)
+	store.(*worklist.MemoryStore).Seed("github:42", it)
 	if page, _ := threadPage(t, h); !strings.Contains(page, ">Submit and approve</button>") || !strings.Contains(page, "Before you submit on GitHub") {
-		t.Error("a review submitted before the confirmation retired the pending one")
+		t.Error("another review of the owner's retired the pending one")
 	}
 
-	h, c, store := seed(&worklist.ReviewMark{Commit: draftCommit, Head: draftCommit, At: at.Add(26 * time.Minute)})
+	th := createdThread(at)
+	th[3].DraftReceipt.Submitted = worklist.SubmittedElsewhere
+	h, _, store = draftFixture(t, c, th)
 	page, _ := threadPage(t, h)
-	for _, gone := range []string{"/items/draft-review/submit", "Open pending review on GitHub", "Before you submit on GitHub", "Pending review created on GitHub", "draft the comments again"} {
+	for _, gone := range []string{"/items/draft-review/submit", "Open pending review on GitHub", "Before you submit on GitHub", "Pending review created on GitHub", "draft the comments again", "post it as a comment"} {
 		if strings.Contains(page, gone) {
 			t.Errorf("a review submitted on GitHub still shows %q", gone)
 		}
@@ -209,16 +208,12 @@ func TestReceiptRetiresAReviewSubmittedOnGitHub(t *testing.T) {
 	if !strings.Contains(page, "already submitted on GitHub") || !strings.Contains(page, "Open review on GitHub") || !strings.Contains(page, "The text gofer saved") {
 		t.Errorf("a review submitted on GitHub lost its record:\n%s", page)
 	}
-
 	rec := postSubmit(h, submitForm(at), "Sec-Fetch-Site", "same-origin")
 	if rec.Code != http.StatusSeeOther || len(c.submits) != 0 {
 		t.Errorf("a stale submit form: status %d, submits %+v", rec.Code, c.submits)
 	}
 	if loc, _ := receiptLocation(t, rec, false); !strings.Contains(loc, "receipt=a") {
 		t.Errorf("Location %q", loc)
-	}
-	if stored, _, _ := store.Get(context.Background(), "github:42", draftItemID); stored.Thread[3].DraftReceipt.Submitted != "" {
-		t.Errorf("the inferred submission was stored: %+v", stored.Thread[3].DraftReceipt)
 	}
 }
 

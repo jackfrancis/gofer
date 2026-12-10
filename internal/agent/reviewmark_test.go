@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackfrancis/gofer/internal/github"
 	"github.com/jackfrancis/gofer/internal/github/githubtest"
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
@@ -47,7 +48,8 @@ func TestRunEnrichRecordsReviewMark(t *testing.T) {
 		fakeVendor{token: "t"}, sink); err != nil {
 		t.Fatal(err)
 	}
-	want := worklist.NewReviewMark(markA, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), markB)
+	// Named by the review's GitHub ID, which matches a draft's receipt once submitted.
+	want := worklist.NewReviewMark(markA, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), markB).Of(1)
 	if got := sink.items[0].GitHub.MyReview; !got.Equal(want) {
 		t.Errorf("pr1 mark = %+v, want %+v", got, want)
 	}
@@ -816,5 +818,28 @@ func TestRunEnrichSettlesTheContestItRead(t *testing.T) {
 	}
 	if st := it.ReviewState(); st != worklist.ReviewCurrent {
 		t.Fatalf("badge %q, want Reviewed once the contest is settled", st)
+	}
+}
+
+// Every mark resolveReviewMark returns names the review it records by GitHub ID:
+// the timeline's, the review list's, a superseding review's, and the stored review's
+// when only a new head was observed.
+func TestResolveReviewMarkNamesTheReview(t *testing.T) {
+	at := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	stored := worklist.NewReviewMark(markA, at, markA).Of(7)
+	for name, tc := range map[string]struct {
+		ev   github.ReviewEvidence
+		d    displayRead
+		want int64
+	}{
+		"timeline":    {github.ReviewEvidence{Applies: true, Complete: true, Commit: markB, At: at, ID: 8}, displayRead{Head: markB}, 8},
+		"review list": {github.ReviewEvidence{Applies: true}, displayRead{Head: markB, ReviewRead: true, Known: true, Commit: markB, At: at, ID: 9}, 9},
+		"superseded":  {github.ReviewEvidence{Applies: true}, displayRead{ReviewRead: true, Known: true, Commit: markB, At: at, ID: 10}, 10},
+		"observed":    {github.ReviewEvidence{Applies: true}, displayRead{Head: markB, ReviewRead: true}, 7},
+	} {
+		got := resolveReviewMark(stored, tc.ev, tc.d)
+		if got == nil || got.ReviewID != tc.want {
+			t.Errorf("%s: %+v, want review %d", name, got, tc.want)
+		}
 	}
 }

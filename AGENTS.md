@@ -1703,13 +1703,23 @@ Wired on the web-tier side; they define what a runtime must respect:
   the fallback result page alike (`submittedReceipt`), keeping the saved body
   copyable after a submission elsewhere; a lost answer records nothing, and the next
   click reads the review again. A review the owner submitted on GitHub itself is
-  inferred, never stored: every read of a receipt goes through
-  `WorkItem.SeenReceipt`, which reads a created, unsubmitted receipt as submitted
-  elsewhere once the owner's latest submitted review (`GitHubRef.MyReview.At`, as
-  enrich read it) is later than the claim (`DraftReceipt.At`, before GitHub was
-  contacted; GitHub keeps one pending review per user and pull request), so the
-  thread keeps only the record (no Submit, pending link or paste prompt) and a stale
-  Submit form lands on it, sending nothing.
+  recorded the same way (`SubmittedElsewhere`) by a refresh, only by its own ID:
+  enrich names the owner's latest submitted review by GitHub ID
+  (`ReviewMark.ReviewID`, from the timeline or the review list, compared by
+  `Equal`, so a mark stored before IDs is written again), and the merge marks the
+  receipt whose review that is (`worklist.SettleSubmittedReceipts`, before
+  `KeepReviewMark` decides which mark is stored: submitted stays submitted, so a
+  mark that loses the race is still evidence). Never infer it from times: a review
+  submitted after the claim may be another (submitted while gofer created this one,
+  or after the owner discarded it), and a review ID names one review on all of
+  GitHub, so no other pull request's mark matches. The receipt keeps it after the
+  mark moves on (a later review, an unhide). The thread then keeps only the record
+  (no Submit, pending link, paste prompt or redraft hint). A receipt whose review
+  is never seen submitted (discarded, or another review submitted before a refresh
+  read this one) stays as it is until a Submit click reads it. Enrich keeps no mark
+  on the owner's own pull requests, so those receipts learn it only from that click.
+  The runtime must ship with the web tier: an older runtime's marks name no review,
+  so the merge refuses its conditional mark writes over a mark that names one.
 - Every post gofer makes to GitHub for the user starts a GitHub refresh in the
   background (`webui.Handler.refreshAfterPost`): a comment or Approve PR batch,
   from the radar or an item's thread (ADR 0013, both through `runBatch`), that

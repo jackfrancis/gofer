@@ -221,35 +221,46 @@ func (r *DraftReceipt) Submittable() bool {
 	return r != nil && r.State == DraftCreated && r.Submitted == "" && strings.TrimSpace(r.Body) != "" && r.ReviewID() > 0
 }
 
-// SeenReceipt is the draft receipt on turn i as the item's GitHub state reads it.
-// A created review gofer records as pending reads as submitted elsewhere
-// (SubmittedElsewhere) once the owner's latest submitted review, as enrich read it
-// (GitHub.MyReview), was submitted after the confirmation was claimed, which is
-// before gofer asked GitHub to create the review. GitHub keeps at most one pending
-// review per user and pull request, and refuses another review while one is
-// pending, so a review submitted since is that one, or came after the owner
-// discarded it: either way there is nothing left to submit, and the thread keeps
-// the receipt only as a record. Read-only: the stored receipt is never changed, and
-// the result is a copy whenever it differs.
-func (w WorkItem) SeenReceipt(i int) *DraftReceipt {
-	if i < 0 || i >= len(w.Thread) {
-		return nil
+// SettleSubmittedReceipts returns thread with every receipt of the review GitHub ID
+// id names marked submitted elsewhere (SubmittedElsewhere): a created review gofer
+// still records as pending, which a read showed submitted (submittedReview: the
+// owner's latest submitted review, as enrich read it). Only that review's own ID
+// proves it: a review submitted after the confirmation's claim may be another one
+// (submitted while gofer created this one, or after the owner discarded it), and
+// a review ID names one review on all of GitHub, so it never matches another pull
+// request's receipt. The mark is stored on the receipt, so it outlives the review
+// mark (a later review, an unhide that clears it). thread is never changed in
+// place: a changed one is a copy, and an id of 0 changes nothing.
+func SettleSubmittedReceipts(thread []Message, id int64) []Message {
+	if id <= 0 {
+		return thread
 	}
-	rec := w.Thread[i].DraftReceipt
-	if rec == nil || rec.State != DraftCreated || rec.Submitted != "" || !w.ReviewedSince(rec.At) {
-		return rec
+	var out []Message
+	for i, m := range thread {
+		rec := m.DraftReceipt
+		if rec == nil || rec.Submitted != "" || rec.ReviewID() != id {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(thread)
+		}
+		v := *rec
+		v.Submitted = SubmittedElsewhere
+		out[i].DraftReceipt = &v
 	}
-	v := *rec
-	v.Submitted = SubmittedElsewhere
-	return &v
+	if out == nil {
+		return thread
+	}
+	return out
 }
 
-// ReviewedSince reports whether the owner's latest submitted review of the pull
-// request, as enrich read it (GitHub.MyReview, confirmed or not: its time is a
-// submitted review's either way), was submitted after t.
-func (w WorkItem) ReviewedSince(t time.Time) bool {
-	m := w.GitHub.MyReview
-	return m != nil && !m.At.IsZero() && !t.IsZero() && m.At.After(t)
+// submittedReview is the GitHub ID of the owner's submitted review a write-back's
+// review mark names (ReviewMark.ReviewID), or 0: none, or not a pull request.
+func submittedReview(it WorkItem) int64 {
+	if it.Type != TypePullRequest || it.GitHub.MyReview == nil {
+		return 0
+	}
+	return it.GitHub.MyReview.ReviewID
 }
 
 // SubmitsApproval reports whether submitting the review the receipt's confirmation
