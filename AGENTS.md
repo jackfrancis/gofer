@@ -1702,7 +1702,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   racing tab can record first) and the receipt stops offering it, on the thread and
   the fallback result page alike (`submittedReceipt`), keeping the saved body
   copyable after a submission elsewhere; a lost answer records nothing, and the next
-  click reads the review again.
+  click reads the review again. A review the owner submitted on GitHub itself is
+  inferred, never stored: every read of a receipt goes through
+  `WorkItem.SeenReceipt`, which reads a created, unsubmitted receipt as submitted
+  elsewhere once the owner's latest submitted review (`GitHubRef.MyReview.At`, as
+  enrich read it) is later than the claim (`DraftReceipt.At`, before GitHub was
+  contacted; GitHub keeps one pending review per user and pull request), so the
+  thread keeps only the record (no Submit, pending link or paste prompt) and a stale
+  Submit form lands on it, sending nothing.
 - Every post gofer makes to GitHub for the user starts a GitHub refresh in the
   background (`webui.Handler.refreshAfterPost`): a comment or Approve PR batch,
   from the radar or an item's thread (ADR 0013, both through `runBatch`), that

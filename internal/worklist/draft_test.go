@@ -1264,3 +1264,50 @@ func TestRefusedAttemptIsNotPending(t *testing.T) {
 		t.Error("a retry's new attempt is covered by the earlier refusal")
 	}
 }
+
+// A created review gofer records as pending reads as submitted elsewhere once the
+// owner's latest submitted review (MyReview) was submitted after the confirmation
+// was claimed; the stored receipt is never changed.
+func TestSeenReceipt(t *testing.T) {
+	claimed := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	link := "https://github.com/o/r/pull/1#pullrequestreview-77"
+	item := func(rec DraftReceipt, mark *ReviewMark) WorkItem {
+		return WorkItem{
+			Type:   TypePullRequest,
+			GitHub: GitHubRef{MyReview: mark},
+			Thread: []Message{{ID: "a", Role: RoleAgent, Content: "drafted", DraftReceipt: &rec}},
+		}
+	}
+	pending := DraftReceipt{State: DraftCreated, URL: link, Body: "x", At: claimed}
+	after := &ReviewMark{Commit: "c1", Head: "c1", At: claimed.Add(26 * time.Minute)}
+	for name, tc := range map[string]struct {
+		rec  DraftReceipt
+		mark *ReviewMark
+		want string
+	}{
+		"no review":          {pending, nil, ""},
+		"review before":      {pending, &ReviewMark{Commit: "c0", Head: "c1", At: claimed.Add(-time.Minute)}, ""},
+		"review same second": {pending, &ReviewMark{Commit: "c1", Head: "c1", At: claimed}, ""},
+		"review undated":     {pending, &ReviewMark{Commit: "c1", Head: "c1"}, ""},
+		"review after":       {pending, after, SubmittedElsewhere},
+		"unconfirmed after":  {pending, &ReviewMark{Commit: "c1", Head: "c2", At: after.At, Unconfirmed: true}, SubmittedElsewhere},
+		"gofer submitted":    {DraftReceipt{State: DraftCreated, URL: link, Body: "x", At: claimed, Submitted: SubmittedApproved}, after, SubmittedApproved},
+		"creation unknown":   {DraftReceipt{State: DraftUnknown, Body: "x", At: claimed}, after, ""},
+	} {
+		it := item(tc.rec, tc.mark)
+		got := it.SeenReceipt(0)
+		if got == nil || got.Submitted != tc.want {
+			t.Errorf("%s: %+v, want submitted %q", name, got, tc.want)
+			continue
+		}
+		if got.Submittable() && tc.want != "" {
+			t.Errorf("%s: still submittable", name)
+		}
+		if it.Thread[0].DraftReceipt.Submitted != tc.rec.Submitted {
+			t.Errorf("%s: the stored receipt changed", name)
+		}
+	}
+	if (WorkItem{}).SeenReceipt(0) != nil || item(pending, after).SeenReceipt(1) != nil {
+		t.Error("a turn out of range has a receipt")
+	}
+}
