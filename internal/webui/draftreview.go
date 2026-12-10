@@ -761,6 +761,22 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 	if !read(digest) {
 		return
 	}
+	// replayed answers with the receipt of a confirmation that already claimed the
+	// draft as one of these page revisions (confirmedAs), reading the item again, and
+	// reports whether it did.
+	replayed := func(digests ...string) bool {
+		again, ok, err := h.store.Get(r.Context(), user.ID, id)
+		if err != nil || !ok {
+			return false
+		}
+		for _, d := range digests {
+			if prior := confirmedAs(again, key, d); prior != nil {
+				http.Redirect(w, r, draftReceiptURL(id, key, prior.At, true), http.StatusSeeOther)
+				return true
+			}
+		}
+		return false
+	}
 	// build is the review of draft d with the choices p, and its summary and approval.
 	build := func(d *worklist.DraftReview, p *draftSelection) (rv comment.Review, summary string, approve bool) {
 		rv = comment.Review{Repo: d.Repo, Number: d.Number, Review: ghcomment.Review{Commit: d.Commit, BaseRef: d.BaseRef, Patches: map[string]string{}}}
@@ -817,11 +833,8 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 			// very page's (an identical request overlapping this one, its receipt
 			// naming the page's revision), show what that did, never "nothing was
 			// created".
-			if again, ok, gerr := h.store.Get(r.Context(), user.ID, id); gerr == nil && ok {
-				if prior := confirmedAs(again, key, digest); prior != nil {
-					http.Redirect(w, r, draftReceiptURL(id, key, prior.At, true), http.StatusSeeOther)
-					return
-				}
+			if replayed(digest) {
+				return
 			}
 			status, msg := draftEditFailure(err, true)
 			fail(status, msg)
@@ -865,7 +878,12 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 		it, prior, err = worklist.ClaimDraft(ctx, h.store, user.ID, id, key, digest, posted, rv.Body, claimedAt)
 		switch {
 		case errors.Is(err, worklist.ErrDraftNotOffered):
-			fail(http.StatusConflict, notOffered)
+			// Another tab's confirmation of this page's revision may have edited and
+			// claimed the draft since the read: show what it did, never "nothing was
+			// created".
+			if !replayed(posted, digest) {
+				fail(http.StatusConflict, notOffered)
+			}
 			return
 		case err != nil:
 			fail(http.StatusBadGateway, "gofer could not record this confirmation, so it created nothing. Try again in a moment.")

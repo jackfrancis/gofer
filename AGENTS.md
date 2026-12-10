@@ -1656,7 +1656,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`worklist.EditDraft`: comment bodies and the summary only, never an anchor, the pin
   or the approval; an emptied comment goes; bounded by `BoundDraft`, so a typed
   command line is made inert, and trimmed only of the blank lines it starts with
-  (`trimDraftText`: the first line's indentation, a code block, and everything at
+  (`trimDraftText`: blank as Markdown counts it, spaces and tabs alone, so a
+  nonbreaking space is kept; the first line's indentation, a code block, and everything at
   its end, where a fence left open makes blank lines and spaces data, are kept); `DraftReview.Edited` counts edits and is in the digest,
   so an older page confirms nothing; `AppendReply` clears it from a run; an edited
   draft is never `RedraftRedundant`, since drafting again is how a removed comment
@@ -1669,7 +1670,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`worklist.EditAndClaimDraft`), so no request sees the edited draft unclaimed;
   it then creates from the stored draft, so confirmation still reads only the
   store, and records on its claim the digest the page named (`DraftReceipt.Form`), so a retry
-  of the same request, after a lost answer or overlapping it, is shown its receipt
+  of the same request, after a lost answer or overlapping it, or another tab's form
+  of that revision losing the claim to it, is shown its receipt
   (`webui.confirmedAs`; an empty `Form` matches no request), never refused; when
   gofer stored other text than typed (`EditResult.Adjusted`), or cannot map
   positions (`EditResult.Kept` nil, which is never nil otherwise), it creates

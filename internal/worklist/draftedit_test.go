@@ -249,7 +249,10 @@ func TestEditDraftKeepsTrailingSpace(t *testing.T) {
 	if got := storedDraft(t, store); got.Comments[0].Body != "```tsv\na\tb\nc\t\n\n\n" || !got.Current() {
 		t.Errorf("stored %q", got.Comments[0].Body)
 	}
-	for in, want := range map[string]string{"": "", " \t\n ": "", "x": "x", "\n\n x \n": " x \n", "a \n\t\n": "a \n\t\n"} {
+	for in, want := range map[string]string{"": "", " \t\n ": "", "x": "x", "\n\n x \n": " x \n", "a \n\t\n": "a \n\t\n",
+		// Blank as Markdown counts it: spaces and tabs alone. A nonbreaking space is
+		// text, and keeps the indented line after it a paragraph.
+		" \t\r\n\r\n\n    x": "    x", "\u00a0\n    x": "\u00a0\n    x", "\r  \ry": "y"} {
 		if got := trimDraftText(in); got != want {
 			t.Errorf("trimDraftText(%q) = %q, want %q", in, got, want)
 		}

@@ -472,7 +472,8 @@ sees the edited draft unclaimed. A form whose text is as stored saves nothing
 (`webui.draftUnchanged`: no store write). A Create that saved its page's edit records
 the digest the page named on its claim (`DraftReceipt.Form`, carried through
 `SettleDraft` and archive merges), so a browser's retry of that request, after a
-lost answer or overlapping it (its save then finds the draft changed), is shown the
+lost answer or overlapping it (its save then finds the draft changed), and another
+tab's form of that revision whose claim then finds the draft changed, is shown the
 receipt and sends nothing, rather than refused as a stale page. A request naming no
 revision never matches a receipt that records none.
 
@@ -482,7 +483,9 @@ revision never matches a receipt that records none.
   be added where the draft had none. An edit that would leave nothing to post is
   refused: unchecking leaves a part out.
 - **Bounded as drafted text is.** The edit passes `BoundDraft`: trimmed only of the
-  blank lines it starts with (`trimDraftText`: never the first line's indentation,
+  blank lines it starts with (`trimDraftText`: blank as Markdown counts it, empty or
+  spaces and tabs alone, so a line holding a nonbreaking space stays; never the
+  first line's indentation,
   which makes a code block, nor anything at its end, where a fence left open makes
   trailing blank lines and spaces part of the code), LF line endings, cut to its bound, and every bot-command line made inert. The approval
   commands still come from the checkbox alone, so a typed `/approve` cannot skip the

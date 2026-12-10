@@ -572,3 +572,30 @@ func TestCreateReadFailureKeepsTheChoices(t *testing.T) {
 		t.Errorf("Try again (%s) checked the approval again", link)
 	}
 }
+
+// Two tabs on one draft revision: the edited one creates the review while the
+// unchanged one is between its read and its claim. The unchanged one is shown that
+// receipt, never told that nothing was created.
+func TestUnchangedFormLosingToAnEditedOneGetsTheReceipt(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true, URL: "https://github.com/o/r/pull/1#pullrequestreview-9"}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	h, _, mem := draftFixture(t, c, th)
+	store := &afterGet{Store: mem}
+	h.store = store
+	base := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "sel": {"1"}, "c": {"0"}, "summary": {"1"},
+		"body-1": {"Why remove this?"}, "summary-text": {"- Add a test."}}
+	edited, unchanged := url.Values{}, url.Values{}
+	for k, v := range base {
+		edited[k], unchanged[k] = v, v
+	}
+	edited.Set("body-0", "Rename x to count.")
+	unchanged.Set("body-0", "Rename x.")
+	var first *httptest.ResponseRecorder
+	store.then = func() { first = postCreate(h, edited, "Sec-Fetch-Site", "same-origin") }
+	second := postCreate(h, unchanged, "Sec-Fetch-Site", "same-origin")
+	toThread(t, h, first, false)
+	toThread(t, h, second, true)
+	if len(c.reviews) != 1 || c.reviews[0].Comments[0].Body != "Rename x to count." {
+		t.Fatalf("reviews %+v", c.reviews)
+	}
+}

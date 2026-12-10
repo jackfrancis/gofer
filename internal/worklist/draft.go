@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/yuin/goldmark"
@@ -416,19 +415,27 @@ func boundDraftText(s string, max int) string {
 }
 
 // trimDraftText drops the blank lines a draft text starts with, which mean nothing
-// in Markdown. Everything after them is kept: four spaces of indentation make a code
-// block, and a fence left open runs to the end of the text, its trailing blank lines
-// and spaces included (an example's empty last records or fields). A text of space
-// alone is empty. Its line endings are left as they are.
+// in Markdown: blank as Markdown counts it, empty or of spaces and tabs alone (a
+// line holding a nonbreaking space is not blank, and it keeps the indented line
+// after it a paragraph rather than a code block). Everything after them is kept:
+// four spaces of indentation make a code block, and a fence left open runs to the
+// end of the text, its trailing blank lines and spaces included (an example's empty
+// last records or fields). A text of space alone is empty. Its line endings are left
+// as they are.
 func trimDraftText(s string) string {
 	if strings.TrimSpace(s) == "" {
 		return ""
 	}
-	lead := s[:len(s)-len(strings.TrimLeftFunc(s, unicode.IsSpace))]
-	if i := strings.LastIndexAny(lead, "\r\n"); i >= 0 {
+	for {
+		i := strings.IndexAny(s, "\r\n")
+		if i < 0 || strings.Trim(s[:i], " \t") != "" {
+			return s
+		}
+		if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
+			i++
+		}
 		s = s[i+1:]
 	}
-	return s
 }
 
 // validDigest reports whether s is a hex SHA-256.
