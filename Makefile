@@ -22,10 +22,11 @@ build:
 test:
 	go test ./...
 
-# browser-test runs the radar's swap scenarios in headless Chrome, failing (not
-# skipping, as go test does) when no Chrome or Chromium is found. GOFER_CHROME names one.
+# browser-test runs the radar's and the thread's swap scenarios in headless Chrome,
+# failing (not skipping, as go test does) when no Chrome or Chromium is found.
+# GOFER_CHROME names one; GOFER_CHROME_PARALLEL bounds how many run at once.
 browser-test:
-	GOFER_REQUIRE_BROWSER=1 go test ./internal/webui/ -run TestRadarSwapInBrowser -count=1 -v
+	GOFER_REQUIRE_BROWSER=1 go test ./internal/webui/ -run 'Test(Radar|Thread)SwapInBrowser' -count=1 -v
 
 vet:
 	go vet ./...
