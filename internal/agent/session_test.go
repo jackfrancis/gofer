@@ -1,0 +1,93 @@
+package agent
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/jackfrancis/gofer/internal/api"
+	"github.com/jackfrancis/gofer/internal/principal"
+	"github.com/jackfrancis/gofer/internal/worklist"
+	"github.com/jackfrancis/gofer/internal/worksession"
+)
+
+// sessionConverser answers a work session's turn, recording what it was given.
+type sessionConverser struct {
+	fakeConverser
+	gotSession worksession.Session
+	gotItems   []worklist.WorkItem
+	calls      int
+}
+
+func (c *sessionConverser) SessionReply(_ context.Context, s worksession.Session, items []worklist.WorkItem, _ string, history []worklist.Message, userText string, tools worklist.ToolBox) (string, error) {
+	c.calls++
+	c.gotSession, c.gotItems, c.gotUser, c.gotHistory, c.gotTools = s, items, userText, history, tools
+	return c.reply, nil
+}
+
+// A work session run reads its turn's window and its members' stored state through
+// the agent plane, and posts its answer there, once: a second run for the answered
+// turn calls no model. A member whose ID now holds another GitHub item is not handed
+// to the model as that member.
+func TestRunSessionThroughPlane(t *testing.T) {
+	ctx := context.Background()
+	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	store := worklist.NewMemoryStore()
+	a := worklist.WorkItem{ID: "a", Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1, IssueID: 1, Title: "A", State: "open"}}
+	b := worklist.WorkItem{ID: "b", Type: worklist.TypeIssue, GitHub: worklist.GitHubRef{Repo: "o/r", Number: 2, IssueID: 2, Title: "B", State: "open"}}
+	members := worksession.Members([]worklist.WorkItem{a, b})
+	b.GitHub.IssueID = 99 // the path now holds another GitHub item
+	store.Seed("u1", a, b)
+	sessions := worksession.NewMemoryStore()
+	s := worksession.New(worksession.Filters{Projects: worksession.Facet{Values: []string{"o/r"}}, Labels: worksession.Facet{All: true}, Authors: worksession.Facet{All: true}}, members, at)
+	if err := sessions.Update(ctx, "u1", s.ID, func(cur *worksession.Session, _ bool) (bool, error) {
+		*cur = s
+		_ = cur.AppendUser(worklist.Message{ID: "q1", Content: "earlier", At: at})
+		cur.ApplyReply("q1", worklist.Message{Content: "earlier answer", At: at}, at)
+		return true, cur.AppendUser(worklist.Message{ID: "q2", Content: "which first?", Effort: worklist.EffortMax, At: at})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := api.NewSessionHandler(sessions, store)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /agent/session", h.Read)
+	mux.HandleFunc("POST /agent/session/reply", h.Reply)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mux.ServeHTTP(w, r.WithContext(principal.NewContext(r.Context(), &principal.Principal{ActingUserID: "u1"})))
+	}))
+	defer srv.Close()
+	plane := NewPlaneClient(srv.URL, "cred", nil)
+
+	conv := &sessionConverser{fakeConverser: fakeConverser{reply: "Start with A."}}
+	p := Params{JobType: JobConverse, GitHubBaseURL: deadGitHub(t), Session: s.ID, Turn: "q2", Converser: conv, Model: "m1"}
+	if err := Run(ctx, p, fakeVendor{token: "t"}, plane); err != nil {
+		t.Fatal(err)
+	}
+	if conv.calls != 1 || conv.gotUser != "which first?" || len(conv.gotHistory) != 2 || conv.gotHistory[1].Content != "earlier answer" {
+		t.Fatalf("the model gets the turn and its history, got %d calls, %q, %+v", conv.calls, conv.gotUser, conv.gotHistory)
+	}
+	if len(conv.gotSession.Items) != 2 || len(conv.gotItems) != 1 || conv.gotItems[0].ID != "a" {
+		t.Fatalf("both members are named, only the one still stored as itself is read, got %+v / %+v", conv.gotSession.Items, conv.gotItems)
+	}
+	if conv.gotTools == nil {
+		t.Fatal("the model gets the GitHub tools")
+	}
+	got, _, _ := sessions.Get(ctx, "u1", s.ID)
+	last := got.Thread[len(got.Thread)-1]
+	if len(got.Thread) != 4 || last.Role != worklist.RoleAgent || last.ReplyTo != "q2" || last.Content != "Start with A." || last.Model != "m1" {
+		t.Fatalf("the answer is stored once, replying to q2, got %+v", got.Thread)
+	}
+	// A second run for the same turn finds it answered and calls no model.
+	if err := Run(ctx, p, fakeVendor{token: "t"}, plane); err != nil {
+		t.Fatal(err)
+	}
+	if conv.calls != 1 {
+		t.Fatalf("an answered turn calls no model, got %d calls", conv.calls)
+	}
+	// A sink that serves no sessions cannot answer one.
+	if err := Run(ctx, p, fakeVendor{token: "t"}, &memSink{}); err == nil {
+		t.Fatal("a sink without sessions must fail the run")
+	}
+}

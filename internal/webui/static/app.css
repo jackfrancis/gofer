@@ -525,3 +525,25 @@ body {
 .zz-addwork-note--failed { color: var(--attention); }
 /* Beside the bulk actions while a title search is active: they ignore it. */
 .zz-search-scope { flex-basis: 100%; margin: 0; font-size: 12px; color: var(--attention); text-align: right; }
+
+/* Work sessions (worksession.go, ADR 0015): the box atop the radar, a session's page, and the Work Sessions list. */
+.zz-session-box { margin: 0 0 16px; scroll-margin-top: 16px; }
+.zz-session { border: 1px solid var(--border); border-radius: 8px; background: var(--bg-subtle); padding: 10px 14px; }
+.zz-session-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 6px; }
+.zz-session-title { margin: 0; font-size: 14px; font-weight: 600; }
+.zz-session-scope { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.zz-session-open { margin-left: auto; font-size: 13px; }
+.zz-session .zz-meta { margin: 0 0 8px; }
+.zz-session-chat { max-height: 480px; overflow-y: auto; margin-bottom: 8px; }
+[data-mode="page"] .zz-session-chat { max-height: none; overflow: visible; }
+.zz-session-form .zz-chat-actions { justify-content: flex-end; }
+.zz-page-title { font-size: 20px; margin: 8px 0 4px; }
+.zz-session-filters { color: var(--muted); font-size: 13px; margin: 0 0 6px; overflow-wrap: anywhere; }
+.zz-session-items { margin: 0 0 12px; padding-left: 18px; font-size: 14px; }
+.zz-session-items li { margin: 2px 0; overflow-wrap: anywhere; }
+.zz-session-item-title { color: var(--muted); }
+.zz-session-item-discuss { font-size: 12px; margin-left: 4px; }
+.zz-session-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin: 0 0 12px; }
+.zz-session-card-head { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; }
+.zz-session-card-link { font-weight: 600; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.zz-session-card .zz-meta { margin: 0; }

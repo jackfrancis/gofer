@@ -37,6 +37,7 @@ import (
 	"github.com/jackfrancis/gofer/internal/k8sorg"
 	"github.com/jackfrancis/gofer/internal/session"
 	"github.com/jackfrancis/gofer/internal/worklist"
+	"github.com/jackfrancis/gofer/internal/worksession"
 )
 
 // chromePath is the browser the tests run, or "".
@@ -112,6 +113,9 @@ type swapScenario struct {
 	lateSuccess bool
 	// then, when set, is a third render, served after a second T.next().
 	then *browserPage
+	// sessions turns on work sessions (the box atop the radar), served by each
+	// render's own handler.
+	sessions bool
 }
 
 // swapHarness is the scenario script's prologue. Results go on <html>, which no
@@ -203,7 +207,8 @@ var testResult = regexp.MustCompile(`data-test-result="([^"]*)"`)
 // the scenario recorded as unmet.
 func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	now := time.Now()
-	var revs []string // each render's refresh times, named as RefreshStatus names them
+	var revs []string       // each render's refresh times, named as RefreshStatus names them
+	var handlers []*Handler // each render's handler, which serves its work session box
 	render := func(p browserPage, done uint64) []byte {
 		user := p.user
 		if user == "" {
@@ -221,8 +226,15 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 				pipe = browserHistoryPipe{browserItemPipe{base}, at, p.settling}
 			}
 		}
+		if sc.sessions {
+			pipe = browserSessionPipe{base}
+		}
 		h := New(fakeSessions{&session.User{ID: user, Provider: "github", Login: "octocat"}}, store,
 			pipe, reconnectProviders{}, true, nil)
+		if sc.sessions {
+			h.UseWorkSessions(worksession.NewMemoryStore())
+		}
+		handlers = append(handlers, h)
 		if sc.commenter != nil {
 			h.UseCommenter(sc.commenter)
 		} else {
@@ -331,6 +343,12 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 			version++
 		}
 		mu.Unlock()
+	})
+	mux.HandleFunc("GET /sessions/panel", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		h := handlers[version-1]
+		mu.Unlock()
+		h.SessionPanel(w, r)
 	})
 	mux.HandleFunc("GET /test/scenario.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
@@ -448,6 +466,16 @@ func (p browserHistoryPipe) LastRefresh(string) (time.Time, map[string]time.Time
 
 func (p browserHistoryPipe) LastRefreshSettling(string) bool { return p.settling }
 
+// browserSessionPipe dispatches work session turns (nothing runs).
+type browserSessionPipe struct{ browserPipe }
+
+var _ SessionDispatcher = browserSessionPipe{}
+
+func (browserSessionPipe) ConverseSession(context.Context, string, string, string, string, string) error {
+	return nil
+}
+func (browserSessionPipe) SessionRunning(context.Context, string, string, string) bool { return false }
+
 func (p browserPipe) RefreshState(context.Context, string) (uint64, bool, error) {
 	return p.done, false, nil
 }
@@ -552,6 +580,29 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the open comment box stays open", T.q("details[data-compose]").open);
 			T.expect("an untouched comment form takes the new render's key", T.q("#zz-bulk-comment input[name=key]").value !== key);
 			T.expect("the row on screen keeps its place", T.anchorKept(a));
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:     "the work session box follows the search and keeps typed text through a swap",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen2", pr("o/b", 99, "PR 1 brand new", 0.99, "bug"))},
+		js: `
+			var about = function (n) { return T.q("[data-session-box]").textContent.indexOf("about the " + n + " items") >= 0; };
+			var search = function () { var p = T.q("[data-session-panel]"); return p && p.getAttribute("data-search"); };
+			T.expect("the radar shows the box for its 14 items", about(14));
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1500);
+			T.expect("the box follows the search", search() === "pr 1" && about(6));
+			T.expect("its form names the search", T.q("[data-session-box] input[name=q]").value === "pr 1");
+			var ta = T.q("[data-session-box] textarea"); ta.focus(); ta.value = "draft question";
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			await T.wait(2500);
+			T.expect("the box keeps the typed text", T.q("[data-session-box] textarea").value === "draft question" && about(6));
+			T.q("[data-session-box] textarea").value = ""; ta.blur();
+			await T.wait(3000);
+			T.expect("once the text is gone the box catches up with the refresh", about(7) && search() === "pr 1");
+			T.expect("without reloading", T.same());
 			T.expect("no id repeats", T.noDupIds());`,
 	}, {
 		name:   "a focused bulk button keeps its action",

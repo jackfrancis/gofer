@@ -28,6 +28,8 @@ var agentRoutes = []struct {
 	{http.MethodPost, "/agent/worklist/research", "metadata:write"},
 	{http.MethodPost, "/agent/worklist/turns", "metadata:write"},
 	{http.MethodPost, "/agent/worklist/refs", "metadata:write"},
+	{http.MethodGet, "/agent/session", "signals:read"},
+	{http.MethodPost, "/agent/session/reply", "metadata:write"},
 	{http.MethodGet, "/agent/credential", "signals:read"},
 	{http.MethodPost, "/agent/model-access", "signals:read"},
 }

@@ -49,6 +49,7 @@ internal/vault/      delegated provider tokens; vended via internal/api credenti
 internal/ingest/     Dispatcher seam (THE runtime socket) + the reference NoopDispatcher
 internal/agent/      agent-runtime WORKLOAD (the runtime runs it per run)
 internal/worklist/   WorkItem + Metadata, Store + Ingestor seams, sort, scoring
+internal/worksession/  work sessions: a conversation about the radar items a filter selects, keyed by the filters + those items (ADR 0015)
 internal/auth/       OAuth provider wiring + login/callback
 internal/authn/      RequireAuth / RequireScope (cookie OR bearer)
 internal/session/    HMAC-signed cookie sessions; Store seam for authenticated sessions
@@ -90,7 +91,7 @@ backend fills each one:
 
 `ingest.RunSpec` is the provider-neutral run intent (task ref, parameters, scoped
 identity, deadline). gofer constructs one for `github-ingest` (backfill/refresh) and
-`github-converse` (Discuss / review) and submits it to the `Dispatcher`. The backend
+`github-converse` (Discuss / review, and a work session turn) and submits it to the `Dispatcher`. The backend
 contract is in `internal/runtime`; the selection point is in `cmd/server`.
 
 AEI itself (the aei-controller in `aei-system`, the `agents.x-k8s.io` CRDs, the signing
@@ -1865,6 +1866,28 @@ Wired on the web-tier side; they define what a runtime must respect:
   credential. `ghcomment` reads an
   organization's OAuth App access restriction as `AppRestrictedError`, which the
   comment service words for the user.
+- Work sessions (ADR 0015, `internal/worksession`, `internal/webui/worksession.go`):
+  a box atop the radar, under "Comment on selected items", for a conversation about
+  the radar's ranked and Waiting rows the project, label and author filters and the
+  title search select (not the hidden section, not attached references), 1 to
+  `worksession.MaxItems`. A session is keyed by those filter inputs and the items
+  (`worksession.Key`: ID and `worklist.Identity` each, in no order), so another
+  filter, search or item set is another session, and a session never follows its
+  filter to new items. The server renders the box for no search; `static/session.js`
+  reads it again (`GET /sessions/panel`) when the search changes, after a swap (the
+  box is a `data-swap-keep` island) and while a reply is pending, never over typed
+  text. A send posts the filters, `q` and the box's `key`, and the server refuses it
+  (offering the text back) unless the items the filters select now make that key. A
+  turn is a `github-converse` run with run parameter `session` (`ingest.SessionParam`)
+  and `turn`, reading `GET /agent/session` and answering `POST /agent/session/reply`
+  (once per turn, `Session.ApplyReply`); the model gets a one-line summary per item
+  (`llm.Converser.SessionReply`) and the read-only GitHub tools. Sessions write no
+  item, score or research, and Reset Conversations leaves them. At most
+  `MaxSessions` per owner (the least recently active go), in `work_sessions`
+  (migration 5) or in memory without `DATA_DIR`. The Work Sessions page (`/sessions`,
+  beside Reset Conversations) lists them; `/sessions/view` continues one, says when the
+  radar shows other items for its filters, and offers Retry. The runtime must ship
+  with the web tier.
 - Schema changes are a new numbered file in `internal/storage/migrations/`; never
   edit an applied one.
 - To ship a workload-only change (`internal/agent`, `internal/llm`,

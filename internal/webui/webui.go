@@ -31,6 +31,7 @@ import (
 	"github.com/jackfrancis/gofer/internal/markdown"
 	"github.com/jackfrancis/gofer/internal/session"
 	"github.com/jackfrancis/gofer/internal/worklist"
+	"github.com/jackfrancis/gofer/internal/worksession"
 )
 
 //go:embed templates/*.html
@@ -189,6 +190,8 @@ type Handler struct {
 	now         func() time.Time
 	background  func(func()) // runs work off the request (refreshAfterPost); tests run it inline
 	members     Memberships  // nil: no Kubernetes membership mark (membership.go)
+	// workSessions keeps the owner's work sessions (worksession.go); nil: none offered.
+	workSessions worksession.Store
 }
 
 // New builds the UI handler. The embedded templates are parsed once; a parse
@@ -440,6 +443,10 @@ type pageData struct {
 	HoldRefresh              bool                      // thread: no <noscript> timed refresh (the owner is editing a draft); a manual reload of FallbackURL instead
 	ReceiptReloadURL         string                    // thread: the no-script reload of a submitted receipt while its refresh runs (asks the backend whether it ended)
 	ThreadComment            *threadCommentData        // thread: the composer's comment mode and the last comment's outcome (threadcomment.go); nil when commenting is not configured
+	SessionPanel             *sessionPanel             // worklist: the work session box for the items shown (worksession.go); nil when work sessions are off
+	SessionsLink             bool                      // worklist: the toolbar links the Work Sessions page
+	WorkSession              *sessionPanel             // session: the session's own page
+	WorkSessions             []sessionRow              // sessions: the Work Sessions page
 	// Add Work (addwork.go): offered on the worklist when AddWorkEnabled; the notice
 	// reports the last add, and a failed one refills the box with what was asked.
 	AddWorkEnabled bool
@@ -2120,6 +2127,11 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		}
 		data.ItemRefresh, data.RefreshingItems = rr.itemRefresh, rr.items
 		rr.setHistory(&data)
+		// The work session box covers the rows shown with no title search; session.js
+		// reads it again for the search the page applies (SessionPanel).
+		if data.SessionPanel = h.newSessionPanel(r.Context(), user, scope, "", sessionItems(res, scope, "")); data.SessionPanel != nil {
+			data.SessionsLink = true
+		}
 		if watch {
 			data.WatchRefresh, data.RefreshDone, data.Refreshing = true, done, refreshing
 			data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
@@ -2235,6 +2247,7 @@ var funcs = template.FuncMap{
 	"pctBucket":              pctBucket,
 	"axis2":                  axis2,
 	"markdown":               markdown.ToSafeHTML,
+	"sessionAgo":             sessionAgo,
 	"discussBadge":           discussBadge,
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,
