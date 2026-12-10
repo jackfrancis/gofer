@@ -46,7 +46,7 @@ func TestBoundDraft(t *testing.T) {
 		}
 	}
 	d := pinned(strings.Repeat("b", MaxDraftBodyBytes+10),
-		DraftComment{Path: "a.go", Line: 3, Body: "\n  \n    keep\n \n\n"},
+		DraftComment{Path: "a.go", Line: 3, Body: "\n  \n    keep"},
 		DraftComment{Path: "a.go", Line: 0, Body: "line zero"},
 		DraftComment{Path: "/etc/passwd", Line: 1, Body: "absolute"},
 		DraftComment{Path: "a\n.go", Line: 1, Body: "control"},
@@ -62,8 +62,8 @@ func TestBoundDraft(t *testing.T) {
 	if len(d.Body) > MaxDraftBodyBytes || len(d.Comments) != 2 {
 		t.Fatalf("body %d bytes, %d comments: %+v", len(d.Body), len(d.Comments), d.Comments)
 	}
-	// Blank lines around the text go; the first line's indentation, which makes a
-	// Markdown code block, stays.
+	// Leading blank lines go; the first line's indentation, which makes a Markdown
+	// code block, stays.
 	if c := d.Comments[0]; c.Body != "    keep" || c.Side != SideRight {
 		t.Errorf("first comment = %+v", c)
 	}

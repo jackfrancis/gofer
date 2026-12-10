@@ -466,7 +466,9 @@ and the owner sees exactly what Create sends before pressing it, rather than a f
 whose text the server would take and transform on the way out: when gofer would store
 other text than typed (`EditResult.Adjusted`), Create saves it, creates nothing, and
 lands on the saved text to check (`draft_edit=held`). Text that passes unchanged is
-what was typed, so it is sent at once. A form whose text is as stored saves nothing
+what was typed, so it is sent at once: the edit and the confirmation's claim are
+written in one store update (`worklist.EditAndClaimDraft`), so no other request ever
+sees the edited draft unclaimed. A form whose text is as stored saves nothing
 (`webui.draftUnchanged`: no store write). A Create that saved its page's edit records
 the digest the page named on its claim (`DraftReceipt.Form`, carried through
 `SettleDraft` and archive merges), so a browser's retry of that request, after a
@@ -480,9 +482,9 @@ revision never matches a receipt that records none.
   be added where the draft had none. An edit that would leave nothing to post is
   refused: unchecking leaves a part out.
 - **Bounded as drafted text is.** The edit passes `BoundDraft`: trimmed only of the
-  blank lines around it (`trimDraftText`: never the first line's indentation, which
-  makes a code block, nor the last line's trailing space, which can be data in one),
-  LF line endings, cut to its bound, and every bot-command line made inert. The approval
+  blank lines it starts with (`trimDraftText`: never the first line's indentation,
+  which makes a code block, nor anything at its end, where a fence left open makes
+  trailing blank lines and spaces part of the code), LF line endings, cut to its bound, and every bot-command line made inert. The approval
   commands still come from the checkbox alone, so a typed `/approve` cannot skip the
   revision check that guards them. When gofer stored anything other than what was
   typed, the thread says so (`draft_edit=adjusted` after Save edits, `held` after a
@@ -496,7 +498,8 @@ revision never matches a receipt that records none.
   never checks the approval again. On a landing, the selection and the save's notice
   (`draft_edit`) apply only while the query names the offered draft (turn key and
   digest), so reopening an old landing after another save shows neither. Every way
-  back to the thread from Create, its error pages' "Try again" and the result page's
+  back to the thread from Create, its error pages' "Try again" (even when its first
+  read fails) and the result page's
   "Back to the conversation" after a refusal included, carries the choices and the
   revision they name.
 - **Each edit is a new draft.** `DraftReview.Edited` counts saved edits and is part of

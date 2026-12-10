@@ -753,18 +753,64 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	posted := digest // the revision the page showed
+	// Every way back to the thread carries the page's choices, so nothing the owner
+	// left unchecked is checked again (the thread applies them only to the revision
+	// named), whatever fails, the first read included.
+	picks := postedPicks(r.PostForm)
+	back = draftThreadURL(id, draftQuery(key, digest, picks, nil))
 	if !read(digest) {
 		return
 	}
-	// Every way back to the thread carries the page's choices, so nothing the owner
-	// left unchecked is checked again (they apply only to the revision named).
-	picks := postedPicks(r.PostForm)
-	back = draftThreadURL(id, draftQuery(key, digest, picks, nil))
+	// build is the review of draft d with the choices p, and its summary and approval.
+	build := func(d *worklist.DraftReview, p *draftSelection) (rv comment.Review, summary string, approve bool) {
+		rv = comment.Review{Repo: d.Repo, Number: d.Number, Review: ghcomment.Review{Commit: d.Commit, BaseRef: d.BaseRef, Patches: map[string]string{}}}
+		for n, c := range d.Comments {
+			if !p.Comments[n] {
+				continue
+			}
+			rv.Comments = append(rv.Comments, ghcomment.ReviewComment{Path: c.Path, Line: c.Line, Side: c.Side, Body: c.Body})
+			rv.Patches[c.Path] = d.Patches[c.Path]
+		}
+		if p.Summary {
+			summary = d.Body
+		}
+		approve = d.Approve && p.Approve
+		rv.Body = worklist.ReviewBody(summary, approve)
+		if approve {
+			rv.Diff = d.Diff // GitHub must still show exactly the diff the approval is of
+		}
+		return rv, summary, approve
+	}
+	empty := func(rv comment.Review) bool { return len(rv.Comments) == 0 && rv.Body == "" }
+	// The claim and GitHub's calls run detached from the browser request, so a closed
+	// tab does not cut them short midway.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), draftReviewTimeout)
+	defer cancel()
+	claimedAt := h.now().UTC()
+	var (
+		draft   *worklist.DraftReview
+		rv      comment.Review
+		summary string
+		approve bool
+		claimed bool
+	)
 	// A form whose text is as stored (every rendered form posts its boxes) saves
 	// nothing: no store write for it. ClaimDraft still checks the digest atomically.
 	if edit, ok := draftEditForm(r.PostForm); ok && !draftUnchanged(it.Thread[i].Draft, edit) {
-		// Saved first, before the grant is checked, so a reconnect loses no edit.
-		res, err := worklist.EditDraft(r.Context(), h.store, user.ID, id, key, digest, edit)
+		// The edit is saved, and when it can be sent as it is, claimed, in one store
+		// update: no other request (a retry of this one) can see the edited draft
+		// unclaimed. It is saved even when it cannot be sent, so a reconnect or a
+		// held landing loses no edit.
+		res, stored, ok, err := worklist.EditAndClaimDraft(ctx, h.store, user.ID, id, key, digest, edit, claimedAt, func(d *worklist.DraftReview, res worklist.EditResult) (string, bool) {
+			if res.Adjusted || res.Kept == nil || !connected {
+				return "", false
+			}
+			if built, s, a := build(d, picks.across(res)); !empty(built) {
+				draft, rv, summary, approve = d, built, s, a
+				return rv.Body, true
+			}
+			return "", false
+		})
 		switch {
 		case errors.Is(err, worklist.ErrDraftConfirmed), errors.Is(err, worklist.ErrDraftNotOffered):
 			// Confirmed since the read, or saved by another request: when it was this
@@ -793,56 +839,41 @@ func (h *Handler) CreateDraftReview(w http.ResponseWriter, r *http.Request) {
 		}
 		picks = picks.across(res)
 		back = draftThreadURL(id, draftQuery(key, res.Digest, picks, nil))
-		if res.Changed {
-			digest = res.Digest
-			if !read(digest) {
-				return
-			}
+		digest = res.Digest
+		if ok {
+			it, claimed = stored, true
+		} else if res.Changed && !read(digest) {
+			return
 		}
 	}
-	if !connected {
-		http.Redirect(w, r, "/?commenting=connect", http.StatusSeeOther)
-		return
-	}
-	draft := it.Thread[i].Draft
-	rv := comment.Review{Repo: draft.Repo, Number: draft.Number, Review: ghcomment.Review{Commit: draft.Commit, BaseRef: draft.BaseRef, Patches: map[string]string{}}}
-	for n, c := range draft.Comments {
-		if !picks.Comments[n] {
-			continue
+	if !claimed {
+		if !connected {
+			http.Redirect(w, r, "/?commenting=connect", http.StatusSeeOther)
+			return
 		}
-		rv.Comments = append(rv.Comments, ghcomment.ReviewComment{Path: c.Path, Line: c.Line, Side: c.Side, Body: c.Body})
-		rv.Patches[c.Path] = draft.Patches[c.Path]
-	}
-	summary := ""
-	if picks.Summary {
-		summary = draft.Body
-	}
-	approve := draft.Approve && picks.Approve
-	rv.Body = worklist.ReviewBody(summary, approve)
-	if approve {
-		rv.Diff = draft.Diff // GitHub must still show exactly the diff the approval is of
-	}
-	if len(rv.Comments) == 0 && rv.Body == "" {
-		fail(http.StatusBadRequest, "Select at least one comment, the summary or the approval to create a pending review.")
-		return
-	}
-	// Claim the confirmation. The claim re-checks, atomically, that the draft is the
-	// one just read (same digest, still offered), so the review built above is still
-	// the stored draft's.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), draftReviewTimeout)
-	defer cancel()
-	claimedAt := h.now().UTC()
-	it, prior, err := worklist.ClaimDraft(ctx, h.store, user.ID, id, key, digest, posted, rv.Body, claimedAt)
-	switch {
-	case errors.Is(err, worklist.ErrDraftNotOffered):
-		fail(http.StatusConflict, notOffered)
-		return
-	case err != nil:
-		fail(http.StatusBadGateway, "gofer could not record this confirmation, so it created nothing. Try again in a moment.")
-		return
-	case prior != nil:
-		http.Redirect(w, r, draftReceiptURL(id, key, prior.At, true), http.StatusSeeOther)
-		return
+		draft = it.Thread[i].Draft
+		rv, summary, approve = build(draft, picks)
+		if empty(rv) {
+			fail(http.StatusBadRequest, "Select at least one comment, the summary or the approval to create a pending review.")
+			return
+		}
+		// Claim the confirmation. The claim re-checks, atomically, that the draft is
+		// the one just read (same digest, still offered), so the review built above is
+		// still the stored draft's.
+		var prior *worklist.DraftReceipt
+		var err error
+		it, prior, err = worklist.ClaimDraft(ctx, h.store, user.ID, id, key, digest, posted, rv.Body, claimedAt)
+		switch {
+		case errors.Is(err, worklist.ErrDraftNotOffered):
+			fail(http.StatusConflict, notOffered)
+			return
+		case err != nil:
+			fail(http.StatusBadGateway, "gofer could not record this confirmation, so it created nothing. Try again in a moment.")
+			return
+		case prior != nil:
+			http.Redirect(w, r, draftReceiptURL(id, key, prior.At, true), http.StatusSeeOther)
+			return
+		}
 	}
 	// settle reports whether the outcome is now recorded on the claim. It is not
 	// when the write failed (the claim stands: the thread shows the draft as possibly

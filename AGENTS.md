@@ -1655,18 +1655,20 @@ Wired on the web-tier side; they define what a runtime must respect:
   `formaction` of the same form) saves the text as the draft
   (`worklist.EditDraft`: comment bodies and the summary only, never an anchor, the pin
   or the approval; an emptied comment goes; bounded by `BoundDraft`, so a typed
-  command line is made inert, and trimmed only of the blank lines around it
-  (`trimDraftText`: the first line's indentation, a code block, and the last line's
-  trailing space, data in one, are kept); `DraftReview.Edited` counts edits and is in the digest,
+  command line is made inert, and trimmed only of the blank lines it starts with
+  (`trimDraftText`: the first line's indentation, a code block, and everything at
+  its end, where a fence left open makes blank lines and spaces data, are kept); `DraftReview.Edited` counts edits and is in the digest,
   so an older page confirms nothing; `AppendReply` clears it from a run; an edited
   draft is never `RedraftRedundant`, since drafting again is how a removed comment
   comes back; a confirmed draft is not editable; of two copies of a turn the draft of
   the confirmation `mergeReceipt` keeps wins, `mergeDraft`) and sends nothing, and
   the thread says when gofer stored other text than typed (`draft_edit=adjusted`).
   Create saves the form's text the same way first (`webui.draftEditForm`; a form
-  whose text is as stored, `webui.draftUnchanged`, costs no store write), then
-  creates from the stored draft, so confirmation still reads only the store, and
-  records on its claim the digest the page named (`DraftReceipt.Form`), so a retry
+  whose text is as stored, `webui.draftUnchanged`, costs no store write), and when
+  it can send it as saved, claims it in the same store update
+  (`worklist.EditAndClaimDraft`), so no request sees the edited draft unclaimed;
+  it then creates from the stored draft, so confirmation still reads only the
+  store, and records on its claim the digest the page named (`DraftReceipt.Form`), so a retry
   of the same request, after a lost answer or overlapping it, is shown its receipt
   (`webui.confirmedAs`; an empty `Form` matches no request), never refused; when
   gofer stored other text than typed (`EditResult.Adjusted`), or cannot map
@@ -1675,8 +1677,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   is always exactly the text the owner last saw. The owner's selection follows each
   comment across an edit (`webui.draftSelection`, re-mapped by `EditResult.Kept`;
   the summary's checkbox is always shown and kept as set), so an edit never checks
-  the approval again, and every way back from Create (its error pages' Try again
-  and the result page's way back, `draftResult.Back`, included) carries it; on a landing it and the save's notice apply only while the
+  the approval again, and every way back from Create (its error pages' Try again,
+  built before its first read, and the result page's way back, `draftResult.Back`,
+  included) carries it; on a landing it and the save's notice apply only while the
   query names the offered draft (`msg`, `digest`). While a draft is offered, even
   with a reply pending, the `<noscript>` timed refreshes are held (`HoldRefresh`)
   and a manual reload is offered. The agent reply's text keeps what was drafted.

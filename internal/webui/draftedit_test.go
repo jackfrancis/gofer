@@ -2,6 +2,7 @@ package webui
 
 import (
 	"context"
+	"errors"
 	"html"
 	"net/http"
 	"net/http/httptest"
@@ -78,7 +79,7 @@ func TestEditedDraftIsWhatIsCreated(t *testing.T) {
 	th := draftedThread(time.Now().Add(-time.Hour))
 	h, _, store := draftFixture(t, c, th)
 	old := th[3].Draft.Digest()
-	rec := postEdit(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {old}, "body-0": {"Rename x to count.\r\n"}, "body-1": {"Why remove this?"}, "summary-text": {"- Add a test, please."}, "path": {"evil"}},
+	rec := postEdit(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {old}, "body-0": {"\r\nRename x to count."}, "body-1": {"Why remove this?"}, "summary-text": {"- Add a test, please."}, "path": {"evil"}},
 		"Sec-Fetch-Site", "same-origin")
 	page := editLanding(t, h, rec, draftEditSaved)
 	stored, _, _ := store.Get(context.Background(), "github:42", draftItemID)
@@ -205,13 +206,13 @@ func TestCreateSavesInPlaceEdits(t *testing.T) {
 		t.Fatalf("reviews %+v", c.reviews)
 	}
 	rv := c.reviews[0]
-	if len(rv.Comments) != 1 || rv.Comments[0].Body != "Why remove this line?" || rv.Comments[0].Path != "b.go" || rv.Comments[0].Line != 9 || rv.Comments[0].Side != "LEFT" ||
+	if len(rv.Comments) != 1 || rv.Comments[0].Body != "Why remove this line?\n" || rv.Comments[0].Path != "b.go" || rv.Comments[0].Line != 9 || rv.Comments[0].Side != "LEFT" ||
 		rv.Body != "- Add a test, please." || rv.Diff != "" || rv.Patches["b.go"] != worklist.PatchDigest("pb") || len(rv.Patches) != 1 {
 		t.Errorf("review = %+v", rv)
 	}
 	stored, _, _ := store.Get(context.Background(), "github:42", draftItemID)
 	d := stored.Thread[3].Draft
-	if len(d.Comments) != 2 || d.Comments[0].Body != "Why remove this line?" || d.Edited != 1 || stored.Thread[3].DraftReceipt == nil || stored.Thread[3].DraftReceipt.Body != "- Add a test, please." {
+	if len(d.Comments) != 2 || d.Comments[0].Body != "Why remove this line?\n" || d.Edited != 1 || stored.Thread[3].DraftReceipt == nil || stored.Thread[3].DraftReceipt.Body != "- Add a test, please." {
 		t.Errorf("stored draft %+v, receipt %+v", d, stored.Thread[3].DraftReceipt)
 	}
 }
@@ -363,16 +364,17 @@ func TestRetriedEditedCreateGetsItsReceipt(t *testing.T) {
 	}
 }
 
-// A comment whose first line is indented four spaces is a Markdown code block:
-// Create keeps the indentation, so what is sent is what was typed.
+// Code is sent as typed: a first line indented four spaces (a Markdown code block)
+// keeps its indentation, and a fence left open keeps its trailing blank lines.
 func TestCreateKeepsIndentedCode(t *testing.T) {
 	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true}}
 	th := draftedThread(time.Now().Add(-time.Hour))
 	h, _, _ := draftFixture(t, c, th)
-	form := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "sel": {"1"}, "c": {"0"},
-		"body-0": {"    x := count()\r\n    return x\r\n"}, "body-1": {"Why remove this?"}, "summary-text": {"- Add a test."}}
+	// The second ends in a fence left open, so its blank lines are records too.
+	form := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "sel": {"1"}, "c": {"0", "1"},
+		"body-0": {"    x := count()\r\n    return x\r\n"}, "body-1": {"```csv\r\na,b\r\n\r\n\r\n"}, "summary-text": {"- Add a test."}}
 	toThread(t, h, postCreate(h, form, "Sec-Fetch-Site", "same-origin"), false)
-	if len(c.reviews) != 1 || len(c.reviews[0].Comments) != 1 || c.reviews[0].Comments[0].Body != "    x := count()\n    return x" {
+	if len(c.reviews) != 1 || len(c.reviews[0].Comments) != 2 || c.reviews[0].Comments[0].Body != "    x := count()\n    return x\n" || c.reviews[0].Comments[1].Body != "```csv\na,b\n\n\n" {
 		t.Fatalf("reviews %+v", c.reviews)
 	}
 }
@@ -488,5 +490,85 @@ func TestCreateNamingNoRevisionIsNoRetry(t *testing.T) {
 	toThread(t, h, postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "c": {"0"}}, "Sec-Fetch-Site", "same-origin"), false)
 	if rec := postCreate(h, url.Values{"id": {draftItemID}, "msg": {"a"}, "c": {"0"}}, "Sec-Fetch-Site", "same-origin"); rec.Code != http.StatusConflict {
 		t.Errorf("no digest: status %d, Location %q", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+// afterUpdate is a store whose next Update, once armed, runs then after it commits:
+// what lands between a request's first write and the rest of it.
+type afterUpdate struct {
+	worklist.Store
+	then func()
+}
+
+func (s *afterUpdate) Update(ctx context.Context, owner string, fn func([]worklist.WorkItem) ([]worklist.WorkItem, error)) error {
+	err := s.Store.Update(ctx, owner, fn)
+	if f := s.then; f != nil {
+		s.then = nil
+		f()
+	}
+	return err
+}
+
+// An edited Create saves the edit and claims it in one write: a retry arriving right
+// after that write, before GitHub answers, is shown the receipt, never told that
+// nothing was created while the first goes on to create the review.
+func TestRetryAfterTheEditIsSavedGetsTheReceipt(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true, URL: "https://github.com/o/r/pull/1#pullrequestreview-9"}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	h, _, mem := draftFixture(t, c, th)
+	store := &afterUpdate{Store: mem}
+	h.store = store
+	form := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "sel": {"1"}, "c": {"0"}, "summary": {"1"},
+		"body-0": {"Rename x to count."}, "body-1": {"Why remove this?"}, "summary-text": {"- Add a test."}}
+	var second *httptest.ResponseRecorder
+	store.then = func() { second = postCreate(h, form, "Sec-Fetch-Site", "same-origin") }
+	first := postCreate(h, form, "Sec-Fetch-Site", "same-origin")
+	if second == nil {
+		t.Fatal("the retry never ran")
+	}
+	if loc := second.Header().Get("Location"); second.Code != http.StatusSeeOther || !strings.Contains(loc, "replay=1") {
+		t.Fatalf("the retry: status %d, Location %q\n%s", second.Code, loc, second.Body.String())
+	}
+	toThread(t, h, first, false)
+	if len(c.reviews) != 1 {
+		t.Fatalf("%d reviews created", len(c.reviews))
+	}
+}
+
+// failingFirstGet is a store whose first Get fails, as a transient read error would.
+type failingFirstGet struct {
+	worklist.Store
+	failed bool
+}
+
+func (s *failingFirstGet) Get(ctx context.Context, owner, id string) (worklist.WorkItem, bool, error) {
+	if !s.failed {
+		s.failed = true
+		return worklist.WorkItem{}, false, errors.New("store unavailable")
+	}
+	return s.Store.Get(ctx, owner, id)
+}
+
+// When Create cannot read the item at all, its "Try again" still carries the page's
+// choices: an approval left out stays out.
+func TestCreateReadFailureKeepsTheChoices(t *testing.T) {
+	c := &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}, result: comment.ReviewResult{Created: true}}
+	th := draftedThread(time.Now().Add(-time.Hour))
+	th[3].Draft.Approve, th[3].Draft.Diff = true, draftDiff
+	h, _, mem := draftFixture(t, c, th)
+	h.store = &failingFirstGet{Store: mem}
+	form := url.Values{"id": {draftItemID}, "msg": {"a"}, "digest": {th[3].Draft.Digest()}, "sel": {"1"}, "c": {"0", "1"}, "summary": {"1"},
+		"body-0": {"Rename x."}, "body-1": {"Why remove this?"}, "summary-text": {"- Add a test."}}
+	rec := postCreate(h, form, "Sec-Fetch-Site", "same-origin")
+	body := rec.Body.String()
+	i := strings.Index(body, `href="/items/thread?`)
+	if rec.Code != http.StatusBadGateway || i < 0 || len(c.reviews) != 0 {
+		t.Fatalf("status %d, reviews %d:\n%s", rec.Code, len(c.reviews), body)
+	}
+	link := html.UnescapeString(body[i+len(`href="`) : i+strings.Index(body[i:], `">Try again`)])
+	target, _, _ := strings.Cut(link, "#")
+	page := getThread(h, target).Body.String()
+	if !strings.Contains(page, `name="c" value="1" checked`) || strings.Contains(page, `name="approve" value="1" checked`) {
+		t.Errorf("Try again (%s) checked the approval again", link)
 	}
 }

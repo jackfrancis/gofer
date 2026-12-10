@@ -415,17 +415,14 @@ func boundDraftText(s string, max int) string {
 	return cutText(NeutralizeCommands(trimDraftText(s)), max)
 }
 
-// trimDraftText drops the blank lines around a draft text, which mean nothing in
-// Markdown. The rest of the first and last lines is kept: four spaces of
-// indentation make a code block, and the trailing tab of a TSV example in one is
-// data. A text of space alone is empty. Its line endings are left as they are.
+// trimDraftText drops the blank lines a draft text starts with, which mean nothing
+// in Markdown. Everything after them is kept: four spaces of indentation make a code
+// block, and a fence left open runs to the end of the text, its trailing blank lines
+// and spaces included (an example's empty last records or fields). A text of space
+// alone is empty. Its line endings are left as they are.
 func trimDraftText(s string) string {
-	body := strings.TrimRightFunc(s, unicode.IsSpace)
-	if body == "" {
+	if strings.TrimSpace(s) == "" {
 		return ""
-	}
-	if tail := s[len(body):]; strings.ContainsAny(tail, "\r\n") {
-		s = body + tail[:strings.IndexAny(tail, "\r\n")]
 	}
 	lead := s[:len(s)-len(strings.TrimLeftFunc(s, unicode.IsSpace))]
 	if i := strings.LastIndexAny(lead, "\r\n"); i >= 0 {
@@ -863,9 +860,21 @@ type EditResult struct {
 // DraftReview.Approve alone. ErrDraftNotOffered, ErrDraftConfirmed or
 // ErrDraftEditEmpty when it cannot be saved; an edit that changes nothing writes
 // nothing.
-func EditDraft(ctx context.Context, store Store, ownerID, itemID, key, digest string, edit DraftEdit) (res EditResult, err error) {
+func EditDraft(ctx context.Context, store Store, ownerID, itemID, key, digest string, edit DraftEdit) (EditResult, error) {
+	res, _, _, err := EditAndClaimDraft(ctx, store, ownerID, itemID, key, digest, edit, time.Time{}, nil)
+	return res, err
+}
+
+// EditAndClaimDraft saves edit as EditDraft does and, in the same Store.Update,
+// claims the draft as edited as ClaimDraft does, when claim (called with that draft
+// and the edit's result) returns the review body about to be sent and true. The
+// claim's Form records digest, the revision the confirming page named, when the edit
+// changed it. One update, so no request can see the edited draft unclaimed: a retry
+// of the confirmation, overlapping it, finds the receipt. It returns the item as
+// stored when claimed; a nil claim, or one returning false, only saves the edit.
+func EditAndClaimDraft(ctx context.Context, store Store, ownerID, itemID, key, digest string, edit DraftEdit, at time.Time, claim func(*DraftReview, EditResult) (string, bool)) (res EditResult, item WorkItem, claimed bool, err error) {
 	err = store.Update(ctx, ownerID, func(current []WorkItem) ([]WorkItem, error) {
-		res = EditResult{}
+		res, item, claimed = EditResult{}, WorkItem{}, false
 		for n := range current {
 			if current[n].ID != itemID {
 				continue
@@ -881,58 +890,85 @@ func EditDraft(ctx context.Context, store Store, ownerID, itemID, key, digest st
 				return nil, ErrDraftConfirmed
 			}
 			d := current[n].Thread[i].Draft
-			next := *d
-			next.Comments = slices.Clone(d.Comments)
-			next.Patches = nil // BoundDraft keeps the digests of the files still commented
-			if len(d.Patches) > 0 {
-				next.Patches = make(map[string]string, len(d.Patches))
-				for p, v := range d.Patches {
-					next.Patches[p] = v
-				}
+			bounded, r, err := editedDraft(d, edit)
+			if err != nil {
+				return nil, err
 			}
-			typed := func(s string) string { // what the owner typed, but for what means nothing in Markdown (line endings, trimDraftText)
-				return trimDraftText(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"))
-			}
-			for j, body := range edit.Comments {
-				if j < 0 || j >= len(next.Comments) {
-					continue
-				}
-				next.Comments[j].Body = body
-				res.Adjusted = res.Adjusted || boundDraftText(body, MaxDraftCommentBytes) != typed(body)
-			}
-			if edit.Summary != nil {
-				next.Body = *edit.Summary
-				res.Adjusted = res.Adjusted || boundDraftText(next.Body, MaxDraftBodyBytes) != typed(next.Body)
-			}
-			bounded := BoundDraft(&next)
-			if bounded == nil {
-				return nil, ErrDraftEditEmpty
-			}
-			res.HadSummary = d.Body != ""
-			res.Kept = []int{} // non-nil: nil means the positions are unknown
-			for j, c := range next.Comments {
-				if strings.TrimSpace(c.Body) != "" { // as BoundDraft drops an emptied comment; a stored one is otherwise valid
-					res.Kept = append(res.Kept, j)
-				}
-			}
-			if len(res.Kept) != len(bounded.Comments) {
-				res.Kept = nil // not expected; the caller then knows no positions
-			}
+			res = r
+			write := false
 			if bounded.Digest() == d.Digest() {
-				res.Digest = digest
+				res.Digest, bounded = digest, d
+			} else {
+				bounded.Edited = d.Edited + 1
+				current[n].Thread[i].Draft = bounded
+				res.Digest, res.Changed, write = bounded.Digest(), true, true
+			}
+			if claim != nil {
+				if body, ok := claim(bounded, res); ok {
+					form := digest
+					if form == res.Digest {
+						form = ""
+					}
+					current[n].Thread[i].DraftReceipt = &DraftReceipt{State: DraftCreating, Body: body, At: at, Form: form}
+					item, claimed, write = current[n], true, true
+				}
+			}
+			if !write {
 				return nil, nil
 			}
-			bounded.Edited = d.Edited + 1
-			current[n].Thread[i].Draft = bounded
-			res.Digest, res.Changed = bounded.Digest(), true
 			return current[n : n+1], nil
 		}
 		return nil, ErrDraftNotOffered
 	})
 	if err != nil {
-		return EditResult{}, err
+		return EditResult{}, WorkItem{}, false, err
 	}
-	return res, nil
+	return res, item, claimed, nil
+}
+
+// editedDraft is draft d with edit applied and bounded (BoundDraft), and what the
+// edit did but for its digest (EditResult: Adjusted, Kept, HadSummary).
+// ErrDraftEditEmpty when nothing would be left to post.
+func editedDraft(d *DraftReview, edit DraftEdit) (*DraftReview, EditResult, error) {
+	var res EditResult
+	next := *d
+	next.Comments = slices.Clone(d.Comments)
+	next.Patches = nil // BoundDraft keeps the digests of the files still commented
+	if len(d.Patches) > 0 {
+		next.Patches = make(map[string]string, len(d.Patches))
+		for p, v := range d.Patches {
+			next.Patches[p] = v
+		}
+	}
+	typed := func(s string) string { // what the owner typed, but for what means nothing in Markdown (line endings, trimDraftText)
+		return trimDraftText(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"))
+	}
+	for j, body := range edit.Comments {
+		if j < 0 || j >= len(next.Comments) {
+			continue
+		}
+		next.Comments[j].Body = body
+		res.Adjusted = res.Adjusted || boundDraftText(body, MaxDraftCommentBytes) != typed(body)
+	}
+	if edit.Summary != nil {
+		next.Body = *edit.Summary
+		res.Adjusted = res.Adjusted || boundDraftText(next.Body, MaxDraftBodyBytes) != typed(next.Body)
+	}
+	bounded := BoundDraft(&next)
+	if bounded == nil {
+		return nil, EditResult{}, ErrDraftEditEmpty
+	}
+	res.HadSummary = d.Body != ""
+	res.Kept = []int{} // non-nil: nil means the positions are unknown
+	for j, c := range next.Comments {
+		if strings.TrimSpace(c.Body) != "" { // as BoundDraft drops an emptied comment; a stored one is otherwise valid
+			res.Kept = append(res.Kept, j)
+		}
+	}
+	if len(res.Kept) != len(bounded.Comments) {
+		res.Kept = nil // not expected; the caller then knows no positions
+	}
+	return bounded, res, nil
 }
 
 // SettleDraft records what happened to a claim ClaimDraft made at claimedAt:
