@@ -16,12 +16,16 @@
 // row of the radar carries.
 //
 // A Hide or Unhide pressed from the keyboard (a click with no pointer, detail 0)
-// also moves focus, without scrolling, to where the user can go on: the button they
-// pressed, when its own row is still there (by the row's id, so an attached copy's
-// button, never its parent's); else the same button in the row that took its place;
-// else a title link (the parent's, after an attached copy's item was hidden; the
-// item's own in its new section), never a button that would act on another item or
-// undo the action.
+// also moves focus, without scrolling, to where the user can go on, never to a
+// button that would undo the action or do the opposite to another item:
+//   - the button they pressed, when its row is still there (the item's own row, or
+//     an attached copy by its id, never its parent's button);
+//   - after an attached copy's item was hidden, the title of the reference next to
+//     it (after, else before), else the parent's title;
+//   - the same button in the row that took its place, when that row is in the same
+//     section (a Hide's next row a Hide, an Unhide's an Unhide); its title when it
+//     is in the other section (the last ranked row's next is the first hidden one);
+//   - else the item's own title in its new section.
 //
 // The place is tied to its submission: the script puts a one-time token on the
 // form ("place"), the server names it in the redirect and in the error page's
@@ -70,7 +74,30 @@
     return el && shown(el) ? el : null;
   }
   function hideButton(el) {
-    return el.querySelector('form[action="/items/hide"] button');
+    return el ? el.querySelector('form[action="/items/hide"] button') : null;
+  }
+  function title(el) {
+    return el ? el.querySelector(".zz-title a") : null;
+  }
+  // ownRow is a unit's item row: a hidden row is one; a group's comes first.
+  function ownRow(unit) {
+    return unit.classList.contains("zz-item") ? unit : unit.querySelector(".zz-item");
+  }
+  // section names a unit key's section, "group" (ranked or waiting: Hide) or
+  // "hidden" (Unhide).
+  function section(key) {
+    return key.slice(0, key.indexOf("-"));
+  }
+  // sibling is the id of the attached row next to row in its list (dir +1 after,
+  // -1 before), or "".
+  function sibling(row, dir) {
+    for (var el = dir > 0 ? row.nextElementSibling : row.previousElementSibling; el;
+      el = dir > 0 ? el.nextElementSibling : el.previousElementSibling) {
+      if (el.classList.contains("zz-item--attached") && el.getAttribute("id")) {
+        return el.getAttribute("id");
+      }
+    }
+    return "";
   }
   function token() {
     var b = new Uint8Array(8);
@@ -85,8 +112,10 @@
   }
 
   // place is where to keep the page for a post from form, or null: the row pressed
-  // (row, by its id), the item's own top-level row (source) and the row that takes
-  // its place (key), with the screen position each should have, and the item's ID.
+  // (row, by its id; attached, for a reference's copy, with the ids of the copies
+  // after and before it), the item's own top-level row (source) and the row that
+  // takes its place (key), with the screen position each should have, and the
+  // item's ID.
   function place(form) {
     var row = form.closest(".zz-item");
     var unit = row && row.closest(".zz-group, .zz-item--hidden");
@@ -95,9 +124,13 @@
     }
     var idField = form.querySelector('input[name="id"]');
     var p = { row: row.getAttribute("id") || "", item: idField ? idField.value : "",
-      source: unit.getAttribute("data-key"), sourceTop: unit.getBoundingClientRect().top, key: "", top: 0 };
+      source: unit.getAttribute("data-key"), sourceTop: unit.getBoundingClientRect().top, key: "", top: 0,
+      attached: false, after: "", before: "" };
     if (row.classList.contains("zz-item--attached")) {
       // A referenced item is hidden: the group holding this copy stays.
+      p.attached = true;
+      p.after = sibling(row, 1);
+      p.before = sibling(row, -1);
       p.key = p.source;
       p.top = p.sourceTop;
       return p;
@@ -133,6 +166,7 @@
     try {
       window.sessionStorage.setItem(KEY, JSON.stringify({ u: account, place: t, row: p.row || "", item: p.item || "",
         source: p.source || "", sourceTop: p.sourceTop || 0, key: p.key || "", top: p.top || 0,
+        attached: !!p.attached, after: p.after || "", before: p.before || "",
         y: window.scrollY, keyboard: kb }));
       pending = true;
     } catch (err) {
@@ -191,18 +225,25 @@
   function target() {
     var src = find(saved.source);
     if (src) {
-      // Nothing was hidden (the row pressed is still here), or an attached copy's
-      // item was, and its parent's title is where to go on, not its Hide.
+      if (!saved.attached) {
+        // Nothing was done: the item's own row is still here (a hidden row has no
+        // id, so it is its unit's).
+        return { el: src, top: saved.sourceTop, focus: hideButton(ownRow(src)) };
+      }
+      // An attached copy: its own button if it is still here (nothing was hidden),
+      // else the reference that moved into its place, near where the user was.
       var pressed = byId(saved.row);
-      return { el: src, top: saved.sourceTop, focus: pressed ? hideButton(pressed) : src.querySelector(".zz-title a") };
+      return { el: src, top: saved.sourceTop,
+        focus: pressed ? hideButton(pressed) : title(byId(saved.after) || byId(saved.before) || src) };
     }
     var next = find(saved.key);
     if (next) {
-      return { el: next, top: saved.top, focus: hideButton(next) };
+      var same = section(saved.key) === section(saved.source);
+      return { el: next, top: saved.top, focus: same ? hideButton(ownRow(next)) : title(next) };
     }
     var moved = saved.item ? find("hidden-" + saved.item) || find("group-" + saved.item) : null;
     if (moved) {
-      return { el: moved, top: saved.sourceTop, focus: moved.querySelector(".zz-title a") };
+      return { el: moved, top: saved.sourceTop, focus: title(moved) };
     }
     return null;
   }
