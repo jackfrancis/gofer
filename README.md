@@ -404,15 +404,24 @@ afterwards. When upgrading an install made before this:
        kubectl --kubeconfig <file> get ns gofer-runtime -o jsonpath='{.metadata.labels.agents\.x-k8s\.io/runtime-egress}{"\n"}'
        ```
 
-    2. List what the old namespace holds beyond AEI's own (the policies
+    2. List everything the old namespace holds beyond AEI's own (the policies
        `aei-default-deny-ingress` and `aei-runtime-egress`, the `default`
-       ServiceAccount, the `kube-root-ca.crt` ConfigMap): pull secrets, a
-       ServiceAccount the class names, its RBAC, your own policies. And find what
-       selects it by name elsewhere (a NetworkPolicy admitting gofer's runs, say):
+       ServiceAccount, the `kube-root-ca.crt` ConfigMap), every namespaced kind
+       included, so a policy engine's own (a `CiliumNetworkPolicy`, a Calico
+       `NetworkPolicy`) is not missed: pull secrets, a ServiceAccount the class
+       names, its RBAC, egress restrictions. Then find what selects it from
+       elsewhere, by name or by its labels: a NetworkPolicy admitting gofer's runs,
+       and the policy engine's cluster-wide policies (Cilium's
+       `CiliumClusterwideNetworkPolicy`, Calico's `GlobalNetworkPolicy`), which a new
+       namespace with another name and other labels may fall outside of.
 
        ```sh
-       kubectl --kubeconfig <file> -n gofer-runtime get networkpolicy,serviceaccount,role,rolebinding,secret,configmap
+       kubectl --kubeconfig <file> api-resources --verbs=list --namespaced -o name |
+         xargs -n1 kubectl --kubeconfig <file> get -n gofer-runtime --ignore-not-found --show-kind
        kubectl --kubeconfig <file> get networkpolicy -A -o yaml | grep -n 'gofer-runtime'
+       kubectl --kubeconfig <file> api-resources -o name | grep -i -E 'clusterwidenetworkpolic|globalnetworkpolic'
+       # for each kind that lists, check its selectors against gofer-runtime's name and labels:
+       kubectl --kubeconfig <file> get <kind> -o yaml
        ```
 
     3. Stage the new namespace, unless all three hold: it does not exist yet, the
@@ -441,9 +450,16 @@ afterwards. When upgrading an install made before this:
        ```
 
     4. Recreate in it what step 2 found, before the first run there needs it, and
-       wherever something selects `gofer-runtime` by name, add the new name by its
-       exact name beside the old one. AEI's `make preflight` warns for the old
-       namespace.
+       wherever something selects `gofer-runtime`, by name or by labels, make it
+       select the new namespace too (by its exact name: every template of the same
+       app gives a namespace with the same AEI labels). AEI's `make preflight` warns
+       for the old namespace.
+    5. Before gofer dispatches again, check that the new namespace has the
+       restrictions the old one had: list its policies as in step 2, and from a pod
+       there, confirm that what was blocked still is: on IPv4,
+       `http://169.254.169.254/` (the cloud instance metadata endpoint) and any
+       destination your policies deny should time out; on a dual-stack AWS or GCP
+       cluster, check the IPv6 metadata endpoints too.
 
     Once no run is left in `gofer-runtime`, check that it holds nothing else and
     delete it. AEI's README, "Upgrading from an AEI that named these

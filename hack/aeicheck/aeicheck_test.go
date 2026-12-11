@@ -729,3 +729,44 @@ func TestDevUpLoadsNoImageUntilTheChecksPass(t *testing.T) {
 		t.Errorf("dev-up wrote to the cluster although aei-check failed:\n%s", strings.Join(w, "\n"))
 	}
 }
+
+// make resolves the context once, when it starts, and every kubectl call of the run
+// uses it, the checks' and the deploy-apply sub-make's writes alike: a context switch
+// while the deploy runs (the fake's current context answers east, then west) cannot
+// check one cluster and write to another. KUBE_CONTEXT given empty also stays in make's
+// recursive flags, so the sub-makes must be handed the pinned context explicitly.
+func TestDeployPinsOneContext(t *testing.T) {
+	files := map[string]string{"contexts": "east\n" + strings.Repeat("west\n", 20)}
+	r := runWith(t, "ok", files, []string{"MOCK_SLOW=1"}, "KUBE_CONTEXT=", "-j4", "deploy")
+	if r.err != nil {
+		t.Fatalf("deploy: %v\n%s", r.err, r.output)
+	}
+	if !strings.Contains(r.output, "cluster: context 'east'") {
+		t.Errorf("deploy did not report the pinned context:\n%s", r.output)
+	}
+	if len(r.writes()) == 0 {
+		t.Fatalf("deploy wrote nothing:\n%s", strings.Join(r.calls, "\n"))
+	}
+	for _, c := range r.calls {
+		if strings.HasSuffix(c, "config current-context") {
+			continue // the one read that resolves it
+		}
+		if !strings.Contains(c, "--context east") {
+			t.Errorf("a kubectl call did not use the pinned context: %q", c)
+		}
+	}
+}
+
+// A current context read from the kubeconfig reaches every recipe's shell, so make
+// refuses one that is not a plain name before any recipe runs: the run stops after
+// the one read that resolves it.
+func TestDeployRefusesAnUnsafeCurrentContext(t *testing.T) {
+	files := map[string]string{"contexts": "east;touch pwned\n"}
+	r := runWith(t, "ok", files, nil, "KUBE_CONTEXT=", "deploy")
+	checkOutput(t, r, false, []string{"current context is not a plain name", "KUBE_CONTEXT=<context>"}, nil)
+	for _, c := range r.calls {
+		if !strings.HasSuffix(c, "config current-context") {
+			t.Errorf("make ran kubectl after refusing the context: %q", c)
+		}
+	}
+}
