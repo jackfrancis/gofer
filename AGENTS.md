@@ -1949,8 +1949,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   reads it again (`GET /sessions/panel`) when what the page shows changes (the search,
   a swap: the box is a `data-swap-keep` island, so the filters come from the radar's
   `[data-session-scope]` outside it) and while a reply is pending, never over typed
-  text, and never loses it (text no composer can take is shown unsent). Each radar
-  row carries `data-member` (`worksession.Token`), and every read and send names the
+  text, and never loses it (text no composer can take is shown unsent; a new render
+  takes the text and the Model and Effort choices as they are when it lands, and only
+  the latest read's answer is used). Each item's own radar row (never its group,
+  which a swap updates around a held row) carries `data-member` (`worksession.Token`)
+  and `data-member-title`, and every read and send names the
   rows shown (`shown`) and the account the page was rendered for (`account`): rows
   that are not the items gofer selects now (`TokensAgree`) get no composer ("behind")
   and a refused send (text offered back); another account's form or read does
@@ -1961,13 +1964,15 @@ Wired on the web-tier side; they define what a runtime must respect:
   window and one summary per member, `worksession.ReadBriefs`, at most
   `MaxBriefBytes` each, written by the web tier with research left out, since no
   thread is there to check its turns visible; a member gone or replaced at its path
-  is unavailable, never looked up) and answering `POST /agent/session/reply` (once per
+  is unavailable, never looked up; the whole read bounded as encoded by
+  `worksession.NewRead`, within `MaxReadBytes`) and answering `POST /agent/session/reply` (once per
   turn, `Session.ApplyReply`); the model (`llm.Converser.SessionReply`) gets those
   summaries and the read-only GitHub tools. Sessions write no item, score or
-  research, and Reset Conversations leaves them. At most `MaxSessions` per owner: the
-  least recently active go only after a new session's first turn was dispatched
-  (`Store.Evict`); a session with no turn is removed (a refused first send leaves
-  nothing). In `work_sessions` (migration 5) or in memory without `DATA_DIR`. The Work
+  research, and Reset Conversations leaves them. At most `MaxSessions` per owner: a
+  first send's session is provisional until its dispatch is known not refused, then
+  confirmed, and the least recently active confirmed sessions go (`Store.Evict`,
+  `Evictable`, which never counts or drops a provisional one); a session with no turn
+  is removed (a refused first send leaves nothing). In `work_sessions` (migration 5) or in memory without `DATA_DIR`. The Work
   Sessions page (`/sessions`, beside Reset Conversations) lists them;
   `/sessions/view` continues one, says when the radar shows other items for its
   filters, and offers Retry, to the model the turn was sent to (`Session.Choices`).

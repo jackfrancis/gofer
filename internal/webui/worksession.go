@@ -463,6 +463,7 @@ func (h *Handler) SessionPost(w http.ResponseWriter, r *http.Request) {
 				return false, nil
 			}
 			*s = *fresh
+			s.Provisional = true // until the dispatch below is known not refused
 		}
 		if err := s.AppendUser(msg, worksession.Choice{Endpoint: opt.Endpoint, Model: opt.Model}); err != nil {
 			full = true
@@ -501,9 +502,18 @@ func (h *Handler) SessionPost(w http.ResponseWriter, r *http.Request) {
 	} else if err != nil {
 		slog.WarnContext(r.Context(), "work session turn dispatch uncertain", "user", user.ID, "session", id, "err", err)
 	}
-	// The run may have started: now the oldest sessions past the bound go.
+	// The run may have started: the session counts now, and the oldest confirmed
+	// sessions past the bound go. Another send's provisional session is neither
+	// counted nor dropped, so a send refused after this one never leaves fewer.
 	if fresh != nil {
-		if err := store.Evict(r.Context(), user.ID); err != nil {
+		if err := store.Update(r.Context(), user.ID, id, func(s *worksession.Session, exists bool) (bool, error) {
+			changed := exists && s.Provisional
+			s.Provisional = false
+			return changed, nil
+		}); err != nil {
+			slog.WarnContext(r.Context(), "work session not confirmed", "user", user.ID, "session", id, "err", err)
+		}
+		if err := store.Evict(r.Context(), user.ID, h.now()); err != nil {
 			slog.WarnContext(r.Context(), "old work sessions not dropped", "user", user.ID, "err", err)
 		}
 	}

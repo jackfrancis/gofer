@@ -264,8 +264,12 @@ func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario
 		if sc.sessions {
 			pipe = browserSessionPipe{base}
 		}
+		var opts []ModelOption // a work session's composer offers two models and Effort
+		if sc.sessions {
+			opts = []ModelOption{{Value: "c|m1", Label: "m1", Endpoint: "https://e", Model: "m1", Effort: true}, {Value: "c|m2", Label: "m2", Endpoint: "https://e", Model: "m2", Effort: true}}
+		}
 		h := New(fakeSessions{&session.User{ID: user, Provider: "github", Login: "octocat"}}, store,
-			pipe, reconnectProviders{}, true, nil)
+			pipe, reconnectProviders{}, true, opts)
 		if sc.sessions {
 			h.UseWorkSessions(worksession.NewMemoryStore())
 		}
@@ -580,6 +584,12 @@ func TestRadarSwapInBrowser(t *testing.T) {
 		}
 		return out
 	}
+	// One path, two GitHub items: the original, and another item GitHub put at its
+	// repository and number (the same row ID, another issue ID).
+	heldOriginal := pr("o/b", 77, "Original at 77", 0.95, "bug")
+	heldOriginal.GitHub.IssueID = 7701
+	heldReplacement := pr("o/b", 77, "Replacement at 77", 0.95, "bug")
+	heldReplacement.GitHub.IssueID = 7702
 	without := func(items []worklist.WorkItem, id string) []worklist.WorkItem {
 		var out []worklist.WorkItem
 		for _, it := range items {
@@ -671,7 +681,7 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			var box = T.q("[data-session-box]");
 			var matching = function () {
 				var q = T.q("[data-search-input]").value.trim().toLowerCase();
-				return T.all("[data-member]").filter(function (el) { return !box.contains(el) && (!q || el.getAttribute("data-search-title").toLowerCase().indexOf(q) >= 0); }).length;
+				return T.all("[data-member]").filter(function (el) { return !box.contains(el) && (!q || el.getAttribute("data-member-title").toLowerCase().indexOf(q) >= 0); }).length;
 			};
 			var about = function () { var m = box.textContent.match(/about the (\d+) items?/); return m ? +m[1] : -1; };
 			var broken = false, sawBehind = false;
@@ -720,6 +730,53 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			var back = T.q("[data-session-box] textarea[name=content]");
 			T.expect("once a box can take it, the text goes back into the composer", !!back && back.value === "keep me" && !T.q("[data-session-unsent]"));
 			T.expect("nothing was sent and the page stayed", T.same());`,
+	}, {
+		name:     "a held row of an item replaced at its path keeps the work session box from offering the replacement",
+		sessions: true,
+		before:   browserPage{items: many("gen1", heldOriginal)},
+		after:    browserPage{items: many("gen2", heldReplacement)},
+		js: `
+			var cb = T.box("o/b", 77); cb.click(); // checked: the swap keeps its row whole
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			await T.wait(2500);
+			T.expect("the held row still shows the original item", T.title("o/b", 77) === "Original at 77");
+			var p = T.q("[data-session-panel]");
+			T.expect("the box offers no session while the page shows the original", p.getAttribute("data-state") === "behind" && !T.q("[data-session-box] textarea[name=content]"));
+			T.box("o/b", 77).click(); // let go
+			T.expect("letting go catches up", await T.swapped(8000));
+			await T.wait(2500);
+			T.expect("then the box offers a session about the replacement the page shows", T.title("o/b", 77) === "Replacement at 77" && !!T.q("[data-session-box] textarea[name=content]"));
+			T.expect("without reloading", T.same());`,
+	}, {
+		name:     "an edit made while the work session box is read again is kept",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "first";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // the box is read for the search first
+			ta.value = "first, amended"; // typed while that read is out
+			await T.wait(1500);
+			var now = T.q("[data-session-box] textarea[name=content]");
+			T.expect("the new box is about the search", T.q("[data-session-box]").textContent.indexOf("about the 6 items") >= 0);
+			T.expect("it holds the text as it was when the read landed", !!now && now.value === "first, amended");
+			T.expect("nothing was sent", T.same());`,
+	}, {
+		name:     "the work session box keeps the chosen model and effort through a refresh",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen2")},
+		js: `
+			var pick = function (name) { return T.q('[data-session-box] form[data-session-form] select[name="' + name + '"]'); };
+			pick("choice").value = "c|m2"; pick("effort").value = "max";
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			await T.wait(2500);
+			T.expect("the box was read again", T.q("[data-session-box]").textContent.indexOf("about the 14 items") >= 0);
+			T.expect("it keeps the chosen model and effort", pick("choice").value === "c|m2" && pick("effort").value === "max");`,
 	}, {
 		name:   "a focused bulk button keeps its action",
 		before: browserPage{items: []worklist.WorkItem{unreviewed, pr("o/b", 90, "Threaded", 0.2)}},

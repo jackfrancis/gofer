@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackfrancis/gofer/internal/worksession"
 )
@@ -124,13 +125,44 @@ func commitSession(tx *sql.Tx) error {
 	return nil
 }
 
-// Evict implements worksession.Store: past MaxSessions, the least recently active go.
-func (s *WorkSessionStore) Evict(ctx context.Context, ownerID string) error {
-	if _, err := s.db.sql.ExecContext(ctx, `
-		DELETE FROM work_sessions WHERE owner_id = ? AND id IN (
-			SELECT id FROM work_sessions WHERE owner_id = ?
-			ORDER BY updated_at DESC, id LIMIT -1 OFFSET ?)`,
-		ownerID, ownerID, worksession.MaxSessions); err != nil {
+// Evict implements worksession.Store: past MaxSessions, the least recently active
+// confirmed sessions go (worksession.Evictable), in one transaction.
+func (s *WorkSessionStore) Evict(ctx context.Context, ownerID string, now time.Time) error {
+	tx, err := s.db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: trim work sessions: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	rows, err := tx.QueryContext(ctx, `SELECT summary FROM work_sessions WHERE owner_id = ?`, ownerID)
+	if err != nil {
+		return fmt.Errorf("storage: trim work sessions: %w", err)
+	}
+	var sums []worksession.Summary
+	for rows.Next() {
+		var doc []byte
+		if err := rows.Scan(&doc); err != nil {
+			rows.Close()
+			return fmt.Errorf("storage: trim work sessions: %w", err)
+		}
+		var sum worksession.Summary
+		if err := json.Unmarshal(doc, &sum); err != nil {
+			rows.Close()
+			return fmt.Errorf("storage: decode work session summary: %w", err)
+		}
+		sums = append(sums, sum)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("storage: trim work sessions: %w", err)
+	}
+	if len(sums) <= worksession.MaxSessions {
+		return nil
+	}
+	for _, id := range worksession.Evictable(sums, now) {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM work_sessions WHERE owner_id = ? AND id = ?`, ownerID, id); err != nil {
+			return fmt.Errorf("storage: trim work sessions: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("storage: trim work sessions: %w", err)
 	}
 	return nil

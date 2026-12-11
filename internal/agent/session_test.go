@@ -69,16 +69,19 @@ func TestRunSessionThroughPlane(t *testing.T) {
 	if conv.calls != 1 || conv.gotUser != "which first?" || len(conv.gotHistory) != 2 || conv.gotHistory[1].Content != "earlier answer" {
 		t.Fatalf("the model gets the turn and its history, got %d calls, %q, %+v", conv.calls, conv.gotUser, conv.gotHistory)
 	}
-	if len(conv.gotSession.Items) != 2 || len(conv.gotBriefs) != 2 {
+	if len(conv.gotSession.Items) != 2 || len(conv.gotBriefs) != 2 || conv.gotSession.Items[0].Number+conv.gotSession.Items[1].Number != 3 {
 		t.Fatalf("both members are named, each with a brief, got %+v / %+v", conv.gotSession.Items, conv.gotBriefs)
 	}
 	for i, m := range conv.gotSession.Items {
-		switch b := conv.gotBriefs[i]; m.ID {
-		case "a":
+		if m.ID != "" || m.Identity != "" {
+			t.Errorf("the run is not sent the web tier's keys, got %+v", m)
+		}
+		switch b := conv.gotBriefs[i]; m.Number {
+		case 1:
 			if !strings.Contains(b, `"A"`) || strings.Contains(b, "unavailable") {
 				t.Errorf("a is summarized from its stored state: %s", b)
 			}
-		case "b":
+		case 2:
 			if !strings.Contains(b, "unavailable") {
 				t.Errorf("b now holds another GitHub item, so it is unavailable: %s", b)
 			}

@@ -140,7 +140,7 @@ func TestMemoryStoreEvicts(t *testing.T) {
 		t.Fatalf("taking the turn back drops no other session, got %d", len(sums))
 	}
 	put("new", t0.Add(1000*time.Hour))
-	if err := m.Evict(ctx, "u"); err != nil {
+	if err := m.Evict(ctx, "u", t0); err != nil {
 		t.Fatal(err)
 	}
 	sums, _ := m.List(ctx, "u")
@@ -155,5 +155,60 @@ func TestMemoryStoreEvicts(t *testing.T) {
 	}
 	if other, _ := m.List(ctx, "v"); len(other) != 0 {
 		t.Fatal("sessions are the owner's own")
+	}
+}
+
+// Eviction counts and drops only confirmed sessions: two first sends overlapping at
+// the bound, one accepted and one refused, leave MaxSessions, never fewer. A session
+// left provisional past any send's time (the web tier stopped mid-send) counts again.
+func TestEvictSparesProvisional(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemoryStore()
+	put := func(id string, at time.Time, provisional bool) {
+		if err := m.Update(ctx, "u", id, func(s *Session, _ bool) (bool, error) {
+			s.CreatedAt, s.UpdatedAt, s.Provisional = at, at, provisional
+			return true, s.AppendUser(worklist.Message{ID: "q-" + id, Content: "hi", At: at}, Choice{})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range MaxSessions {
+		put(fmt.Sprintf("s%03d", i), t0.Add(time.Duration(i)*time.Minute), false)
+	}
+	now := t0.Add(1000 * time.Hour)
+	put("accepted", now, true)
+	put("refused", now, true)
+	// The accepted send is confirmed and evicts; the refused one is still provisional.
+	if err := m.Update(ctx, "u", "accepted", func(s *Session, _ bool) (bool, error) {
+		s.Provisional = false
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Evict(ctx, "u", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Update(ctx, "u", "refused", func(s *Session, _ bool) (bool, error) {
+		return s.DropTurn("q-refused"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sums, _ := m.List(ctx, "u")
+	if len(sums) != MaxSessions {
+		t.Fatalf("overlapping sends leave %d sessions, want %d", len(sums), MaxSessions)
+	}
+	if _, ok, _ := m.Get(ctx, "u", "s001"); !ok {
+		t.Fatal("only one old session goes for the one accepted send")
+	}
+	// A session provisional for longer than a send takes counts as any other.
+	stuck := []Summary{{ID: "stuck", Provisional: true, CreatedAt: t0, UpdatedAt: t0.Add(2000 * time.Hour)}}
+	for i := range MaxSessions {
+		stuck = append(stuck, Summary{ID: fmt.Sprintf("s%03d", i), UpdatedAt: t0.Add(time.Duration(i) * time.Minute)})
+	}
+	if got := Evictable(stuck, t0.Add(time.Minute)); len(got) != 0 {
+		t.Fatalf("a fresh provisional session is not counted, got %v", got)
+	}
+	if got := Evictable(stuck, t0.Add(time.Hour)); len(got) != 1 || got[0] != "s000" {
+		t.Fatalf("a stale provisional session counts, got %v", got)
 	}
 }

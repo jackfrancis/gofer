@@ -68,9 +68,9 @@ func (h *SessionHandler) Read(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "could not load the session's items")
 		return
 	}
-	s.Thread = append(history, target)
-	s.Choices = nil // the web tier's own record
-	writeJSON(w, http.StatusOK, SessionResponse{Found: true, Read: worksession.Read{Session: s, Briefs: briefs}})
+	// A bounded representation (worksession.NewRead): the response fits the plane's
+	// cap however large the stored session is.
+	writeJSON(w, http.StatusOK, SessionResponse{Found: true, Read: worksession.NewRead(s, target, history, briefs)})
 }
 
 // SessionReplyRequest is the body of POST /agent/session/reply.

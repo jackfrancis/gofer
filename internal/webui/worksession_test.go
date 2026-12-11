@@ -292,8 +292,8 @@ func TestWorkSessionRefusedRunDropsTurn(t *testing.T) {
 	if rec := s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"anything?"}, "key": {key}}, s.h.SessionPost); rec.Code != http.StatusSeeOther {
 		t.Fatalf("post: %d", rec.Code)
 	}
-	if _, found, _ := s.ws.Get(ctx, sessionOwner, key); !found {
-		t.Fatal("the accepted session is kept")
+	if got, found, _ := s.ws.Get(ctx, sessionOwner, key); !found || got.Provisional {
+		t.Fatalf("the accepted session is kept, and counts toward the bound now (provisional %v)", got.Provisional)
 	}
 	if _, found, _ := s.ws.Get(ctx, sessionOwner, oldest); found || len(s.sessions()) != worksession.MaxSessions {
 		t.Fatalf("past the bound the least recently active goes, %d left", len(s.sessions()))

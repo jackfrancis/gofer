@@ -71,7 +71,7 @@ func TestWorkSessionStore(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Evict(ctx, "u1"); err != nil {
+	if err := s.Evict(ctx, "u1", at); err != nil {
 		t.Fatal(err)
 	}
 	sums, err := s.List(ctx, "u1")

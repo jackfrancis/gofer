@@ -15,6 +15,7 @@
   "use strict";
   var box, pollTimer, retryTimer, searchTimer;
   var reading = false;
+  var seq = 0; // each box read's number: only the latest one's answer is put on screen
   var askedFor = null; // what the box on screen was read for (wanted())
   var behindFor = null; // the state for which a radar swap was last asked
 
@@ -54,14 +55,16 @@
   // shownTokens are the rows of the radar (ranked and waiting, never the hidden
   // section, which carries no data-member) whose titles the search matches, as
   // search.js matches them (a row it keeps visible only because it is checked does
-  // not count).
+  // not count). Both are read from the item's own row, which a swap keeps whole
+  // while the user holds it: the item and title they see, even while the group
+  // around it already names a newer one.
   function shownTokens(q) {
     var out = [];
     Array.prototype.forEach.call(document.querySelectorAll("[data-member]"), function (el) {
       if (box && box.contains(el)) {
         return;
       }
-      var title = (el.getAttribute("data-search-title") || "").toLowerCase();
+      var title = (el.getAttribute("data-member-title") || "").toLowerCase();
       if (!q || title.indexOf(q) !== -1) {
         out.push(el.getAttribute("data-member"));
       }
@@ -140,11 +143,37 @@
     div.appendChild(dismiss);
     holder.appendChild(div);
   }
-  // replace puts a new render of the box on screen, carrying over text the user
-  // wrote (text, or what an unsent block holds).
-  function replace(html, text, focus) {
-    var carry = text || unsentText();
+  // picks are the composer's choices (Model, Effort), which a new render of the box
+  // would put back to their defaults.
+  function picks() {
+    var out = {};
+    Array.prototype.forEach.call(box.querySelectorAll("form[data-session-form] select[name]"), function (sel) {
+      out[sel.name] = sel.value;
+    });
+    return out;
+  }
+  function putPicks(p) {
+    Array.prototype.forEach.call(box.querySelectorAll("form[data-session-form] select[name]"), function (sel) {
+      if (!Object.prototype.hasOwnProperty.call(p, sel.name)) {
+        return;
+      }
+      for (var i = 0; i < sel.options.length; i++) {
+        if (sel.options[i].value === p[sel.name]) {
+          sel.value = p[sel.name]; // only a choice the new render still offers
+          return;
+        }
+      }
+    });
+  }
+  // replace puts a new render of the box on screen, carrying over what the user did
+  // in the old one as it is at this moment: the composer's text (or what an unsent
+  // block holds) and its Model and Effort choices.
+  function replace(html, focus) {
+    var t = composer();
+    var carry = (t && t.value) || unsentText();
+    var p = picks();
     box.innerHTML = html;
+    putPicks(p);
     place(carry, focus);
   }
 
@@ -190,15 +219,19 @@
       return;
     }
     var asked = radarMode() ? wanted() : null;
+    var mine = ++seq;
     reading = true;
     fetchPanel(url)
       .then(function (html) {
+        if (mine !== seq) {
+          return; // a later read (a send's) took over
+        }
         reading = false;
         if (html === null || typing()) {
           schedule();
           return;
         }
-        replace(html, "", false);
+        replace(html, false);
         if (asked !== null) {
           askedFor = asked;
           behind(asked);
@@ -209,8 +242,10 @@
         }
       })
       .catch(function () {
-        reading = false;
-        schedule();
+        if (mine === seq) {
+          reading = false;
+          schedule();
+        }
       });
   }
   function searchChanged() {
@@ -265,28 +300,33 @@
         return;
       }
       // The box was read for other filters, another search or other rows than the
-      // page shows: read it for what it shows first, keeping what was typed (in the
-      // composer until a new one takes it).
+      // page shows: read it for what it shows first. What was typed stays in the
+      // composer, still editable, and is carried into the new box as it is when the
+      // answer lands (replace), never as it was when it was asked for.
       e.preventDefault();
-      var t = composer();
-      var text = t ? t.value : "";
       var asked = wanted();
+      var mine = ++seq;
       reading = true;
       fetchPanel(readURL())
         .then(function (html) {
+          if (mine !== seq) {
+            return; // superseded by a later read
+          }
           reading = false;
           if (html === null) {
             schedule();
             return;
           }
-          replace(html, text, true);
+          replace(html, true);
           askedFor = asked;
           behind(asked);
           schedule();
         })
         .catch(function () {
-          reading = false; // the old box and its text stay as they were
-          schedule();
+          if (mine === seq) {
+            reading = false; // the old box and its text stay as they were
+            schedule();
+          }
         });
     });
     // The server rendered the box for the radar's rows with no search. After

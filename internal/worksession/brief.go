@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -81,10 +83,77 @@ const MaxBriefBytes = 2 << 10
 // Read is what a session run reads: the session with only its window (Window) as
 // the thread, and one summary per member (Briefs, aligned with Session.Items),
 // worked out by the web tier from the stored items, so the read is bounded and
-// carries nothing the run must not show the model.
+// carries nothing the run must not show the model. Build it with NewRead.
 type Read struct {
 	Session Session  `json:"session"`
 	Briefs  []string `json:"briefs"`
+}
+
+const (
+	// MaxReadBytes bounds a session read as encoded, well inside the agent plane's
+	// response cap (8 MiB), whatever the stored session holds.
+	MaxReadBytes = 2 << 20
+	// maxMemberTitleBytes and maxMemberRepoBytes bound what a member carries.
+	maxMemberTitleBytes = 512
+	maxMemberRepoBytes  = 256
+	// maxFacetValues and maxFacetValueBytes bound the filters a read carries.
+	maxFacetValues     = 200
+	maxFacetValueBytes = 256
+)
+
+// encodedLen is v's size as JSON, the way the read sends it.
+func encodedLen(v any) int {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	return len(b)
+}
+
+// boundFacet is f with at most maxFacetValues values of at most maxFacetValueBytes.
+func boundFacet(f Facet) Facet {
+	vals := f.Values
+	if len(vals) > maxFacetValues {
+		vals = vals[:maxFacetValues]
+	}
+	out := Facet{All: f.All, None: f.None}
+	for _, v := range vals {
+		out.Values = append(out.Values, clip(v, maxFacetValueBytes))
+	}
+	return out
+}
+
+// NewRead is the read of s a run answering target gets: what the run needs of the
+// session and nothing else, each part bounded, so the whole encodes within
+// MaxReadBytes. Members carry only what the model is shown (repository, number,
+// type, title, each cut), never the ID and identity the web tier keys them by; the
+// filters are cut; the thread is history then target, the oldest history dropped
+// while the read is still over the bound.
+func NewRead(s Session, target worklist.Message, history []worklist.Message, briefs []string) Read {
+	run := Session{ID: s.ID, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt,
+		Filters: Filters{Projects: boundFacet(s.Filters.Projects), Labels: boundFacet(s.Filters.Labels),
+			Authors: boundFacet(s.Filters.Authors), Search: clip(s.Filters.Search, MaxSearchBytes)}}
+	for _, m := range s.Items {
+		run.Items = append(run.Items, Member{Repo: clip(m.Repo, maxMemberRepoBytes), Number: m.Number, Type: m.Type, Title: clip(m.Title, maxMemberTitleBytes)})
+	}
+	bounded := make([]string, len(briefs))
+	for i, b := range briefs {
+		bounded[i] = clip(b, MaxBriefBytes-len("…"))
+	}
+	r := Read{Session: run, Briefs: bounded}
+	base := encodedLen(r)
+	used := base + encodedLen(target)
+	start := len(history)
+	for start > 0 {
+		n := encodedLen(history[start-1]) + 1 // and its comma
+		if used+n > MaxReadBytes {
+			break
+		}
+		used += n
+		start--
+	}
+	r.Session.Thread = append(slices.Clone(history[start:]), target)
+	return r
 }
 
 // Conversationalist answers a session's turn: llm.Converser.SessionReply. briefs

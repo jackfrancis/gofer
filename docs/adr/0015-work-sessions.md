@@ -39,10 +39,13 @@ about four because a refresh brought one in.
    `data-swap-keep` island), and every 3s while a reply is pending. Because the box is
    kept through a swap, the filters it reads with come from the radar's own render
    (`[data-session-scope]`, outside the box), never from the box. It never replaces the
-   box while the user has typed in it, and never loses what was typed: when the box
-   must be read again before a send (the search, the filters or the rows moved on),
-   the text stays in the composer until a new one takes it, and a new box without a
-   composer (no items, too many) shows it as unsent until one can. A search longer
+   box while the user has typed in it, and never loses what the user did in it: a new
+   render of the box takes the composer's text and its Model and Effort choices as they
+   are when it lands (never as they were when it was asked for), only the latest read's
+   answer is put on screen, and when the box must be read again before a send (the
+   search, the filters or the rows moved on) the text stays in the composer, still
+   editable, until a new one takes it; a new box without a composer (no items, too
+   many) shows it as unsent until one can. A search longer
    than `MaxSearchBytes` starts no session (it is refused, not cut, so the page and the
    server agree on what it matches), and the script reads the box again only when what
    the page shows changed, never because the server spelled the search differently.
@@ -50,7 +53,9 @@ about four because a refresh brought one in.
 
 4. **A send is about what the user saw, as the account that saw it.** Each radar row
    carries a token of its item (`data-member`, `worksession.Token`: a digest of its ID
-   and identity). Every read of the box and every send names the rows the page shows
+   and identity) and the title it shows (`data-member-title`), on the item's own row,
+   never its group: a background swap keeps a row the user holds whole while it
+   updates the group around it, so the token is always the item on screen. Every read of the box and every send names the rows the page shows
    for the search (`shown`; session.js reads them from the page, a page without script
    sends the box's own). The box and the send both work from a fresh store read, which
    can be newer than the page (a refresh landed before the radar swapped), so when the
@@ -68,8 +73,11 @@ about four because a refresh brought one in.
    with AEI. It reads `GET /agent/session`: the turn's window (`worksession.Window`)
    and one summary per member (`worksession.ReadBriefs`), which the web tier writes
    from the stored items read through `RunPolicy.ClassifyReads`, never the items
-   themselves, so the response stays small (each summary at most `MaxBriefBytes`)
-   however large the items are. A summary (state, author, priority and axes,
+   themselves. The read is a bounded representation (`worksession.NewRead`): members
+   carry only their repository, number, type and title, each cut; the filters are
+   cut; each summary is at most `MaxBriefBytes`; and the history is measured as
+   encoded, the oldest dropped while the whole read would exceed `MaxReadBytes`
+   (2 MiB, inside the plane's 8 MiB cap), however large the stored session is. A summary (state, author, priority and axes,
    rationale, why it is on the radar, waiting, labels, CI, the user's review) leaves out
    the item's research adjustment: research is derived from Discuss turns, and the read
    holds no thread to check them still visible (`ResearchReflectsVisibleThread`), so a
@@ -84,11 +92,15 @@ about four because a refresh brought one in.
 6. **A session is read-only.** It writes no item, no research adjustment, no score and
    nothing on GitHub; Reset Conversations leaves sessions alone.
 
-7. **Sessions are kept per owner**, at most `MaxSessions` (200): once a new session's
-   first turn was dispatched (accepted or unknown), the least recently active past the
-   bound go (`Store.Evict`). A session is stored only with its conversation: a send the
-   backend refused takes its turn back, and a session left with no turn is removed, so
-   a refused send costs no saved conversation. SQLite stores each in `work_sessions` (migration
+7. **Sessions are kept per owner**, at most `MaxSessions` (200). A session a first
+   send creates is provisional (`Session.Provisional`) until that send's dispatch is
+   known not refused (accepted or unknown): then it is confirmed and the least recently
+   active confirmed sessions past the bound go (`Store.Evict`, `Evictable`). Eviction
+   neither counts nor drops a provisional session, so two first sends overlapping at the
+   bound, one refused, still leave `MaxSessions`; one left provisional longer than any
+   send takes (the web tier stopped mid-send) counts again. A session is stored only
+   with its conversation: a send the backend refused takes its turn back, and a session
+   left with no turn is removed, so a refused send costs no saved conversation. SQLite stores each in `work_sessions` (migration
    5) with its listing apart from the thread, so the Work Sessions page reads no
    thread. Without `DATA_DIR` they are in memory. A thread holds at most `MaxTurns`.
 

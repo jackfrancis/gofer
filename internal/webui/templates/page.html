@@ -653,7 +653,7 @@
       {{end}}
       {{end}}{{end}}
       {{/* The work session box (worksession.go, ADR 0015): a conversation about the items the filters and the title search select. data-swap-keep: no background swap replaces it; session.js reads it again after one, and whenever the search changes. */}}
-      {{/* The filters the radar shows, outside the box (which a swap keeps), so session.js reads this render's, never the ones the box was built for. data-member on each row (worksession.Token) says which items the page shows. */}}
+      {{/* The filters the radar shows, outside the box (which a swap keeps), so session.js reads this render's, never the ones the box was built for. data-member on each item's own row (worksession.Token, with the title it shows, data-member-title), never its group: a swap keeps a held row whole while it updates the group around it, so the token is always the item the user sees. */}}
       {{with .SessionPanel}}<div data-session-scope data-key="session-scope" hidden>{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}</div>
       <div class="zz-session-box" id="work-session" data-session-box data-swap-keep>{{template "workSession" .}}</div>{{end}}
       {{range .Items}}
@@ -811,7 +811,7 @@
               </form>{{end}}
 {{/* An item's row with the rows of the items it references attached below it, no gap between them (itemRow.Attachments): on the radar, and atop its thread (Thread). The title search matches the item's own title and shows or hides the whole group. */}}
 {{define "group"}}{{$refs := .Attachments}}
-        <div class="zz-group{{if $refs}} zz-group--refs{{end}}"{{if not .Thread}} data-search-title="{{.Item.GitHub.Title}}" data-key="group-{{.Item.ID}}" data-member="{{memberToken .Item}}"{{end}}>
+        <div class="zz-group{{if $refs}} zz-group--refs{{end}}"{{if not .Thread}} data-search-title="{{.Item.GitHub.Title}}" data-key="group-{{.Item.ID}}"{{end}}>
           {{template "item" .}}{{if $refs}}
           <div class="zz-refs" role="group" aria-label="Issues and pull requests {{.Item.GitHub.Repo}} #{{.Item.GitHub.Number}} references">
             <div class="zz-refs-head">References</div>
@@ -835,7 +835,7 @@
 {{end}}{{end}}
 {{/* An item's row on the radar, and the same row atop its thread (Thread), where the radar's own controls (the comment checkbox, Discuss) are left out. Only the item's own row on the radar carries its anchor (itemAnchor), which a refresh of it returns to; an attached copy carries its own (copyAnchor), which a refresh from it returns to. An attached copy (Attached) of an item on the radar keeps every control, its checkbox naming the copy (selectionOn) so it is independent of the item's own row; atop a thread (NoHide) it has no checkbox and no Hide. */}}
 {{define "item"}}{{with .Item}}
-        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}{{if $.Attached}} zz-item--attached{{end}}"{{if $.Attached}} id="{{copyAnchor .ID $.Attached}}"{{else if not $.Thread}} id="{{itemAnchor .ID}}"{{end}}>
+        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}{{if $.Attached}} zz-item--attached{{end}}"{{if $.Attached}} id="{{copyAnchor .ID $.Attached}}"{{else if not $.Thread}} id="{{itemAnchor .ID}}" data-member="{{memberToken .}}" data-member-title="{{.GitHub.Title}}"{{end}}>
           <div class="zz-item-head">
             {{if $.CommentConnected}}<input class="zz-select" type="checkbox" name="item" value="{{selectionOn . $.Attached}}" form="zz-bulk-comment" data-comment-item data-item-id="{{.ID}}" data-repo="{{.GitHub.Repo}}"{{if $.Checked}} checked{{end}} aria-label="Select {{.GitHub.Repo}} #{{.GitHub.Number}} for a comment">{{end}}
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a>{{template "reviewed" .}}</div>

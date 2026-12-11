@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sort"
 	"sync"
+	"time"
 )
 
 // MemoryStore is the in-memory Store (DATA_DIR unset, tests): a restart loses it.
@@ -97,7 +98,7 @@ func (m *MemoryStore) Update(_ context.Context, ownerID, id string, fn func(*Ses
 }
 
 // Evict implements Store.
-func (m *MemoryStore) Evict(_ context.Context, ownerID string) error {
+func (m *MemoryStore) Evict(_ context.Context, ownerID string, now time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(m.docs[ownerID]) <= MaxSessions {
@@ -111,9 +112,8 @@ func (m *MemoryStore) Evict(_ context.Context, ownerID string) error {
 		}
 		all = append(all, s.Summary())
 	}
-	SortSummaries(all)
-	for _, s := range all[MaxSessions:] {
-		delete(m.docs[ownerID], s.ID)
+	for _, id := range Evictable(all, now) {
+		delete(m.docs[ownerID], id)
 	}
 	return nil
 }

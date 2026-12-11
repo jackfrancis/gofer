@@ -121,9 +121,10 @@ type Member struct {
 	Title    string            `json:"title"`
 }
 
-// MemberOf is it as a session member.
+// MemberOf is it as a session member, its title cut to maxMemberTitleBytes (a
+// stored title can be far longer than GitHub's).
 func MemberOf(it worklist.WorkItem) Member {
-	return Member{ID: it.ID, Identity: worklist.Identity(it), Repo: it.GitHub.Repo, Number: it.GitHub.Number, Type: it.Type, Title: it.GitHub.Title}
+	return Member{ID: it.ID, Identity: worklist.Identity(it), Repo: it.GitHub.Repo, Number: it.GitHub.Number, Type: it.Type, Title: clip(it.GitHub.Title, maxMemberTitleBytes)}
 }
 
 // Is reports whether it is this member: the same ID, holding the same GitHub item.
@@ -211,9 +212,14 @@ type Session struct {
 	Thread  []worklist.Message `json:"thread,omitempty"`
 	// Choices records the model each user turn was sent to (by turn ID), so Retry
 	// sends a stalled turn to the same one.
-	Choices   map[string]Choice `json:"choices,omitempty"`
-	CreatedAt time.Time         `json:"created_at"`
-	UpdatedAt time.Time         `json:"updated_at"`
+	Choices map[string]Choice `json:"choices,omitempty"`
+	// Provisional marks a session its first send created, until that send's run is
+	// known to be refused (the session goes) or not (confirmed). Eviction neither
+	// counts nor drops it, so a send another one overlaps never costs a saved
+	// conversation.
+	Provisional bool      `json:"provisional,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // Choice is the chat model a turn was sent to: the connection's endpoint and the
@@ -233,13 +239,14 @@ func New(f Filters, members []Member, now time.Time) Session {
 
 // Summary is what the Work Sessions page lists of a session, without its thread.
 type Summary struct {
-	ID        string    `json:"id"`
-	Filters   Filters   `json:"filters"`
-	Items     []Member  `json:"items"`
-	First     string    `json:"first,omitempty"` // the session's first message
-	Turns     int       `json:"turns"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID          string    `json:"id"`
+	Filters     Filters   `json:"filters"`
+	Items       []Member  `json:"items"`
+	First       string    `json:"first,omitempty"` // the session's first message
+	Turns       int       `json:"turns"`
+	Provisional bool      `json:"provisional,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // maxFirstBytes bounds the first message a Summary carries.
@@ -247,7 +254,7 @@ const maxFirstBytes = 600
 
 // Summary is s as the Work Sessions page lists it.
 func (s Session) Summary() Summary {
-	sum := Summary{ID: s.ID, Filters: s.Filters, Items: s.Items, Turns: len(s.Thread), CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt}
+	sum := Summary{ID: s.ID, Filters: s.Filters, Items: s.Items, Turns: len(s.Thread), Provisional: s.Provisional, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt}
 	for _, m := range s.Thread {
 		if m.Role == worklist.RoleUser {
 			sum.First = clip(m.Content, maxFirstBytes)
@@ -385,7 +392,7 @@ func (s Session) Window(id string) (target worklist.Message, history []worklist.
 	budget := maxHistoryBytes
 	start := i
 	for start > 0 {
-		n := len(s.Thread[start-1].Content)
+		n := encodedLen(s.Thread[start-1]) // as the read sends it, escapes and all
 		if n > budget {
 			break
 		}
@@ -408,10 +415,42 @@ type Store interface {
 	// of a session a refused send created leaves nothing. It drops no other session
 	// (Evict does).
 	Update(ctx context.Context, ownerID, id string, fn func(s *Session, exists bool) (bool, error)) error
-	// Evict drops the owner's least recently active sessions past MaxSessions. A send
-	// calls it only once its run may have started, so a refused send never costs a
-	// saved conversation.
-	Evict(ctx context.Context, ownerID string) error
+	// Evict drops the owner's least recently active sessions past MaxSessions,
+	// counting and dropping only confirmed ones (Evictable). A send calls it only once
+	// its run may have started, so a refused send never costs a saved conversation.
+	Evict(ctx context.Context, ownerID string, now time.Time) error
 	// Delete removes the owner's session id; a missing one is not an error.
 	Delete(ctx context.Context, ownerID, id string) error
+}
+
+// provisionalFor is how long a session stays provisional at most: past it, a session
+// whose send never confirmed it (the web tier stopped mid-send) counts as any other.
+// A dispatch is bounded well inside it.
+const provisionalFor = 10 * time.Minute
+
+// confirmed reports whether a session counts toward MaxSessions at now: not
+// provisional, or provisional for longer than any send takes.
+func (s Summary) confirmed(now time.Time) bool {
+	return !s.Provisional || now.Sub(s.CreatedAt) > provisionalFor
+}
+
+// Evictable names the sessions Evict drops from sums at now: the confirmed ones past
+// the MaxSessions most recently active confirmed ones. A provisional session is
+// neither counted nor dropped.
+func Evictable(sums []Summary, now time.Time) []string {
+	sorted := slices.Clone(sums)
+	SortSummaries(sorted)
+	var out []string
+	kept := 0
+	for _, s := range sorted {
+		if !s.confirmed(now) {
+			continue
+		}
+		if kept < MaxSessions {
+			kept++
+			continue
+		}
+		out = append(out, s.ID)
+	}
+	return out
 }
