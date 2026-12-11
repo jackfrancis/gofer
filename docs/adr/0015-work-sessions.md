@@ -36,33 +36,59 @@ about four because a refresh brought one in.
    and no search; the title search lives only in the browser, so `static/session.js`
    reads the box again (`GET /sessions/panel`, the filters as the bulk forms post them,
    and `q`) whenever the search changes, after a background swap (the box is a
-   `data-swap-keep` island), and every 3s while a reply is pending. It never replaces
-   the box while the user has typed in it. Without script the search is hidden, so the
-   server's render is the right box.
+   `data-swap-keep` island), and every 3s while a reply is pending. Because the box is
+   kept through a swap, the filters it reads with come from the radar's own render
+   (`[data-session-scope]`, outside the box), never from the box. It never replaces the
+   box while the user has typed in it, and never loses what was typed: when the box
+   must be read again before a send (the search, the filters or the rows moved on),
+   the text stays in the composer until a new one takes it, and a new box without a
+   composer (no items, too many) shows it as unsent until one can. A search longer
+   than `MaxSearchBytes` starts no session (it is refused, not cut, so the page and the
+   server agree on what it matches), and the script reads the box again only when what
+   the page shows changed, never because the server spelled the search differently.
+   Without script the search is hidden, so the server's render is the right box.
 
-4. **A send names the session it was rendered for.** The form posts the filters, the
-   search and the key. The server works out the items those filters select now and
-   sends nothing if they make another key (a refresh landed): the message is offered
-   back, never added to a conversation about other items. From a session's own page
-   the form names the session, which keeps its original items.
+4. **A send is about what the user saw, as the account that saw it.** Each radar row
+   carries a token of its item (`data-member`, `worksession.Token`: a digest of its ID
+   and identity). Every read of the box and every send names the rows the page shows
+   for the search (`shown`; session.js reads them from the page, a page without script
+   sends the box's own). The box and the send both work from a fresh store read, which
+   can be newer than the page (a refresh landed before the radar swapped), so when the
+   rows shown are not the items gofer selects now (`TokensAgree`) the box offers no
+   composer and says the page is behind (session.js swaps the radar in, once per
+   state), and a send is refused, its text offered back. The form also posts the
+   filters, the search and the key, and the server sends nothing if the items make
+   another key. Every session form and read also names the account the page was
+   rendered for (`account`); one naming another account (a tab signed in as someone
+   else since) saves, sends, deletes and echoes nothing. From a session's own page the
+   form names the session, which keeps its original items.
 
 5. **A session run is a `github-converse` run naming the session** (run parameter
    `session`, `ingest.SessionParam`, with `turn`), so no new task needs registering
-   with AEI. It reads `GET /agent/session` (the turn's window, `worksession.Window`,
-   and the members' stored state through `RunPolicy.ClassifyReads`, a member whose ID
-   now holds another GitHub item left out) and answers through
+   with AEI. It reads `GET /agent/session`: the turn's window (`worksession.Window`)
+   and one summary per member (`worksession.ReadBriefs`), which the web tier writes
+   from the stored items read through `RunPolicy.ClassifyReads`, never the items
+   themselves, so the response stays small (each summary at most `MaxBriefBytes`)
+   however large the items are. A summary (state, author, priority and axes,
+   rationale, why it is on the radar, waiting, labels, CI, the user's review) leaves out
+   the item's research adjustment: research is derived from Discuss turns, and the read
+   holds no thread to check them still visible (`ResearchReflectsVisibleThread`), so a
+   rationale from a turn the owner hid never reaches the model. A member whose ID is
+   gone or now holds another GitHub item is marked unavailable, and the model is told
+   not to look it up: its address may name the other item. The run answers through
    `POST /agent/session/reply` (`Session.ApplyReply`: once per turn, dropped when the
-   turn is gone). The model (`llm.Converser.SessionReply`) gets the filters and a
-   one-line summary per item (state, author, priority and axes, rationale, why it is on
-   the radar, waiting, labels, CI, the user's review), delimited as data, and the same
-   read-only GitHub tools as Discuss, told to name the repository in every call and to
-   look up only what the question needs.
+   turn is gone). The model (`llm.Converser.SessionReply`) gets the filters and those
+   summaries, delimited as data, and the same read-only GitHub tools as Discuss, told to
+   name the repository in every call and to look up only what the question needs.
 
 6. **A session is read-only.** It writes no item, no research adjustment, no score and
    nothing on GitHub; Reset Conversations leaves sessions alone.
 
-7. **Sessions are kept per owner**, at most `MaxSessions` (200): starting one past it
-   drops the least recently active. SQLite stores each in `work_sessions` (migration
+7. **Sessions are kept per owner**, at most `MaxSessions` (200): once a new session's
+   first turn was dispatched (accepted or unknown), the least recently active past the
+   bound go (`Store.Evict`). A session is stored only with its conversation: a send the
+   backend refused takes its turn back, and a session left with no turn is removed, so
+   a refused send costs no saved conversation. SQLite stores each in `work_sessions` (migration
    5) with its listing apart from the thread, so the Work Sessions page reads no
    thread. Without `DATA_DIR` they are in memory. A thread holds at most `MaxTurns`.
 
@@ -70,13 +96,15 @@ about four because a refresh brought one in.
    every session, most recently active first, with its filters, its items and its
    first message, each linking to its page (`/sessions/view`), which shows the same and
    the whole conversation, continues it, says when the radar now shows other items for
-   the same filters, and offers Retry for a turn no run is answering. Delete removes
-   one.
+   the same filters, and offers Retry for a turn no run is answering. Retry sends the
+   turn to the model it was first sent to (`Session.Choices`, by turn), offered first
+   in its own model picker. Delete removes one.
 
 ## Consequences
 
-- The web and runtime images ship together: an older runtime finds no item in a
-  session run and fails it, which the page shows as an answer that never came (Retry).
+- The web and runtime images ship together: an older runtime cannot read a session
+  run's summaries and fails it, which the page shows as an answer that never came
+  (Retry).
 - A pending turn is judged as a Discuss turn is: pending for `reviewStaleAfter` or while
   the gate says its run is live (`Ingestor.SessionRunning`, asking the backend once),
   else stalled. The gate keeps these records in memory.
@@ -84,4 +112,6 @@ about four because a refresh brought one in.
   offers it to send again; an unknown outcome keeps it, for Retry.
 - The search is matched on the server by the same rule as the browser's
   (case-insensitive substring after `strings.ToLower`); a title the two lowercase
-  differently can only make a send refused, never send it about other items.
+  differently makes the rows disagree, so the box says the page is behind and offers
+  nothing to send (a swap cannot settle it, so it is asked once), never a session about
+  other items.

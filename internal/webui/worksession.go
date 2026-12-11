@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/jackfrancis/gofer/internal/ingest"
-	"github.com/jackfrancis/gofer/internal/llm"
 	"github.com/jackfrancis/gofer/internal/session"
 	"github.com/jackfrancis/gofer/internal/worklist"
 	"github.com/jackfrancis/gofer/internal/worksession"
@@ -47,18 +46,25 @@ func (h *Handler) sessionsOn() (worksession.Store, SessionDispatcher, bool) {
 // sessionPanel is the work session box: atop the radar for the items it shows
 // (Mode "radar"), or the conversation on a session's own page (Mode "page").
 type sessionPanel struct {
-	Mode        string // "radar" | "page"
-	State       string // "ready" | "empty" (no items) | "toomany" (over worksession.MaxItems)
+	Mode string // "radar" | "page"
+	// State is "ready", "empty" (no items), "toomany" (over worksession.MaxItems),
+	// "toolong" (a search over worksession.MaxSearchBytes), or "behind": the rows
+	// the page shows are not the items gofer selects now (a refresh landed since it
+	// rendered), so the page must update before a session can start.
+	State       string
+	Account     string // the account the box was rendered for, which every form posts back
 	Count       int    // the items the filters select
 	Limit       int    // worksession.MaxItems
 	ID          string // the session for this context (its key), stored or not
 	Filters     worksession.Filters
 	FiltersText string
 	Members     []worksession.Member
+	Shown       []string             // radar: the members' row tokens, posted back as the rows shown (session.js sends the page's own)
 	Session     *worksession.Session // the stored session; nil while none is
 	Pending     bool                 // the newest turn awaits an answer that may still come
 	Stalled     bool                 // it awaits one no run is known to be working on
 	StalledTurn string
+	RetryChoice string // the option the stalled turn was sent to, which Retry offers first
 	Options     []ModelOption
 	Effort      bool
 	Stale       bool // page: the radar shows other items for these filters now
@@ -149,14 +155,17 @@ func sessionItems(res worklist.Resolution, scope viewScope, q string) []worklist
 }
 
 // newSessionPanel builds the radar's box for the items scope and q select (items),
-// with the session stored for them, if any.
-func (h *Handler) newSessionPanel(ctx context.Context, user *session.User, scope viewScope, q string, items []worklist.WorkItem) *sessionPanel {
+// with the session stored for them, if any. shown, when non-nil, are the rows the
+// page shows (their tokens, worksession.Token): when they are not those items, the
+// box says the page is behind and offers no composer. The radar's own render passes
+// nil, since its rows are those items.
+func (h *Handler) newSessionPanel(ctx context.Context, user *session.User, scope viewScope, q string, items []worklist.WorkItem, shown *[]string) *sessionPanel {
 	store, _, ok := h.sessionsOn()
 	if !ok {
 		return nil
 	}
 	f := sessionFilters(scope, q)
-	p := &sessionPanel{Mode: "radar", Count: len(items), Limit: worksession.MaxItems, Filters: f, FiltersText: llm.FiltersText(f)}
+	p := &sessionPanel{Mode: "radar", Account: user.ID, Count: len(items), Limit: worksession.MaxItems, Filters: f, FiltersText: f.Text()}
 	if scope.projects != nil {
 		p.ProjectsFiltered, p.ProjectScope = true, encodeSelection(scope.projects)
 	}
@@ -166,7 +175,17 @@ func (h *Handler) newSessionPanel(ctx context.Context, user *session.User, scope
 	if scope.authors != nil {
 		p.AuthorsFiltered, p.AuthorScope = true, encodeAuthors(scope.authors)
 	}
+	var members []worksession.Member
+	if len(items) <= worksession.MaxItems {
+		members = worksession.Members(items)
+	}
 	switch {
+	case worksession.SearchTooLong(q):
+		p.State = "toolong"
+		return p
+	case shown != nil && !worksession.TokensAgree(*shown, len(items), members):
+		p.State = "behind"
+		return p
 	case len(items) == 0:
 		p.State = "empty"
 		return p
@@ -175,7 +194,10 @@ func (h *Handler) newSessionPanel(ctx context.Context, user *session.User, scope
 		return p
 	}
 	p.State = "ready"
-	p.Members = worksession.Members(items)
+	p.Members = members
+	for _, m := range members {
+		p.Shown = append(p.Shown, m.Token())
+	}
 	p.ID = worksession.Key(f, p.Members)
 	h.fillSession(ctx, user, store, p)
 	return p
@@ -195,6 +217,36 @@ func (h *Handler) fillSession(ctx context.Context, user *session.User, store wor
 	}
 	p.Session = &s
 	p.Pending, p.Stalled, p.StalledTurn = h.sessionPending(ctx, user.ID, s)
+	p.RetryChoice = h.turnChoice(s, p.StalledTurn).Value
+}
+
+// turnChoice is the option a session's turn was sent to (Session.Choices), while
+// one is still configured for that connection and model; else the default.
+func (h *Handler) turnChoice(s worksession.Session, turn string) ModelOption {
+	if c, ok := s.Choices[turn]; ok {
+		for _, o := range h.options {
+			if o.Endpoint == c.Endpoint && o.Model == c.Model {
+				return o
+			}
+		}
+	}
+	o, _ := h.defaultOption()
+	return o
+}
+
+// sessionAccountOK reports whether a session form or read names the signed-in
+// account (form or query field account, which every session form carries): a page
+// rendered for another account (another tab signed in as someone else since) sends,
+// saves and shows nothing.
+func sessionAccountOK(v url.Values, user *session.User) bool {
+	return v.Get("account") != "" && v.Get("account") == user.ID
+}
+
+// otherAccount answers a session form from a page rendered for another account. It
+// echoes nothing the form held.
+func (h *Handler) otherAccount(w http.ResponseWriter, user *session.User) {
+	h.render(w, http.StatusConflict, pageData{View: "error", User: user, RetryURL: "/",
+		Failure: "This page was opened for another account than the one signed in now, so gofer saved and sent nothing from it. Reload the page."})
 }
 
 // sessionPending says whether the session's newest turn awaits an answer: pending
@@ -230,6 +282,10 @@ func (h *Handler) SessionPanel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	if !sessionAccountOK(q, user) {
+		w.WriteHeader(http.StatusConflict) // session.js reloads the page
+		return
+	}
 	var p *sessionPanel
 	if id := q.Get("id"); id != "" {
 		var found bool
@@ -244,9 +300,18 @@ func (h *Handler) SessionPanel(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
+		shown, ok := worksession.ParseShown(q["shown"], q.Has("shown"))
+		if !ok {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		scope := scopeFromValues(q)
-		search := worksession.NormalizeSearch(q.Get("q"))
-		p = h.newSessionPanel(r.Context(), user, scope, search, sessionItems(res, scope, search))
+		raw := q.Get("q")
+		search := worksession.NormalizeSearch(raw)
+		if worksession.SearchTooLong(raw) {
+			search = raw // newSessionPanel refuses it whole
+		}
+		p = h.newSessionPanel(r.Context(), user, scope, search, sessionItems(res, scope, search), &shown)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -264,16 +329,18 @@ func (h *Handler) storedPanel(ctx context.Context, user *session.User, store wor
 	if err != nil || !found {
 		return nil, false
 	}
-	p := &sessionPanel{Mode: "page", State: "ready", Count: len(s.Items), Limit: worksession.MaxItems, ID: s.ID, Filters: s.Filters,
-		FiltersText: llm.FiltersText(s.Filters), Members: s.Items, Session: &s}
+	p := &sessionPanel{Mode: "page", State: "ready", Account: user.ID, Count: len(s.Items), Limit: worksession.MaxItems, ID: s.ID, Filters: s.Filters,
+		FiltersText: s.Filters.Text(), Members: s.Items, Session: &s}
 	p.Options, p.Effort = h.options, effortOffered(h.options)
 	p.Pending, p.Stalled, p.StalledTurn = h.sessionPending(ctx, user.ID, s)
+	p.RetryChoice = h.turnChoice(s, p.StalledTurn).Value
 	return p, true
 }
 
 // maxSessionForm bounds a POST /sessions/message body: the message (URL-encoded, so up
-// to three bytes per byte), the filters, the search and the session key.
-const maxSessionForm = 3*maxMessageBytes + 3*maxProjectsCookie + 4*worksession.MaxSearchBytes + 4<<10
+// to three bytes per byte), the filters, the search, the rows shown and the session
+// key.
+const maxSessionForm = 3*maxMessageBytes + 3*maxProjectsCookie + 4*worksession.MaxSearchBytes + 8<<10
 
 // parseSessionForm reads a URL-encoded session form, same-origin only. ok false has
 // answered already.
@@ -327,6 +394,10 @@ func (h *Handler) SessionPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	form := r.PostForm
+	if !sessionAccountOK(form, user) {
+		h.otherAccount(w, user)
+		return
+	}
 	content := strings.TrimSpace(form.Get("content"))
 	if len(content) > maxMessageBytes {
 		http.Error(w, messageTooLong, http.StatusRequestEntityTooLarge)
@@ -346,15 +417,31 @@ func (h *Handler) SessionPost(w http.ResponseWriter, r *http.Request) {
 			h.render(w, http.StatusBadGateway, pageData{View: "error", User: user, Unsent: content, RetryURL: sessionAnchor})
 			return
 		}
+		if worksession.SearchTooLong(form.Get("q")) {
+			h.render(w, http.StatusConflict, pageData{View: "error", User: user, Unsent: content, RetryURL: sessionAnchor,
+				Failure: "The title search is too long to start a work session, so gofer did not send your message. Shorten it, then ask."})
+			return
+		}
 		scope := scopeFromValues(form)
 		q := worksession.NormalizeSearch(form.Get("q"))
 		items := sessionItems(res, scope, q)
+		var members []worksession.Member
+		if len(items) <= worksession.MaxItems {
+			members = worksession.Members(items)
+		}
+		// The rows the page showed (session.js sends them from the page; a page
+		// without script, the box's own): a question is about what the user saw.
+		if shown, ok := worksession.ParseShown(form["shown"], form.Has("shown")); !ok || !worksession.TokensAgree(shown, len(items), members) {
+			h.render(w, http.StatusConflict, pageData{View: "error", User: user, Unsent: content, RetryURL: "/",
+				Failure: "Your page showed other items than gofer has for these filters now (a refresh from GitHub landed since it loaded), so your message would be about items you have not seen. gofer did not send it: reload the radar, look at the items, then ask."})
+			return
+		}
 		if len(items) == 0 || len(items) > worksession.MaxItems {
 			h.render(w, http.StatusConflict, pageData{View: "error", User: user, Unsent: content, RetryURL: sessionAnchor,
 				Failure: "A work session covers between 1 and 50 items, and these filters no longer select that many, so gofer did not send your message."})
 			return
 		}
-		s := worksession.New(sessionFilters(scope, q), worksession.Members(items), h.now().UTC())
+		s := worksession.New(sessionFilters(scope, q), members, h.now().UTC())
 		if want := form.Get("key"); want != s.ID {
 			h.render(w, http.StatusConflict, pageData{View: "error", User: user, Unsent: content, RetryURL: sessionAnchor,
 				Failure: "The items these filters select changed since the page was shown (a refresh from GitHub landed), so your message would start a conversation about other items. gofer did not send it: look at the items again, then ask."})
@@ -377,7 +464,7 @@ func (h *Handler) SessionPost(w http.ResponseWriter, r *http.Request) {
 			}
 			*s = *fresh
 		}
-		if err := s.AppendUser(msg); err != nil {
+		if err := s.AppendUser(msg, worksession.Choice{Endpoint: opt.Endpoint, Model: opt.Model}); err != nil {
 			full = true
 			return false, nil
 		}
@@ -400,7 +487,9 @@ func (h *Handler) SessionPost(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := d.ConverseSession(r.Context(), user.ID, id, msg.ID, opt.Endpoint, opt.Model); errors.Is(err, ingest.ErrNotAccepted) {
 		// No run started: take the message back, so the conversation shows no question
-		// nothing will answer, and offer it to send again.
+		// nothing will answer, and offer it to send again. A session this send created
+		// holds no turn then, and the store removes it; no other session was dropped
+		// for it (Evict runs only below).
 		if uerr := store.Update(r.Context(), user.ID, id, func(s *worksession.Session, exists bool) (bool, error) {
 			return exists && s.DropTurn(msg.ID), nil
 		}); uerr != nil {
@@ -412,11 +501,18 @@ func (h *Handler) SessionPost(w http.ResponseWriter, r *http.Request) {
 	} else if err != nil {
 		slog.WarnContext(r.Context(), "work session turn dispatch uncertain", "user", user.ID, "session", id, "err", err)
 	}
+	// The run may have started: now the oldest sessions past the bound go.
+	if fresh != nil {
+		if err := store.Evict(r.Context(), user.ID); err != nil {
+			slog.WarnContext(r.Context(), "old work sessions not dropped", "user", user.ID, "err", err)
+		}
+	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
-// SessionRetry handles POST /sessions/retry (form session, turn, back): it dispatches
-// the session's stalled turn again, under its own ID, so the store keeps its first
+// SessionRetry handles POST /sessions/retry (form session, turn, back, choice): it
+// dispatches the session's stalled turn again, under its own ID, to the model it was
+// sent to (or the one the form picks), so the store keeps its first
 // answer whichever run lands first. A turn that is no longer the stalled one is left.
 func (h *Handler) SessionRetry(w http.ResponseWriter, r *http.Request) {
 	user := h.sessions.CurrentUser(r)
@@ -431,6 +527,10 @@ func (h *Handler) SessionRetry(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if !sessionAccountOK(r.PostForm, user) {
+		h.otherAccount(w, user)
+		return
+	}
 	id, turn := r.PostForm.Get("session"), r.PostForm.Get("turn")
 	back := sessionAnchor
 	if r.PostForm.Get("back") == "page" {
@@ -442,7 +542,12 @@ func (h *Handler) SessionRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, stalled, stalledTurn := h.sessionPending(r.Context(), user.ID, s); stalled && stalledTurn == turn {
-		opt, _ := h.resolveOption(strings.TrimSpace(r.PostForm.Get("choice")))
+		// The model the turn was sent to, unless the form picks one (the Retry form
+		// offers it first).
+		opt := h.turnChoice(s, turn)
+		if c := strings.TrimSpace(r.PostForm.Get("choice")); c != "" {
+			opt, _ = h.resolveOption(c)
+		}
 		if err := d.ConverseSession(r.Context(), user.ID, id, turn, opt.Endpoint, opt.Model); err != nil && !errors.Is(err, ingest.ErrRunShared) {
 			slog.WarnContext(r.Context(), "work session retry not started", "user", user.ID, "session", id, "err", err)
 		}
@@ -463,6 +568,10 @@ func (h *Handler) SessionDelete(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 		}
+		return
+	}
+	if !sessionAccountOK(r.PostForm, user) {
+		h.otherAccount(w, user)
 		return
 	}
 	if id := r.PostForm.Get("session"); worksession.ValidID(id) {
@@ -502,7 +611,7 @@ func (h *Handler) Sessions(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]sessionRow, 0, len(sums))
 	for _, s := range sums {
-		rows = append(rows, sessionRow{Summary: s, FiltersText: llm.FiltersText(s.Filters)})
+		rows = append(rows, sessionRow{Summary: s, FiltersText: s.Filters.Text()})
 	}
 	_ = h.render(w, http.StatusOK, pageData{View: "sessions", User: user, WorkSessions: rows, ConvEnabled: true})
 }

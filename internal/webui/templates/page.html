@@ -116,6 +116,7 @@
           <a class="zz-session-card-link" href="/sessions/view?id={{.ID}}">{{with .First}}{{.}}{{else}}(no message yet){{end}}</a>
           <form method="post" action="/sessions/delete">
             <input type="hidden" name="session" value="{{.ID}}">
+            <input type="hidden" name="account" value="{{$.User.ID}}">
             <button class="btn btn-sm btn-danger" type="submit" title="Delete this session and its conversation. This cannot be undone; the items are untouched.">Delete</button>
           </form>
         </div>
@@ -652,7 +653,9 @@
       {{end}}
       {{end}}{{end}}
       {{/* The work session box (worksession.go, ADR 0015): a conversation about the items the filters and the title search select. data-swap-keep: no background swap replaces it; session.js reads it again after one, and whenever the search changes. */}}
-      {{with .SessionPanel}}<div class="zz-session-box" id="work-session" data-session-box data-swap-keep>{{template "workSession" .}}</div>{{end}}
+      {{/* The filters the radar shows, outside the box (which a swap keeps), so session.js reads this render's, never the ones the box was built for. data-member on each row (worksession.Token) says which items the page shows. */}}
+      {{with .SessionPanel}}<div data-session-scope data-key="session-scope" hidden>{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}</div>
+      <div class="zz-session-box" id="work-session" data-session-box data-swap-keep>{{template "workSession" .}}</div>{{end}}
       {{range .Items}}
         {{template "group" (row . $)}}
       {{else}}
@@ -683,17 +686,19 @@
 {{/* The page's filters, posted back by each bulk form: the projects (scope), labels and authors it shows. */}}
 {{/* The work session box (worksession.go): atop the radar (Mode "radar"), or a session's conversation on its own page (Mode "page"). session.js replaces it with GET /sessions/panel's render. */}}
 {{define "workSession"}}{{with .}}
-        <section class="zz-session" aria-label="Work session" data-session-panel data-mode="{{.Mode}}" data-id="{{.ID}}" data-search="{{.Filters.Search}}"{{if .Pending}} data-pending="1"{{end}}>
+        <section class="zz-session" aria-label="Work session" data-session-panel data-mode="{{.Mode}}" data-state="{{.State}}" data-id="{{.ID}}"{{if .Pending}} data-pending="1"{{end}}>
           {{if eq .Mode "radar"}}
-          {{/* The filters the radar shows, which session.js sends with each read and the form posts back. */}}
-          <div data-session-scope hidden>{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}</div>
           <div class="zz-session-head">
             <h2 class="zz-session-title">Work session</h2>
             <span class="zz-session-scope" title="The filters this conversation is about">{{.FiltersText}}</span>
             {{if .Session}}<a class="zz-session-open" href="/sessions/view?id={{.ID}}">Open full page</a>{{end}}
           </div>
           {{end}}
-          {{if eq .State "toomany"}}
+          {{if eq .State "behind"}}
+          <p class="zz-meta" role="status">The items below are out of date: gofer has others for these filters now. Updating the page&hellip; <a href="/">Reload</a> if it does not.</p>
+          {{else if eq .State "toolong"}}
+          <p class="zz-meta">The title search is too long to start a work session. Shorten it to {{worksessionSearchMax}} bytes or fewer.</p>
+          {{else if eq .State "toomany"}}
           <p class="zz-meta">These filters select {{.Count}} items. Narrow them to {{.Limit}} or fewer to start a work session about them.</p>
           {{else if eq .State "empty"}}
           <p class="zz-meta">No items match, so there is nothing to discuss.</p>
@@ -714,19 +719,31 @@
           {{if .Stalled}}
           <div class="zz-stalled" role="alert">
             <p>No answer arrived for the last message.</p>
-            <form method="post" action="/sessions/retry">
+            <form class="zz-chat-actions" method="post" action="/sessions/retry">
               <input type="hidden" name="session" value="{{.ID}}">
               <input type="hidden" name="turn" value="{{.StalledTurn}}">
+              <input type="hidden" name="account" value="{{.Account}}">
               {{if eq .Mode "page"}}<input type="hidden" name="back" value="page">{{end}}
+              {{/* The model the message was sent to comes first; pick another to send it there. */}}
+              {{if gt (len .Options) 1}}{{$pick := .RetryChoice}}
+              <label class="zz-model-picker">
+                <span class="zz-model-picker-label">Model</span>
+                <select name="choice">
+                  {{range .Options}}<option value="{{.Value}}"{{if eq .Value $pick}} selected{{end}}>{{.Label}}</option>{{end}}
+                </select>
+              </label>
+              {{end}}
               <button class="btn btn-sm" type="submit">Retry</button>
             </form>
           </div>
           {{end}}
           <form class="zz-chat-form zz-session-form" method="post" action="/sessions/message" data-session-form>
+            <input type="hidden" name="account" value="{{.Account}}">
             {{if eq .Mode "page"}}<input type="hidden" name="session" value="{{.ID}}">
             {{else}}{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}
             <input type="hidden" name="q" value="{{.Filters.Search}}">
-            {{/* The session these items make: the server sends nothing if the filters select other items by now. */}}<input type="hidden" name="key" value="{{.ID}}">{{end}}
+            {{/* The session these items make: the server sends nothing if the filters select other items by now. */}}<input type="hidden" name="key" value="{{.ID}}">
+            {{/* The rows shown (worksession.Token): these items, as this render showed them; session.js puts the page's own here before it sends. */}}<span data-session-shown>{{range .Shown}}<input type="hidden" name="shown" value="{{.}}">{{end}}</span>{{end}}
             {{/* maxlength matches maxMessageBytes in webui.go, which the server enforces in bytes */}}<textarea name="content" rows="3" maxlength="16384" required placeholder="{{if .Session}}Ask a follow-up{{else}}e.g. which of these should I look at first?{{end}}" aria-label="Message about these items"></textarea>
             <div class="zz-chat-actions">
               {{if gt (len .Options) 1}}
@@ -794,7 +811,7 @@
               </form>{{end}}
 {{/* An item's row with the rows of the items it references attached below it, no gap between them (itemRow.Attachments): on the radar, and atop its thread (Thread). The title search matches the item's own title and shows or hides the whole group. */}}
 {{define "group"}}{{$refs := .Attachments}}
-        <div class="zz-group{{if $refs}} zz-group--refs{{end}}"{{if not .Thread}} data-search-title="{{.Item.GitHub.Title}}" data-key="group-{{.Item.ID}}"{{end}}>
+        <div class="zz-group{{if $refs}} zz-group--refs{{end}}"{{if not .Thread}} data-search-title="{{.Item.GitHub.Title}}" data-key="group-{{.Item.ID}}" data-member="{{memberToken .Item}}"{{end}}>
           {{template "item" .}}{{if $refs}}
           <div class="zz-refs" role="group" aria-label="Issues and pull requests {{.Item.GitHub.Repo}} #{{.Item.GitHub.Number}} references">
             <div class="zz-refs-head">References</div>

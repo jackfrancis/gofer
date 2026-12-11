@@ -80,6 +80,10 @@ func (m *MemoryStore) Update(_ context.Context, ownerID, id string, fn func(*Ses
 	if err != nil || !changed {
 		return err
 	}
+	if len(s.Thread) == 0 {
+		delete(m.docs[ownerID], id)
+		return nil
+	}
 	s.ID = id
 	out, err := json.Marshal(s)
 	if err != nil {
@@ -89,32 +93,29 @@ func (m *MemoryStore) Update(_ context.Context, ownerID, id string, fn func(*Ses
 		m.docs[ownerID] = map[string][]byte{}
 	}
 	m.docs[ownerID][id] = out
-	if !exists {
-		m.evict(ownerID, id)
-	}
 	return nil
 }
 
-// evict drops the owner's least recently active sessions other than keep past
-// MaxSessions.
-func (m *MemoryStore) evict(ownerID, keep string) {
+// Evict implements Store.
+func (m *MemoryStore) Evict(_ context.Context, ownerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if len(m.docs[ownerID]) <= MaxSessions {
-		return
+		return nil
 	}
-	var all []Summary
-	for id, doc := range m.docs[ownerID] {
-		if id == keep {
-			continue
+	all := make([]Summary, 0, len(m.docs[ownerID]))
+	for _, doc := range m.docs[ownerID] {
+		s, err := decode(doc)
+		if err != nil {
+			return err
 		}
-		if s, err := decode(doc); err == nil {
-			all = append(all, s.Summary())
-		}
+		all = append(all, s.Summary())
 	}
 	SortSummaries(all)
-	for len(m.docs[ownerID]) > MaxSessions && len(all) > 0 {
-		delete(m.docs[ownerID], all[len(all)-1].ID)
-		all = all[:len(all)-1]
+	for _, s := range all[MaxSessions:] {
+		delete(m.docs[ownerID], s.ID)
 	}
+	return nil
 }
 
 // Delete implements Store.

@@ -2135,7 +2135,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		rr.setHistory(&data)
 		// The work session box covers the rows shown with no title search; session.js
 		// reads it again for the search the page applies (SessionPanel).
-		if data.SessionPanel = h.newSessionPanel(r.Context(), user, scope, "", sessionItems(res, scope, "")); data.SessionPanel != nil {
+		if data.SessionPanel = h.newSessionPanel(r.Context(), user, scope, "", sessionItems(res, scope, ""), nil); data.SessionPanel != nil {
 			data.SessionsLink = true
 		}
 		if watch {
@@ -2254,6 +2254,8 @@ var funcs = template.FuncMap{
 	"axis2":                  axis2,
 	"markdown":               markdown.ToSafeHTML,
 	"sessionAgo":             sessionAgo,
+	"memberToken":            worksession.Token,
+	"worksessionSearchMax":   func() int { return worksession.MaxSearchBytes },
 	"discussBadge":           discussBadge,
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,

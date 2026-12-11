@@ -20,13 +20,15 @@ import (
 // sessionPipeline is recordPipeline that also dispatches work session turns.
 type sessionPipeline struct {
 	recordPipeline
-	sessionTurns []string // "session/turn", in order
-	sessionErr   error
-	running      bool
+	sessionTurns  []string // "session/turn", in order
+	sessionModels []string // the model each was sent to
+	sessionErr    error
+	running       bool
 }
 
-func (p *sessionPipeline) ConverseSession(_ context.Context, _, sessionID, turn, _, _ string) error {
+func (p *sessionPipeline) ConverseSession(_ context.Context, _, sessionID, turn, _, model string) error {
 	p.sessionTurns = append(p.sessionTurns, sessionID+"/"+turn)
+	p.sessionModels = append(p.sessionModels, model)
 	return p.sessionErr
 }
 
@@ -45,6 +47,9 @@ type sessionHarness struct {
 	store *worklist.MemoryStore
 	ws    *worksession.MemoryStore
 	now   time.Time
+	// lastShown are the rows the page showed when key last read the box: a radar post
+	// that names none sends these, as session.js sends the page's.
+	lastShown []string
 }
 
 func newSessionHarness(t *testing.T) *sessionHarness {
@@ -77,8 +82,54 @@ func (s *sessionHarness) add(items ...worklist.WorkItem) {
 	}
 }
 
+// shownNow are the rows the radar shows now for the filters and search q names, as
+// session.js reads them from the page (their data-member tokens).
+func (s *sessionHarness) shownNow(q url.Values) []string {
+	s.t.Helper()
+	res, err := worklist.Resolve(context.Background(), s.h.store, s.h.pipeline, s.h.now(), sessionOwner, worklist.DefaultSort, true)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	var out []string
+	for _, it := range sessionItems(res, scopeFromValues(q), worksession.NormalizeSearch(q.Get("q"))) {
+		out = append(out, worksession.Token(it))
+	}
+	if len(out) > worksession.MaxItems+1 {
+		out = out[:worksession.MaxItems+1]
+	}
+	if len(out) == 0 {
+		out = []string{""}
+	}
+	return out
+}
+
+// do serves a request as the page would send it: every session form and read names
+// the signed-in account unless the test names one, a radar read names the rows the
+// radar shows now, and a radar post the rows key last read the box with.
 func (s *sessionHarness) do(method, target string, form url.Values, handler func(http.ResponseWriter, *http.Request)) *httptest.ResponseRecorder {
 	s.t.Helper()
+	if path, raw, _ := strings.Cut(target, "?"); path == "/sessions/panel" {
+		q, _ := url.ParseQuery(raw)
+		if !q.Has("account") {
+			q.Set("account", sessionOwner)
+		}
+		if !q.Has("id") && !q.Has("shown") {
+			q["shown"] = s.shownNow(q)
+		}
+		target = path + "?" + q.Encode()
+	}
+	if form != nil && strings.HasPrefix(target, "/sessions/") {
+		if !form.Has("account") {
+			form.Set("account", sessionOwner)
+		}
+		if target == "/sessions/message" && !form.Has("session") && !form.Has("shown") {
+			if s.lastShown != nil {
+				form["shown"] = s.lastShown
+			} else {
+				form["shown"] = s.shownNow(form)
+			}
+		}
+	}
 	var body io.Reader
 	if form != nil {
 		body = strings.NewReader(form.Encode())
@@ -95,6 +146,7 @@ func (s *sessionHarness) do(method, target string, form url.Values, handler func
 // key is the session key the radar's box shows for the filters and search.
 func (s *sessionHarness) key(q url.Values) string {
 	s.t.Helper()
+	s.lastShown = s.shownNow(q)
 	rec := s.do(http.MethodGet, "/sessions/panel?"+q.Encode(), nil, s.h.SessionPanel)
 	if rec.Code != http.StatusOK {
 		s.t.Fatalf("panel: status %d", rec.Code)
@@ -206,18 +258,143 @@ func TestWorkSessionTooManyItems(t *testing.T) {
 }
 
 // A run the backend certainly refused takes the message back out of the session and
-// offers it to send again.
+// offers it to send again; a session that send created is gone with it. At the bound,
+// it costs no saved conversation: only a send whose run may have started drops the
+// least recently active session.
 func TestWorkSessionRefusedRunDropsTurn(t *testing.T) {
 	s := newSessionHarness(t)
+	ctx := context.Background()
+	for i := range worksession.MaxSessions {
+		id := fmt.Sprintf("%032x", i+1)
+		at := s.now.Add(-time.Duration(worksession.MaxSessions-i) * time.Minute)
+		if err := s.ws.Update(ctx, sessionOwner, id, func(cur *worksession.Session, _ bool) (bool, error) {
+			cur.UpdatedAt = at
+			return true, cur.AppendUser(worklist.Message{ID: "q", Content: "saved", At: at}, worksession.Choice{})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldest := fmt.Sprintf("%032x", 1)
 	s.pipe.sessionErr = fmt.Errorf("full: %w", ingest.ErrNotAccepted)
 	key := s.key(url.Values{})
 	rec := s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"anything?"}, "key": {key}}, s.h.SessionPost)
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "anything?") {
 		t.Fatalf("want 503 offering the message back, got %d", rec.Code)
 	}
-	got, found, _ := s.ws.Get(context.Background(), sessionOwner, key)
-	if !found || len(got.Thread) != 0 {
-		t.Fatalf("the refused turn is removed, got %+v", got.Thread)
+	if _, found, _ := s.ws.Get(ctx, sessionOwner, key); found {
+		t.Fatal("a session whose only turn was refused is not kept")
+	}
+	if _, found, _ := s.ws.Get(ctx, sessionOwner, oldest); !found || len(s.sessions()) != worksession.MaxSessions {
+		t.Fatalf("a refused send drops no saved session, %d left", len(s.sessions()))
+	}
+	// Accepted, the new session stays and the least recently active goes.
+	s.pipe.sessionErr = nil
+	if rec := s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"anything?"}, "key": {key}}, s.h.SessionPost); rec.Code != http.StatusSeeOther {
+		t.Fatalf("post: %d", rec.Code)
+	}
+	if _, found, _ := s.ws.Get(ctx, sessionOwner, key); !found {
+		t.Fatal("the accepted session is kept")
+	}
+	if _, found, _ := s.ws.Get(ctx, sessionOwner, oldest); found || len(s.sessions()) != worksession.MaxSessions {
+		t.Fatalf("past the bound the least recently active goes, %d left", len(s.sessions()))
+	}
+}
+
+// The box is bound to the rows the page shows: a read naming rows from before a
+// refresh landed says the page is behind and offers no composer, and a post naming
+// them is refused, its text offered back, even though its key is still valid for the
+// newer items' filters.
+func TestWorkSessionFollowsTheRowsShown(t *testing.T) {
+	s := newSessionHarness(t)
+	q := url.Values{"scope": {encodeSelection(map[string]bool{"kubernetes/test-infra": true})}, "q": {"capz"}}
+	seen := s.shownNow(q) // the page shows one CAPZ row
+	s.add(worklist.WorkItem{ID: "ti-9", Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Repo: "kubernetes/test-infra", Number: 38600, Title: "More CAPZ jobs", IssueID: 38600, State: "open"},
+		Signals: worklist.Signals{Reasons: []worklist.Reason{worklist.ReasonReviewRequested}}})
+	stale := url.Values{"scope": q["scope"], "q": q["q"], "shown": seen}
+	panel := s.do(http.MethodGet, "/sessions/panel?"+stale.Encode(), nil, s.h.SessionPanel).Body.String()
+	if !strings.Contains(panel, `data-state="behind"`) || strings.Contains(panel, "<textarea") {
+		t.Fatalf("rows from before the refresh: the box says the page is behind, with no composer:\n%s", panel)
+	}
+	key := s.key(q) // the box gofer would offer now, for both CAPZ items
+	form := url.Values{"content": {"about the one I see"}, "key": {key}, "scope": q["scope"], "q": q["q"], "shown": seen}
+	rec := s.do(http.MethodPost, "/sessions/message", form, s.h.SessionPost)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "about the one I see") || !strings.Contains(rec.Body.String(), "items you have not seen") {
+		t.Fatalf("a post naming other rows is refused and offered back, got %d:\n%s", rec.Code, rec.Body.String())
+	}
+	if len(s.sessions()) != 0 || len(s.pipe.sessionTurns) != 0 {
+		t.Fatal("nothing is stored or dispatched")
+	}
+	// Once the page shows both rows, the same post is sent.
+	form["shown"] = s.shownNow(q)
+	if rec := s.do(http.MethodPost, "/sessions/message", form, s.h.SessionPost); rec.Code != http.StatusSeeOther || len(s.sessions()) != 1 {
+		t.Fatalf("with the rows shown, the post is sent, got %d", rec.Code)
+	}
+}
+
+// Every session form and read is bound to the account the page was rendered for: one
+// from a page of another account (another tab signed in as someone else since) saves,
+// sends, deletes and echoes nothing.
+func TestWorkSessionRefusesAnotherAccountsPage(t *testing.T) {
+	s := newSessionHarness(t)
+	key := s.key(url.Values{})
+	form := url.Values{"content": {"private draft"}, "key": {key}, "account": {"github:99"}}
+	rec := s.do(http.MethodPost, "/sessions/message", form, s.h.SessionPost)
+	if rec.Code != http.StatusConflict || strings.Contains(rec.Body.String(), "private draft") {
+		t.Fatalf("another account's form: want 409 echoing nothing, got %d:\n%s", rec.Code, rec.Body.String())
+	}
+	if len(s.sessions()) != 0 || len(s.pipe.sessionTurns) != 0 {
+		t.Fatal("nothing is stored or dispatched")
+	}
+	if rec := s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"private draft"}, "key": {key}, "account": {""}}, s.h.SessionPost); rec.Code != http.StatusConflict {
+		t.Fatalf("a form naming no account is refused too, got %d", rec.Code)
+	}
+	if rec := s.do(http.MethodGet, "/sessions/panel?account=github:99", nil, s.h.SessionPanel); rec.Code != http.StatusConflict {
+		t.Fatalf("another account's read: want 409, got %d", rec.Code)
+	}
+	s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"mine"}, "key": {key}}, s.h.SessionPost)
+	last := s.pipe.sessionTurns[0]
+	s.h.now = func() time.Time { return s.now.Add(time.Hour) }
+	_, turn, _ := strings.Cut(last, "/")
+	s.do(http.MethodPost, "/sessions/retry", url.Values{"session": {key}, "turn": {turn}, "account": {"github:99"}}, s.h.SessionRetry)
+	s.do(http.MethodPost, "/sessions/delete", url.Values{"session": {key}, "account": {"github:99"}}, s.h.SessionDelete)
+	if len(s.pipe.sessionTurns) != 1 || len(s.sessions()) != 1 {
+		t.Fatalf("another account's Retry and Delete do nothing, got %v, %d sessions", s.pipe.sessionTurns, len(s.sessions()))
+	}
+}
+
+// Retry sends a stalled turn to the model it was first sent to, offered first on the
+// Retry form; picking another there sends it there.
+func TestWorkSessionRetryKeepsTheModel(t *testing.T) {
+	s := newSessionHarness(t)
+	key := s.key(url.Values{})
+	s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"hi"}, "key": {key}, "choice": {"c|m2"}}, s.h.SessionPost)
+	_, turn, _ := strings.Cut(s.pipe.sessionTurns[0], "/")
+	s.h.now = func() time.Time { return s.now.Add(time.Hour) }
+	view := s.do(http.MethodGet, "/sessions/view?id="+key, nil, s.h.SessionView).Body.String()
+	retryForm := view[strings.Index(view, `action="/sessions/retry"`):]
+	retryForm = retryForm[:strings.Index(retryForm, "</form>")]
+	if !strings.Contains(retryForm, `value="c|m2" selected`) {
+		t.Fatalf("Retry offers the turn's model first:\n%s", retryForm)
+	}
+	s.do(http.MethodPost, "/sessions/retry", url.Values{"session": {key}, "turn": {turn}}, s.h.SessionRetry)
+	s.do(http.MethodPost, "/sessions/retry", url.Values{"session": {key}, "turn": {turn}, "choice": {"c|m1"}}, s.h.SessionRetry)
+	if len(s.pipe.sessionModels) != 3 || s.pipe.sessionModels[1] != "m2" || s.pipe.sessionModels[2] != "m1" {
+		t.Fatalf("Retry sends to the turn's model unless the form picks one, got %v", s.pipe.sessionModels)
+	}
+}
+
+// A title search longer than a session records starts none: the box says so, once
+// (it is not cut, so the page's search and the server's agree), and a post is refused.
+func TestWorkSessionSearchTooLong(t *testing.T) {
+	s := newSessionHarness(t)
+	long := strings.Repeat("a", worksession.MaxSearchBytes+1)
+	panel := s.do(http.MethodGet, "/sessions/panel?"+url.Values{"q": {long}}.Encode(), nil, s.h.SessionPanel).Body.String()
+	if !strings.Contains(panel, `data-state="toolong"`) || strings.Contains(panel, "<textarea") {
+		t.Fatalf("an overlong search starts no session:\n%s", panel)
+	}
+	rec := s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"hi"}, "key": {"0123456789abcdef0123456789abcdef"}, "q": {long}}, s.h.SessionPost)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "too long") {
+		t.Fatalf("an overlong search's post is refused, got %d", rec.Code)
 	}
 }
 

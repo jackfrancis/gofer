@@ -11,8 +11,8 @@ import (
 )
 
 // SessionHandler serves a work session run's reads and writes on the agent plane
-// (ADR 0015): GET /agent/session reads the session's window and its members' stored
-// state, and POST /agent/session/reply adds the run's answer. Both are scoped to the
+// (ADR 0015): GET /agent/session reads the session's window and a summary of each
+// member, and POST /agent/session/reply adds the run's answer. Both are scoped to the
 // acting user's sessions, as the worklist routes are to their items.
 type SessionHandler struct {
 	sessions worksession.Store
@@ -34,7 +34,9 @@ type SessionResponse struct {
 // Read handles GET /agent/session?id=&turn=. It answers found false when the session
 // is gone or the turn is no longer there to answer (gone, or answered already); else
 // the session with only that turn's window as its thread (worksession.Window), and
-// the members' stored state.
+// one bounded summary per member (worksession.ReadBriefs), never the stored items
+// themselves: the response stays small however large the items are, and holds
+// nothing a run must not show the model.
 func (h *SessionHandler) Read(w http.ResponseWriter, r *http.Request) {
 	p, ok := principal.FromContext(r.Context())
 	if !ok {
@@ -61,13 +63,14 @@ func (h *SessionHandler) Read(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, SessionResponse{})
 		return
 	}
-	items, err := worksession.ReadItems(r.Context(), h.store, p.ActingUserID, s, h.now())
+	briefs, err := worksession.ReadBriefs(r.Context(), h.store, p.ActingUserID, s, h.now())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "could not load the session's items")
 		return
 	}
 	s.Thread = append(history, target)
-	writeJSON(w, http.StatusOK, SessionResponse{Found: true, Read: worksession.Read{Session: s, Items: items}})
+	s.Choices = nil // the web tier's own record
+	writeJSON(w, http.StatusOK, SessionResponse{Found: true, Read: worksession.Read{Session: s, Briefs: briefs}})
 }
 
 // SessionReplyRequest is the body of POST /agent/session/reply.

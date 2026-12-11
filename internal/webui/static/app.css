@@ -547,3 +547,4 @@ body {
 .zz-session-card-head { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; }
 .zz-session-card-link { font-weight: 600; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .zz-session-card .zz-meta { margin: 0; }
+.zz-session-unsent textarea { width: 100%; box-sizing: border-box; margin: 0.4rem 0; font: inherit; }

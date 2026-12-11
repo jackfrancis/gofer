@@ -1,29 +1,91 @@
 // session.js: the work session box (ADR 0015, worksession.go). Atop the radar the box
 // is about the rows the filters and the title search select; the server renders it
-// for no search, so this script reads it again (GET /sessions/panel) whenever the
-// search changes, after a background swap of the radar (reload.js keeps the box as an
-// island), and every few seconds while a reply is pending. On a session's own page it
-// polls the conversation while a reply is pending. It never replaces the box while
-// the user has typed in it, and refuses a send whose search no longer matches the box
-// (it reads the box for the new search instead).
+// for no search, so this script reads it again (GET /sessions/panel) whenever what
+// the page shows changes: the search, or a background swap of the radar (reload.js
+// keeps the box as an island, so the filters are read from the radar's own
+// [data-session-scope], outside it), and every few seconds while a reply is pending.
+// Each read and each send names the rows the page shows (their data-member tokens)
+// and the account the page was rendered for, so the server never starts a session
+// about items the user has not seen, or under another account. When the server says
+// the page is behind (a refresh landed), the radar is swapped in, once per state.
+// On a session's own page it polls the conversation while a reply is pending. It
+// never replaces the box over typed text, and never loses it: text the new box has
+// no composer for stays on screen, marked unsent.
 (function () {
   "use strict";
-  var box, searchTimer, pollTimer, retryTimer, reading = false;
+  var box, pollTimer, retryTimer, searchTimer;
+  var reading = false;
+  var askedFor = null; // what the box on screen was read for (wanted())
+  var behindFor = null; // the state for which a radar swap was last asked
 
   function panel() {
     return box && box.querySelector("[data-session-panel]");
   }
+  function radarMode() {
+    var p = panel();
+    return !!p && p.getAttribute("data-mode") === "radar";
+  }
+  function composer() {
+    return box && box.querySelector("textarea[name=content]");
+  }
+  function typing() {
+    var t = composer();
+    return !!t && t.value !== "";
+  }
+  function account() {
+    return document.body.getAttribute("data-account") || "";
+  }
+  // searchQuery is the title search as search.js applies it.
   function searchQuery() {
     var input = document.querySelector("[data-search-input]");
     return input ? input.value.trim().toLowerCase() : "";
   }
-  function boxSearch() {
-    var p = panel();
-    return p ? p.getAttribute("data-search") || "" : "";
+  // scopeFields are the filters the radar shows now: the render's own, outside the box.
+  function scopeFields() {
+    var out = [];
+    var scope = document.querySelector("[data-session-scope]");
+    if (scope && !(box && box.contains(scope))) {
+      Array.prototype.forEach.call(scope.querySelectorAll("input[name]"), function (i) {
+        out.push([i.name, i.getAttribute("value") || ""]);
+      });
+    }
+    return out;
   }
-  function typing() {
-    var t = box && box.querySelector("textarea");
-    return !!t && t.value !== "";
+  // shownTokens are the rows of the radar (ranked and waiting, never the hidden
+  // section, which carries no data-member) whose titles the search matches, as
+  // search.js matches them (a row it keeps visible only because it is checked does
+  // not count).
+  function shownTokens(q) {
+    var out = [];
+    Array.prototype.forEach.call(document.querySelectorAll("[data-member]"), function (el) {
+      if (box && box.contains(el)) {
+        return;
+      }
+      var title = (el.getAttribute("data-search-title") || "").toLowerCase();
+      if (!q || title.indexOf(q) !== -1) {
+        out.push(el.getAttribute("data-member"));
+      }
+    });
+    return out.slice(0, 51); // one past worksession.MaxItems says "too many"
+  }
+  // params is what a read for search q names: the filters, the search, the rows shown
+  // and the account.
+  function params(q) {
+    var p = new URLSearchParams();
+    scopeFields().forEach(function (f) { p.append(f[0], f[1]); });
+    p.set("q", q);
+    var tokens = shownTokens(q);
+    if (tokens.length === 0) {
+      p.append("shown", "");
+    }
+    tokens.forEach(function (t) { p.append("shown", t); });
+    p.set("account", account());
+    return p;
+  }
+  // wanted names what the box should be about now; a box read for anything else is
+  // read again.
+  function wanted() {
+    return params(searchQuery()).toString();
   }
   function readURL() {
     var p = panel();
@@ -31,24 +93,90 @@
       return null;
     }
     if (p.getAttribute("data-mode") === "page") {
-      return "/sessions/panel?id=" + encodeURIComponent(p.getAttribute("data-id") || "");
+      return "/sessions/panel?" + new URLSearchParams({ id: p.getAttribute("data-id") || "", account: account() }).toString();
     }
-    var params = new URLSearchParams();
-    var scope = p.querySelector("[data-session-scope]");
-    if (scope) {
-      Array.prototype.forEach.call(scope.querySelectorAll("input[name]"), function (i) {
-        params.append(i.name, i.value);
-      });
-    }
-    params.set("q", searchQuery());
-    return "/sessions/panel?" + params.toString();
+    return "/sessions/panel?" + wanted();
   }
+
+  // unsent is text the user wrote that no composer holds (the box they wrote it in
+  // was replaced by one without a composer).
+  function unsentText() {
+    var t = box && box.querySelector("[data-session-unsent] textarea");
+    return t ? t.value : "";
+  }
+  // place puts text the user wrote back: into the composer, or, without one, into a
+  // block that keeps it to copy until it can go back into a composer.
+  function place(text, focus) {
+    if (!text) {
+      return;
+    }
+    var t = composer();
+    if (t) {
+      t.value = text;
+      if (focus) {
+        t.focus();
+      }
+      return;
+    }
+    var holder = panel() || box;
+    var div = document.createElement("div");
+    div.className = "zz-stalled zz-session-unsent";
+    div.setAttribute("data-session-unsent", "");
+    div.setAttribute("role", "alert");
+    var p = document.createElement("p");
+    p.textContent = "Not sent: the items changed, and there is no work session to send it to now. Your message is kept here, and goes back into the box when one can take it.";
+    var ta = document.createElement("textarea");
+    ta.readOnly = true;
+    ta.rows = 3;
+    ta.value = text;
+    ta.setAttribute("aria-label", "Your unsent message");
+    var dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "btn btn-sm";
+    dismiss.textContent = "Dismiss";
+    dismiss.addEventListener("click", function () { div.remove(); });
+    div.appendChild(p);
+    div.appendChild(ta);
+    div.appendChild(dismiss);
+    holder.appendChild(div);
+  }
+  // replace puts a new render of the box on screen, carrying over text the user
+  // wrote (text, or what an unsent block holds).
+  function replace(html, text, focus) {
+    var carry = text || unsentText();
+    box.innerHTML = html;
+    place(carry, focus);
+  }
+
   function schedule() {
     clearTimeout(pollTimer);
     var p = panel();
     if (p && p.getAttribute("data-pending") === "1") {
       pollTimer = setTimeout(read, 3000);
     }
+  }
+  // behind handles a box that says the page shows other rows than gofer has: the
+  // radar is swapped in (then read again, on gofer:swapped), once for this state, so
+  // a disagreement a swap cannot settle never loops.
+  function behind(asked) {
+    var p = panel();
+    if (!p || p.getAttribute("data-state") !== "behind" || behindFor === asked) {
+      return;
+    }
+    behindFor = asked;
+    if (window.goferSwap) {
+      window.goferSwap();
+    }
+  }
+  function fetchPanel(url) {
+    return fetch(url, { credentials: "same-origin", headers: { "X-Gofer-Swap": "1" } }).then(function (r) {
+      if (r.status === 401 || r.status === 409) {
+        // Signed out, or the page is another account's now: start over.
+        window.location.reload();
+        return null;
+      }
+      return r.ok ? r.text() : null;
+    });
   }
   function read() {
     var url = readURL();
@@ -61,25 +189,23 @@
       retryTimer = setTimeout(read, 2000);
       return;
     }
+    var asked = radarMode() ? wanted() : null;
     reading = true;
-    fetch(url, { credentials: "same-origin", headers: { "X-Gofer-Swap": "1" } })
-      .then(function (r) {
-        if (r.status === 401) {
-          window.location.reload();
-          return null;
-        }
-        return r.ok ? r.text() : null;
-      })
+    fetchPanel(url)
       .then(function (html) {
         reading = false;
         if (html === null || typing()) {
           schedule();
           return;
         }
-        box.innerHTML = html;
+        replace(html, "", false);
+        if (asked !== null) {
+          askedFor = asked;
+          behind(asked);
+        }
         schedule();
-        if (panel() && panel().getAttribute("data-mode") === "radar" && boxSearch() !== searchQuery()) {
-          read(); // the search moved on while this read was out
+        if (radarMode() && wanted() !== askedFor) {
+          read(); // the page moved on while this read was out
         }
       })
       .catch(function () {
@@ -90,10 +216,29 @@
   function searchChanged() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(function () {
-      if (boxSearch() !== searchQuery()) {
+      if (radarMode() && wanted() !== askedFor) {
         read();
       }
     }, 300);
+  }
+  // putShown names the rows the page shows on the form about to be sent.
+  function putShown(form) {
+    var span = form.querySelector("[data-session-shown]");
+    if (!span) {
+      return;
+    }
+    span.textContent = "";
+    var tokens = shownTokens(searchQuery());
+    if (tokens.length === 0) {
+      tokens = [""];
+    }
+    tokens.forEach(function (t) {
+      var i = document.createElement("input");
+      i.type = "hidden";
+      i.name = "shown";
+      i.value = t;
+      span.appendChild(i);
+    });
   }
 
   function init() {
@@ -108,39 +253,50 @@
         }
       }, true); // capture: an input event need not bubble
     });
-    document.addEventListener("gofer:swapped", read);
+    // After search.js has handled the swap (it binds first), read for what it shows.
+    document.addEventListener("gofer:swapped", function () { setTimeout(read, 0); });
     box.addEventListener("submit", function (e) {
-      var p = panel();
-      if (p && p.getAttribute("data-mode") === "radar" && boxSearch() !== searchQuery()) {
-        // The box is about another search than the page shows: read it for this one
-        // first, keeping what was typed.
-        e.preventDefault();
-        var t = box.querySelector("textarea");
-        var text = t ? t.value : "";
-        if (t) {
-          t.value = "";
-        }
-        reading = false;
-        var url = readURL();
-        fetch(url, { credentials: "same-origin", headers: { "X-Gofer-Swap": "1" } })
-          .then(function (r) { return r.ok ? r.text() : null; })
-          .then(function (html) {
-            if (html !== null) {
-              box.innerHTML = html;
-            }
-            var nt = box.querySelector("textarea");
-            if (nt) {
-              nt.value = text;
-              nt.focus();
-            }
-            schedule();
-          });
+      var form = e.target;
+      if (!radarMode() || !form.matches("[data-session-form]")) {
+        return;
       }
+      if (wanted() === askedFor) {
+        putShown(form);
+        return;
+      }
+      // The box was read for other filters, another search or other rows than the
+      // page shows: read it for what it shows first, keeping what was typed (in the
+      // composer until a new one takes it).
+      e.preventDefault();
+      var t = composer();
+      var text = t ? t.value : "";
+      var asked = wanted();
+      reading = true;
+      fetchPanel(readURL())
+        .then(function (html) {
+          reading = false;
+          if (html === null) {
+            schedule();
+            return;
+          }
+          replace(html, text, true);
+          askedFor = asked;
+          behind(asked);
+          schedule();
+        })
+        .catch(function () {
+          reading = false; // the old box and its text stay as they were
+          schedule();
+        });
     });
-    // After search.js has put back the search kept for the tab (its DOMContentLoaded
+    // The server rendered the box for the radar's rows with no search. After
+    // search.js has put back the search kept for the tab (its DOMContentLoaded
     // handler runs before this one), the box may be about another search.
+    if (radarMode()) {
+      askedFor = params("").toString();
+    }
     setTimeout(function () {
-      if (panel() && panel().getAttribute("data-mode") === "radar" && boxSearch() !== searchQuery()) {
+      if (radarMode() && wanted() !== askedFor) {
         read();
       }
     }, 0);

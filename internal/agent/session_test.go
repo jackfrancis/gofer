@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,20 +18,20 @@ import (
 type sessionConverser struct {
 	fakeConverser
 	gotSession worksession.Session
-	gotItems   []worklist.WorkItem
+	gotBriefs  []string
 	calls      int
 }
 
-func (c *sessionConverser) SessionReply(_ context.Context, s worksession.Session, items []worklist.WorkItem, _ string, history []worklist.Message, userText string, tools worklist.ToolBox) (string, error) {
+func (c *sessionConverser) SessionReply(_ context.Context, s worksession.Session, briefs []string, _ string, history []worklist.Message, userText string, tools worklist.ToolBox) (string, error) {
 	c.calls++
-	c.gotSession, c.gotItems, c.gotUser, c.gotHistory, c.gotTools = s, items, userText, history, tools
+	c.gotSession, c.gotBriefs, c.gotUser, c.gotHistory, c.gotTools = s, briefs, userText, history, tools
 	return c.reply, nil
 }
 
-// A work session run reads its turn's window and its members' stored state through
+// A work session run reads its turn's window and a summary of each member through
 // the agent plane, and posts its answer there, once: a second run for the answered
-// turn calls no model. A member whose ID now holds another GitHub item is not handed
-// to the model as that member.
+// turn calls no model. A member whose ID now holds another GitHub item is marked
+// unavailable, never summarized from the item now at its path.
 func TestRunSessionThroughPlane(t *testing.T) {
 	ctx := context.Background()
 	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
@@ -44,9 +45,9 @@ func TestRunSessionThroughPlane(t *testing.T) {
 	s := worksession.New(worksession.Filters{Projects: worksession.Facet{Values: []string{"o/r"}}, Labels: worksession.Facet{All: true}, Authors: worksession.Facet{All: true}}, members, at)
 	if err := sessions.Update(ctx, "u1", s.ID, func(cur *worksession.Session, _ bool) (bool, error) {
 		*cur = s
-		_ = cur.AppendUser(worklist.Message{ID: "q1", Content: "earlier", At: at})
+		_ = cur.AppendUser(worklist.Message{ID: "q1", Content: "earlier", At: at}, worksession.Choice{})
 		cur.ApplyReply("q1", worklist.Message{Content: "earlier answer", At: at}, at)
-		return true, cur.AppendUser(worklist.Message{ID: "q2", Content: "which first?", Effort: worklist.EffortMax, At: at})
+		return true, cur.AppendUser(worklist.Message{ID: "q2", Content: "which first?", Effort: worklist.EffortMax, At: at}, worksession.Choice{Endpoint: "https://e", Model: "m1"})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -68,8 +69,23 @@ func TestRunSessionThroughPlane(t *testing.T) {
 	if conv.calls != 1 || conv.gotUser != "which first?" || len(conv.gotHistory) != 2 || conv.gotHistory[1].Content != "earlier answer" {
 		t.Fatalf("the model gets the turn and its history, got %d calls, %q, %+v", conv.calls, conv.gotUser, conv.gotHistory)
 	}
-	if len(conv.gotSession.Items) != 2 || len(conv.gotItems) != 1 || conv.gotItems[0].ID != "a" {
-		t.Fatalf("both members are named, only the one still stored as itself is read, got %+v / %+v", conv.gotSession.Items, conv.gotItems)
+	if len(conv.gotSession.Items) != 2 || len(conv.gotBriefs) != 2 {
+		t.Fatalf("both members are named, each with a brief, got %+v / %+v", conv.gotSession.Items, conv.gotBriefs)
+	}
+	for i, m := range conv.gotSession.Items {
+		switch b := conv.gotBriefs[i]; m.ID {
+		case "a":
+			if !strings.Contains(b, `"A"`) || strings.Contains(b, "unavailable") {
+				t.Errorf("a is summarized from its stored state: %s", b)
+			}
+		case "b":
+			if !strings.Contains(b, "unavailable") {
+				t.Errorf("b now holds another GitHub item, so it is unavailable: %s", b)
+			}
+		}
+	}
+	if conv.gotSession.Choices != nil {
+		t.Fatal("the run is not handed the web tier's model records")
 	}
 	if conv.gotTools == nil {
 		t.Fatal("the model gets the GitHub tools")

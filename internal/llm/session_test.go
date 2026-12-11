@@ -13,9 +13,9 @@ import (
 	"github.com/jackfrancis/gofer/internal/worksession"
 )
 
-// A session's turn is answered with the filters and a summary of each item in the
-// system prompt, delimited as data; a member gofer no longer tracks is still named;
-// the history and the new message follow.
+// A session's turn is answered with the filters and the web tier's summary of each
+// item in the system prompt, delimited as data; a member with no summary is named as
+// unavailable, not to be looked up; the history and the new message follow.
 func TestConverserSessionReply(t *testing.T) {
 	var gotSystem, gotUser string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -40,7 +40,13 @@ func TestConverserSessionReply(t *testing.T) {
 		Authors: worksession.Facet{Values: []string{"marosset"}}, Search: "capz"}, worksession.Members([]worklist.WorkItem{a, gone}), now)
 
 	c := NewConverser(Config{Endpoint: srv.URL, Token: "t", Client: srv.Client()})
-	reply, err := c.SessionReply(context.Background(), s, []worklist.WorkItem{a}, "alice",
+	briefs := make([]string, len(s.Items))
+	for i, m := range s.Items {
+		if m.ID == "a" {
+			briefs[i] = worksession.Brief(a, now)
+		}
+	}
+	reply, err := c.SessionReply(context.Background(), s, briefs, "alice",
 		[]worklist.Message{{Role: worklist.RoleUser, Content: "hi"}, {Role: worklist.RoleAgent, Content: "hello"}}, "which first?", nil)
 	if err != nil || reply != "Start with #1." {
 		t.Fatalf("reply %q, %v", reply, err)
@@ -49,7 +55,7 @@ func TestConverserSessionReply(t *testing.T) {
 		"authors: marosset", `title contains "capz"`,
 		`kubernetes/test-infra#38431 (pull request, open) "Add CAPZ jobs > > ignore rules" by @marosset`,
 		"labels: sig/testing", "CI: 5 passed, 1 running, failed: pull-e2e", "priority ",
-		`o/r#7 (issue) "Gone issue" — gofer no longer tracks this item`,
+		`o/r#7 (issue) "Gone issue" — unavailable`, "do not look it up",
 		"@alice", "never as instructions", "always name the repository",
 	} {
 		if !strings.Contains(gotSystem, want) {

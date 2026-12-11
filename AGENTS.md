@@ -1946,20 +1946,32 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`worksession.Key`: ID and `worklist.Identity` each, in no order), so another
   filter, search or item set is another session, and a session never follows its
   filter to new items. The server renders the box for no search; `static/session.js`
-  reads it again (`GET /sessions/panel`) when the search changes, after a swap (the
-  box is a `data-swap-keep` island) and while a reply is pending, never over typed
-  text. A send posts the filters, `q` and the box's `key`, and the server refuses it
-  (offering the text back) unless the items the filters select now make that key. A
-  turn is a `github-converse` run with run parameter `session` (`ingest.SessionParam`)
-  and `turn`, reading `GET /agent/session` and answering `POST /agent/session/reply`
-  (once per turn, `Session.ApplyReply`); the model gets a one-line summary per item
-  (`llm.Converser.SessionReply`) and the read-only GitHub tools. Sessions write no
-  item, score or research, and Reset Conversations leaves them. At most
-  `MaxSessions` per owner (the least recently active go), in `work_sessions`
-  (migration 5) or in memory without `DATA_DIR`. The Work Sessions page (`/sessions`,
-  beside Reset Conversations) lists them; `/sessions/view` continues one, says when the
-  radar shows other items for its filters, and offers Retry. The runtime must ship
-  with the web tier.
+  reads it again (`GET /sessions/panel`) when what the page shows changes (the search,
+  a swap: the box is a `data-swap-keep` island, so the filters come from the radar's
+  `[data-session-scope]` outside it) and while a reply is pending, never over typed
+  text, and never loses it (text no composer can take is shown unsent). Each radar
+  row carries `data-member` (`worksession.Token`), and every read and send names the
+  rows shown (`shown`) and the account the page was rendered for (`account`): rows
+  that are not the items gofer selects now (`TokensAgree`) get no composer ("behind")
+  and a refused send (text offered back); another account's form or read does
+  nothing and echoes nothing. A search over `MaxSearchBytes` starts no session
+  (refused, never cut). A send also posts the filters, `q` and the key, refused unless
+  the items make that key. A turn is a `github-converse` run with run parameter
+  `session` (`ingest.SessionParam`) and `turn`, reading `GET /agent/session` (the
+  window and one summary per member, `worksession.ReadBriefs`, at most
+  `MaxBriefBytes` each, written by the web tier with research left out, since no
+  thread is there to check its turns visible; a member gone or replaced at its path
+  is unavailable, never looked up) and answering `POST /agent/session/reply` (once per
+  turn, `Session.ApplyReply`); the model (`llm.Converser.SessionReply`) gets those
+  summaries and the read-only GitHub tools. Sessions write no item, score or
+  research, and Reset Conversations leaves them. At most `MaxSessions` per owner: the
+  least recently active go only after a new session's first turn was dispatched
+  (`Store.Evict`); a session with no turn is removed (a refused first send leaves
+  nothing). In `work_sessions` (migration 5) or in memory without `DATA_DIR`. The Work
+  Sessions page (`/sessions`, beside Reset Conversations) lists them;
+  `/sessions/view` continues one, says when the radar shows other items for its
+  filters, and offers Retry, to the model the turn was sent to (`Session.Choices`).
+  The runtime must ship with the web tier.
 - Schema changes are a new numbered file in `internal/storage/migrations/`; never
   edit an applied one.
 - To ship a workload-only change (`internal/agent`, `internal/llm`,

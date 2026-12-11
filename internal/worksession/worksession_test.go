@@ -59,7 +59,7 @@ func TestThread(t *testing.T) {
 	s := New(Filters{Projects: Facet{All: true}, Labels: Facet{All: true}, Authors: Facet{All: true}}, Members([]worklist.WorkItem{pr("a", 1, "A")}), t0)
 	q1 := worklist.Message{ID: "q1", Content: "first", At: t0}
 	q2 := worklist.Message{ID: "q2", Content: "second", At: t0.Add(time.Minute)}
-	if err := s.AppendUser(q1); err != nil {
+	if err := s.AppendUser(q1, Choice{}); err != nil {
 		t.Fatal(err)
 	}
 	if m, ok := s.Unanswered(); !ok || m.ID != "q1" {
@@ -71,7 +71,7 @@ func TestThread(t *testing.T) {
 	if s.ApplyReply("missing", worklist.Message{Content: "x"}, t0) {
 		t.Fatal("a reply to a turn that is not there is dropped")
 	}
-	_ = s.AppendUser(q2)
+	_ = s.AppendUser(q2, Choice{})
 	target, history, ok := s.Window("q2")
 	if !ok || target.ID != "q2" || len(history) != 2 || history[0].ID != "q1" || history[1].Content != "one" {
 		t.Fatalf("the window is q2 and what came before, got %+v %+v", target, history)
@@ -89,9 +89,12 @@ func TestThread(t *testing.T) {
 		t.Fatal("an answered or noticed turn is never dropped")
 	}
 	q3 := worklist.Message{ID: "q3", Content: "third"}
-	_ = s.AppendUser(q3)
-	if !s.DropTurn("q3") || len(s.Thread) != 4 {
-		t.Fatalf("an unanswered turn is dropped, got %d turns", len(s.Thread))
+	_ = s.AppendUser(q3, Choice{Endpoint: "e", Model: "m"})
+	if s.Choices["q3"] != (Choice{Endpoint: "e", Model: "m"}) || len(s.Choices) != 1 {
+		t.Fatalf("the turn's model is recorded, got %+v", s.Choices)
+	}
+	if !s.DropTurn("q3") || len(s.Thread) != 4 || len(s.Choices) != 0 {
+		t.Fatalf("an unanswered turn is dropped with its model, got %d turns, %+v", len(s.Thread), s.Choices)
 	}
 	if sum := s.Summary(); sum.First != "first" || sum.Turns != 4 {
 		t.Fatalf("the summary names the first message, got %+v", sum)
@@ -99,20 +102,20 @@ func TestThread(t *testing.T) {
 	for len(s.Thread) < MaxTurns {
 		s.Thread = append(s.Thread, worklist.Message{Role: worklist.RoleUser})
 	}
-	if err := s.AppendUser(worklist.Message{Content: "more"}); err != ErrFull {
+	if err := s.AppendUser(worklist.Message{Content: "more"}, Choice{}); err != ErrFull {
 		t.Fatalf("a full thread refuses more, got %v", err)
 	}
 }
 
-// The memory store keeps MaxSessions per owner, dropping the least recently active,
-// and never the one just started.
+// The memory store drops the least recently active sessions past MaxSessions only
+// when asked (Evict), and removes a session left with no turn.
 func TestMemoryStoreEvicts(t *testing.T) {
 	ctx := context.Background()
 	m := NewMemoryStore()
 	put := func(id string, at time.Time) {
 		if err := m.Update(ctx, "u", id, func(s *Session, exists bool) (bool, error) {
 			s.CreatedAt, s.UpdatedAt = at, at
-			return true, nil
+			return true, s.AppendUser(worklist.Message{ID: "q-" + id, Content: "hi", At: at}, Choice{})
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -120,18 +123,34 @@ func TestMemoryStoreEvicts(t *testing.T) {
 	for i := range MaxSessions {
 		put(fmt.Sprintf("s%03d", i), t0.Add(time.Duration(i)*time.Minute))
 	}
-	put("old", t0.Add(-time.Hour)) // started last, though dated earliest
+	put("new", t0.Add(1000*time.Hour))
+	if sums, _ := m.List(ctx, "u"); len(sums) != MaxSessions+1 {
+		t.Fatalf("Update drops nothing: want %d sessions, got %d", MaxSessions+1, len(sums))
+	}
+	// A refused first send takes its turn back: the session goes, and nothing else.
+	if err := m.Update(ctx, "u", "new", func(s *Session, exists bool) (bool, error) {
+		return exists && s.DropTurn("q-new"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := m.Get(ctx, "u", "new"); ok {
+		t.Fatal("a session left with no turn is removed")
+	}
+	if sums, _ := m.List(ctx, "u"); len(sums) != MaxSessions {
+		t.Fatalf("taking the turn back drops no other session, got %d", len(sums))
+	}
+	put("new", t0.Add(1000*time.Hour))
+	if err := m.Evict(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
 	sums, _ := m.List(ctx, "u")
 	if len(sums) != MaxSessions {
 		t.Fatalf("want %d sessions, got %d", MaxSessions, len(sums))
 	}
 	if _, ok, _ := m.Get(ctx, "u", "s000"); ok {
-		t.Fatal("the least recently active other session is dropped")
+		t.Fatal("the least recently active session is dropped")
 	}
-	if _, ok, _ := m.Get(ctx, "u", "old"); !ok {
-		t.Fatal("the session just started is kept")
-	}
-	if sums[0].ID != fmt.Sprintf("s%03d", MaxSessions-1) {
+	if sums[0].ID != "new" {
 		t.Fatalf("most recently active first, got %s", sums[0].ID)
 	}
 	if other, _ := m.List(ctx, "v"); len(other) != 0 {

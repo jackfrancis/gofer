@@ -24,7 +24,7 @@ func TestWorkSessionStore(t *testing.T) {
 			t.Fatal("no session yet")
 		}
 		*sess = fresh
-		return true, sess.AppendUser(worklist.Message{ID: "q", Content: "hello", At: at})
+		return true, sess.AppendUser(worklist.Message{ID: "q", Content: "hello", At: at}, worksession.Choice{Model: "m"})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -40,17 +40,39 @@ func TestWorkSessionStore(t *testing.T) {
 		sess.Thread = nil
 		return false, nil
 	})
-	if got, _, _ := s.Get(ctx, "u1", id); len(got.Thread) != 1 {
+	if got, _, _ := s.Get(ctx, "u1", id); len(got.Thread) != 1 || got.Choices["q"].Model != "m" {
 		t.Fatal("an unchanged update must not write")
 	}
 	for i := range worksession.MaxSessions {
 		other := fmt.Sprintf("%032x", i+1)
 		if err := s.Update(ctx, "u1", other, func(sess *worksession.Session, _ bool) (bool, error) {
 			sess.UpdatedAt = at.Add(time.Duration(i+1) * time.Minute)
-			return true, nil
+			return true, sess.AppendUser(worklist.Message{ID: "q", Content: "hi"}, worksession.Choice{})
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if sums, _ := s.List(ctx, "u1"); len(sums) != worksession.MaxSessions+1 {
+		t.Fatalf("Update drops nothing: want %d sessions, got %d", worksession.MaxSessions+1, len(sums))
+	}
+	// A session whose only turn is taken back is removed.
+	last := fmt.Sprintf("%032x", worksession.MaxSessions)
+	if err := s.Update(ctx, "u1", last, func(sess *worksession.Session, _ bool) (bool, error) {
+		return sess.DropTurn("q"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := s.Get(ctx, "u1", last); found {
+		t.Fatal("a session left with no turn is removed")
+	}
+	if err := s.Update(ctx, "u1", last, func(sess *worksession.Session, _ bool) (bool, error) {
+		sess.UpdatedAt = at.Add(time.Duration(worksession.MaxSessions) * time.Minute)
+		return true, sess.AppendUser(worklist.Message{ID: "q", Content: "hi"}, worksession.Choice{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Evict(ctx, "u1"); err != nil {
+		t.Fatal(err)
 	}
 	sums, err := s.List(ctx, "u1")
 	if err != nil || len(sums) != worksession.MaxSessions {
@@ -75,7 +97,7 @@ func TestWorkSessionStore(t *testing.T) {
 	// A listed summary carries the first message.
 	if err := s.Update(ctx, "u3", id, func(sess *worksession.Session, _ bool) (bool, error) {
 		*sess = fresh
-		return true, sess.AppendUser(worklist.Message{ID: "q", Content: "first words", At: at})
+		return true, sess.AppendUser(worklist.Message{ID: "q", Content: "first words", At: at}, worksession.Choice{})
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -37,8 +37,8 @@ func TestRadarSearchTagsEveryRow(t *testing.T) {
 		`data-search-empty hidden`,
 		// The title is attribute-escaped, never raw markup.
 		// A row on the radar is matched as a group: the item with its references.
-		`<div class="zz-group" data-search-title="Fix &#34;quotes&#34; &amp; &lt;tags&gt;" data-key="group-mine">`,
-		`<div class="zz-group" data-search-title="Waiting PR" data-key="group-waiting">`,
+		`<div class="zz-group" data-search-title="Fix &#34;quotes&#34; &amp; &lt;tags&gt;" data-key="group-mine" data-member="`,
+		`<div class="zz-group" data-search-title="Waiting PR" data-key="group-waiting" data-member="`,
 		// The item's own row carries its anchor.
 		`<div class="zz-item" id="` + itemAnchor("mine") + `">`,
 		`<div class="zz-item zz-item--waiting" id="` + itemAnchor("waiting") + `">`,
@@ -49,6 +49,11 @@ func TestRadarSearchTagsEveryRow(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("radar lacks %q", want)
 		}
+	}
+	// Ranked and waiting rows name their item for the work session box; a hidden row,
+	// which no session covers, does not.
+	if n := strings.Count(out, "data-member="); n != 2 {
+		t.Errorf("want data-member on the 2 ranked and waiting rows, got %d", n)
 	}
 	if n := strings.Count(out, "data-search-section data-key="); n != 2 {
 		t.Errorf("%d searchable sections, want 2 (waiting, hidden)", n)

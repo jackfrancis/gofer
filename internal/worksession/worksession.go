@@ -31,8 +31,8 @@ const (
 	// summary of each, so a session over the whole radar would cost every turn a
 	// large prompt; the radar asks the user to narrow the filters past it.
 	MaxItems = 50
-	// MaxSessions bounds the sessions kept per owner. Starting one past it drops the
-	// least recently active (Store.Update).
+	// MaxSessions bounds the sessions kept per owner. Past it the least recently
+	// active go (Store.Evict), once a new session's first turn was dispatched.
 	MaxSessions = 200
 	// MaxTurns bounds one session's thread. A run reads only a window of it
 	// (Window), but the page shows it whole.
@@ -81,9 +81,14 @@ func (f Filters) Unfiltered() bool {
 	return f.Projects.All && f.Labels.All && f.Authors.All && f.Search == ""
 }
 
+// SearchTooLong reports whether the title search q is longer than a session takes
+// (MaxSearchBytes, trimmed): such a search starts no session, and is refused rather
+// than cut, so the page and the server never disagree about what it matches.
+func SearchTooLong(q string) bool { return len(strings.TrimSpace(q)) > MaxSearchBytes }
+
 // NormalizeSearch is the title search as a session records and matches it: trimmed
 // and lowercased, as the radar's search (static/search.js) compares, cut to
-// MaxSearchBytes on a rune boundary.
+// MaxSearchBytes on a rune boundary (a stored search is never longer: SearchTooLong).
 func NormalizeSearch(q string) string {
 	q = strings.ToLower(strings.TrimSpace(q))
 	if len(q) <= MaxSearchBytes {
@@ -200,12 +205,22 @@ func ValidID(id string) bool {
 
 // Session is one work session: what it is about and its conversation.
 type Session struct {
-	ID        string             `json:"id"`
-	Filters   Filters            `json:"filters"`
-	Items     []Member           `json:"items"`
-	Thread    []worklist.Message `json:"thread,omitempty"`
-	CreatedAt time.Time          `json:"created_at"`
-	UpdatedAt time.Time          `json:"updated_at"`
+	ID      string             `json:"id"`
+	Filters Filters            `json:"filters"`
+	Items   []Member           `json:"items"`
+	Thread  []worklist.Message `json:"thread,omitempty"`
+	// Choices records the model each user turn was sent to (by turn ID), so Retry
+	// sends a stalled turn to the same one.
+	Choices   map[string]Choice `json:"choices,omitempty"`
+	CreatedAt time.Time         `json:"created_at"`
+	UpdatedAt time.Time         `json:"updated_at"`
+}
+
+// Choice is the chat model a turn was sent to: the connection's endpoint and the
+// model, as the composer's option names them.
+type Choice struct {
+	Endpoint string `json:"endpoint,omitempty"`
+	Model    string `json:"model,omitempty"`
 }
 
 // New is a session about members under f, with no conversation yet.
@@ -256,8 +271,8 @@ func clip(s string, n int) string {
 // ErrFull says the session's thread holds MaxTurns turns: nothing more is added.
 var ErrFull = errors.New("worksession: the conversation is full")
 
-// AppendUser adds the owner's message to the thread.
-func (s *Session) AppendUser(msg worklist.Message) error {
+// AppendUser adds the owner's message to the thread, sent to the model choice names.
+func (s *Session) AppendUser(msg worklist.Message, choice Choice) error {
 	if len(s.Thread) >= MaxTurns {
 		return ErrFull
 	}
@@ -266,6 +281,12 @@ func (s *Session) AppendUser(msg worklist.Message) error {
 		msg.ID = worklist.NewMessageID()
 	}
 	s.Thread = append(s.Thread, msg)
+	if choice != (Choice{}) {
+		if s.Choices == nil {
+			s.Choices = map[string]Choice{}
+		}
+		s.Choices[msg.ID] = choice
+	}
 	if msg.At.After(s.UpdatedAt) {
 		s.UpdatedAt = msg.At
 	}
@@ -334,6 +355,7 @@ func (s *Session) DropTurn(id string) bool {
 		return false
 	}
 	s.Thread = slices.Delete(s.Thread, i, i+1)
+	delete(s.Choices, id)
 	return true
 }
 
@@ -381,57 +403,15 @@ type Store interface {
 	List(ctx context.Context, ownerID string) ([]Summary, error)
 	// Update reads the owner's session id (exists false and a zero Session when there
 	// is none) and calls fn with it, in one atomic step. When fn reports a change,
-	// the session it left is written (its ID kept), and if that adds a session past
-	// MaxSessions, the least recently active others are dropped.
+	// the session it left is written (its ID kept), or removed if it holds no turn:
+	// a session is stored only with its conversation, so taking back the only turn
+	// of a session a refused send created leaves nothing. It drops no other session
+	// (Evict does).
 	Update(ctx context.Context, ownerID, id string, fn func(s *Session, exists bool) (bool, error)) error
+	// Evict drops the owner's least recently active sessions past MaxSessions. A send
+	// calls it only once its run may have started, so a refused send never costs a
+	// saved conversation.
+	Evict(ctx context.Context, ownerID string) error
 	// Delete removes the owner's session id; a missing one is not an error.
 	Delete(ctx context.Context, ownerID, id string) error
-}
-
-// Read is what a session run reads: the session with only its window (Window) as
-// the thread, and the stored state of each member still stored as that member.
-type Read struct {
-	Session Session             `json:"session"`
-	Items   []worklist.WorkItem `json:"items"`
-}
-
-// Conversationalist answers a session's turn: llm.Converser.SessionReply. items are
-// the members' stored state (a member missing is no longer stored); tools, when
-// non-nil, look up live GitHub data.
-type Conversationalist interface {
-	SessionReply(ctx context.Context, s Session, items []worklist.WorkItem, viewerLogin string, history []worklist.Message, userText string, tools worklist.ToolBox) (string, error)
-}
-
-// ReadItems reads the stored state of s's members from store, without threads (a
-// bounded selection, worklist.SelectFrom), keeping only the items still stored as
-// those members: a member whose ID now holds another GitHub item, or that is gone,
-// is left out.
-func ReadItems(ctx context.Context, store worklist.Store, ownerID string, s Session, now time.Time) ([]worklist.WorkItem, error) {
-	if len(s.Items) == 0 {
-		return nil, nil
-	}
-	ids := make([]string, 0, len(s.Items))
-	byID := make(map[string]Member, len(s.Items))
-	for _, m := range s.Items {
-		ids = append(ids, m.ID)
-		byID[m.ID] = m
-	}
-	sel := worklist.Selection{IDs: ids, Limit: len(ids)}
-	var out []worklist.WorkItem
-	for {
-		page, next, err := worklist.SelectFrom(ctx, store, ownerID, sel, now)
-		if err != nil {
-			return nil, err
-		}
-		for _, it := range page {
-			if m, ok := byID[it.ID]; ok && m.Is(it) {
-				out = append(out, it)
-				delete(byID, it.ID)
-			}
-		}
-		if next == "" || next == sel.After || len(page) == 0 {
-			return out, nil
-		}
-		sel.After = next
-	}
 }

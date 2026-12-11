@@ -646,7 +646,7 @@ func TestRadarSwapInBrowser(t *testing.T) {
 		after:    browserPage{items: many("gen2", pr("o/b", 99, "PR 1 brand new", 0.99, "bug"))},
 		js: `
 			var about = function (n) { return T.q("[data-session-box]").textContent.indexOf("about the " + n + " items") >= 0; };
-			var search = function () { var p = T.q("[data-session-panel]"); return p && p.getAttribute("data-search"); };
+			var search = function () { var i = T.q("[data-session-box] input[name=q]"); return i && i.value; };
 			T.expect("the radar shows the box for its 14 items", about(14));
 			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
 			await T.wait(1500);
@@ -662,6 +662,64 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("once the text is gone the box catches up with the refresh", about(7) && search() === "pr 1");
 			T.expect("without reloading", T.same());
 			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:     "the work session box offers no composer about rows the page does not show yet",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen2", pr("o/b", 99, "PR 1 brand new", 0.99, "bug"))},
+		js: `
+			var box = T.q("[data-session-box]");
+			var matching = function () {
+				var q = T.q("[data-search-input]").value.trim().toLowerCase();
+				return T.all("[data-member]").filter(function (el) { return !box.contains(el) && (!q || el.getAttribute("data-search-title").toLowerCase().indexOf(q) >= 0); }).length;
+			};
+			var about = function () { var m = box.textContent.match(/about the (\d+) items?/); return m ? +m[1] : -1; };
+			var broken = false, sawBehind = false;
+			new MutationObserver(function () {
+				var p = T.q("[data-session-panel]");
+				if (p && p.getAttribute("data-state") === "behind") { sawBehind = true; }
+				if (box.querySelector("textarea[name=content]") && about() !== matching()) { broken = true; }
+			}).observe(box, { childList: true, subtree: true });
+			await T.next(); // gofer has a new matching item; the page does not show it yet
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(6000);
+			T.expect("the box said the page was behind", sawBehind);
+			T.expect("the radar was swapped in, and the box is about the rows it shows", matching() === 7 && about() === 7);
+			T.expect("the box never offered a session about other rows than shown", !broken);
+			T.expect("without reloading", T.same());`,
+	}, {
+		name:     "the work session box follows a filter a swap changed",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen2"), cookie: filterCookie("o/b")},
+		js: `
+			var about = function () { var m = T.q("[data-session-box]").textContent.match(/about the (\d+) items?/); return m ? +m[1] : -1; };
+			T.expect("the box is about the 14 items of every project", about() === 14);
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			await T.wait(2000);
+			var scope = T.q("[data-session-box] form[data-session-form] input[name=scope]");
+			T.expect("the box was read again for the project the radar shows now", !!scope && about() === 7 && T.all("[data-member]").length === 7);
+			T.expect("without reloading", T.same());`,
+	}, {
+		name:     "an unsent work session message survives a search that selects nothing",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "zzz"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			T.expect("the box waits while the user has typed", T.q("[data-session-box] textarea[name=content]").value === "keep me");
+			T.q("[data-session-box] form[data-session-form]").requestSubmit();
+			await T.wait(1500);
+			var held = T.q("[data-session-unsent] textarea");
+			T.expect("with no session to send it to, the text stays on screen, marked unsent", !T.q("[data-session-box] textarea[name=content]") && !!held && held.value === "keep me");
+			s.value = ""; s.dispatchEvent(new Event("input"));
+			await T.wait(1500);
+			var back = T.q("[data-session-box] textarea[name=content]");
+			T.expect("once a box can take it, the text goes back into the composer", !!back && back.value === "keep me" && !T.q("[data-session-unsent]"));
+			T.expect("nothing was sent and the page stayed", T.same());`,
 	}, {
 		name:   "a focused bulk button keeps its action",
 		before: browserPage{items: []worklist.WorkItem{unreviewed, pr("o/b", 90, "Threaded", 0.2)}},

@@ -15,8 +15,8 @@ import (
 // SessionSink is the agent plane a work session run reads and answers through (ADR
 // 0015). PlaneClient implements it; a sink without it cannot answer a session.
 type SessionSink interface {
-	// Session reads the session id with the window of turn's history, and its
-	// members' stored state; ok is false when the session is gone or the turn has
+	// Session reads the session id with the window of turn's history, and a summary
+	// of each member; ok is false when the session is gone or the turn has
 	// nothing left to answer.
 	Session(ctx context.Context, id, turn string) (read worksession.Read, ok bool, err error)
 	// SessionReply adds the run's answer to the user turn replyTo, at most once.
@@ -95,7 +95,7 @@ func runSession(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	if noGitHub {
 		userText += githubUnavailableNote
 	}
-	reply, err := conv.SessionReply(turnCtx, read.Session, read.Items, viewerLogin, history, userText, tools)
+	reply, err := conv.SessionReply(turnCtx, read.Session, read.Briefs, viewerLogin, history, userText, tools)
 	if isSignInRequired(err) || (holder != nil && holder.Reconnect() != nil) {
 		return postSessionNotice(ctx, ss, p.Session, p.Turn, p.Attempt, worklist.NoticeReconnect, worklist.ReconnectNotice)
 	}

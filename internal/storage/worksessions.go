@@ -92,6 +92,13 @@ func (s *WorkSessionStore) Update(ctx context.Context, ownerID, id string, fn fu
 	if err != nil || !changed {
 		return err
 	}
+	if len(sess.Thread) == 0 {
+		// A session is stored only with its conversation.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM work_sessions WHERE owner_id = ? AND id = ?`, ownerID, id); err != nil {
+			return fmt.Errorf("storage: remove work session: %w", err)
+		}
+		return commitSession(tx)
+	}
 	sess.ID = id
 	doc, err := json.Marshal(sess)
 	if err != nil {
@@ -107,18 +114,24 @@ func (s *WorkSessionStore) Update(ctx context.Context, ownerID, id string, fn fu
 		ownerID, id, string(summary), string(doc), sess.UpdatedAt.UnixNano()); err != nil {
 		return fmt.Errorf("storage: write work session: %w", err)
 	}
-	if !exists {
-		// Past the bound, the least recently active others go.
-		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM work_sessions WHERE owner_id = ? AND id != ? AND id IN (
-				SELECT id FROM work_sessions WHERE owner_id = ? AND id != ?
-				ORDER BY updated_at DESC, id LIMIT -1 OFFSET ?)`,
-			ownerID, id, ownerID, id, worksession.MaxSessions-1); err != nil {
-			return fmt.Errorf("storage: trim work sessions: %w", err)
-		}
-	}
+	return commitSession(tx)
+}
+
+func commitSession(tx *sql.Tx) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("storage: update work session: %w", err)
+	}
+	return nil
+}
+
+// Evict implements worksession.Store: past MaxSessions, the least recently active go.
+func (s *WorkSessionStore) Evict(ctx context.Context, ownerID string) error {
+	if _, err := s.db.sql.ExecContext(ctx, `
+		DELETE FROM work_sessions WHERE owner_id = ? AND id IN (
+			SELECT id FROM work_sessions WHERE owner_id = ?
+			ORDER BY updated_at DESC, id LIMIT -1 OFFSET ?)`,
+		ownerID, ownerID, worksession.MaxSessions); err != nil {
+		return fmt.Errorf("storage: trim work sessions: %w", err)
 	}
 	return nil
 }
