@@ -22,7 +22,12 @@
 # StatefulSet, whose ServiceAccount dispatches), GRANT_DEPLOY_NAMESPACE (KUBE_NS, the
 # namespace the deploy targets), GRANT_APP (AEI_APP), GRANT_AUDIENCE (AGENT_AUDIENCE,
 # the AgentApp's audience), GRANT_SCOPES (the scopes gofer's runs request, space
-# separated). Arguments: kubectl and its cluster-selection flags.
+# separated), GRANT_KUBECONFIG (the absolute kubeconfig make was given, if any) and
+# GRANT_CONTEXT (the context it selects, if any), which pin the allow-tenant command
+# it prints to the cluster it read. Arguments: kubectl and its cluster-selection flags.
+#
+# A class being deleted is unavailable, as AEI resolves it: one named explicitly is
+# refused, and a terminating default is skipped.
 #
 # The class is read as JSON and judged with jq, comparing whole strings as AEI does, so
 # a value holding a newline or tab (a YAML block scalar can end in one) is never
@@ -113,6 +118,12 @@ if [[ -n $class ]]; then
         exit 1
     fi
     classes=$(jq -c '[.]' <<<"$one") || { echo "ERROR: AgentProviderClass $class did not read as JSON." >&2; exit 1; }
+    if [[ $(jq -r '.[0].metadata.deletionTimestamp? // ""' <<<"$classes") != "" ]]; then
+        echo "ERROR: AgentProviderClass $class is being deleted, and AEI refuses every run to a class" >&2
+        echo "       being deleted. Pass AGENT_PROVIDER_CLASS=<a class that is not>, or wait for an AEI" >&2
+        echo "       administrator to recreate it. Nothing was applied." >&2
+        exit 1
+    fi
 else
     if ! listed=$("${kubectl[@]}" get agentproviderclasses.agents.x-k8s.io -o json 2>"$errfile"); then
         echo "ERROR: gofer's AgentApp names no provider class, so AEI uses the cluster default, and" >&2
@@ -122,12 +133,14 @@ else
         echo "       agentproviderclasses (README, \"Deploy permissions\"). Nothing was applied." >&2
         exit 1
     fi
-    classes=$(jq -c '[.items[]? | select(.metadata.annotations["agents.x-k8s.io/is-default-class"]? == "true")]' <<<"$listed") ||
+    # AEI skips a default that is being deleted.
+    classes=$(jq -c '[.items[]? | select(.metadata.annotations["agents.x-k8s.io/is-default-class"]? == "true" and (.metadata.deletionTimestamp? // null) == null)]' <<<"$listed") ||
         { echo "ERROR: the AgentProviderClass list did not read as JSON." >&2; exit 1; }
     names=$(jq -r '[.[].metadata.name] | join(" ")' <<<"$classes")
     if [[ -z $names ]]; then
         echo "ERROR: gofer's AgentApp names no provider class and no AgentProviderClass is annotated" >&2
-        echo "       agents.x-k8s.io/is-default-class: \"true\", so AEI refuses every gofer run. Pass" >&2
+        echo "       agents.x-k8s.io/is-default-class: \"true\" (or each one so marked is being deleted)," >&2
+        echo "       so AEI refuses every gofer run. Pass" >&2
         echo "       AGENT_PROVIDER_CLASS=<class>, or have an AEI administrator mark a default." >&2
         echo "       Nothing was applied." >&2
         exit 1
@@ -218,15 +231,45 @@ while IFS=$'\t' read -r c p; do
 done <<<"$problems"
 [[ -n $failed || -n $failed_tenant ]] || exit 0
 
+# The cluster this check read, as AEI's Makefile selects one: KUBECONFIG=<file> and
+# KUBE_CONTEXT=<context>, or KIND_CLUSTER=<name> for a kind context in the default
+# kubeconfig. AEI takes KUBECONFIG only from its command line (otherwise it assumes
+# kind), so a command without it could grant access on another cluster. Empty when
+# the cluster cannot be named that way: AEI's Makefile accepts only plain values.
+grant_target() {
+    local ctx=${GRANT_CONTEXT:-} kc=${GRANT_KUBECONFIG:-} plain='^[A-Za-z0-9._:@/+=,-]+$'
+    [[ -n $ctx ]] || ctx=$("${kubectl[@]}" config current-context 2>/dev/null) || ctx=""
+    [[ $ctx =~ $plain ]] || return 0
+    if [[ -z $kc && $ctx == kind-* ]]; then
+        printf 'KIND_CLUSTER=%s' "${ctx#kind-}"
+        return 0
+    fi
+    if [[ -z $kc ]]; then
+        kc=${KUBECONFIG:-$HOME/.kube/config}
+        [[ $kc != *:* ]] || return 0 # a list of files: AEI takes one
+        [[ $kc == /* ]] || kc="$PWD/$kc"
+    fi
+    [[ $kc =~ $plain ]] || return 0
+    printf 'KUBECONFIG=%s KUBE_CONTEXT=%s' "$kc" "$ctx"
+}
+target=""
+[[ -z $failed_tenant ]] || target=$(grant_target)
 for c in $failed_tenant; do
     echo "       An AEI administrator lets gofer use $c by adding, to spec.tenants:" >&2
     echo "" >&2
     echo "         - namespace: $namespace" >&2
     echo "           app: $app" >&2
     echo "" >&2
-    echo "       From an agent-execution-interface checkout, with the KUBECONFIG (and KUBE_CONTEXT)" >&2
-    echo "       gofer deploys with:" >&2
-    echo "         make allow-tenant CLASS=$c TENANT_NS=$namespace TENANT_APP=$app" >&2
+    if [[ -n $target ]]; then
+        echo "       From an agent-execution-interface checkout, on the cluster this check read:" >&2
+        echo "         make allow-tenant $target CLASS=$c TENANT_NS=$namespace TENANT_APP=$app" >&2
+    else
+        echo "       From an agent-execution-interface checkout, run make allow-tenant CLASS=$c" >&2
+        echo "       TENANT_NS=$namespace TENANT_APP=$app, naming this cluster as AEI's Makefile does" >&2
+        echo "       (KUBECONFIG=<file> KUBE_CONTEXT=<context>, or KIND_CLUSTER=<name>): this check could" >&2
+        echo "       not name it that way (no current context, a list of kubeconfig files, or a name" >&2
+        echo "       with characters AEI's Makefile refuses)." >&2
+    fi
     echo "       (README, \"AEI class tenant\")." >&2
 done
 if [[ -z $failed ]]; then

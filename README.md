@@ -97,6 +97,9 @@ app whose callback is `http://localhost:8080/auth/github/callback`.
    make allow-tenant KIND_CLUSTER=gofer CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer
    ```
 
+   `CLASS` is the class gofer deploys with (`AGENT_PROVIDER_CLASS`): on the lighter
+   path, `CLASS=k8s-job`.
+
 2. Deploy gofer, from this checkout:
 
    ```sh
@@ -234,7 +237,10 @@ administrator who wants AEI itself to bound the users can list exact `subjects`
 AEI, install its CRDs, add the tenant entry and the grant, and only then upgrade the
 controller: an upgraded controller refuses gofer's runs until both exist, and an entry
 applied before the CRD knows the field is silently dropped. AEI's `make preflight`
-lists what an upgraded controller would refuse.
+lists the tenants and placements an upgraded controller would refuse for existing
+apps and unfinished runs, but not identity grants: it can pass while AEI would refuse
+every credential gofer's runs ask for. gofer's `make aei-check` checks both the
+tenant and the grant; run it against the cluster before upgrading the controller.
 
 `deploy` and `dev-up` check the grant before they apply anything (`make aei-check`,
 `hack/aeicheck/grant.sh`). Against an AEI from before grants there is nothing to
@@ -386,14 +392,43 @@ afterwards. When upgrading an install made before this:
   credentials). The cluster needs a NetworkPolicy engine, or no policy is enforced.
 
   - **Upgrading from an AEI that named it `gofer-runtime`.** AEI does not reuse
-    `gofer-runtime`. If nothing was added to it, there is nothing to do: the next
-    run creates the new namespace with its own policies. If you added anything there
-    (egress policies, pull secrets), or something selects `gofer-runtime` by name (a
-    NetworkPolicy admitting gofer's runs, say), recreate it, or add the new name by
-    its exact name beside the old one, before upgrading AEI; AEI's `make preflight`
-    warns for the old namespace. Once no run is left in `gofer-runtime`, check that
-    it holds nothing else and delete it (AEI's README, "Upgrading from an AEI that
-    named these `<app>-runtime`").
+    `gofer-runtime`, and a namespace it creates takes its egress owner from the
+    class, not from the old namespace. So, before upgrading AEI:
+
+    1. Read who owns egress in the old namespace. Only
+       `agents.x-k8s.io/runtime-egress=aei` means AEI; anything else (no label) means
+       the administrator, whose cluster-wide policies may govern it, and which AEI's
+       additive allow-all-but-metadata policy would widen.
+
+       ```sh
+       kubectl --kubeconfig <file> get ns gofer-runtime -o jsonpath='{.metadata.labels.agents\.x-k8s\.io/runtime-egress}{"\n"}'
+       ```
+
+    2. If that is `aei` and the class's `runtimeEgress` is `aei` (the default), the
+       next run creates the new namespace with the same owner, and there is nothing
+       to stage. Otherwise, create the new namespace now with the old owner (`aei`
+       or `admin`, from step 1) and the class's own `namespace` template (here
+       `{app}-runtime`), from an agent-execution-interface checkout, never by
+       applying over one:
+
+       ```sh
+       origin_uid="$(kubectl --kubeconfig <file> get ns gofer -o jsonpath='{.metadata.uid}')"
+       ARGS=(-template '{app}-runtime' -namespace gofer -app gofer -origin-uid "$origin_uid" -runtime-egress <aei|admin>)
+       go -C providers run ./cmd/aei-runtime-namespace "${ARGS[@]}" -o yaml | kubectl --kubeconfig <file> create -f -
+       ```
+
+       If it exists already, check its marks and egress owner instead of
+       overwriting them: `kubectl --kubeconfig <file> get ns
+       gofer-gofer-runtime-24wlkaumebqsz -o yaml | go -C providers run
+       ./cmd/aei-runtime-namespace "${ARGS[@]}" -verify`.
+    3. Recreate there anything added to `gofer-runtime` (egress policies, pull
+       secrets), and wherever something selects `gofer-runtime` by name (a
+       NetworkPolicy admitting gofer's runs, say), add the new name by its exact
+       name beside the old one. AEI's `make preflight` warns for the old namespace.
+
+    Once no run is left in `gofer-runtime`, check that it holds nothing else and
+    delete it. AEI's README, "Upgrading from an AEI that named these
+    `<app>-runtime`", has the details.
   - **A namespace an administrator named in the provider class** is never AEI's to
     label or police. Label it `restricted` yourself, after a server-side dry run that
     lists any running pod the profile would not admit:

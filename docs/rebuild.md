@@ -273,11 +273,22 @@ safe here: it revokes only the test app's grant.
 
 - `curl -fsS https://<temporary-host>/healthz`.
 - Sign in. The radar shows the same items and conversations as before.
-- Refresh. A run starts and the radar reloads when it ends. The first run creates
-  gofer's runtime namespace, `gofer-gofer-runtime-24wlkaumebqsz` under the
-  `{app}-runtime` class (README, "The runtime namespace"): `kubectl --kubeconfig $KC
-  get ns gofer gofer-gofer-runtime-24wlkaumebqsz --show-labels` shows Pod Security
-  `restricted` on both.
+- Refresh. A run starts and the radar reloads when it ends. Record the namespace
+  gofer's runs go to, for the cutover's drain check: it is the provider class's
+  `namespace` parameter, and when that is a template (`{app}-runtime`, say), the
+  namespace AEI created for gofer from it (README, "The runtime namespace"), e.g.
+  `gofer-gofer-runtime-24wlkaumebqsz`. A literal one (the `k8s-job` class's
+  `aei-jobs`, say) is just that name.
+
+  ```sh
+  kubectl --kubeconfig $KC get agentproviderclasses.agents.x-k8s.io <class> -o jsonpath='{.spec.parameters.namespace}{"\n"}'
+  kubectl --kubeconfig $KC get ns -l agents.x-k8s.io/runtime-origin-namespace=gofer,agents.x-k8s.io/runtime-origin-app=gofer
+  RUNTIME_NS=<that namespace>
+  kubectl --kubeconfig $KC get ns gofer $RUNTIME_NS --show-labels
+  ```
+
+  The last shows Pod Security `restricted` on both (on one an administrator named,
+  if its administrator labelled it).
 - Ask something in Discuss that makes the model check out a repository, so a run
   uses its scratch space.
 
@@ -295,7 +306,10 @@ that long after the pod exits, and until no run pod is left:
 ```sh
 kubectl --kubeconfig $KC -n gofer scale statefulset gofer --replicas=0 &&
   kubectl --kubeconfig $KC -n gofer wait --for=delete pod/gofer-0 --timeout=5m && date
-kubectl --kubeconfig $KC -n gofer-gofer-runtime-24wlkaumebqsz get pods   # after 15 minutes: no pods
+# gofer's run pods (AEI labels each with its app, so this holds in a shared namespace too),
+# skipping finished ones; after 15 minutes: none
+kubectl --kubeconfig $KC -n $RUNTIME_NS get pods -l app.kubernetes.io/managed-by=aei,app.kubernetes.io/part-of=gofer \
+  --field-selector=status.phase!=Succeeded,status.phase!=Failed
 ```
 
 Delete the test app, or at least its callback: the temporary label goes when the

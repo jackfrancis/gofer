@@ -93,7 +93,8 @@ func run(t *testing.T, scenario string, env []string, args ...string) result {
 	return runWith(t, scenario, nil, env, args...)
 }
 
-// runWith is run with files the fake reads from its directory: class-<name>.json for
+// runWith is run with files the fake reads from its directory (and fake kind, podman
+// and go tools, when named so): class-<name>.json for
 // `get agentproviderclasses.agents.x-k8s.io <name>`, list.json for the list, and list.forbidden or
 // get.forbidden to refuse those reads.
 func runWith(t *testing.T, scenario string, files map[string]string, env []string, args ...string) result {
@@ -109,7 +110,12 @@ func runWith(t *testing.T, scenario string, files map[string]string, env []strin
 		t.Fatal(err)
 	}
 	for name, body := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+		// Fake kind, container engine and go tools are found through PATH, like kubectl.
+		mode := os.FileMode(0o600)
+		if name == "kind" || name == "podman" || name == "go" {
+			mode = 0o700
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), mode); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -506,7 +512,9 @@ func withTenants(class map[string]any, tenants ...tenant) map[string]any {
 // lacks.
 func TestAEICheckRequiresTheClassTenant(t *testing.T) {
 	gofer := tenant{"namespace": "gofer", "app": "gofer"}
-	fix := []string{"- namespace: gofer", "app: gofer", "make allow-tenant CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer",
+	// The harness selects context review-fake in the default kubeconfig ($HOME is the
+	// test's directory), so the command names both.
+	fix := []string{"- namespace: gofer", "app: gofer", "make allow-tenant KUBECONFIG=", "/.kube/config KUBE_CONTEXT=review-fake CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer",
 		`README, "AEI class tenant"`, "Nothing was applied"}
 	notListed := append([]string{"does not list gofer/gofer as a tenant"}, fix...)
 	for _, tc := range []struct {
@@ -562,7 +570,7 @@ func TestAEICheckTenantReads(t *testing.T) {
 			withTenants(classJSON(t, "k8s-job", false, goferGrant()), tenant{"namespace": "gofer", "app": "gofer"}),
 		}})
 		r := runWith(t, "ok", map[string]string{"list.json": list}, []string{"MOCK_GRANTS=on", "MOCK_TENANTS=on"}, "AGENT_PROVIDER_CLASS=", "aei-check")
-		checkOutput(t, r, false, []string{"AgentProviderClass isolated does not list gofer/gofer", "make allow-tenant CLASS=isolated"},
+		checkOutput(t, r, false, []string{"AgentProviderClass isolated does not list gofer/gofer", "CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer"},
 			[]string{"k8s-job does not list"})
 	})
 	t.Run("default class, a tenant", func(t *testing.T) {
@@ -585,5 +593,96 @@ func TestDeployAppliesNothingWithoutTheClassTenant(t *testing.T) {
 	}
 	if w := r.writes(); len(w) > 0 {
 		t.Errorf("deploy wrote to the cluster although the tenant check failed:\n%s", strings.Join(w, "\n"))
+	}
+}
+
+// The allow-tenant command the check prints names the cluster it read, as AEI's
+// Makefile selects one: AEI takes KUBECONFIG only from its command line and otherwise
+// assumes kind, so a command without it could grant access on another cluster. When
+// the cluster cannot be named that way, it prints no command to copy.
+func TestAEICheckPinsTheTenantCommand(t *testing.T) {
+	files := map[string]string{"class-isolated.json": mustJSON(t, classJSON(t, "isolated", false, goferGrant()))}
+	env := []string{"MOCK_GRANTS=on", "MOCK_TENANTS=on"}
+	kc := filepath.Join(t.TempDir(), "prod.kubeconfig")
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  []string
+		want string
+	}{
+		{name: "kind", args: []string{"KUBE_CONTEXT=kind-gofer"}, want: "make allow-tenant KIND_CLUSTER=gofer CLASS=isolated"},
+		{name: "a kubeconfig and context", args: []string{"KUBECONFIG=" + kc, "KUBE_CONTEXT=prod"},
+			want: "make allow-tenant KUBECONFIG=" + kc + " KUBE_CONTEXT=prod CLASS=isolated"},
+		{name: "a kubeconfig, its current context", args: []string{"KUBECONFIG=" + kc, "KUBE_CONTEXT="},
+			want: "make allow-tenant KUBECONFIG=" + kc + " KUBE_CONTEXT=review-fake CLASS=isolated"},
+		{name: "another context in an exported kubeconfig", args: []string{"KUBE_CONTEXT=staging"}, env: []string{"KUBECONFIG=" + kc},
+			want: "make allow-tenant KUBECONFIG=" + kc + " KUBE_CONTEXT=staging CLASS=isolated"},
+		{name: "a list of kubeconfigs", args: []string{"KUBE_CONTEXT=staging"}, env: []string{"KUBECONFIG=" + kc + ":" + kc}},
+		{name: "a context make cannot carry", args: []string{"KUBE_CONTEXT=prod admin"}},
+		{name: "a kubeconfig make cannot carry", args: []string{"KUBECONFIG=" + kc + ";x", "KUBE_CONTEXT=prod"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runWith(t, "ok", files, append(append([]string{}, env...), tc.env...), append(tc.args, "aei-check")...)
+			if tc.want != "" {
+				checkOutput(t, r, false, []string{tc.want}, []string{"not name it that way"})
+				return
+			}
+			checkOutput(t, r, false, []string{"naming this cluster as AEI's Makefile does", "not name it that way"}, []string{"make allow-tenant K"})
+		})
+	}
+}
+
+// AEI treats a class being deleted as unavailable: a named one refuses every run, and
+// a terminating default is skipped. The check does the same.
+func TestAEICheckSkipsTerminatingClasses(t *testing.T) {
+	gone := func(class map[string]any) map[string]any {
+		class["metadata"].(map[string]any)["deletionTimestamp"] = "2026-12-11T00:00:00Z"
+		return class
+	}
+	gofer := tenant{"namespace": "gofer", "app": "gofer"}
+	env := []string{"MOCK_GRANTS=on", "MOCK_TENANTS=on"}
+	t.Run("named and terminating", func(t *testing.T) {
+		files := map[string]string{"class-isolated.json": mustJSON(t, gone(withTenants(classJSON(t, "isolated", false, goferGrant()), gofer)))}
+		r := runWith(t, "ok", files, env, "aei-check")
+		checkOutput(t, r, false, []string{"AgentProviderClass isolated is being deleted", "Nothing was applied"}, []string{"allow-tenant"})
+	})
+	t.Run("a terminating default beside a live one", func(t *testing.T) {
+		list := mustJSON(t, map[string]any{"items": []any{
+			gone(withTenants(classJSON(t, "old", true, otherGrant), tenant{"namespace": "team-a", "app": "pyfer"})),
+			withTenants(classJSON(t, "isolated", true, goferGrant()), gofer),
+		}})
+		r := runWith(t, "ok", map[string]string{"list.json": list}, env, "AGENT_PROVIDER_CLASS=", "aei-check")
+		checkOutput(t, r, true, nil, []string{"ERROR", "WARNING", "old"})
+	})
+	t.Run("only a terminating default", func(t *testing.T) {
+		list := mustJSON(t, map[string]any{"items": []any{gone(withTenants(classJSON(t, "isolated", true, goferGrant()), gofer))}})
+		r := runWith(t, "ok", map[string]string{"list.json": list}, env, "AGENT_PROVIDER_CLASS=", "aei-check")
+		checkOutput(t, r, false, []string{"no AgentProviderClass is annotated", "being deleted"}, nil)
+	})
+}
+
+// dev-up loads no image until aei-check has passed, also under make -j: a load
+// replaces the live :dev tags, so an existing AgentApp on a class that still admits
+// it would start the new runtime even though dev-up then fails. Fake kind, podman and
+// go (the image build's) record every call.
+func TestDevUpLoadsNoImageUntilTheChecksPass(t *testing.T) {
+	record := "#!/bin/sh\nprintf '%s\\n' \"$(basename \"$0\") $*\" >> \"$MOCK_DIR/calls\"\n"
+	files := map[string]string{
+		"class-isolated.json": mustJSON(t, classJSON(t, "isolated", false, goferGrant())), // no tenants
+		"kind":                record,
+		"podman":              record,
+		"go":                  record,
+	}
+	r := runWith(t, "ok", files, []string{"MOCK_GRANTS=on", "MOCK_TENANTS=on", "MOCK_SLOW=1"}, "-o", "cluster-up", "-j4", "dev-up")
+	if r.err == nil {
+		t.Fatalf("dev-up passed although the class does not list gofer:\n%s", r.output)
+	}
+	for _, c := range r.calls {
+		if strings.HasPrefix(c, "kind ") || strings.HasPrefix(c, "podman ") || strings.HasPrefix(c, "go ") {
+			t.Errorf("dev-up ran %q although aei-check failed:\n%s", c, strings.Join(r.calls, "\n"))
+		}
+	}
+	if w := r.writes(); len(w) > 0 {
+		t.Errorf("dev-up wrote to the cluster although aei-check failed:\n%s", strings.Join(w, "\n"))
 	}
 }

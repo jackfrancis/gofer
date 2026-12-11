@@ -403,6 +403,7 @@ aei-check:
 	@GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(AGENTAPP_NS)" GRANT_POD_NAMESPACE="$(STATEFULSET_NS)" \
 		GRANT_DEPLOY_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
 		GRANT_AUDIENCE="$(AGENT_AUDIENCE_NAME)" GRANT_SCOPES="$(AGENT_SCOPES)" \
+		GRANT_KUBECONFIG="$(if $(KUBECONFIG_GIVEN),$(abspath $(KUBECONFIG)))" GRANT_CONTEXT="$(KUBE_CONTEXT)" \
 		bash hack/aeicheck/grant.sh $(KUBECTL)
 
 # `deploy` does not create secrets: a real cluster's keys come from your secret manager,
@@ -637,6 +638,15 @@ deploy-tls:
 # challenges appear only while an issuance is in flight.
 tls-status:
 	@$(KUBECTL) -n $(KUBE_NS) get certificate,certificaterequest,order,challenge 2>&1
+
+# Under dev-up, the image loads wait for aei-check (and aei-check for the cluster):
+# loading replaces the live :dev tags, so an existing AgentApp on a class that still
+# admits it would start the new runtime even though dev-up then fails. Order-only
+# prerequisites hold under make -j too; `make kind-load` alone is unchanged.
+ifneq ($(filter dev-up,$(MAKECMDGOALS)),)
+kind-load kind-load-runtime: | aei-check
+aei-check: | cluster-up
+endif
 
 dev-up: DATA_RECLAIM_POLICY = Delete
 dev-up: cluster-up kind-load kind-load-runtime aei-check
