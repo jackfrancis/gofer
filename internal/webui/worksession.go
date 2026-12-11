@@ -27,8 +27,16 @@ import (
 // implements it, asserted in internal/server.
 type SessionDispatcher interface {
 	ConverseSession(ctx context.Context, ownerID, sessionID, turn, endpoint, model string) error
-	SessionRunning(ctx context.Context, ownerID, sessionID, turn string) bool
+	// SessionRunning reports whether a run may still answer the turn. With probe
+	// false it answers from what gofer already knows, asking the backend nothing (a
+	// page's first render); with probe it asks about a run that still looks live.
+	SessionRunning(ctx context.Context, ownerID, sessionID, turn string, probe bool) bool
 }
+
+// sessionProbeTimeout bounds the backend status read a session's own read (the box's
+// poll, a no-script check, Retry) makes, as the refresh status poll is bounded: a slow
+// controller delays that read, never a page's first render, which asks it nothing.
+const sessionProbeTimeout = 5 * time.Second
 
 // UseWorkSessions turns on work sessions over store, when the Pipeline dispatches
 // them (SessionDispatcher) and the conversation is enabled.
@@ -159,7 +167,7 @@ func sessionItems(res worklist.Resolution, scope viewScope, q string) []worklist
 // page shows (their tokens, worksession.Token): when they are not those items, the
 // box says the page is behind and offers no composer. The radar's own render passes
 // nil, since its rows are those items.
-func (h *Handler) newSessionPanel(ctx context.Context, user *session.User, scope viewScope, q string, items []worklist.WorkItem, shown *[]string) *sessionPanel {
+func (h *Handler) newSessionPanel(ctx context.Context, user *session.User, scope viewScope, q string, items []worklist.WorkItem, shown *[]string, probe bool) *sessionPanel {
 	store, _, ok := h.sessionsOn()
 	if !ok {
 		return nil
@@ -199,13 +207,13 @@ func (h *Handler) newSessionPanel(ctx context.Context, user *session.User, scope
 		p.Shown = append(p.Shown, m.Token())
 	}
 	p.ID = worksession.Key(f, p.Members)
-	h.fillSession(ctx, user, store, p)
+	h.fillSession(ctx, user, store, p, probe)
 	return p
 }
 
-// fillSession reads the stored session p names, with its pending state, and the
-// composer's options.
-func (h *Handler) fillSession(ctx context.Context, user *session.User, store worksession.Store, p *sessionPanel) {
+// fillSession reads the stored session p names, with its pending state (probe: see
+// sessionPending), and the composer's options.
+func (h *Handler) fillSession(ctx context.Context, user *session.User, store worksession.Store, p *sessionPanel, probe bool) {
 	p.Options, p.Effort = h.options, effortOffered(h.options)
 	s, found, err := store.Get(ctx, user.ID, p.ID)
 	if err != nil {
@@ -215,9 +223,18 @@ func (h *Handler) fillSession(ctx context.Context, user *session.User, store wor
 	if !found {
 		return
 	}
-	s, p.Pending, p.Stalled, p.StalledTurn = h.sessionPending(ctx, store, user.ID, s)
-	p.Session = &s
-	p.RetryChoice = h.turnChoice(s, p.StalledTurn).Value
+	st := h.sessionPending(ctx, store, user.ID, s, probe)
+	if st.Gone {
+		return // deleted while it was read: the box starts afresh
+	}
+	p.setTurnState(st)
+	p.RetryChoice = h.turnChoice(st.Session, p.StalledTurn).Value
+}
+
+// setTurnState shows st's session and its pending state.
+func (p *sessionPanel) setTurnState(st turnState) {
+	s := st.Session
+	p.Session, p.Pending, p.Stalled, p.StalledTurn = &s, st.Pending, st.Stalled, st.Turn
 }
 
 // turnChoice is the option a session's turn was sent to (Session.Choices), while
@@ -249,35 +266,62 @@ func (h *Handler) otherAccount(w http.ResponseWriter, user *session.User) {
 		Failure: "This page was opened for another account than the one signed in now, so gofer saved and sent nothing from it. Reload the page."})
 }
 
+// turnState is a session's newest turn as sessionPending judges it.
+type turnState struct {
+	// Session is the session as last read: the caller shows it.
+	Session worksession.Session
+	// Pending: a reply may still come. Stalled: none will, and Turn is the turn
+	// Retry may send again.
+	Pending, Stalled bool
+	Turn             string
+	// Gone: the session was read again and is no longer stored (deleted meanwhile).
+	Gone bool
+}
+
 // sessionPending says whether the session's newest turn awaits an answer: pending
 // while it is younger than the thread's window (reviewStaleAfter) or a run is known to
-// be answering it, else stalled, with Retry offered. A run found ended may have
+// be answering it, else stalled, with Retry offered. With probe false (a page's first
+// render) it asks the backend nothing: a run gofer still records as live is pending,
+// and the box's own poll, which probes, settles it. A run found ended may have
 // answered while it was asked about, so before calling the turn stalled the session
-// is read again (store), and it returns the session as last read, which the caller
-// shows: never a Retry beside a thread that lacks the answer that landed.
-func (h *Handler) sessionPending(ctx context.Context, store worksession.Store, ownerID string, s worksession.Session) (cur worksession.Session, pending, stalled bool, turn string) {
+// is read again (store): it is stalled only when that read succeeds and still holds
+// the same unanswered turn. A failed read leaves it pending (a later read decides),
+// and a session that read finds gone is Gone, never stalled, so nothing retries a
+// deleted conversation.
+func (h *Handler) sessionPending(ctx context.Context, store worksession.Store, ownerID string, s worksession.Session, probe bool) turnState {
 	m, ok := s.Unanswered()
 	if !ok {
-		return s, false, false, ""
+		return turnState{Session: s}
 	}
 	if h.now().Sub(m.At) < reviewStaleAfter {
-		return s, true, false, ""
+		return turnState{Session: s, Pending: true}
 	}
-	if _, d, on := h.sessionsOn(); on && d.SessionRunning(ctx, ownerID, s.ID, m.ID) {
-		return s, true, false, ""
+	if _, d, on := h.sessionsOn(); on {
+		pctx := ctx
+		if probe {
+			var cancel context.CancelFunc
+			pctx, cancel = context.WithTimeout(ctx, sessionProbeTimeout)
+			defer cancel()
+		}
+		if d.SessionRunning(pctx, ownerID, s.ID, m.ID, probe) {
+			return turnState{Session: s, Pending: true}
+		}
 	}
 	again, found, err := store.Get(ctx, ownerID, s.ID)
-	if err != nil || !found {
-		return s, false, true, m.ID
+	switch {
+	case err != nil:
+		return turnState{Session: s, Pending: true} // unconfirmed: the next read decides
+	case !found:
+		return turnState{Session: s, Gone: true}
 	}
 	m2, ok := again.Unanswered()
 	switch {
 	case !ok:
-		return again, false, false, "" // answered meanwhile
+		return turnState{Session: again} // answered meanwhile
 	case m2.ID != m.ID || h.now().Sub(m2.At) < reviewStaleAfter:
-		return again, true, false, "" // a newer turn, or one asked again since
+		return turnState{Session: again, Pending: true} // a newer turn, or one asked again since
 	}
-	return again, false, true, m2.ID
+	return turnState{Session: again, Stalled: true, Turn: m2.ID}
 }
 
 // SessionPanel handles GET /sessions/panel, the box's own read (static/session.js):
@@ -303,7 +347,7 @@ func (h *Handler) SessionPanel(w http.ResponseWriter, r *http.Request) {
 	var p *sessionPanel
 	if id := q.Get("id"); id != "" {
 		var found bool
-		p, found = h.storedPanel(r.Context(), user, store, id)
+		p, found = h.storedPanel(r.Context(), user, store, id, true)
 		if !found {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -325,7 +369,7 @@ func (h *Handler) SessionPanel(w http.ResponseWriter, r *http.Request) {
 		if worksession.SearchTooLong(raw) {
 			search = raw // newSessionPanel refuses it whole
 		}
-		p = h.newSessionPanel(r.Context(), user, scope, search, sessionItems(res, scope, search), &shown)
+		p = h.newSessionPanel(r.Context(), user, scope, search, sessionItems(res, scope, search), &shown, true)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -334,8 +378,10 @@ func (h *Handler) SessionPanel(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// storedPanel is a stored session's conversation, as its own page shows it.
-func (h *Handler) storedPanel(ctx context.Context, user *session.User, store worksession.Store, id string) (*sessionPanel, bool) {
+// storedPanel is a stored session's conversation, as its own page shows it (probe:
+// see sessionPending). found is false for a session not stored, or deleted while it
+// was read.
+func (h *Handler) storedPanel(ctx context.Context, user *session.User, store worksession.Store, id string, probe bool) (*sessionPanel, bool) {
 	if !worksession.ValidID(id) {
 		return nil, false
 	}
@@ -346,9 +392,12 @@ func (h *Handler) storedPanel(ctx context.Context, user *session.User, store wor
 	p := &sessionPanel{Mode: "page", State: "ready", Account: user.ID, Count: len(s.Items), Limit: worksession.MaxItems, ID: s.ID, Filters: s.Filters,
 		FiltersText: s.Filters.Text(), Members: s.Items, Session: &s}
 	p.Options, p.Effort = h.options, effortOffered(h.options)
-	s, p.Pending, p.Stalled, p.StalledTurn = h.sessionPending(ctx, store, user.ID, s)
-	p.Session = &s
-	p.RetryChoice = h.turnChoice(s, p.StalledTurn).Value
+	st := h.sessionPending(ctx, store, user.ID, s, probe)
+	if st.Gone {
+		return nil, false
+	}
+	p.setTurnState(st)
+	p.RetryChoice = h.turnChoice(st.Session, p.StalledTurn).Value
 	return p, true
 }
 
@@ -387,6 +436,11 @@ const sessionCleanupTimeout = 10 * time.Second
 
 // sessionURL is a session's own page.
 func sessionURL(id string) string { return "/sessions/view?id=" + url.QueryEscape(id) }
+
+// sessionCheck is the query field of a session page's no-script refresh: its render
+// asks the backend whether the run still answers (bounded), where a first render
+// reads only local state.
+const sessionCheck = "check"
 
 // sessionAnchor is the radar's box, which a post from it returns to.
 const sessionAnchor = "/#work-session"
@@ -529,27 +583,26 @@ func (h *Handler) SessionPost(w http.ResponseWriter, r *http.Request) {
 	}
 	// The run may have started: the session counts now, and the oldest confirmed
 	// sessions past the bound go. Another send's provisional session is neither
-	// counted nor dropped, so a send refused after this one never leaves fewer. Only
-	// the session this send's turn is in is confirmed: the key alone names the
-	// session, and a session deleted and started again under the same filters reuses
-	// it, so a late dispatch of the deleted one must not confirm (or evict for) its
+	// counted nor dropped, so a send refused after this one never leaves fewer. Any
+	// send whose turn the session still holds confirms it, from the radar or the
+	// session's own page alike: a follow-up accepted while the first send's dispatch is
+	// out keeps the conversation, whatever becomes of that first send. Only the
+	// session this send's turn is in is confirmed: the key alone names the session,
+	// and a session deleted and started again under the same filters reuses it, so a
+	// late dispatch of the deleted one must not confirm (or evict for) its
 	// provisional replacement.
-	if fresh != nil {
-		ours := false
-		if err := store.Update(cctx, user.ID, id, func(s *worksession.Session, exists bool) (bool, error) {
-			if !exists || !s.HasTurn(msg.ID) {
-				return false, nil
-			}
-			ours = true
-			changed := s.Provisional
-			s.Provisional = false
-			return changed, nil
-		}); err != nil {
-			slog.WarnContext(cctx, "work session not confirmed", "user", user.ID, "session", id, "err", err)
-		} else if ours {
-			if err := store.Evict(cctx, user.ID, h.now()); err != nil {
-				slog.WarnContext(cctx, "old work sessions not dropped", "user", user.ID, "err", err)
-			}
+	confirmed := false
+	if err := store.Update(cctx, user.ID, id, func(s *worksession.Session, exists bool) (bool, error) {
+		if !exists || !s.HasTurn(msg.ID) || !s.Provisional {
+			return false, nil
+		}
+		s.Provisional, confirmed = false, true
+		return true, nil
+	}); err != nil {
+		slog.WarnContext(cctx, "work session not confirmed", "user", user.ID, "session", id, "err", err)
+	} else if confirmed {
+		if err := store.Evict(cctx, user.ID, h.now()); err != nil {
+			slog.WarnContext(cctx, "old work sessions not dropped", "user", user.ID, "err", err)
 		}
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
@@ -586,10 +639,12 @@ func (h *Handler) SessionRetry(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
-	if s, _, stalled, stalledTurn := h.sessionPending(r.Context(), store, user.ID, s); stalled && stalledTurn == turn {
+	// Only a turn a fresh read confirms stalled is sent again: never one of a session
+	// deleted meanwhile (Gone), nor one a failed read could not confirm.
+	if st := h.sessionPending(r.Context(), store, user.ID, s, true); st.Stalled && st.Turn == turn {
 		// The model the turn was sent to, unless the form picks one (the Retry form
 		// offers it first).
-		opt := h.turnChoice(s, turn)
+		opt := h.turnChoice(st.Session, turn)
 		if c := strings.TrimSpace(r.PostForm.Get("choice")); c != "" {
 			opt, _ = h.resolveOption(c)
 		}
@@ -676,7 +731,9 @@ func (h *Handler) SessionView(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	p, found := h.storedPanel(r.Context(), user, store, r.URL.Query().Get("id"))
+	// The first render asks the backend nothing; the no-script refresh (check=1)
+	// does, bounded, as the box's poll does with script.
+	p, found := h.storedPanel(r.Context(), user, store, r.URL.Query().Get("id"), r.URL.Query().Get(sessionCheck) == "1")
 	if !found {
 		h.render(w, http.StatusNotFound, pageData{View: "error", User: user, RetryURL: "/sessions",
 			Failure: "That work session is gone: it was deleted, or dropped as one of the oldest."})
@@ -688,7 +745,7 @@ func (h *Handler) SessionView(w http.ResponseWriter, r *http.Request) {
 	}
 	data := pageData{View: "session", User: user, WorkSession: p, ConvEnabled: true}
 	if p.Pending {
-		data.RefreshSecs, data.FallbackURL = 5, sessionURL(p.ID)
+		data.RefreshSecs, data.FallbackURL = 5, sessionURL(p.ID)+"&"+sessionCheck+"=1"
 	}
 	_ = h.render(w, http.StatusOK, data)
 }

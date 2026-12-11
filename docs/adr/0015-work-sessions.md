@@ -97,11 +97,13 @@ about four because a refresh brought one in.
    nothing on GitHub; Reset Conversations leaves sessions alone.
 
 7. **Sessions are kept per owner**, at most `MaxSessions` (200). A session a first
-   send creates is provisional (`Session.Provisional`) until that send's dispatch is
-   known not refused (accepted or unknown): then it is confirmed and the least recently
-   active confirmed sessions past the bound go (`Store.Evict`, `Evictable`). Only a
-   session still holding that send's turn is confirmed, and only then does the send
-   evict: a session deleted and started again under the same filters has the same key,
+   send creates is provisional (`Session.Provisional`) until a dispatch of a turn it
+   holds is known not refused (accepted or unknown): then it is confirmed and the least
+   recently active confirmed sessions past the bound go (`Store.Evict`, `Evictable`).
+   Any send confirms it, from the radar or the session's own page, so a follow-up
+   accepted while the first send's dispatch is out keeps the conversation if that first
+   send is then refused. Only a session still holding that send's turn is confirmed,
+   and only the send that confirms it evicts: a session deleted and started again under the same filters has the same key,
    so a late dispatch of the deleted one never confirms its replacement. Everything a
    send does after its dispatch (taking a refused turn back, confirming, evicting) runs
    detached from the request, bounded (`sessionCleanupTimeout`), so a browser that
@@ -128,10 +130,18 @@ about four because a refresh brought one in.
   run's summaries and fails it, which the page shows as an answer that never came
   (Retry).
 - A pending turn is judged as a Discuss turn is: pending for `reviewStaleAfter` or while
-  the gate says its run is live (`Ingestor.SessionRunning`, asking the backend once),
-  else stalled. The gate keeps these records in memory. A run found ended may have
-  answered while it was asked about, so the session is read again before the turn is
-  shown as stalled, and the page shows that read.
+  the gate says its run is live (`Ingestor.SessionRunning`), else stalled. The gate
+  keeps these records in memory. A page's first render (the radar, a session's page)
+  asks the backend nothing: a run the gate records as live is shown pending, so a slow
+  controller never delays the radar. The box's own poll, a session page's no-script
+  refresh (`check=1`) and Retry ask it, bounded by `sessionProbeTimeout` (5s). A run
+  found ended may have answered while it was asked about, so the session is read again
+  before the turn is shown as stalled, and the page shows that read. That read decides:
+  stalled (and retryable) only when it succeeds and still holds the same unanswered
+  turn; a failed read leaves the turn pending for the next read, and a session that
+  read finds gone is never retried. On a session's page, a read answered 404 (the
+  session was deleted, here or in another tab) ends the box's polling for good: it says
+  so and links back to Work Sessions. Only a failed read is tried again.
 - A run the backend certainly refused takes the message back out of the session and
   offers it to send again; an unknown outcome keeps it, for Retry.
 - The search is matched on the server by the same rule as the browser's

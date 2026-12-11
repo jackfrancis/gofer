@@ -10,7 +10,9 @@
 // the page is behind (a refresh landed), the radar is swapped in, once per state.
 // On a session's own page it polls the conversation while a reply is pending. It
 // never replaces the box over typed text, and never loses it: text the new box has
-// no composer for stays on screen, marked unsent.
+// no composer for stays on screen, marked unsent. A session the server says is gone
+// (404: deleted, here or in another tab) is final: the page says so, links back to
+// Work Sessions and stops polling; only a failed read is tried again.
 (function () {
   "use strict";
   var box, pollTimer, retryTimer, searchTimer;
@@ -19,6 +21,8 @@
   var heldPicks = null; // the composer's choices while a box without one holds its text
   var askedFor = null; // what the box on screen was read for (wanted())
   var behindFor = null; // the state for which a radar swap was last asked
+  var GONE = {}; // fetchPanel's answer for a session that is no longer stored
+  var gone = false; // the box's session (or work sessions) is gone: nothing more to read
 
   function panel() {
     return box && box.querySelector("[data-session-panel]");
@@ -110,7 +114,7 @@
   }
   // place puts text the user wrote back: into the composer, or, without one, into a
   // block that keeps it to copy until it can go back into a composer.
-  function place(text, focus) {
+  function place(text, focus, note) {
     if (!text) {
       return;
     }
@@ -128,7 +132,7 @@
     div.setAttribute("data-session-unsent", "");
     div.setAttribute("role", "alert");
     var p = document.createElement("p");
-    p.textContent = "Not sent: the items changed, and there is no work session to send it to now. Your message is kept here, and goes back into the box when one can take it.";
+    p.textContent = note || "Not sent: the items changed, and there is no work session to send it to now. Your message is kept here, and goes back into the box when one can take it.";
     var ta = document.createElement("textarea");
     ta.readOnly = true;
     ta.rows = 3;
@@ -186,6 +190,9 @@
 
   function schedule() {
     clearTimeout(pollTimer);
+    if (gone) {
+      return;
+    }
     var p = panel();
     if (p && p.getAttribute("data-pending") === "1") {
       pollTimer = setTimeout(read, 3000);
@@ -211,12 +218,45 @@
         window.location.reload();
         return null;
       }
+      if (r.status === 404) {
+        return GONE; // deleted, or work sessions are off: no later read brings it back
+      }
       return r.ok ? r.text() : null;
     });
   }
+  // goneNow ends the box's reads for good. On a session's page the conversation is
+  // replaced by a note linking back to Work Sessions; any text the user wrote stays,
+  // to copy.
+  function goneNow() {
+    gone = true;
+    clearTimeout(pollTimer);
+    clearTimeout(retryTimer);
+    if (radarMode()) {
+      return;
+    }
+    var t = composer();
+    var carry = (t && t.value) || unsentText();
+    box.textContent = "";
+    var section = document.createElement("section");
+    section.className = "zz-session";
+    section.setAttribute("data-session-panel", "");
+    section.setAttribute("data-mode", "page");
+    section.setAttribute("data-state", "gone");
+    var note = document.createElement("p");
+    note.className = "zz-meta";
+    note.setAttribute("role", "status");
+    note.appendChild(document.createTextNode("This work session was deleted, here or in another tab, so no reply will show here. "));
+    var back = document.createElement("a");
+    back.href = "/sessions";
+    back.textContent = "Back to Work Sessions";
+    note.appendChild(back);
+    section.appendChild(note);
+    box.appendChild(section);
+    place(carry, false, "Not sent: this work session was deleted. Your message is kept here to copy.");
+  }
   function read() {
     var url = readURL();
-    if (!url || reading) {
+    if (!url || reading || gone) {
       return;
     }
     if (typing()) {
@@ -234,6 +274,10 @@
           return; // a later read (a send's) took over
         }
         reading = false;
+        if (html === GONE) {
+          goneNow();
+          return;
+        }
         if (html === null || typing()) {
           schedule();
           return;
@@ -320,6 +364,10 @@
             return; // superseded by a later read
           }
           reading = false;
+          if (html === GONE) {
+            goneNow();
+            return;
+          }
           if (html === null) {
             schedule();
             return;

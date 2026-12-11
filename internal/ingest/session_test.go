@@ -33,7 +33,20 @@ func TestConverseSession(t *testing.T) {
 	if err := ig.ConverseSession(ctx, "github:1", "sess", "t1", "", ""); err != nil || len(d.specs) != 2 {
 		t.Fatalf("a run the backend says ended frees the turn, got %v, %d runs", err, len(d.specs))
 	}
-	if ig.SessionRunning(ctx, "github:1", "sess", "t1") {
+	// A first render asks the backend nothing: the run gofer records as live is
+	// running as far as it knows.
+	cd := &countingDispatcher{}
+	ig3 := New(cd, "gofer-agent", "http://gofer/sink", nil, "https://api.example/chat", "model-x")
+	if err := ig3.ConverseSession(ctx, "github:1", "sess", "t1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !ig3.SessionRunning(ctx, "github:1", "sess", "t1", false) || cd.statusCalls != 0 {
+		t.Fatalf("without probe the record decides and no status is read, got %d reads", cd.statusCalls)
+	}
+	if ig3.SessionRunning(ctx, "github:1", "sess", "t1", true) || cd.statusCalls != 1 {
+		t.Fatalf("with probe the backend's Succeeded ends it, got %d reads", cd.statusCalls)
+	}
+	if ig.SessionRunning(ctx, "github:1", "sess", "t1", true) {
 		t.Fatal("a run the backend reports Succeeded is no longer running")
 	}
 	// While the backend says it runs, a second dispatch shares it.
@@ -45,10 +58,10 @@ func TestConverseSession(t *testing.T) {
 	if err := ig2.ConverseSession(ctx, "github:1", "sess", "t1", "", ""); !errors.Is(err, ErrRunShared) || len(rd.specs) != 1 {
 		t.Fatalf("a dispatch while the run is running shares it, got %v, %d runs", err, len(rd.specs))
 	}
-	if !ig2.SessionRunning(ctx, "github:1", "sess", "t1") {
+	if !ig2.SessionRunning(ctx, "github:1", "sess", "t1", true) {
 		t.Fatal("a running run is reported running")
 	}
-	if ig.SessionRunning(ctx, "github:1", "sess", "other") {
+	if ig.SessionRunning(ctx, "github:1", "sess", "other", true) {
 		t.Fatal("no run answers another turn")
 	}
 	if err := ig.ConverseSession(ctx, "google:1", "sess", "t1", "", ""); !errors.Is(err, ErrNotAccepted) {

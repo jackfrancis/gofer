@@ -519,7 +519,9 @@ var _ SessionDispatcher = browserSessionPipe{}
 func (browserSessionPipe) ConverseSession(context.Context, string, string, string, string, string) error {
 	return nil
 }
-func (browserSessionPipe) SessionRunning(context.Context, string, string, string) bool { return false }
+func (browserSessionPipe) SessionRunning(context.Context, string, string, string, bool) bool {
+	return false
+}
 
 func (p browserPipe) RefreshState(context.Context, string) (uint64, bool, error) {
 	return p.done, false, nil
@@ -826,6 +828,27 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the box is about the search the page shows", T.q("[data-session-box]").textContent.indexOf("about the 6 items") >= 0);
 			T.expect("with a composer holding the text", !!now && now.value === "keep me");
 			T.expect("nothing was sent", T.same());`,
+	}, {
+		name:     "a deleted work session stops the box polling and says so",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			// Put a session's own page box in place, pending, for a session no longer
+			// stored (deleted in another tab), and count the box's reads.
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0) { reads++; }
+				return orig(u, o);
+			};
+			var box = T.q("[data-session-box]");
+			box.innerHTML = '<section class="zz-session" data-session-panel data-mode="page" data-state="ready" data-id="0123456789abcdef0123456789abcdef" data-pending="1">' +
+				'<div class="zz-msg zz-msg--agent zz-pending">Working on a reply</div>' +
+				'<form data-session-form><textarea name="content"></textarea></form></section>';
+			document.dispatchEvent(new Event("gofer:swapped")); // the box reads itself again
+			await T.wait(12000);
+			T.expect("the box read the session once and stopped", reads === 1);
+			T.expect("it says the session was deleted, linking back", /was deleted/.test(box.textContent) && !!T.q('[data-session-box] a[href="/sessions"]') && !/Working on a reply/.test(box.textContent));`,
 	}, {
 		name:   "a focused bulk button keeps its action",
 		before: browserPage{items: []worklist.WorkItem{unreviewed, pr("o/b", 90, "Threaded", 0.2)}},

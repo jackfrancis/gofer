@@ -26,6 +26,7 @@ type sessionPipeline struct {
 	running       bool
 	duringSubmit  func() // runs while a dispatch is out, before it returns
 	duringProbe   func() // runs while a run's status is asked, before the answer
+	probes        []bool // each SessionRunning call's probe flag, in order
 }
 
 func (p *sessionPipeline) ConverseSession(_ context.Context, _, sessionID, turn, _, model string) error {
@@ -37,7 +38,8 @@ func (p *sessionPipeline) ConverseSession(_ context.Context, _, sessionID, turn,
 	return p.sessionErr
 }
 
-func (p *sessionPipeline) SessionRunning(context.Context, string, string, string) bool {
+func (p *sessionPipeline) SessionRunning(_ context.Context, _, _, _ string, probe bool) bool {
+	p.probes = append(p.probes, probe)
 	if p.duringProbe != nil {
 		p.duringProbe()
 	}
@@ -75,6 +77,7 @@ type sessionHarness struct {
 	// lastShown are the rows the page showed when key last read the box: a radar post
 	// that names none sends these, as session.js sends the page's.
 	lastShown []string
+	failGets  bool // failingGetStore's switch
 }
 
 func newSessionHarness(t *testing.T) *sessionHarness {
@@ -591,4 +594,109 @@ func TestWorkSessionReplyDuringProbe(t *testing.T) {
 	if !strings.Contains(panel, "Start with test-infra.") || strings.Contains(panel, `action="/sessions/retry"`) {
 		t.Fatalf("the answer that landed is shown, with no Retry:\n%s", panel)
 	}
+}
+
+// The radar's first render asks the backend nothing about a session's run, however
+// old the unanswered turn: the run gofer records as live is shown pending, and the
+// box's own poll asks, bounded.
+func TestWorkSessionRadarRenderIsLocal(t *testing.T) {
+	s := newSessionHarness(t)
+	key := s.key(url.Values{})
+	s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"which first?"}, "key": {key}}, s.h.SessionPost)
+	s.h.now = func() time.Time { return s.now.Add(6 * time.Minute) }
+	s.pipe.running, s.pipe.probes = true, nil
+	body := s.do(http.MethodGet, "/", nil, s.h.Index).Body.String()
+	if !strings.Contains(body, "which first?") || !strings.Contains(body, `data-pending="1"`) {
+		t.Fatalf("the radar shows the conversation pending:\n%s", body)
+	}
+	for _, p := range s.pipe.probes {
+		if p {
+			t.Fatalf("the radar's render asked the backend: %v", s.pipe.probes)
+		}
+	}
+	page := s.do(http.MethodGet, "/sessions/view?id="+url.QueryEscape(key), nil, s.h.SessionView).Body.String()
+	if !strings.Contains(page, "check=1") {
+		t.Fatalf("the page's no-script refresh asks for a check:\n%s", page)
+	}
+	for _, p := range s.pipe.probes {
+		if p {
+			t.Fatalf("the session page's first render asked the backend: %v", s.pipe.probes)
+		}
+	}
+	s.pipe.probes = nil
+	s.do(http.MethodGet, "/sessions/panel", nil, s.h.SessionPanel)
+	s.do(http.MethodGet, "/sessions/view?id="+url.QueryEscape(key)+"&check=1", nil, s.h.SessionView)
+	if len(s.pipe.probes) != 2 || !s.pipe.probes[0] || !s.pipe.probes[1] {
+		t.Fatalf("the box's poll and the no-script check ask the backend, got %v", s.pipe.probes)
+	}
+}
+
+// A follow-up accepted from the session's own page confirms a session whose first
+// send's dispatch is still out: when that first send is then refused, the
+// conversation stays, confirmed, and the bound holds.
+func TestWorkSessionPageSendConfirms(t *testing.T) {
+	s := newSessionHarness(t)
+	ctx := context.Background()
+	oldest := s.fillSessions(worksession.MaxSessions)
+	key := s.key(url.Values{})
+	s.pipe.duringSubmit = func() {
+		s.pipe.duringSubmit = nil
+		if rec := s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"and then?"}, "session": {key}}, s.h.SessionPost); rec.Code != http.StatusSeeOther {
+			t.Fatalf("follow-up: %d", rec.Code)
+		}
+		s.pipe.sessionErr = fmt.Errorf("full: %w", ingest.ErrNotAccepted) // the first send's answer
+	}
+	if rec := s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"first"}, "key": {key}}, s.h.SessionPost); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("the first send is refused, got %d", rec.Code)
+	}
+	got, found, _ := s.ws.Get(ctx, sessionOwner, key)
+	if !found || got.Provisional || len(got.Thread) != 1 || got.Thread[0].Content != "and then?" {
+		t.Fatalf("the accepted follow-up keeps the session, confirmed, got %+v", got)
+	}
+	if _, found, _ := s.ws.Get(ctx, sessionOwner, oldest); found {
+		t.Fatal("confirming it drops the oldest session past the bound")
+	}
+	if n := len(s.sessions()); n != worksession.MaxSessions {
+		t.Fatalf("want %d saved sessions, got %d", worksession.MaxSessions, n)
+	}
+}
+
+// Retry sends nothing for a session deleted while gofer asked whether its run ended,
+// nor when the second read fails.
+func TestWorkSessionRetryNotForGoneSession(t *testing.T) {
+	for name, during := range map[string]func(s *sessionHarness, key string){
+		"deleted": func(s *sessionHarness, key string) {
+			if err := s.ws.Delete(context.Background(), sessionOwner, key); err != nil {
+				s.t.Fatal(err)
+			}
+		},
+		"read fails": func(s *sessionHarness, key string) { s.failGets = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSessionHarness(t)
+			s.h.UseWorkSessions(failingGetStore{s.ws, &s.failGets})
+			key := s.key(url.Values{})
+			s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"which first?"}, "key": {key}}, s.h.SessionPost)
+			_, turn, _ := strings.Cut(s.pipe.sessionTurns[0], "/")
+			s.h.now = func() time.Time { return s.now.Add(time.Hour) }
+			s.pipe.duringProbe = func() { s.pipe.duringProbe = nil; during(s, key) }
+			s.do(http.MethodPost, "/sessions/retry", url.Values{"session": {key}, "turn": {turn}}, s.h.SessionRetry)
+			if len(s.pipe.sessionTurns) != 1 {
+				t.Fatalf("no retry is dispatched, got %v", s.pipe.sessionTurns)
+			}
+		})
+	}
+}
+
+// failingGetStore is a session store whose reads fail once *fail is set.
+type failingGetStore struct {
+	*worksession.MemoryStore
+	fail *bool
+}
+
+func (f failingGetStore) Get(ctx context.Context, owner, id string) (worksession.Session, bool, error) {
+	if *f.fail {
+		return worksession.Session{}, false, fmt.Errorf("disk on fire")
+	}
+	return f.MemoryStore.Get(ctx, owner, id)
 }

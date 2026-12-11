@@ -54,16 +54,17 @@ func (i *Ingestor) ConverseSession(ctx context.Context, ownerID, sessionID, turn
 }
 
 // SessionRunning reports whether a run answering turn of ownerID's session sessionID
-// may still answer: dispatched within its deadline and not seen to end. A run that
-// still looks live is asked about once (Dispatcher.Status); a failed status read
-// counts it as running, as its deadline bounds the wait. gofer keeps these records in
+// may still answer: dispatched within its deadline and not seen to end. With probe, a
+// run that still looks live is asked about once (Dispatcher.Status); a failed status
+// read counts it as running, as its deadline bounds the wait. Without, it answers from
+// gofer's records alone and makes no backend call. gofer keeps these records in
 // memory, so after a restart it reports false.
-func (i *Ingestor) SessionRunning(ctx context.Context, ownerID, sessionID, turn string) bool {
+func (i *Ingestor) SessionRunning(ctx context.Context, ownerID, sessionID, turn string, probe bool) bool {
 	key := runKey{owner: ownerID, task: taskSession, item: sessionID, turn: turn}
 	i.mu.Lock()
 	r := i.runs[key]
 	live := r != nil && !r.expired(time.Now()) && r.liveLocally()
-	probe := live && !r.pending && r.id != ""
+	probe = probe && live && !r.pending && r.id != ""
 	i.mu.Unlock()
 	if !probe {
 		return live
