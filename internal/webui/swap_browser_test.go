@@ -7,7 +7,7 @@ package webui
 // injected into the page, acts as the user would (focus, check, open a menu), asks
 // for the refresh, and records what it finds; Go reads that back from the page Chrome
 // dumps. Chrome runs with a virtual-time budget, so the scripts' waits and polls
-// take no real time, and no Go dependency drives it.
+// take no real time, and no Go dependency drives it (chrome_test.go runs it).
 //
 // Chrome or Chromium is found through GOFER_CHROME, then the usual names on PATH,
 // then the macOS application. Without one the tests skip, unless
@@ -203,10 +203,45 @@ const noReload = `T.expect("the page is updated in place, never reloaded", false
 
 var testResult = regexp.MustCompile(`data-test-result="([^"]*)"`)
 
+// chromeAttempts is how many times a scenario runs Chrome before a crash fails it.
+const chromeAttempts = 3
+
 // runSwapScenario serves sc and runs Chrome on it, failing t on every expectation
-// the scenario recorded as unmet.
-func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
-	now := time.Now()
+// the scenario recorded as unmet. fixedAt is the time sc's items were built
+// against: the handler's clock, however long the scenario waited to run. Only a Chrome that crashed before the scenario
+// recorded its result is run again (on a fresh server): a result, met or not, is
+// judged as it is, whatever Chrome did after writing it.
+func runSwapScenario(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario) {
+	for attempt := 1; ; attempt++ {
+		results, crash := swapAttempt(t, chrome, fixedAt, sc)
+		if crash == nil {
+			if len(results) == 0 {
+				t.Fatal("the scenario checked nothing")
+			}
+			for name, ok := range results {
+				if !ok {
+					t.Errorf("%s: not so", name)
+				}
+			}
+			return
+		}
+		if attempt == chromeAttempts {
+			t.Fatalf("attempt %d of %d: %v", attempt, chromeAttempts, crash)
+		}
+		t.Logf("attempt %d of %d, running again: %v", attempt, chromeAttempts, crash)
+	}
+}
+
+// swapAttempt serves sc and runs Chrome on it once, returning the results the
+// scenario recorded, or why Chrome recorded none (it crashed or hung).
+func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario) (map[string]bool, error) {
+	// Two clocks. The items were built against fixedAt, so the handler judges them
+	// at that time (a turn asked 10s before stays pending, whenever the scenario
+	// runs). The refresh times the browser rewords against its own clock are
+	// stamped from the real one, after the slot is taken, so waiting for Chrome
+	// never ages them.
+	slot := takeChromeSlot()
+	defer slot.release()
 	var revs []string       // each render's refresh times, named as RefreshStatus names them
 	var handlers []*Handler // each render's handler, which serves its work session box
 	render := func(p browserPage, done uint64) []byte {
@@ -243,7 +278,7 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		if p.members != nil {
 			h.UseMemberships(p.members)
 		}
-		h.now = func() time.Time { return now }
+		h.now = func() time.Time { return fixedAt }
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		if sc.thread != "" {
@@ -407,31 +442,27 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	if window == "" {
 		window = "1280,900"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, chrome, "--headless", "--disable-gpu", "--no-first-run",
+	out, stderr, err := runChrome(slot, chrome, "--headless", "--disable-gpu", "--no-first-run",
 		"--no-default-browser-check", "--disable-extensions", "--window-size="+window,
 		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=60000", "--dump-dom", srv.URL+start)
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("chrome: %v", err)
-	}
+	// The scenario sets its result once, when it is done, and Chrome dumps the page
+	// before it shuts down: a result in the dump is the whole result, even when
+	// Chrome's shutdown then failed (its teardown watchdog exits 2).
 	m := testResult.FindSubmatch(out)
 	if m == nil {
+		if err != nil {
+			return nil, fmt.Errorf("chrome: %v, with no result recorded; its stderr:\n%s", err, stderr)
+		}
 		t.Fatalf("the scenario recorded no result; page:\n%.2000s", out)
+	}
+	if err != nil {
+		t.Logf("chrome: %v, after the scenario recorded its result", err)
 	}
 	var results map[string]bool
 	if err := json.Unmarshal([]byte(html.UnescapeString(string(m[1]))), &results); err != nil {
 		t.Fatalf("result: %v", err)
 	}
-	if len(results) == 0 {
-		t.Fatal("the scenario checked nothing")
-	}
-	for name, ok := range results {
-		if !ok {
-			t.Errorf("%s: not so", name)
-		}
-	}
+	return results, nil
 }
 
 // threadPath is the address of an item's Discuss thread.
@@ -1163,7 +1194,7 @@ func TestRadarSwapInBrowser(t *testing.T) {
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
-			runSwapScenario(t, chrome, sc)
+			runSwapScenario(t, chrome, now, sc)
 		})
 	}
 }
@@ -1258,6 +1289,9 @@ func TestThreadSwapInBrowser(t *testing.T) {
 	claimed := drafted(false, false)
 	claimed.items[0].Thread[3].DraftReceipt = &worklist.DraftReceipt{State: worklist.DraftCreating, At: now}
 	released := drafted(false, false)
+	// The question answered, the draft unchanged.
+	draftAnswered := drafted(false, false)
+	draftAnswered.items[0].Thread = append(draftAnswered.items[0].Thread, worklist.Message{ID: "r3", ReplyTo: "u3", Role: worklist.RoleAgent, Content: "Two are missing.", At: now})
 
 	// The item awaits a refresh (after Unhide), so the thread watches one, while its
 	// reply poll swaps every few seconds.
@@ -1404,6 +1438,29 @@ T.expect("exactly one selection is offered", T.all('form[action="/items/draft-re
 T.expect("the page is never loaded again", T.same());
 `,
 	}, {
+		name:      "text typed into the offered draft is kept, and still sends, across a swap",
+		before:    drafted(false, false),
+		after:     draftAnswered,
+		thread:    draftItemID,
+		commenter: &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}},
+		js: `
+var formA = T.q('form[action="/items/draft-review/create"]');
+var box = formA.querySelector("textarea[name=body-0]");
+T.expect("the draft's text is offered in a box to edit", !!box && box.value === "Rename x.");
+box.focus();
+box.value = "Rename x to count.";
+box.dispatchEvent(new Event("input", { bubbles: true }));
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r3"));
+T.expect("the typed text stays in its box", box.isConnected && formA.contains(box) && box.value === "Rename x to count.");
+T.expect("the box keeps the focus", document.activeElement === box);
+T.expect("the form is still the draft's, and can be sent", formA.isConnected && !formA.hasAttribute("data-swap-retired") && formA.getAttribute("id") === "draft-review" &&
+  Array.prototype.every.call(formA.querySelectorAll("button[type=submit]"), function (b) { return !b.disabled; }));
+T.expect("exactly one draft form is offered", T.all('form[action="/items/draft-review/create"]').length === 1);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
 		name:      "a held selection of a draft edited since is kept to see, not to send",
 		before:    drafted(false, false),
 		after:     drafted(false, true),
@@ -1414,12 +1471,17 @@ var formA = T.q('form[action="/items/draft-review/create"]');
 var cb = formA.querySelector("input[type=checkbox]");
 cb.checked = !cb.checked;
 cb.dispatchEvent(new Event("change", { bubbles: true }));
+var box = formA.querySelector("textarea[name=summary-text]");
+box.value = "My own summary.";
+box.dispatchEvent(new Event("input", { bubbles: true }));
 await T.next();
 var ok = await T.swapped(15000);
 T.expect("the reply is swapped in", ok && !!T.turn("r3"));
 var forms = T.all('form[action="/items/draft-review/create"]');
 var live = forms.filter(function (f) { return !f.hasAttribute("data-swap-retired"); });
 T.expect("the held selection stays, as the user left it", formA.isConnected && cb.isConnected && cb.checked !== cb.defaultChecked);
+T.expect("the typed text stays, to copy", box.isConnected && formA.contains(box) && box.value === "My own summary.");
+T.expect("the edited draft's form shows its saved text", live.length === 1 && live[0].querySelector("textarea[name=summary-text]").value === "- Add a test, please.");
 T.expect("it is marked as out of date, its buttons disabled", formA.hasAttribute("data-swap-retired") && !!formA.querySelector(".zz-stalled") &&
   Array.prototype.every.call(formA.querySelectorAll("button"), function (b) { return b.disabled; }));
 T.expect("exactly one form can be sent: the edited draft's", live.length === 1 && live[0] !== formA && Array.prototype.every.call(live[0].querySelectorAll("button[type=submit]"), function (b) { return !b.disabled; }));
@@ -1619,7 +1681,7 @@ T.expect("the page is never loaded again", T.same());
 	for _, sc := range append(scenarios, custom...) {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
-			runSwapScenario(t, chrome, sc)
+			runSwapScenario(t, chrome, now, sc)
 		})
 	}
 }

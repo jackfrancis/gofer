@@ -38,7 +38,7 @@ func TestEditDraftReplacesOnlyTheText(t *testing.T) {
 	ctx := context.Background()
 	store, draft := draftEditFixture(t)
 	summary := "Please add a test.\r\nThanks."
-	res, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), DraftEdit{Comments: map[int]string{1: "  Why remove this line?\r\n", 7: "ignored", -1: "ignored"}, Summary: &summary})
+	res, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), DraftEdit{Comments: map[int]string{1: "\r\n  \r\nWhy remove this line?", 7: "ignored", -1: "ignored"}, Summary: &summary})
 	if err != nil || !res.Changed || res.Adjusted {
 		t.Fatalf("edit: %+v %v", res, err)
 	}
@@ -66,7 +66,7 @@ func TestEditDraftReplacesOnlyTheText(t *testing.T) {
 	if err != nil || !res2.Changed || storedDraft(t, store).Edited != 2 {
 		t.Fatalf("second edit: %+v %v", res2, err)
 	}
-	res3, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", res2.Digest, DraftEdit{Comments: map[int]string{1: again + "\r\n"}})
+	res3, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", res2.Digest, DraftEdit{Comments: map[int]string{1: "\r\n" + again}})
 	if err != nil || res3.Changed || res3.Adjusted || res3.Digest != res2.Digest || storedDraft(t, store).Edited != 2 {
 		t.Fatalf("an edit that changed nothing: %+v %v", res3, err)
 	}
@@ -117,7 +117,7 @@ func TestEditDraftRefusesAConfirmedOrUnofferedDraft(t *testing.T) {
 	ctx := context.Background()
 	store, draft := draftEditFixture(t)
 	s := "x"
-	if _, _, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), "body", time.Now()); err != nil {
+	if _, _, err := ClaimDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), "", "body", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), DraftEdit{Summary: &s}); !errors.Is(err, ErrDraftConfirmed) {
@@ -218,5 +218,78 @@ func TestReconcileTurnKeepsTheDraftOfTheKeptConfirmation(t *testing.T) {
 		if got.Draft != late || got.DraftReceipt == nil || !got.DraftReceipt.At.Equal(r2.At) {
 			t.Errorf("kept draft %q with receipt %+v", got.Draft.Body, got.DraftReceipt)
 		}
+	}
+}
+
+// An edit keeps the first line's indentation, which makes a Markdown code block, so
+// gofer never sends prose for code without saying so; space around the text that
+// means nothing in Markdown goes without counting as an adjustment.
+func TestEditDraftKeepsIndentation(t *testing.T) {
+	ctx := context.Background()
+	store, draft := draftEditFixture(t)
+	res, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), DraftEdit{Comments: map[int]string{0: "\r\n  \r\n    x := 1"}})
+	if err != nil || !res.Changed || res.Adjusted {
+		t.Fatalf("edit: %+v %v", res, err)
+	}
+	if got := storedDraft(t, store); got.Comments[0].Body != "    x := 1" || !got.Current() {
+		t.Errorf("stored %q", got.Comments[0].Body)
+	}
+}
+
+// An edit keeps the end of the text whole: a fence left open runs to the end, so its
+// trailing blank lines and spaces can be data (an example's empty last records, a
+// TSV example's empty final field), and gofer never drops them unseen.
+func TestEditDraftKeepsTrailingSpace(t *testing.T) {
+	ctx := context.Background()
+	store, draft := draftEditFixture(t)
+	res, err := EditDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), DraftEdit{Comments: map[int]string{0: "```tsv\r\na\tb\r\nc\t\r\n\r\n\r\n"}})
+	if err != nil || !res.Changed || res.Adjusted {
+		t.Fatalf("edit: %+v %v", res, err)
+	}
+	if got := storedDraft(t, store); got.Comments[0].Body != "```tsv\na\tb\nc\t\n\n\n" || !got.Current() {
+		t.Errorf("stored %q", got.Comments[0].Body)
+	}
+	for in, want := range map[string]string{"": "", " \t\n ": "", "x": "x", "\n\n x \n": " x \n", "a \n\t\n": "a \n\t\n",
+		// Blank as Markdown counts it: spaces and tabs alone. A nonbreaking space is
+		// text, and keeps the indented line after it a paragraph.
+		" \t\r\n\r\n\n    x": "    x", "\u00a0\n    x": "\u00a0\n    x", "\r  \ry": "y"} {
+		if got := trimDraftText(in); got != want {
+			t.Errorf("trimDraftText(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// EditAndClaimDraft saves the edit and claims the draft as edited in one update: the
+// claim sees the edited text, records the revision the page named (Form), and no
+// read can find the edited draft unclaimed. A claim declining only saves the edit.
+func TestEditAndClaimDraft(t *testing.T) {
+	ctx := context.Background()
+	store, draft := draftEditFixture(t)
+	old := draft.Digest()
+	var seen string
+	at := time.Now().UTC()
+	res, it, claimed, err := EditAndClaimDraft(ctx, store, "o", "github:o/r#1", "a", old, DraftEdit{Comments: map[int]string{0: "Rename x to count."}}, at, func(d *DraftReview, res EditResult) (string, bool) {
+		seen = d.Comments[0].Body
+		return "the body", true
+	})
+	if err != nil || !claimed || !res.Changed || seen != "Rename x to count." {
+		t.Fatalf("res %+v, claimed %v, saw %q, err %v", res, claimed, seen, err)
+	}
+	stored, _, _ := store.Get(ctx, "o", "github:o/r#1")
+	rec := stored.Thread[1].DraftReceipt
+	if rec == nil || rec.State != DraftCreating || rec.Form != old || rec.Body != "the body" || !rec.At.Equal(at) ||
+		stored.Thread[1].Draft.Digest() != res.Digest || it.Thread[1].DraftReceipt == nil {
+		t.Fatalf("stored %+v, receipt %+v", stored.Thread[1].Draft, rec)
+	}
+	// Claimed: no more edits or claims.
+	if _, _, _, err := EditAndClaimDraft(ctx, store, "o", "github:o/r#1", "a", res.Digest, DraftEdit{Comments: map[int]string{0: "later"}}, at, nil); !errors.Is(err, ErrDraftConfirmed) {
+		t.Errorf("an edit of a claimed draft: %v", err)
+	}
+
+	store, draft = draftEditFixture(t)
+	res, _, claimed, err = EditAndClaimDraft(ctx, store, "o", "github:o/r#1", "a", draft.Digest(), DraftEdit{Comments: map[int]string{0: "Fine.\n/lgtm"}}, at, func(*DraftReview, EditResult) (string, bool) { return "", false })
+	stored, _, _ = store.Get(ctx, "o", "github:o/r#1")
+	if err != nil || claimed || !res.Changed || !res.Adjusted || stored.Thread[1].DraftReceipt != nil || stored.Thread[1].Draft.Digest() != res.Digest {
+		t.Errorf("a declined claim: res %+v, claimed %v, err %v, receipt %+v", res, claimed, err, stored.Thread[1].DraftReceipt)
 	}
 }
