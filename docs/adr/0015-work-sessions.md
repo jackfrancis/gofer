@@ -153,7 +153,9 @@ about four because a refresh brought one in.
   shows carries the typed text into the new box, so it is retried with the text kept,
   where an ordinary read waits for an empty composer. That wait has its own timer, so
   a search update after Send never cancels Send's retry; only a newer read that
-  starts takes over from it, and a retry never moves the focus. Text the user wrote is always kept to copy.
+  starts takes over from it, and a retry never moves the focus. A composer the user
+  is in when any read replaces the box keeps the focus, caret and selection in the
+  new one. Text the user wrote is always kept to copy.
 - A run the backend certainly refused takes the message back out of the session and
   offers it to send again; an unknown outcome keeps it, for Retry.
 - The search is matched on the server by the same rule as the browser's

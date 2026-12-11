@@ -178,10 +178,16 @@
   // in the old one as it is at this moment: the composer's text (or what an unsent
   // block holds) and its Model and Effort choices. Through a box with no composer
   // the choices are held with the text, until a composer can take both back.
+  // A composer the user is in keeps the focus and its caret or selection in the new
+  // box, whatever read replaced it; focus elsewhere is left where it is.
   function replace(html, focus) {
     var t = composer();
     var carry = (t && t.value) || unsentText();
     var p = t ? picks() : heldPicks || {};
+    var caret = null;
+    if (t && document.activeElement === t) {
+      caret = { start: t.selectionStart, end: t.selectionEnd, dir: t.selectionDirection, top: t.scrollTop };
+    }
     box.innerHTML = html;
     if (composer()) {
       putPicks(p);
@@ -189,7 +195,13 @@
     } else {
       heldPicks = p;
     }
-    place(carry, focus);
+    place(carry, focus && !caret);
+    var n = composer();
+    if (caret && n && n.value === carry) {
+      n.focus({ preventScroll: true });
+      n.setSelectionRange(caret.start, caret.end, caret.dir);
+      n.scrollTop = caret.top;
+    }
   }
 
   function schedule() {

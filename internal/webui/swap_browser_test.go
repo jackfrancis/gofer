@@ -968,6 +968,31 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("focus stays in the search", document.activeElement === s);
 			T.expect("nothing was sent", T.same());`,
 	}, {
+		name:     "a retry that replaces the work session box keeps the caret in the draft",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0 && ++reads === 1) {
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me here";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // fails: a retry in 2s
+			await T.wait(200);
+			ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.setSelectionRange(5, 7); // back to editing, mid-draft
+			await T.wait(4000);
+			var now = T.q("[data-session-box] textarea[name=content]");
+			T.expect("the retry replaced the box", reads >= 2 && T.q("[data-session-box]").textContent.indexOf("about the 6 items") >= 0);
+			T.expect("the draft keeps the focus", !!now && document.activeElement === now && now.value === "keep me here");
+			T.expect("and its selection (" + (now && now.selectionStart) + "-" + (now && now.selectionEnd) + ")", !!now && now.selectionStart === 5 && now.selectionEnd === 7);
+			T.expect("nothing was sent", T.same());`,
+	}, {
 		name:     "failed reads of a pending work session back off without the reply poll",
 		sessions: true,
 		before:   browserPage{items: many("gen1")},
