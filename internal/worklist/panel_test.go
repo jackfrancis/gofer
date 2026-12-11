@@ -14,6 +14,10 @@ import (
 // must fail this test, since real stored turns carry exactly these bytes.
 const storedPanelPrompt = "Give an independent review of this PR. There may be other humans actively reviewing the PR. Your value is to thoroughly review in detail, especially areas of ambiguity, and to make a practical assessment of the PR quality's readiness for acceptance, or if not, some concrete suggestions for next steps."
 
+// typoPanelPrompt is the panel's text as threads stored it before ReviewCriteria's
+// "captures" typo was fixed (PR #110), copied here for the same reason.
+const typoPanelPrompt = "Give an independent review of this PR. Earlier reviews in this conversation may exist, which you are not shown; reviews submitted on GitHub are part of the context you are given, and other humans may be actively reviewing the PR too. Your value is to thoroughly review in detail, especially areas of ambiguity, and to make a practical assessment of the PR quality's readiness for acceptance, or if not, some concrete suggestions for next steps. Check that any changes to source code serve the intentions of the PR as expressed in the title and description, and no more. Feel free to suggest an improved (concise) title. If the description text is unclear or inconsistent, or if the source changes are not appropriately scoped, say so. Backwards-compatibility (especially API breakage), idiomatic consistency, and maintainability is more important than theoretical code perfection, or even general best practices, if those objectives are in conflict. Ideally new behaviors are captures with net new tests, so that behavioral changes do not sneak in (unit test scenarios represent user expectations, sometimes literally)."
+
 func panelThread() []Message {
 	return []Message{
 		{ID: "q1", Role: RoleUser, Content: "Can you review this PR?", Kind: KindReviewRequest, At: t0},
@@ -40,6 +44,7 @@ func TestChainSynthesis(t *testing.T) {
 		"panel text sent as a Discuss turn": {func(w *WorkItem) { w.Thread[2].Kind = "" }, "p1", false},
 		// A panel review stored before the panel's text changed is still one.
 		"panel review stored with an earlier text": {func(w *WorkItem) { w.Thread[2].Content = storedPanelPrompt }, "p1", true},
+		"panel review stored with the typo text":   {func(w *WorkItem) { w.Thread[2].Content = typoPanelPrompt }, "p1", true},
 		"two ordinary reviews, no panel review":    {func(w *WorkItem) { w.Thread[2].Content = "Can you review this PR?" }, "p1", false},
 		"already covered by a synthesis": {func(w *WorkItem) {
 			w.Thread = append(w.Thread, Message{ID: "s1", Role: RoleUser, Content: SynthesisPrompt, Kind: KindSynthesisRequest, Reviews: []string{"q1", "p1"}, At: t2})
@@ -539,5 +544,27 @@ func TestLegacySynthesisLeavesOutLateAnswers(t *testing.T) {
 	}
 	if !w.SynthesisFits("s1") {
 		t.Fatal("a short legacy round must fit, so Retry is offered")
+	}
+}
+
+// Every text the panel ever posted stays a panel review, so a review stored before a
+// change of the text still chains its synthesis and gets a blind retry.
+func TestIsPanelReviewKeepsEarlierTexts(t *testing.T) {
+	for name, text := range map[string]string{
+		"current":        IndependentReviewPrompt,
+		"before PR #91":  storedPanelPrompt,
+		"before PR #110": typoPanelPrompt,
+	} {
+		m := Message{Role: RoleUser, Kind: KindReviewRequest, Content: text}
+		if !m.IsPanelReview() {
+			t.Errorf("%s: a review request with this text is not a panel review", name)
+		}
+		m.Kind = ""
+		if m.IsPanelReview() {
+			t.Errorf("%s: the text sent as a Discuss turn is a panel review", name)
+		}
+	}
+	if typoPanelPrompt == IndependentReviewPrompt {
+		t.Error("the typo text is the current text")
 	}
 }

@@ -29,6 +29,8 @@ const IndependentReviewPrompt = "Give an independent review of this PR. Earlier 
 // here whenever it changes; never remove one.
 var earlierPanelPrompts = []string{
 	"Give an independent review of this PR. There may be other humans actively reviewing the PR. Your value is to thoroughly review in detail, especially areas of ambiguity, and to make a practical assessment of the PR quality's readiness for acceptance, or if not, some concrete suggestions for next steps.",
+	// Before ReviewCriteria's "captures" typo was fixed.
+	"Give an independent review of this PR. Earlier reviews in this conversation may exist, which you are not shown; reviews submitted on GitHub are part of the context you are given, and other humans may be actively reviewing the PR too. Your value is to thoroughly review in detail, especially areas of ambiguity, and to make a practical assessment of the PR quality's readiness for acceptance, or if not, some concrete suggestions for next steps. Check that any changes to source code serve the intentions of the PR as expressed in the title and description, and no more. Feel free to suggest an improved (concise) title. If the description text is unclear or inconsistent, or if the source changes are not appropriately scoped, say so. Backwards-compatibility (especially API breakage), idiomatic consistency, and maintainability is more important than theoretical code perfection, or even general best practices, if those objectives are in conflict. Ideally new behaviors are captures with net new tests, so that behavioral changes do not sneak in (unit test scenarios represent user expectations, sometimes literally).",
 }
 
 // SynthesisPrompt is the consensus turn (Kind KindSynthesisRequest) chained once a
