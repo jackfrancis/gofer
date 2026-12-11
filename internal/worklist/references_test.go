@@ -521,3 +521,183 @@ func TestApplyRefUpdatesSharesSummaries(t *testing.T) {
 		t.Fatal("a write over MaxRefEntries was accepted")
 	}
 }
+
+// A link destination names an item only as a github.com issue or pull request URL,
+// whatever follows its number.
+func TestItemLinkRef(t *testing.T) {
+	for _, tc := range []struct {
+		dest string
+		want RefKey
+		ok   bool
+	}{
+		{"https://github.com/o/r/pull/42", RefKey{"o/r", 42}, true},
+		{"https://github.com/O/R.go/issues/7#issuecomment-1", RefKey{"O/R.go", 7}, true},
+		{"http://github.com/o/r/pull/42/files?w=1", RefKey{"o/r", 42}, true},
+		{"https://github.com/o/r/pull/42x", RefKey{}, false},
+		{"https://github.com/o/r/commit/abc", RefKey{}, false},
+		{"https://example.com/o/r/pull/42", RefKey{}, false},
+		{"https://github.com/o/../pull/1", RefKey{}, false},
+		{"https://github.com/o/r/pull/0", RefKey{}, false},
+		{"/items/thread?id=github:o/r%2342", RefKey{}, false},
+		{"https://GitHub.com/o/r/pull/5", RefKey{"o/r", 5}, true},
+		{"https://www.github.com/o/r/issues/6", RefKey{"o/r", 6}, true},
+		{"HTTPS://WWW.GITHUB.COM/o/r/pull/7", RefKey{"o/r", 7}, true},
+		{"https://gist.github.com/o/r/pull/8", RefKey{}, false},
+		{"https://notgithub.com/o/r/pull/8", RefKey{}, false},
+		{"http\u017f://github.com/o/r/pull/8", RefKey{}, false},
+		{"https://github.\u212aom/o/r/pull/8", RefKey{}, false},
+		{"https://github.com/o/r/pull/9.patch", RefKey{"o/r", 9}, true},
+		{"https://github.com/o/r/pull/9.diff?w=1", RefKey{"o/r", 9}, true},
+		{"https://github.com/o/r/pull/9.patches", RefKey{}, false},
+	} {
+		got, ok := ItemLinkRef(tc.dest)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("ItemLinkRef(%q) = %v, %v; want %v, %v", tc.dest, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// URLs in plain text end at a space or markup, less sentence punctuation; one whose
+// number runs on names nothing.
+func TestItemURLs(t *testing.T) {
+	text := "See https://github.com/o/r/pull/42. Also (https://github.com/o/r/issues/7#issuecomment-9), " +
+		"https://github.com/o/r/pull/8/files, not https://github.com/o/r/pull/9x or https://github.com/o/r/pull/1?\n" +
+		"<https://github.com/a/b/issues/3>"
+	var got []string
+	for _, u := range ItemURLs(text) {
+		got = append(got, text[u.Start:u.End]+" → "+u.Ref.ID())
+	}
+	want := []string{
+		"https://github.com/o/r/pull/42 → github:o/r#42",
+		"https://github.com/o/r/issues/7#issuecomment-9 → github:o/r#7",
+		"https://github.com/o/r/pull/8/files → github:o/r#8",
+		"https://github.com/o/r/pull/1 → github:o/r#1",
+		"https://github.com/a/b/issues/3 → github:a/b#3",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("ItemURLs:\n got %q\nwant %q", got, want)
+	}
+}
+
+// Each URL's span is its own: one never runs into the next (so a thread link lands
+// beside the URL it names), nor past a space of any kind into the prose after it.
+func TestItemURLsKeepEachSpan(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		want       []string
+	}{
+		{"comma pair", "https://github.com/o/r/pull/1,https://github.com/o/r/pull/2",
+			[]string{"https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"}},
+		{"suffix then comma pair", "https://github.com/o/r/pull/1/files,https://github.com/o/r/pull/2#x",
+			[]string{"https://github.com/o/r/pull/1/files", "https://github.com/o/r/pull/2#x"}},
+		{"a scheme after URL text is that URL's", "https://github.com/o/r/pull/1/https://github.com/o/r/pull/2",
+			[]string{"https://github.com/o/r/pull/1/https://github.com/o/r/pull/2"}},
+		{"a URL in the query", "See https://github.com/o/r/pull/1?ref=https://example.org/news today",
+			[]string{"https://github.com/o/r/pull/1?ref=https://example.org/news"}},
+		{"an item URL in the query", "https://github.com/o/r/pull/1?next=https://github.com/o/r/pull/2&x=1",
+			[]string{"https://github.com/o/r/pull/1?next=https://github.com/o/r/pull/2&x=1"}},
+		{"a quoted URL after a fragment", `https://github.com/o/r/pull/1#a"https://github.com/o/r/pull/2"`,
+			[]string{"https://github.com/o/r/pull/1#a", "https://github.com/o/r/pull/2"}},
+		{"ideographic full stop", "https://github.com/o/r/pull/1/files\u3002\u6b21\u306b\u9032\u3080\u3002",
+			[]string{"https://github.com/o/r/pull/1/files"}},
+		{"closing quotes", "\u201chttps://github.com/o/r/issues/1#r\u00e9sum\u00e9\u201d and \u300chttps://github.com/o/r/pull/2/files\u300d",
+			[]string{"https://github.com/o/r/issues/1#r\u00e9sum\u00e9", "https://github.com/o/r/pull/2/files"}},
+		{"ideographic comma before the next URL", "https://github.com/o/r/pull/1/files\u3001https://github.com/o/r/pull/2",
+			[]string{"https://github.com/o/r/pull/1/files", "https://github.com/o/r/pull/2"}},
+		{"Unicode case folding is no host", "https://github.com/o/r/pull/1?x=http\u017f://github.com/o/r/pull/2 https://github.com/o/r/pull/3",
+			[]string{"https://github.com/o/r/pull/1?x=http\u017f://github.com/o/r/pull/2", "https://github.com/o/r/pull/3"}},
+		{"nonbreaking space", "https://github.com/o/r/pull/1/files\u00a0and more",
+			[]string{"https://github.com/o/r/pull/1/files"}},
+		{"ideographic space", "https://github.com/o/r/pull/1#x\u3000next",
+			[]string{"https://github.com/o/r/pull/1#x"}},
+		{"a letter glued after the number", "https://github.com/o/r/pull/1\u00e9t\u00e9", nil},
+		{"patch and diff", "Get https://github.com/o/r/pull/1.patch or https://github.com/o/r/pull/2.diff.",
+			[]string{"https://github.com/o/r/pull/1.patch", "https://github.com/o/r/pull/2.diff"}},
+		{"patch with a query", "https://github.com/o/r/pull/1.patch?full_index=1 ok",
+			[]string{"https://github.com/o/r/pull/1.patch?full_index=1"}},
+		{"not an extension", "https://github.com/o/r/pull/1.patches https://github.com/o/r/pull/2.diff_x", nil},
+		{"a search for an item", "https://github.com/search?q=https://github.com/o/r/pull/1&type=code", nil},
+		{"a redirect to an item", "https://example.com/go?to=https://github.com/o/r/pull/1 and https://github.com/o/r/pull/2",
+			[]string{"https://github.com/o/r/pull/2"}},
+		{"pasted Markdown link", "[https://github.com/o/r/pull/1/files](https://github.com/o/r/pull/1/files)",
+			[]string{"https://github.com/o/r/pull/1/files", "https://github.com/o/r/pull/1/files"}},
+		{"parenthesized", "(see https://github.com/o/r/pull/1/files)",
+			[]string{"https://github.com/o/r/pull/1/files"}},
+		{"balanced parentheses in a fragment", "(see https://github.com/o/r/issues/1#:~:text=run())",
+			[]string{"https://github.com/o/r/issues/1#:~:text=run()"}},
+		{"balanced brackets in a query", "[https://github.com/o/r/pull/1?a[0]=1].",
+			[]string{"https://github.com/o/r/pull/1?a[0]=1"}},
+		{"an unbalanced closer", "https://github.com/o/r/pull/1/files)",
+			[]string{"https://github.com/o/r/pull/1/files"}},
+		{"strong emphasis", "**https://github.com/o/r/pull/1**",
+			[]string{"https://github.com/o/r/pull/1"}},
+		{"emphasis then a full stop", "See _https://github.com/o/r/pull/1/files_.",
+			[]string{"https://github.com/o/r/pull/1/files"}},
+		{"strikethrough", "~~https://github.com/o/r/issues/1#x~~",
+			[]string{"https://github.com/o/r/issues/1#x"}},
+		{"no opening marker keeps the URL's own", "https://github.com/o/r/issues/1#a_b_",
+			[]string{"https://github.com/o/r/issues/1#a_b_"}},
+		{"another marker is no close", "*https://github.com/o/r/issues/1#x_",
+			[]string{"https://github.com/o/r/issues/1#x_"}},
+		{"key=URL lines", "a=https://github.com/o/r/pull/1\nb=https://github.com/o/r/pull/2",
+			[]string{"https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"}},
+		{"next URL is not an item", "https://github.com/o/r/pull/1/files,https://github.com/o/r/actions/runs/123",
+			[]string{"https://github.com/o/r/pull/1/files"}},
+		{"next URL on another host", "https://github.com/o/r/issues/1#x;ftp://example.com/y",
+			[]string{"https://github.com/o/r/issues/1#x"}},
+		{"non-ASCII fragment", "https://github.com/o/r/issues/1#r\u00e9sum\u00e9 next",
+			[]string{"https://github.com/o/r/issues/1#r\u00e9sum\u00e9"}},
+		{"non-ASCII fragment ends a sentence", "See https://github.com/o/r/issues/1#\u65e5\u672c\u8a9e.",
+			[]string{"https://github.com/o/r/issues/1#\u65e5\u672c\u8a9e"}},
+		{"quote after a query", `"https://github.com/o/r/pull/1?w=1"`,
+			[]string{"https://github.com/o/r/pull/1?w=1"}},
+		{"number runs on", "https://github.com/o/r/pull/1-2 https://github.com/o/r/pull/3_", nil},
+		{"host case and www", "https://GitHub.com/o/r/pull/1 and http://www.github.com/o/r/issues/2.",
+			[]string{"https://GitHub.com/o/r/pull/1", "http://www.github.com/o/r/issues/2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			prev := 0
+			for _, u := range ItemURLs(tc.text) {
+				if u.Start < prev {
+					t.Fatalf("spans overlap at %d", u.Start)
+				}
+				prev = u.End
+				got = append(got, tc.text[u.Start:u.End])
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Whatever the text, ItemURLs' spans are in bounds, in order and never overlap, each
+// exactly the link it names: the thread page slices the text by them.
+func FuzzItemURLs(f *testing.F) {
+	for _, seed := range []string{
+		"https://github.com/o/r/pull/1,https://github.com/o/r/pull/2",
+		"https://github.com/o/r/pull/1?ref=https://github.com/o/r/pull/2",
+		"https://github.com/o/r/pull/1?x=httpſ://github.com/o/r/pull/2 https://GITHUB.com/o/r/pull/3",
+		"https://github.com/o/r/pull/1.patch。https://www.github.com/o/r/issues/2#résumé”",
+		"http://github.com/a/b/issues/1/https://github.com/a/b/issues/1",
+		"https://github.com/search?q=https://github.com/o/r/pull/1&type=code",
+		"[https://github.com/o/r/pull/1/files](https://github.com/o/r/pull/1/files)",
+		"(**https://github.com/o/r/issues/1#:~:text=run()**)",
+		"***https://github.com/o/r/pull/1***)]",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, text string) {
+		prev := 0
+		for _, u := range ItemURLs(text) {
+			if u.Start < prev || u.End < u.Start || u.End > len(text) {
+				t.Fatalf("span [%d,%d) after %d in %q", u.Start, u.End, prev, text)
+			}
+			if r, ok := ItemLinkRef(text[u.Start:u.End]); !ok || r != u.Ref {
+				t.Fatalf("span %q is not the link to %v", text[u.Start:u.End], u.Ref)
+			}
+			prev = u.End
+		}
+	})
+}

@@ -735,6 +735,33 @@ Wired on the web-tier side; they define what a runtime must respect:
   `data-reload-free` (the title search, whose query search.js restores); both stop
   once the page starts leaving, but not on a submit a form's script cancelled
   (`defaultPrevented`).
+- A conversation's turns link to gofer (`internal/webui/threadlinks.go`): wherever a
+  turn of an item's thread or a work session links to a GitHub issue or pull request
+  the owner has a work item for (any item but an archive, hidden and retired
+  included; never a thread's own item), a small "gofer thread" link to that item's
+  thread follows it. A work session's box and page build theirs from the
+  `Resolution` the handler already read (`sessionLinks`: `Items`, `Waiting` and
+  `OffRadar` are every stored item); the box's read by session ID, which it polls
+  while a reply is pending, reads `Store.Briefs` (no conversations), and a failed
+  read only leaves the turns unlinked. Agent replies get it through
+  `markdown.ToSafeHTMLWith` and a `markdown.Companion` (after each Markdown link and
+  URL autolink, never inside a link, image or code; `markdown.CompanionClass` is the
+  only class the sanitizer keeps, and raw HTML is escaped, so no text can forge
+  one); the owner's plain-text messages and posted comments through `turnText`
+  (escaped text, URLs found by `worklist.ItemURLs`, which reads every URL whole,
+  once, in one linear pass, and only then asks `ItemLinkRef` whether it is an item's
+  link, so a link inside another URL, such as a search for it, names nothing: a URL
+  runs from its `scheme://` to any Unicode space or non-ASCII punctuation
+  (`proseStop`, a fragment's non-ASCII letters kept) or to the next URL a separator
+  sets apart (`setsURLApart`, never a scheme inside its own query), less what
+  trails it as prose (`trimURLEnd`: punctuation, brackets it does not balance
+  itself, an emphasis marker closing one just before it); spans never overlap, held by `FuzzItemURLs`; the host's
+  case is matched in ASCII only). Destinations (a Markdown
+  link's as goldmark renders its href, escapes resolved) are read by
+  `worklist.ItemLinkRef`, the host as Add Work reads it (any case, `www.` allowed),
+  and matched to items by repository and number
+  (`itemLinkKey`, case ignored; an item on the radar wins a tie). The title
+  names no item: bluemonday keeps a title only in plain words (no `#`).
 - The Discuss thread keeps its scroll position across its own reloads
   (`static/thread.js`): before a form on the page submits, and before a full reload,
   it saves the offset per item in `sessionStorage` (briefly) and restores it once on

@@ -3,6 +3,8 @@ package markdown
 import (
 	"strings"
 	"testing"
+
+	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
 func TestRendersFormatting(t *testing.T) {
@@ -60,6 +62,49 @@ func TestImagesRenderAsLinks(t *testing.T) {
 			}
 			if !strings.Contains(out, tc.want) {
 				t.Fatalf("got %s, want it to contain %s", out, tc.want)
+			}
+		})
+	}
+}
+
+// A companion link follows every link and bare URL the Companion names one for,
+// outside the link, and is the only class the sanitizer keeps.
+func TestCompanionLinks(t *testing.T) {
+	c := func(dest string) (string, string, string, bool) {
+		if r, ok := worklist.ItemLinkRef(dest); ok && strings.HasPrefix(r.Repo, "o/r") && r.Number == 42 {
+			return "/items/thread?id=github%3Ao%2Fr%2342", "gofer thread", `Open this item's thread in gofer`, true
+		}
+		return "", "", "", false
+	}
+	const comp = ` <a class="zz-thread-link" href="/items/thread?id=github%3Ao%2Fr%2342" title="Open this item&#39;s thread in gofer" rel="nofollow">gofer thread</a>`
+	for _, tc := range []struct {
+		name, src, want string
+		n               int
+	}{
+		{"link", "See [the PR](https://github.com/o/r/pull/42).", `the PR</a>` + comp + `.`, 1},
+		{"autolink", "See https://github.com/o/r/pull/42 now", `https://github.com/o/r/pull/42</a>` + comp + ` now`, 1},
+		{"angle autolink", "See <https://github.com/o/r/pull/42>", `https://github.com/o/r/pull/42</a>` + comp, 1},
+		{"twice", "[a](https://github.com/o/r/pull/42) and [b](https://github.com/o/r/pull/42/files)", comp, 2},
+		{"other link", "[x](https://example.com)", `example.com" rel="nofollow noreferrer noopener" target="_blank">x</a></p>`, 0},
+		{"image", "![pic](https://github.com/o/r/pull/42)", `>pic</a></p>`, 0},
+		{"code", "`https://github.com/o/r/pull/42`", `<code>https://github.com/o/r/pull/42</code>`, 0},
+		{"in a table", "| a |\n|---|\n| [p](https://github.com/o/r/pull/42) |", comp, 1},
+		{"escaped destination", `[x](https://github.com/o/r\_x/pull/42)`, `r_x/pull/42" rel="nofollow noreferrer noopener" target="_blank">x</a>` + comp, 1},
+		{"www link text", "[www.github.com/o/r/pull/42](https://www.github.com/o/r/pull/42)", comp, 1},
+		{"host case", "[pr](https://GitHub.com/o/r/pull/42)", `pr</a>` + comp, 1},
+		{"www autolink", "see www.github.com/o/r/pull/42 now", comp, 1},
+		{"raw class", `<a class="zz-thread-link" href="/x">y</a>`, `<p>y</p>`, 0}, // goldmark omits raw HTML
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := string(ToSafeHTMLWith(tc.src, c))
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("got %s\nwant it to contain %s", out, tc.want)
+			}
+			if n := strings.Count(out, `class="zz-thread-link"`); n != tc.n {
+				t.Errorf("%d companions, want %d: %s", n, tc.n, out)
+			}
+			if plain := string(ToSafeHTML(tc.src)); strings.Contains(plain, `class="zz-thread-link"`) {
+				t.Errorf("ToSafeHTML placed a companion: %s", plain)
 			}
 		})
 	}

@@ -117,11 +117,12 @@ type postedTurnView struct {
 	worklist.Message
 	Dest      string
 	Elsewhere bool
+	Links     *threadLinks // the thread's links to the owner's other items (threadlinks.go)
 }
 
-// postedTurn is m as the thread of it shows it.
-func postedTurn(it worklist.WorkItem, m worklist.Message) postedTurnView {
-	v := postedTurnView{Message: m}
+// postedTurn is m as the thread of it shows it, with the thread's links.
+func postedTurn(it worklist.WorkItem, m worklist.Message, links *threadLinks) postedTurnView {
+	v := postedTurnView{Message: m, Links: links}
 	if m.Comment != nil && m.Comment.Repo != "" {
 		d := m.Comment.Destination()
 		v.Dest = d.Repo + " #" + itoa(d.Number)

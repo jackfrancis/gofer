@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
@@ -747,4 +749,168 @@ func (p *prose) inline(n ast.Node, src []byte) {
 	for c := n.FirstChild(); c != nil; c = c.NextSibling() {
 		p.inline(c, src)
 	}
+}
+
+// Patterns ItemLinkRef and ItemURLs read: an issue or pull request URL on GitHub
+// as Add Work reads one (webui.parseWorkRef), the host in any case and with or
+// without "www.". ParseReferences keeps its own, stricter patterns.
+var (
+	// The host's case is matched in ASCII only, never by (?i), whose Unicode folding
+	// would also take "ſ" for "s" and the Kelvin sign for "k".
+	itemURLRE  = regexp.MustCompile(`[Hh][Tt][Tt][Pp][Ss]?://(?:[Ww][Ww][Ww]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/(?:issues|pull)/([0-9]{1,10})`)
+	itemDestRE = regexp.MustCompile(`^` + itemURLRE.String() + `(?:\.(?:patch|diff))?(?:[/?#].*)?$`)
+	// schemeRE finds where any URL starts ("https://", "ftp://"), work item or not,
+	// so no URL's span runs into the next.
+	schemeRE = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://`)
+)
+
+// ItemLinkRef is the issue or pull request a link destination names: a GitHub
+// issue or pull request URL, anything after its number allowed (a comment's
+// fragment, a pull request's /files, its .patch or .diff). Anything else names none.
+func ItemLinkRef(dest string) (RefKey, bool) {
+	m := itemDestRE.FindStringSubmatch(dest)
+	if m == nil {
+		return RefKey{}, false
+	}
+	return itemRef(m[1], m[2], m[3])
+}
+
+func itemRef(owner, name, num string) (RefKey, bool) {
+	v, err := strconv.Atoi(num)
+	if err != nil {
+		return RefKey{}, false
+	}
+	r := RefKey{Repo: owner + "/" + name, Number: v}
+	if !validRefKey(r) {
+		return RefKey{}, false
+	}
+	return r, true
+}
+
+// ItemURL is a GitHub issue or pull request URL found in plain text: text[Start:End]
+// is the whole URL, naming Ref.
+type ItemURL struct {
+	Start, End int
+	Ref        RefKey
+}
+
+// ItemURLs finds the GitHub issue and pull request URLs in plain text, in order.
+// It reads every URL in the text once, whole, and only then asks whether it is an
+// issue or pull request link (ItemLinkRef), so a link inside another URL (a search
+// for it, a redirect's query) is part of that URL and names nothing, and no two
+// spans overlap. A URL starts at a "scheme://" and runs, in one linear pass over
+// the text, to the first of:
+//
+//   - a space (any Unicode space), a control, a character no URL holds as written
+//     ("<", ">", a quote, …), or non-ASCII punctuation or a symbol ("。", "”"):
+//     prose around it (proseStop), while non-ASCII letters stay in it ("#résumé");
+//   - the next URL, when a separator sets it apart (setsURLApart: a comma, bracket,
+//     quote, …); one after URL text ("?ref=https://…") is part of this one;
+//
+// less what trails it as prose (trimURLEnd: punctuation, unbalanced brackets such
+// as the "](" of a pasted Markdown link, an emphasis marker closing one opened
+// before it). A
+// pull request's .patch or .diff is part of its URL; a URL whose number runs on
+// ("…/pull/12x", "…/pull/1.patches") names no item.
+func ItemURLs(text string) []ItemURL {
+	schemes := schemeRE.FindAllStringIndex(text, -1)
+	var out []ItemURL
+	for i := 0; i < len(schemes); {
+		start, body := schemes[i][0], schemes[i][1]
+		i++
+		end := body
+		for end < len(text) {
+			if i < len(schemes) && end == schemes[i][0] {
+				if r, _ := utf8.DecodeLastRuneInString(text[:end]); setsURLApart(r) {
+					break // the next URL starts here
+				}
+				i++ // a scheme inside this URL ("?ref=https://…"): part of it
+				continue
+			}
+			c, n := utf8.DecodeRuneInString(text[end:])
+			if c == utf8.RuneError && n <= 1 || unicode.IsSpace(c) || unicode.IsControl(c) || strings.ContainsRune("<>\"`{}|\\^", c) ||
+				c >= utf8.RuneSelf && proseStop(c) {
+				break
+			}
+			end += n
+		}
+		// A scheme the scan stopped short of belongs to no URL of its own unless it
+		// starts where the scan stopped; any this URL passed over are part of it.
+		for i < len(schemes) && schemes[i][0] < end {
+			i++
+		}
+		end = trimURLEnd(text, start, body, end)
+		if r, ok := ItemLinkRef(text[start:end]); ok {
+			out = append(out, ItemURL{Start: start, End: end, Ref: r})
+		}
+	}
+	return out
+}
+
+// trimURLEnd is where the URL text[start:end] (its "scheme://" ending at body) ends
+// once what trails it as prose is dropped, over and over:
+//
+//   - sentence punctuation (".,;:!?'"), and an opening bracket;
+//   - a closing ")" or "]" the URL does not open itself, so a pair it holds stays
+//     ("#:~:text=run()" inside parentheses keeps its "()");
+//   - an emphasis marker ("*", "**", "_", "~~", …) closing the same marker just
+//     before the URL ("**https://…**"); without that opening marker, the URL's
+//     own "*", "_" or "~" are kept.
+//
+// Bracket counts are taken once and kept as characters are dropped, so trimming is
+// linear.
+func trimURLEnd(text string, start, body, end int) int {
+	span := text[start:end]
+	opens := map[byte]int{'(': strings.Count(span, "("), '[': strings.Count(span, "[")}
+	closes := map[byte]int{')': strings.Count(span, ")"), ']': strings.Count(span, "]")}
+	opener := map[byte]byte{')': '(', ']': '['}
+	marker := emphasisBefore(text, start)
+	for end > body {
+		switch c := text[end-1]; {
+		case strings.IndexByte(".,;:!?'", c) >= 0:
+			end--
+		case c == '(' || c == '[':
+			opens[c]--
+			end--
+		case (c == ')' || c == ']') && closes[c] > opens[opener[c]]:
+			closes[c]--
+			end--
+		case marker != "" && end-len(marker) > body && strings.HasSuffix(text[:end], marker):
+			end -= len(marker)
+			marker = "" // one pair closes
+		default:
+			return end
+		}
+	}
+	return end
+}
+
+// emphasisBefore is the Markdown emphasis or strikethrough marker run ("*", "**",
+// "_", "~~", at most three of one character) just before start, or "".
+func emphasisBefore(text string, start int) string {
+	if start == 0 || strings.IndexByte("*_~", text[start-1]) < 0 {
+		return ""
+	}
+	c, i := text[start-1], start-1
+	for i > 0 && text[i-1] == c && start-i < 3 {
+		i--
+	}
+	return text[i:start]
+}
+
+// setsURLApart reports whether r, just before a "scheme://", sets it apart as a
+// URL of its own: a list or bracket separator, a quote, or any space or punctuation
+// outside ASCII. Characters a URL's own path or query holds ("=", "&", "/", …) do not.
+func setsURLApart(r rune) bool {
+	if r >= utf8.RuneSelf {
+		return proseStop(r)
+	}
+	return unicode.IsSpace(r) || strings.ContainsRune(",;|()[]{}<>\"'`!", r)
+}
+
+// proseStop reports whether a non-ASCII rune is prose around a URL rather than
+// part of it: a space, punctuation ("。", "”", "」") or a symbol. Letters, marks
+// and digits stay in a URL ("#résumé").
+func proseStop(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r)
 }

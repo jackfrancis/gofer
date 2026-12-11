@@ -28,7 +28,6 @@ import (
 
 	"github.com/jackfrancis/gofer/internal/comment"
 	"github.com/jackfrancis/gofer/internal/ingest"
-	"github.com/jackfrancis/gofer/internal/markdown"
 	"github.com/jackfrancis/gofer/internal/session"
 	"github.com/jackfrancis/gofer/internal/worklist"
 	"github.com/jackfrancis/gofer/internal/worksession"
@@ -360,6 +359,7 @@ type pageData struct {
 	LabelCSS                 string                    // the stylesheet coloring the shown items' GitHub labels, if any
 	Item                     worklist.WorkItem         // the single item, for the thread view
 	RefIndex                 *refView                  // the owner's references as the page knows them, for the rows references attach (itemRow.Attachments)
+	ThreadLinks              *threadLinks              // thread: the owner's items a turn's GitHub links get a link to the gofer thread of (threadlinks.go)
 	ConvEnabled              bool                      // whether the assistive conversation is available
 	ModelOptions             []ModelOption             // conversation picker options (default first)
 	SecondOpinionEnabled     bool                      // whether a second-opinion model is configured
@@ -504,6 +504,7 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 			// The header is the item's radar row, scored as the radar scores it at read
 			// time (worklist.Resolve), with its labels in their colors.
 			data.Item.Meta = worklist.Rescore(it, h.now())
+			data.ThreadLinks = newThreadLinks(&it, items)
 			if !it.IsHidden() { // a hidden item's labels are drawn without color
 				// Its references are attached below the header row, as on the radar:
 				// those on the radar scored as the radar scores them.
@@ -2136,6 +2137,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		// The work session box covers the rows shown with no title search; session.js
 		// reads it again for the search the page applies (SessionPanel).
 		if data.SessionPanel = h.newSessionPanel(r.Context(), user, scope, "", sessionItems(res, scope, ""), nil, false); data.SessionPanel != nil {
+			data.SessionPanel.Links = sessionLinks(res)
 			data.SessionsLink = true
 		}
 		if watch {
@@ -2252,7 +2254,8 @@ var funcs = template.FuncMap{
 	"reviewBadge":            reviewBadge,
 	"pctBucket":              pctBucket,
 	"axis2":                  axis2,
-	"markdown":               markdown.ToSafeHTML,
+	"turnMarkdown":           turnMarkdown,
+	"turnText":               turnText,
 	"sessionAgo":             sessionAgo,
 	"memberToken":            worksession.Token,
 	"worksessionSearchMax":   func() int { return worksession.MaxSearchBytes },

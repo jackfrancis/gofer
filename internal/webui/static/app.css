@@ -363,6 +363,15 @@ body {
 .zz-msg--comment { align-self: flex-end; background: #fff; border: 1px solid var(--accent); }
 .zz-msg--comment a { color: var(--accent); }
 .zz-posted-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* After a turn's link to a GitHub item the owner has: a link to its gofer thread
+   (threadlinks.go), small and outlined so it reads as gofer's, not the turn's. */
+a.zz-thread-link {
+  display: inline-block; font-size: 11px; line-height: 1.4; padding: 0 6px;
+  border: 1px solid currentColor; border-radius: 999px; text-decoration: none;
+  white-space: nowrap; vertical-align: baseline;
+}
+a.zz-thread-link:hover { text-decoration: underline; }
+.zz-msg--user a.zz-thread-link { color: #fff; }
 .zz-posted { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
 .zz-posted-ok { color: var(--success); }
 .zz-posted-fail { color: var(--danger); }
