@@ -58,7 +58,10 @@ type sessionPanel struct {
 	// State is "ready", "empty" (no items), "toomany" (over worksession.MaxItems),
 	// "toolong" (a search over worksession.MaxSearchBytes), or "behind": the rows
 	// the page shows are not the items gofer selects now (a refresh landed since it
-	// rendered), so the page must update before a session can start.
+	// rendered), so the page must update before a session can start, or "unread":
+	// the stored session could not be read just now (a store error), so the box
+	// offers no composer, says so, and reads again (it is Pending, which the script
+	// polls); its own read answers 503 then, never a missing or empty session.
 	State       string
 	Account     string // the account the box was rendered for, which every form posts back
 	Count       int    // the items the filters select
@@ -217,7 +220,10 @@ func (h *Handler) fillSession(ctx context.Context, user *session.User, store wor
 	p.Options, p.Effort = h.options, effortOffered(h.options)
 	s, found, err := store.Get(ctx, user.ID, p.ID)
 	if err != nil {
+		// Not a missing session: an empty composer here would hide a conversation
+		// that is there, so the box says it could not read it, and reads again.
 		slog.WarnContext(ctx, "work session not read", "user", user.ID, "session", p.ID, "err", err)
+		p.State, p.Pending = "unread", true
 		return
 	}
 	if !found {
@@ -347,9 +353,14 @@ func (h *Handler) SessionPanel(w http.ResponseWriter, r *http.Request) {
 	var p *sessionPanel
 	if id := q.Get("id"); id != "" {
 		var found bool
-		p, found = h.storedPanel(r.Context(), user, store, id, true)
-		if !found {
-			w.WriteHeader(http.StatusNotFound)
+		var err error
+		p, found, err = h.storedPanel(r.Context(), user, store, id, true)
+		switch {
+		case err != nil:
+			w.WriteHeader(http.StatusServiceUnavailable) // session.js reads again
+			return
+		case !found:
+			w.WriteHeader(http.StatusNotFound) // deleted: session.js stops
 			return
 		}
 	} else {
@@ -370,6 +381,10 @@ func (h *Handler) SessionPanel(w http.ResponseWriter, r *http.Request) {
 			search = raw // newSessionPanel refuses it whole
 		}
 		p = h.newSessionPanel(r.Context(), user, scope, search, sessionItems(res, scope, search), &shown, true)
+		if p != nil && p.State == "unread" {
+			w.WriteHeader(http.StatusServiceUnavailable) // the box on screen stays; session.js reads again
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -379,26 +394,30 @@ func (h *Handler) SessionPanel(w http.ResponseWriter, r *http.Request) {
 }
 
 // storedPanel is a stored session's conversation, as its own page shows it (probe:
-// see sessionPending). found is false for a session not stored, or deleted while it
-// was read.
-func (h *Handler) storedPanel(ctx context.Context, user *session.User, store worksession.Store, id string, probe bool) (*sessionPanel, bool) {
+// see sessionPending). found is false only for a session confirmed not stored (or
+// deleted while it was read); a failed read is err, never a missing session.
+func (h *Handler) storedPanel(ctx context.Context, user *session.User, store worksession.Store, id string, probe bool) (*sessionPanel, bool, error) {
 	if !worksession.ValidID(id) {
-		return nil, false
+		return nil, false, nil
 	}
 	s, found, err := store.Get(ctx, user.ID, id)
-	if err != nil || !found {
-		return nil, false
+	if err != nil {
+		slog.WarnContext(ctx, "work session not read", "user", user.ID, "session", id, "err", err)
+		return nil, false, err
+	}
+	if !found {
+		return nil, false, nil
 	}
 	p := &sessionPanel{Mode: "page", State: "ready", Account: user.ID, Count: len(s.Items), Limit: worksession.MaxItems, ID: s.ID, Filters: s.Filters,
 		FiltersText: s.Filters.Text(), Members: s.Items, Session: &s}
 	p.Options, p.Effort = h.options, effortOffered(h.options)
 	st := h.sessionPending(ctx, store, user.ID, s, probe)
 	if st.Gone {
-		return nil, false
+		return nil, false, nil
 	}
 	p.setTurnState(st)
 	p.RetryChoice = h.turnChoice(st.Session, p.StalledTurn).Value
-	return p, true
+	return p, true, nil
 }
 
 // maxSessionForm bounds a POST /sessions/message body: the message (URL-encoded, so up
@@ -459,10 +478,6 @@ func (h *Handler) SessionPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	store, d, ok := h.sessionsOn()
-	if !ok {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-		return
-	}
 	if !parseSessionForm(w, r) {
 		return
 	}
@@ -472,6 +487,13 @@ func (h *Handler) SessionPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	content := strings.TrimSpace(form.Get("content"))
+	if !ok {
+		// Turned off since the page rendered: the message is offered back, never
+		// dropped behind a redirect.
+		h.render(w, http.StatusNotFound, pageData{View: "error", User: user, Unsent: content, RetryURL: "/",
+			Failure: "Work sessions are not available now, so gofer did not send your message."})
+		return
+	}
 	if len(content) > maxMessageBytes {
 		http.Error(w, messageTooLong, http.StatusRequestEntityTooLarge)
 		return
@@ -733,7 +755,12 @@ func (h *Handler) SessionView(w http.ResponseWriter, r *http.Request) {
 	}
 	// The first render asks the backend nothing; the no-script refresh (check=1)
 	// does, bounded, as the box's poll does with script.
-	p, found := h.storedPanel(r.Context(), user, store, r.URL.Query().Get("id"), r.URL.Query().Get(sessionCheck) == "1")
+	p, found, err := h.storedPanel(r.Context(), user, store, r.URL.Query().Get("id"), r.URL.Query().Get(sessionCheck) == "1")
+	if err != nil {
+		h.render(w, http.StatusServiceUnavailable, pageData{View: "error", User: user, RetryURL: r.URL.RequestURI(),
+			Failure: "gofer could not read that work session just now. Try again in a moment."})
+		return
+	}
 	if !found {
 		h.render(w, http.StatusNotFound, pageData{View: "error", User: user, RetryURL: "/sessions",
 			Failure: "That work session is gone: it was deleted, or dropped as one of the oldest."})

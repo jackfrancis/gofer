@@ -696,6 +696,8 @@
           {{end}}
           {{if eq .State "behind"}}
           <p class="zz-meta" role="status">The items below are out of date: gofer has others for these filters now. Updating the page&hellip; <a href="/">Reload</a> if it does not.</p>
+          {{else if eq .State "unread"}}
+          <p class="zz-meta" role="status">gofer could not read this work session just now. Trying again&hellip; <a href="/#work-session">Reload</a> if it does not come back.</p>
           {{else if eq .State "toolong"}}
           <p class="zz-meta">The title search is too long to start a work session. Shorten it to {{worksessionSearchMax}} bytes or fewer.</p>
           {{else if eq .State "toomany"}}

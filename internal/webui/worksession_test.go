@@ -494,6 +494,42 @@ func TestWorkSessionsOff(t *testing.T) {
 	if rec := s.do(http.MethodGet, "/sessions/panel", nil, s.h.SessionPanel); rec.Code != http.StatusNotFound {
 		t.Fatalf("the panel read answers 404, got %d", rec.Code)
 	}
+	// A send from a page rendered before they were turned off offers the text back.
+	rec := s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"keep me"}, "key": {"x"}}, s.h.SessionPost)
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "keep me") {
+		t.Fatalf("the message is offered back, got %d:\n%s", rec.Code, rec.Body.String())
+	}
+}
+
+// A failed session read is not a missing session: the session page's read answers
+// 503 (session.js reads again), never 404 (deleted, which stops it); the radar's box
+// says it could not read the conversation and polls, never an empty composer; and
+// the session page is an error to retry, never "gone".
+func TestWorkSessionReadFailureIsRetryable(t *testing.T) {
+	s := newSessionHarness(t)
+	s.h.UseWorkSessions(failingGetStore{s.ws, &s.failGets})
+	key := s.key(url.Values{})
+	s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"which first?"}, "key": {key}}, s.h.SessionPost)
+	s.failGets = true
+	if rec := s.do(http.MethodGet, "/sessions/panel?id="+url.QueryEscape(key), nil, s.h.SessionPanel); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("the page's read answers 503, got %d", rec.Code)
+	}
+	if rec := s.do(http.MethodGet, "/sessions/panel", nil, s.h.SessionPanel); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("the radar box's read answers 503, got %d", rec.Code)
+	}
+	body := s.do(http.MethodGet, "/", nil, s.h.Index).Body.String()
+	if !strings.Contains(body, `data-state="unread"`) || !strings.Contains(body, "could not read this work session") ||
+		strings.Contains(body, `name="content"`) || !strings.Contains(body, `data-pending="1"`) {
+		t.Fatalf("the radar's box says it could not read the session, offers no composer, and reads again:\n%s", body)
+	}
+	rec := s.do(http.MethodGet, "/sessions/view?id="+url.QueryEscape(key), nil, s.h.SessionView)
+	if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "is gone") {
+		t.Fatalf("the session page is an error to retry, got %d:\n%s", rec.Code, rec.Body.String())
+	}
+	s.failGets = false
+	if rec := s.do(http.MethodGet, "/sessions/panel?id="+url.QueryEscape(key), nil, s.h.SessionPanel); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "which first?") {
+		t.Fatalf("the next read serves the conversation, got %d", rec.Code)
+	}
 }
 
 // fillSessions stores n confirmed sessions, the oldest first, and returns the oldest's ID.

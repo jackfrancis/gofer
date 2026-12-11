@@ -850,6 +850,29 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the box read the session once and stopped", reads === 1);
 			T.expect("it says the session was deleted, linking back", /was deleted/.test(box.textContent) && !!T.q('[data-session-box] a[href="/sessions"]') && !/Working on a reply/.test(box.textContent));`,
 	}, {
+		name:     "work sessions turned off take the radar box's Send away and keep the text",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			// The box's reads answer 404 from now on, as when work sessions are turned off.
+			var orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0) { return Promise.resolve(new Response("", { status: 404 })); }
+				return orig(u, o);
+			};
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000); // the box waits while the user has typed
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // the box is read for the search first
+			await T.wait(1000);
+			var box = T.q("[data-session-box]");
+			T.expect("no Send is left to post into nothing", !T.q("[data-session-box] form[data-session-form]") && !T.q("[data-session-box] textarea[name=content]"));
+			T.expect("the box says work sessions are not available", /not available/.test(box.textContent));
+			var held = T.q("[data-session-unsent] textarea");
+			T.expect("the text written there is kept to copy", !!held && held.value === "keep me");
+			T.expect("nothing was sent", T.same());`,
+	}, {
 		name:   "a focused bulk button keeps its action",
 		before: browserPage{items: []worklist.WorkItem{unreviewed, pr("o/b", 90, "Threaded", 0.2)}},
 		after:  browserPage{items: []worklist.WorkItem{pr("o/b", 90, "Threaded", 0.2)}},

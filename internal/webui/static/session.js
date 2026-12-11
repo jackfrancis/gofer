@@ -224,35 +224,40 @@
       return r.ok ? r.text() : null;
     });
   }
-  // goneNow ends the box's reads for good. On a session's page the conversation is
-  // replaced by a note linking back to Work Sessions; any text the user wrote stays,
-  // to copy.
+  // goneNow ends the box's reads for good. Its conversation (a session's page) or the
+  // feature itself (the radar: work sessions were turned off) is gone, so the box is
+  // replaced by a note saying so, with no Send to post into nothing, and any text the
+  // user wrote stays, to copy.
   function goneNow() {
     gone = true;
     clearTimeout(pollTimer);
     clearTimeout(retryTimer);
-    if (radarMode()) {
-      return;
-    }
+    var mode = radarMode() ? "radar" : "page";
     var t = composer();
     var carry = (t && t.value) || unsentText();
     box.textContent = "";
     var section = document.createElement("section");
     section.className = "zz-session";
     section.setAttribute("data-session-panel", "");
-    section.setAttribute("data-mode", "page");
+    section.setAttribute("data-mode", mode);
     section.setAttribute("data-state", "gone");
     var note = document.createElement("p");
     note.className = "zz-meta";
     note.setAttribute("role", "status");
-    note.appendChild(document.createTextNode("This work session was deleted, here or in another tab, so no reply will show here. "));
-    var back = document.createElement("a");
-    back.href = "/sessions";
-    back.textContent = "Back to Work Sessions";
-    note.appendChild(back);
+    if (mode === "radar") {
+      note.textContent = "Work sessions are not available now, so there is nothing to send to. Reload the page later.";
+    } else {
+      note.appendChild(document.createTextNode("This work session was deleted, here or in another tab, so no reply will show here. "));
+      var back = document.createElement("a");
+      back.href = "/sessions";
+      back.textContent = "Back to Work Sessions";
+      note.appendChild(back);
+    }
     section.appendChild(note);
     box.appendChild(section);
-    place(carry, false, "Not sent: this work session was deleted. Your message is kept here to copy.");
+    place(carry, false, mode === "radar" ?
+      "Not sent: work sessions are not available now. Your message is kept here to copy." :
+      "Not sent: this work session was deleted. Your message is kept here to copy.");
   }
   function read() {
     var url = readURL();

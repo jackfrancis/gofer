@@ -1981,7 +1981,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   only when that read succeeds and holds the same turn (a session found gone is never
   retried). A page's first render asks the backend nothing (`SessionRunning` with probe
   false); the box's poll, the no-script `check=1` refresh and Retry ask, bounded by
-  `sessionProbeTimeout`. A 404 ends a session page's polling, with a link back. In `work_sessions` (migration 5) or in memory without `DATA_DIR`. The Work
+  `sessionProbeTimeout`. A 404 ends the box's polling (a deleted session, with a link
+  back; on the radar, work sessions turned off: no Send left), keeping typed text; a
+  failed store read is never a missing session (503, or the radar's box `unread`,
+  polling). In `work_sessions` (migration 5) or in memory without `DATA_DIR`. The Work
   Sessions page (`/sessions`, beside Reset Conversations) lists them;
   `/sessions/view` continues one, says when the radar shows other items for its
   filters, and offers Retry, to the model the turn was sent to (`Session.Choices`).

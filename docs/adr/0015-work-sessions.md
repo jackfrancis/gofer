@@ -141,7 +141,12 @@ about four because a refresh brought one in.
   turn; a failed read leaves the turn pending for the next read, and a session that
   read finds gone is never retried. On a session's page, a read answered 404 (the
   session was deleted, here or in another tab) ends the box's polling for good: it says
-  so and links back to Work Sessions. Only a failed read is tried again.
+  so and links back to Work Sessions. On the radar a 404 means work sessions were
+  turned off: the composer is replaced by a note, so no Send posts into nothing, and a
+  send from an older page offers its text back. A failed store read is never a missing
+  session: the box's read answers 503 and is tried again, the radar's render shows the
+  box as unread (no composer, polling), and a session's page is an error to retry.
+  Text the user wrote is always kept to copy.
 - A run the backend certainly refused takes the message back out of the session and
   offers it to send again; an unknown outcome keeps it, for Retry.
 - The search is matched on the server by the same rule as the browser's
