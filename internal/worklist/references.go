@@ -794,80 +794,57 @@ type ItemURL struct {
 	Ref        RefKey
 }
 
-// ItemURLs finds the GitHub issue and pull request URLs in plain text, in order,
-// each span whole, and no two overlapping (a URL inside another's span, such as one
-// in its query, is part of that span and names nothing of its own):
+// ItemURLs finds the GitHub issue and pull request URLs in plain text, in order.
+// It reads every URL in the text once, whole, and only then asks whether it is an
+// issue or pull request link (ItemLinkRef), so a link inside another URL (a search
+// for it, a redirect's query) is part of that URL and names nothing, and no two
+// spans overlap. A URL starts at a "scheme://" and runs, in one linear pass over
+// the text, to the first of:
 //
-//   - after the number, a pull request's ".patch" or ".diff" is part of the URL;
-//   - a path, query or fragment ("/", "?" or "#") runs to the first space (any
-//     Unicode space), character no URL holds as written ("<", ">", a quote, …) or
-//     non-ASCII punctuation ("。", "”"), keeping non-ASCII letters ("#résumé"), but
-//     never into a separate URL (nextURL), less trailing sentence punctuation;
-//   - anything else ends the URL at its number, unless the number runs on into a
-//     letter, digit or "-_~%" ("…/pull/12x", "…/pull/12é"): that names no item.
+//   - a space (any Unicode space), a control, a character no URL holds as written
+//     ("<", ">", a quote, …), or non-ASCII punctuation or a symbol ("。", "”"):
+//     prose around it (proseStop), while non-ASCII letters stay in it ("#résumé");
+//   - the next URL, when a separator sets it apart (setsURLApart: a comma, bracket,
+//     quote, …); one after URL text ("?ref=https://…") is part of this one;
+//
+// less trailing punctuation and brackets (the "](" of a pasted Markdown link). A
+// pull request's .patch or .diff is part of its URL; a URL whose number runs on
+// ("…/pull/12x", "…/pull/1.patches") names no item.
 func ItemURLs(text string) []ItemURL {
-	ms := itemURLRE.FindAllStringSubmatchIndex(text, -1)
+	schemes := schemeRE.FindAllStringIndex(text, -1)
 	var out []ItemURL
-	consumed := 0 // the end of the last span: nothing before it starts a URL
-	for _, m := range ms {
-		if m[0] < consumed {
-			continue
-		}
-		end := m[1]
-		if ext := downloadSuffix(text[end:]); ext > 0 {
-			end += ext
-		}
-		if end < len(text) {
-			c, _ := utf8.DecodeRuneInString(text[end:])
-			switch {
-			case c == '/' || c == '?' || c == '#':
-				end = urlSuffixEnd(text, end, nextURL(text, end), end)
-			case end == m[1] && (unicode.IsLetter(c) || unicode.IsDigit(c) || strings.ContainsRune("-_~%", c)):
-				continue // the number runs on: not that item
+	for i := 0; i < len(schemes); {
+		start, body := schemes[i][0], schemes[i][1]
+		i++
+		end := body
+		for end < len(text) {
+			if i < len(schemes) && end == schemes[i][0] {
+				if r, _ := utf8.DecodeLastRuneInString(text[:end]); setsURLApart(r) {
+					break // the next URL starts here
+				}
+				i++ // a scheme inside this URL ("?ref=https://…"): part of it
+				continue
 			}
+			c, n := utf8.DecodeRuneInString(text[end:])
+			if c == utf8.RuneError && n <= 1 || unicode.IsSpace(c) || unicode.IsControl(c) || strings.ContainsRune("<>\"`{}|\\^", c) ||
+				c >= utf8.RuneSelf && proseStop(c) {
+				break
+			}
+			end += n
 		}
-		consumed = end
-		r, ok := itemRef(text[m[2]:m[3]], text[m[4]:m[5]], text[m[6]:m[7]])
-		if !ok {
-			continue
+		// A scheme the scan stopped short of belongs to no URL of its own unless it
+		// starts where the scan stopped; any this URL passed over are part of it.
+		for i < len(schemes) && schemes[i][0] < end {
+			i++
 		}
-		out = append(out, ItemURL{Start: m[0], End: end, Ref: r})
+		for end > body && strings.IndexByte(".,;:!?'()[]", text[end-1]) >= 0 {
+			end--
+		}
+		if r, ok := ItemLinkRef(text[start:end]); ok {
+			out = append(out, ItemURL{Start: start, End: end, Ref: r})
+		}
 	}
 	return out
-}
-
-// downloadSuffix is the length of a pull request's ".patch" or ".diff" at the start
-// of rest, when a word does not run on after it; else 0.
-func downloadSuffix(rest string) int {
-	for _, ext := range []string{".patch", ".diff"} {
-		if !strings.HasPrefix(rest, ext) {
-			continue
-		}
-		if c, _ := utf8.DecodeRuneInString(rest[len(ext):]); len(rest) > len(ext) && (unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_' || c == '-') {
-			return 0
-		}
-		return len(ext)
-	}
-	return 0
-}
-
-// nextURL is where the next separate URL after from starts, or the end: a
-// "scheme://" (of any kind, a work item or not) that something outside a URL sets
-// apart, such as a comma ("…/files,https://…"). One that only follows URL text
-// ("?ref=https://…", "…/https://…") is part of the URL being read.
-func nextURL(text string, from int) int {
-	for at := from; at < len(text); {
-		loc := schemeRE.FindStringIndex(text[at:])
-		if loc == nil {
-			break
-		}
-		start := at + loc[0]
-		if r, _ := utf8.DecodeLastRuneInString(text[:start]); start > from && setsURLApart(r) {
-			return start
-		}
-		at = start + 1
-	}
-	return len(text)
 }
 
 // setsURLApart reports whether r, just before a "scheme://", sets it apart as a
@@ -885,24 +862,4 @@ func setsURLApart(r rune) bool {
 // and digits stay in a URL ("#résumé").
 func proseStop(r rune) bool {
 	return !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r)
-}
-
-// urlSuffixEnd is where a URL's path, query or fragment starting at from ends: at
-// the first space (any Unicode space, a nonbreaking one included), character no
-// URL holds as written or non-ASCII punctuation or symbol (proseStop), or at limit,
-// less trailing sentence punctuation, never before min.
-func urlSuffixEnd(text string, from, limit, min int) int {
-	end := from
-	for end < limit {
-		c, n := utf8.DecodeRuneInString(text[end:])
-		if c == utf8.RuneError && n <= 1 || unicode.IsSpace(c) || unicode.IsControl(c) || strings.ContainsRune("<>\"`{}|\\^", c) ||
-			c >= utf8.RuneSelf && proseStop(c) {
-			break
-		}
-		end += n
-	}
-	for end > min && strings.IndexByte(".,;:!?)]'", text[end-1]) >= 0 {
-		end--
-	}
-	return end
 }

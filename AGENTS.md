@@ -748,12 +748,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   URL autolink, never inside a link, image or code; `markdown.CompanionClass` is the
   only class the sanitizer keeps, and raw HTML is escaped, so no text can forge
   one); the owner's plain-text messages and posted comments through `turnText`
-  (escaped text, URLs found by `worklist.ItemURLs`: each span whole, a pull
-  request's `.patch`/`.diff` and a non-ASCII fragment's letters included, ending at
-  any Unicode space or non-ASCII punctuation (`proseStop`) and at a separate URL of
-  any kind, one a separator sets apart (`nextURL`, `setsURLApart`), never at a
-  scheme inside its own query; spans never overlap, enforced by the scan itself and
-  held by `FuzzItemURLs`; the host's case is matched in ASCII only). Destinations (a Markdown
+  (escaped text, URLs found by `worklist.ItemURLs`, which reads every URL whole,
+  once, in one linear pass, and only then asks `ItemLinkRef` whether it is an item's
+  link, so a link inside another URL, such as a search for it, names nothing: a URL
+  runs from its `scheme://` to any Unicode space or non-ASCII punctuation
+  (`proseStop`, a fragment's non-ASCII letters kept) or to the next URL a separator
+  sets apart (`setsURLApart`, never a scheme inside its own query), less trailing
+  punctuation and brackets; spans never overlap, held by `FuzzItemURLs`; the host's
+  case is matched in ASCII only). Destinations (a Markdown
   link's as goldmark renders its href, escapes resolved) are read by
   `worklist.ItemLinkRef`, the host as Add Work reads it (any case, `www.` allowed),
   and matched to items by repository and number

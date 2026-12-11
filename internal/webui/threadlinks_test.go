@@ -133,19 +133,21 @@ func TestTurnTextLinkFollowsItsWholeURL(t *testing.T) {
 	l := newThreadLinks(nil, []worklist.WorkItem{{ID: "github:o/r#1", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1}}})
 	link := ` <a class="zz-thread-link" href="/items/thread?id=` + url.QueryEscape("github:o/r#1") + `"`
 	for _, tc := range []struct{ src, want string }{
+		{"https://github.com/search?q=https://github.com/o/r/pull/1&type=code", "https://github.com/search?q=https://github.com/o/r/pull/1&amp;type=code"},
 		{"https://github.com/o/r/pull/1.patch", "https://github.com/o/r/pull/1.patch" + link},
 		{"https://github.com/o/r/pull/1/files,https://github.com/o/r/actions/runs/123", "https://github.com/o/r/pull/1/files" + link},
 		{"https://github.com/o/r/issues/1#résumé done", "https://github.com/o/r/issues/1#résumé" + link},
 		{"https://github.com/o/r/pull/1?ref=https://example.org/news today", "https://github.com/o/r/pull/1?ref=https://example.org/news" + link},
 		{"https://github.com/o/r/pull/1/files。次に進む。", "https://github.com/o/r/pull/1/files" + link},
 		{"“https://github.com/o/r/pull/1”", "“https://github.com/o/r/pull/1" + link},
+		{"[https://github.com/o/r/pull/1/files](https://github.com/o/r/pull/1/files)", "[https://github.com/o/r/pull/1/files" + link + ` title="Open this item&#39;s thread in gofer">gofer thread</a>](https://github.com/o/r/pull/1/files` + link},
 	} {
 		got := string(turnText(l, tc.src))
 		if !strings.HasPrefix(got, tc.want) {
 			t.Errorf("turnText(%q) = %s\nwant it to start %s", tc.src, got, tc.want)
 		}
-		if n := strings.Count(got, "zz-thread-link"); n != 1 {
-			t.Errorf("turnText(%q): %d links, want 1: %s", tc.src, n, got)
+		if n := strings.Count(got, "zz-thread-link"); n != strings.Count(tc.want, "zz-thread-link") {
+			t.Errorf("turnText(%q): %d links, want %d: %s", tc.src, n, strings.Count(tc.want, "zz-thread-link"), got)
 		}
 	}
 }

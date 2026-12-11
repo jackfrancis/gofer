@@ -615,7 +615,15 @@ func TestItemURLsKeepEachSpan(t *testing.T) {
 			[]string{"https://github.com/o/r/pull/1.patch", "https://github.com/o/r/pull/2.diff"}},
 		{"patch with a query", "https://github.com/o/r/pull/1.patch?full_index=1 ok",
 			[]string{"https://github.com/o/r/pull/1.patch?full_index=1"}},
-		{"not an extension", "https://github.com/o/r/pull/1.patches https://github.com/o/r/pull/2.diff_x",
+		{"not an extension", "https://github.com/o/r/pull/1.patches https://github.com/o/r/pull/2.diff_x", nil},
+		{"a search for an item", "https://github.com/search?q=https://github.com/o/r/pull/1&type=code", nil},
+		{"a redirect to an item", "https://example.com/go?to=https://github.com/o/r/pull/1 and https://github.com/o/r/pull/2",
+			[]string{"https://github.com/o/r/pull/2"}},
+		{"pasted Markdown link", "[https://github.com/o/r/pull/1/files](https://github.com/o/r/pull/1/files)",
+			[]string{"https://github.com/o/r/pull/1/files", "https://github.com/o/r/pull/1/files"}},
+		{"parenthesized", "(see https://github.com/o/r/pull/1/files)",
+			[]string{"https://github.com/o/r/pull/1/files"}},
+		{"key=URL lines", "a=https://github.com/o/r/pull/1\nb=https://github.com/o/r/pull/2",
 			[]string{"https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"}},
 		{"next URL is not an item", "https://github.com/o/r/pull/1/files,https://github.com/o/r/actions/runs/123",
 			[]string{"https://github.com/o/r/pull/1/files"}},
@@ -648,8 +656,8 @@ func TestItemURLsKeepEachSpan(t *testing.T) {
 	}
 }
 
-// Whatever the text, ItemURLs' spans are in bounds, in order and never overlap,
-// each starting with the URL it names: the thread page slices the text by them.
+// Whatever the text, ItemURLs' spans are in bounds, in order and never overlap, each
+// exactly the link it names: the thread page slices the text by them.
 func FuzzItemURLs(f *testing.F) {
 	for _, seed := range []string{
 		"https://github.com/o/r/pull/1,https://github.com/o/r/pull/2",
@@ -657,6 +665,8 @@ func FuzzItemURLs(f *testing.F) {
 		"https://github.com/o/r/pull/1?x=httpſ://github.com/o/r/pull/2 https://GITHUB.com/o/r/pull/3",
 		"https://github.com/o/r/pull/1.patch。https://www.github.com/o/r/issues/2#résumé”",
 		"http://github.com/a/b/issues/1/https://github.com/a/b/issues/1",
+		"https://github.com/search?q=https://github.com/o/r/pull/1&type=code",
+		"[https://github.com/o/r/pull/1/files](https://github.com/o/r/pull/1/files)",
 	} {
 		f.Add(seed)
 	}
@@ -667,10 +677,7 @@ func FuzzItemURLs(f *testing.F) {
 				t.Fatalf("span [%d,%d) after %d in %q", u.Start, u.End, prev, text)
 			}
 			if r, ok := ItemLinkRef(text[u.Start:u.End]); !ok || r != u.Ref {
-				// A span is the URL it names (its own suffix included).
-				if m := itemURLRE.FindStringSubmatchIndex(text[u.Start:u.End]); m == nil || m[0] != 0 {
-					t.Fatalf("span %q does not start with its URL", text[u.Start:u.End])
-				}
+				t.Fatalf("span %q is not the link to %v", text[u.Start:u.End], u.Ref)
 			}
 			prev = u.End
 		}
