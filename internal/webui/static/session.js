@@ -16,6 +16,7 @@
 (function () {
   "use strict";
   var box, pollTimer, retryTimer, searchTimer;
+  var failures = 0; // box reads failed in a row (a 5xx, or no answer): the backoff's step
   var reading = false;
   var seq = 0; // each box read's number: only the latest one's answer is put on screen
   var heldPicks = null; // the composer's choices while a box without one holds its text
@@ -259,6 +260,15 @@
       "Not sent: work sessions are not available now. Your message is kept here to copy." :
       "Not sent: this work session was deleted. Your message is kept here to copy.");
   }
+  // retryLater reads the box again after a failed read, whether or not a reply is
+  // pending: the box on screen may be about other rows or another search than the
+  // page shows (a read for a new search failed), and nothing else would ask again.
+  // The wait doubles from 2s to at most 30s, and a read that succeeds resets it.
+  function retryLater() {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(read, Math.min(30000, 2000 * Math.pow(2, failures)));
+    failures++;
+  }
   function read() {
     var url = readURL();
     if (!url || reading || gone) {
@@ -283,7 +293,17 @@
           goneNow();
           return;
         }
-        if (html === null || typing()) {
+        if (html === null) {
+          retryLater();
+          schedule();
+          return;
+        }
+        failures = 0;
+        if (typing()) {
+          if (radarMode() && wanted() !== askedFor) {
+            clearTimeout(retryTimer);
+            retryTimer = setTimeout(read, 2000); // the answer was set aside for the text typed meanwhile
+          }
           schedule();
           return;
         }
@@ -300,6 +320,7 @@
       .catch(function () {
         if (mine === seq) {
           reading = false;
+          retryLater();
           schedule();
         }
       });
@@ -374,9 +395,11 @@
             return;
           }
           if (html === null) {
+            retryLater();
             schedule();
             return;
           }
+          failures = 0;
           replace(html, true);
           askedFor = asked;
           behind(asked);
@@ -388,6 +411,7 @@
         .catch(function () {
           if (mine === seq) {
             reading = false; // the old box and its text stay as they were
+            retryLater();
             schedule();
           }
         });

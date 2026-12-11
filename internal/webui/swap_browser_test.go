@@ -873,6 +873,27 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the text written there is kept to copy", !!held && held.value === "keep me");
 			T.expect("nothing was sent", T.same());`,
 	}, {
+		name:     "a failed work session box read is tried again with nothing pending",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			// The box's first two reads fail (503: the search's own read, and the one
+			// the search's debounce makes); later ones answer.
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0 && ++reads <= 2) {
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			var about = function (n) { return T.q("[data-session-box]").textContent.indexOf("about the " + n + " items") >= 0; };
+			T.expect("the box starts about every row", about(14) && !T.q("[data-session-panel][data-pending]"));
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(6000);
+			T.expect("the box was read again after the failures", reads >= 3);
+			T.expect("and is about the search the page shows", about(6) && !!T.q("[data-session-box] textarea[name=content]"));`,
+	}, {
 		name:   "a focused bulk button keeps its action",
 		before: browserPage{items: []worklist.WorkItem{unreviewed, pr("o/b", 90, "Threaded", 0.2)}},
 		after:  browserPage{items: []worklist.WorkItem{pr("o/b", 90, "Threaded", 0.2)}},

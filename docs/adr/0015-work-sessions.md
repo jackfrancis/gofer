@@ -146,7 +146,9 @@ about four because a refresh brought one in.
   send from an older page offers its text back. A failed store read is never a missing
   session: the box's read answers 503 and is tried again, the radar's render shows the
   box as unread (no composer, polling), and a session's page is an error to retry.
-  Text the user wrote is always kept to copy.
+  A failed box read is tried again whether or not a reply is pending (the box on
+  screen may be about another search than the page shows), waiting 2s, doubling to at
+  most 30s, reset by a read that succeeds. Text the user wrote is always kept to copy.
 - A run the backend certainly refused takes the message back out of the session and
   offers it to send again; an unknown outcome keeps it, for Retry.
 - The search is matched on the server by the same rule as the browser's
