@@ -134,7 +134,7 @@ KUBE_CONTEXT ?= $(if $(KUBECONFIG_GIVEN),,kind-$(KIND_CLUSTER))
 # as one argument. A run of only local goals (they never reach a cluster; the default
 # goal is build) skips all of this, and never reads a kubeconfig.
 LOCAL_GOALS := build test browser-test vet tidy run runtime genkey clean engine kind-engine \
-	build-linux image image-runtime push-check push model-gateway-test
+	build-linux image image-runtime push-check push push-runtime model-gateway-test
 SELECTOR_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . _ - : @ / + = ,
 SELECTOR_STRIP = $(if $(2),$(call SELECTOR_STRIP,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
 SELECTOR_BAD = $(or $(filter-out 0 1,$(words $(1))),$(call SELECTOR_STRIP,$(1),$(SELECTOR_CHARS)))
@@ -341,7 +341,8 @@ kind-load-runtime: kind-engine
 # pushed digest automatically. This target is the manual build+push half.
 # Part of the kind loop (the registry is the kind-side one), so it uses KIND_ENGINE.
 push-runtime: kind-engine  ## build + push the runtime image to SUBSTRATE_REGISTRY (for durable)
-	@$(MAKE) $(SUBMAKE_ARGS) --no-print-directory image-runtime CONTAINER_ENGINE=$(KIND_ENGINE)
+	@# Registry only, like push: no kube context reaches the build.
+	@$(MAKE) --no-print-directory image-runtime CONTAINER_ENGINE=$(KIND_ENGINE)
 	$(KIND_ENGINE) tag $(RUNTIME_IMAGE) $(RUNTIME_REGISTRY_IMAGE)
 	$(KIND_ENGINE) push $(RUNTIME_PUSH_FLAGS) $(RUNTIME_REGISTRY_IMAGE)
 

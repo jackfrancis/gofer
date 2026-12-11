@@ -417,17 +417,37 @@ afterwards. When upgrading an install made before this:
        `CiliumClusterwideNetworkPolicy`, Calico's `GlobalNetworkPolicy`). A new
        namespace with another name and other labels may fall outside of any of them.
 
+       The inventory counts only if every read succeeds: one refused or failed read
+       (a Forbidden kind, say) leaves out exactly what step 3 needs to see. So run it
+       as one block, in bash or zsh: it stops at the first failed read and says so,
+       and a saved export is replaced only by a complete read.
+
        ```sh
-       kubectl --kubeconfig <file> api-resources --verbs=list --namespaced -o name |
-         xargs -n1 kubectl --kubeconfig <file> get -n gofer-runtime --ignore-not-found --show-kind
-       kubectl --kubeconfig <file> get ns gofer-runtime --show-labels
-       # every policy object of every policy kind, listed, and saved whole for reading
-       for kind in $(kubectl --kubeconfig <file> api-resources --verbs=list -o name | grep -i networkpolic); do
-         kubectl --kubeconfig <file> get "$kind" -A --no-headers \
-           -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name | sed "s|^|$kind |"
-         kubectl --kubeconfig <file> get "$kind" -A -o yaml > "policies-$kind.yaml"
-       done
+       KC=<file>
+       (
+         set -eu -o pipefail
+         # everything in the old namespace, every namespaced kind
+         kubectl --kubeconfig "$KC" api-resources --verbs=list --namespaced -o name > namespaced-kinds.txt
+         while read -r kind; do
+           kubectl --kubeconfig "$KC" get "$kind" -n gofer-runtime --ignore-not-found --show-kind
+         done < namespaced-kinds.txt
+         kubectl --kubeconfig "$KC" get ns gofer-runtime --show-labels
+         # every policy object of every policy kind, namespaced or cluster-wide: listed,
+         # and saved whole for reading
+         kubectl --kubeconfig "$KC" api-resources --verbs=list -o name > all-kinds.txt
+         grep -i networkpolic all-kinds.txt > policy-kinds.txt
+         while read -r kind; do
+           kubectl --kubeconfig "$KC" get "$kind" -A -o yaml > "policies-$kind.yaml.partial"
+           mv "policies-$kind.yaml.partial" "policies-$kind.yaml"
+           kubectl --kubeconfig "$KC" get "$kind" -A --no-headers \
+             -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name | sed "s|^|$kind |"
+         done < policy-kinds.txt
+       )
+       [ $? -eq 0 ] && echo "inventory complete" || echo "INVENTORY INCOMPLETE: a read failed (above); fix it before step 3"
        ```
+
+       Go on only after "inventory complete". (The check is on its own line: bash
+       ignores `set -e` inside a subshell that is tested with `&&` or `||`.)
 
        Read each policy whole: a search for the old name finds only some of the
        policies that apply to it. A policy can select the old namespace by its name

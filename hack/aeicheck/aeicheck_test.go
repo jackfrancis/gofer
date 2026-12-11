@@ -817,6 +817,7 @@ func TestMakeRefusesAnUnfixedContext(t *testing.T) {
 		{name: "a current context with a space", contexts: "Nightly QA\n", args: []string{"KUBECONFIG=/fake/kubeconfig", "KUBE_CONTEXT=", "-n", "vet"}},
 		{name: "a failed lookup", contexts: "FAIL\n", args: []string{"KUBE_CONTEXT=", "-n", "test"}},
 		{name: "model-gateway-test", contexts: "Nightly QA\n", args: []string{"KUBE_CONTEXT=", "-n", "model-gateway-test"}},
+		{name: "push-runtime (registry only)", args: []string{"KUBE_CONTEXT=Nightly QA", "-n", "push-runtime"}},
 	} {
 		t.Run("a local goal, "+tc.name, func(t *testing.T) {
 			files := map[string]string{}
