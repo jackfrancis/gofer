@@ -31,6 +31,7 @@ import (
 	"github.com/jackfrancis/gofer/internal/markdown"
 	"github.com/jackfrancis/gofer/internal/session"
 	"github.com/jackfrancis/gofer/internal/worklist"
+	"github.com/jackfrancis/gofer/internal/worksession"
 )
 
 //go:embed templates/*.html
@@ -189,6 +190,8 @@ type Handler struct {
 	now         func() time.Time
 	background  func(func()) // runs work off the request (refreshAfterPost); tests run it inline
 	members     Memberships  // nil: no Kubernetes membership mark (membership.go)
+	// workSessions keeps the owner's work sessions (worksession.go); nil: none offered.
+	workSessions worksession.Store
 }
 
 // New builds the UI handler. The embedded templates are parsed once; a parse
@@ -438,9 +441,13 @@ type pageData struct {
 	DraftResult              *draftResult              // draft-review-result view
 	ReceiptNote              string                    // thread: what became of the confirmation the page was reached from (threadReceipt)
 	ReceiptNoteURL           string                    // thread: the pull request ReceiptNote says to check, from the turn's draft; empty (no link) once the draft is gone
-	HoldRefresh              bool                      // thread: no <noscript> timed refresh (the owner is editing a draft); a manual reload of FallbackURL instead
+	HoldRefresh              bool                      // thread: no <noscript> timed refresh (an editable draft is offered); a manual reload of FallbackURL instead
 	ReceiptReloadURL         string                    // thread: the no-script reload of a submitted receipt while its refresh runs (asks the backend whether it ended)
 	ThreadComment            *threadCommentData        // thread: the composer's comment mode and the last comment's outcome (threadcomment.go); nil when commenting is not configured
+	SessionPanel             *sessionPanel             // worklist: the work session box for the items shown (worksession.go); nil when work sessions are off
+	SessionsLink             bool                      // worklist: the toolbar links the Work Sessions page
+	WorkSession              *sessionPanel             // session: the session's own page
+	WorkSessions             []sessionRow              // sessions: the Work Sessions page
 	// Add Work (addwork.go): offered on the worklist when AddWorkEnabled; the notice
 	// reports the last add, and a failed one refills the box with what was asked.
 	AddWorkEnabled bool
@@ -603,32 +610,20 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 					// The flag describes the attempt the redirect came from: once a later one
 					// is running (a retry in another tab, say), it is not shown.
 					data.Draft.ReviewRefused = r.URL.Query().Get("review_refused") == "1" && !it.ReplyPending(now, win)
-					// Editing and its outcome concern only a draft the thread offers and nobody
-					// confirmed yet: a receipt shows what was sent instead.
+					// The selection and the last save's outcome concern only a draft the thread
+					// offers and nobody confirmed yet: a receipt shows what was sent instead.
 					if v := data.Draft; v.Index >= 0 && v.Receipt == nil {
 						q := r.URL.Query()
-						key := it.TurnKey(v.Index)
-						bound := q.Get("msg") == key && q.Get("digest") == v.Digest
-						if bound {
-							// The selection and the save's outcome name this very draft.
+						if q.Get("msg") == it.TurnKey(v.Index) && q.Get("digest") == v.Digest {
+							// They name this very draft revision: a selection names its parts.
 							v.Sel = readDraftSelection(q)
 							v.EditNote = draftEditNote(q.Get("draft_edit"))
 						}
-						if q.Get("edit_draft") == "1" {
-							// The editor opens only on the revision the request was made from:
-							// its selection names that revision's parts, and opening another
-							// (saved in another tab meanwhile) would check everything again
-							// unseen. A stale request gets the selection as it stands, and says
-							// so (EditStale).
-							v.Editing, v.EditStale = bound, !bound
-						}
-						v.CancelURL = draftThreadURL(it.ID, draftQuery(key, v.Digest, v.Sel, nil))
-						if v.Editing {
-							// No timed reload over unsaved text: without script, the page offers
-							// a manual one (the fallback's own URL) instead. With script,
-							// thread.js and reload.js already wait while a box holds an edit.
-							data.HoldRefresh = true
-						}
+						// The offered draft's text is editable in place: no timed reload over
+						// unsaved text, even while a reply is pending. Without script, the page
+						// offers a manual one (the fallback's own URL) instead. With script,
+						// thread.js and reload.js already wait while a box holds an edit.
+						data.HoldRefresh = true
 					}
 				}
 				if data.Draft != nil && data.Draft.Index >= 0 {
@@ -2140,6 +2135,11 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		}
 		data.ItemRefresh, data.RefreshingItems = rr.itemRefresh, rr.items
 		rr.setHistory(&data)
+		// The work session box covers the rows shown with no title search; session.js
+		// reads it again for the search the page applies (SessionPanel).
+		if data.SessionPanel = h.newSessionPanel(r.Context(), user, scope, "", sessionItems(res, scope, ""), nil, false); data.SessionPanel != nil {
+			data.SessionsLink = true
+		}
 		if watch {
 			data.WatchRefresh, data.RefreshDone, data.Refreshing = true, done, refreshing
 			data.PollSecs, data.IdlePollSecs = pollSecs, idlePollSecs
@@ -2257,6 +2257,9 @@ var funcs = template.FuncMap{
 	"markdown":               markdown.ToSafeHTML,
 	"turnMarkdown":           turnMarkdown,
 	"turnText":               turnText,
+	"sessionAgo":             sessionAgo,
+	"memberToken":            worksession.Token,
+	"worksessionSearchMax":   func() int { return worksession.MaxSearchBytes },
 	"discussBadge":           discussBadge,
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,

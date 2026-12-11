@@ -49,6 +49,7 @@ internal/vault/      delegated provider tokens; vended via internal/api credenti
 internal/ingest/     Dispatcher seam (THE runtime socket) + the reference NoopDispatcher
 internal/agent/      agent-runtime WORKLOAD (the runtime runs it per run)
 internal/worklist/   WorkItem + Metadata, Store + Ingestor seams, sort, scoring
+internal/worksession/  work sessions: a conversation about the radar items a filter selects, keyed by the filters + those items (ADR 0015)
 internal/auth/       OAuth provider wiring + login/callback
 internal/authn/      RequireAuth / RequireScope (cookie OR bearer)
 internal/session/    HMAC-signed cookie sessions; Store seam for authenticated sessions
@@ -90,7 +91,7 @@ backend fills each one:
 
 `ingest.RunSpec` is the provider-neutral run intent (task ref, parameters, scoped
 identity, deadline). gofer constructs one for `github-ingest` (backfill/refresh) and
-`github-converse` (Discuss / review) and submits it to the `Dispatcher`. The backend
+`github-converse` (Discuss / review, and a work session turn) and submits it to the `Dispatcher`. The backend
 contract is in `internal/runtime`; the selection point is in `cmd/server`.
 
 AEI itself (the aei-controller in `aei-system`, the `agents.x-k8s.io` CRDs, the signing
@@ -1017,7 +1018,20 @@ Wired on the web-tier side; they define what a runtime must respect:
   swap to all of this in headless Chrome (no Go dependency: `--virtual-time-budget`
   and `--dump-dom`): each scenario renders the radar before and after a refresh with
   the real handler, an injected script acts as the user and records expectations,
-  and Go reads them back. Add a scenario there for any change to the swap or to what
+  and Go reads them back. Chrome runs through `internal/webui/chrome_test.go`
+  (`runChrome`): in its own process group, which a supervisor (the test binary
+  re-run, `TestMain`, in a group of its own too, so a signal to the test's group
+  spares it) kills when Chrome exits and when the test binary dies (`-timeout`,
+  ^C, SIGTERM), since Chrome can leave a copy of itself holding stdout; at most
+  `GOFER_CHROME_PARALLEL` at once (a third of the CPUs, at least 2), each scenario
+  taking its slot (`takeChromeSlot`) before it renders. A wait must age nothing:
+  the handler's clock is the time the test built its items at (`fixedAt`), and the
+  refresh times the browser rewords against its own clock are stamped after the
+  slot is taken. A result in the
+  dump is judged whatever Chrome's exit (its teardown watchdog can exit 2 after
+  dumping); only a Chrome that crashed or hung before the scenario recorded one is
+  run again, up to `chromeAttempts`, so an unmet expectation always fails. Add a
+  scenario there for any change to the swap or to what
   the radar renders that the swap must keep consistent; reverting a fix should fail
   one. `data-swap-keep` islands (the title search, the bulk
   comment box, whose scripts hold references to them) are never replaced; a
@@ -1660,24 +1674,42 @@ Wired on the web-tier side; they define what a runtime must respect:
   or receipt back to a run (`ThreadWindow`, and `RedactDrafts` on the whole-list
   read). The thread offers only the newest draft request's reply
   (`WorkItem.LatestDraft`; an empty redraft retires the previous draft), only while
-  its pin matches the item, and shows the exact stored text beside each checkbox.
-  Until it is confirmed the owner may edit that text ("Edit text", `edit_draft=1`):
-  "Save edits" (`webui.EditDraftReview`, same-origin only) saves it as the draft
+  its pin matches the item, and shows the exact stored text beside each checkbox,
+  in a box the owner may edit in place until it is confirmed (one form: no separate
+  edit mode). Its "Save edits" (`webui.EditDraftReview`, same-origin only, a
+  `formaction` of the same form) saves the text as the draft
   (`worklist.EditDraft`: comment bodies and the summary only, never an anchor, the pin
   or the approval; an emptied comment goes; bounded by `BoundDraft`, so a typed
-  command line is made inert; `DraftReview.Edited` counts edits and is in the digest,
+  command line is made inert, and trimmed only of the blank lines it starts with
+  (`trimDraftText`: blank as Markdown counts it, spaces and tabs alone, so a
+  nonbreaking space is kept; the first line's indentation, a code block, and everything at
+  its end, where a fence left open makes blank lines and spaces data, are kept); `DraftReview.Edited` counts edits and is in the digest,
   so an older page confirms nothing; `AppendReply` clears it from a run; an edited
   draft is never `RedraftRedundant`, since drafting again is how a removed comment
   comes back; a confirmed draft is not editable; of two copies of a turn the draft of
-  the confirmation `mergeReceipt` keeps wins, `mergeDraft`) and sends nothing, so
-  confirmation still reads only the store, and the thread says when gofer stored
-  other text than typed (`draft_edit=adjusted`). The owner's selection travels with
-  Edit text (a GET of the selection form), Save and Cancel (`webui.draftSelection`,
-  re-mapped by `EditResult.Kept`), so an edit never checks the approval again; it and
-  the save's notice apply only while the query names the offered draft (`msg`,
-  `digest`), and the editor opens only then (otherwise `EditStale`: a notice, no
-  editor). Edit mode holds the `<noscript>` timed refreshes (`HoldRefresh`) and
-  offers a manual reload. The agent reply's text keeps what was drafted.
+  the confirmation `mergeReceipt` keeps wins, `mergeDraft`) and sends nothing, and
+  the thread says when gofer stored other text than typed (`draft_edit=adjusted`).
+  Create saves the form's text the same way first (`webui.draftEditForm`; a form
+  whose text is as stored, `webui.draftUnchanged`, costs no store write), and when
+  it can send it as saved, claims it in the same store update
+  (`worklist.EditAndClaimDraft`), so no request sees the edited draft unclaimed;
+  it then creates from the stored draft, so confirmation still reads only the
+  store, and records on its claim the digest the page named (`DraftReceipt.Form`), so a retry
+  of the same request, after a lost answer or overlapping it, or another tab's form
+  of that revision losing the claim to it, is shown its receipt
+  (`webui.confirmedAs`; an empty `Form` matches no request), never refused; when
+  gofer stored other text than typed (`EditResult.Adjusted`), or cannot map
+  positions (`EditResult.Kept` nil, which is never nil otherwise), it creates
+  nothing and lands on the saved text to check (`draft_edit=held`), so what is sent
+  is always exactly the text the owner last saw. The owner's selection follows each
+  comment across an edit (`webui.draftSelection`, re-mapped by `EditResult.Kept`;
+  the summary's checkbox is always shown and kept as set), so an edit never checks
+  the approval again, and every way back from Create (its error pages' Try again,
+  built before its first read, and the result page's way back, `draftResult.Back`,
+  included) carries it; on a landing it and the save's notice apply only while the
+  query names the offered draft (`msg`, `digest`). While a draft is offered, even
+  with a reply pending, the `<noscript>` timed refreshes are held (`HoldRefresh`)
+  and a manual reload is offered. The agent reply's text keeps what was drafted.
   `webui.CreateDraftReview` (same-origin only) reads the draft from the store, never
   the form (which names the turn, the draft's `Digest`, covering the pin, and the
   positions to keep), claims a durable `DraftReceipt` on the turn
@@ -1917,6 +1949,60 @@ Wired on the web-tier side; they define what a runtime must respect:
   credential. `ghcomment` reads an
   organization's OAuth App access restriction as `AppRestrictedError`, which the
   comment service words for the user.
+- Work sessions (ADR 0015, `internal/worksession`, `internal/webui/worksession.go`):
+  a box atop the radar, under "Comment on selected items", for a conversation about
+  the radar's ranked and Waiting rows the project, label and author filters and the
+  title search select (not the hidden section, not attached references), 1 to
+  `worksession.MaxItems`. A session is keyed by those filter inputs and the items
+  (`worksession.Key`: ID and `worklist.Identity` each, in no order), so another
+  filter, search or item set is another session, and a session never follows its
+  filter to new items. The server renders the box for no search; `static/session.js`
+  reads it again (`GET /sessions/panel`) when what the page shows changes (the search,
+  a swap: the box is a `data-swap-keep` island, so the filters come from the radar's
+  `[data-session-scope]` outside it) and while a reply is pending, never over typed
+  text, and never loses it (text no composer can take is shown unsent; a new render
+  takes the text and the Model and Effort choices as they are when it lands, holding
+  the choices with unsent text, and only the latest read's answer is used; a read
+  that lands reads again if the page moved on meanwhile). Each item's own radar row (never its group,
+  which a swap updates around a held row) carries `data-member` (`worksession.Token`)
+  and `data-member-title`, and every read and send names the
+  rows shown (`shown`) and the account the page was rendered for (`account`): rows
+  that are not the items gofer selects now (`TokensAgree`) get no composer ("behind")
+  and a refused send (text offered back); another account's form or read does
+  nothing and echoes nothing. A search over `MaxSearchBytes` starts no session
+  (refused, never cut). A send also posts the filters, `q` and the key, refused unless
+  the items make that key. A turn is a `github-converse` run with run parameter
+  `session` (`ingest.SessionParam`) and `turn`, reading `GET /agent/session` (the
+  window and one summary per member, `worksession.ReadBriefs`, at most
+  `MaxBriefBytes` each, written by the web tier with research left out, since no
+  thread is there to check its turns visible; a member gone or replaced at its path
+  is unavailable, never looked up; the whole read bounded as encoded by
+  `worksession.NewRead`, within `MaxReadBytes`) and answering `POST /agent/session/reply` (once per
+  turn, `Session.ApplyReply`); the model (`llm.Converser.SessionReply`) gets those
+  summaries and the read-only GitHub tools. Sessions write no item, score or
+  research, and Reset Conversations leaves them. At most `MaxSessions` per owner: a
+  first send's session is provisional until a dispatch of a turn it holds is known not
+  refused (any send's, from the radar or the session's page), then confirmed (only
+  while it still holds that send's turn: a deleted session started again reuses its
+  key), and the least recently active confirmed sessions go
+  (`Store.Evict`, `Evictable`, which never counts or drops a provisional one); a
+  session with no turn is removed (a refused first send leaves nothing). What a send
+  does after its dispatch runs detached from the request, bounded. A turn past the
+  window whose run ended is shown stalled only after the session is read again, and
+  only when that read succeeds and holds the same turn (a session found gone is never
+  retried). A page's first render asks the backend nothing (`SessionRunning` with probe
+  false); the box's poll, the no-script `check=1` refresh and Retry ask, bounded by
+  `sessionProbeTimeout`. A 404 ends the box's polling (a deleted session, with a link
+  back; on the radar, work sessions turned off: no Send left), keeping typed text; a
+  failed store read is never a missing session (503, or the radar's box `unread`,
+  polling), and a failed box read is tried again, pending or not, with backoff (the
+  reply poll paused meanwhile; a Send's read retried as itself, the draft carried,
+  cancelled only by a newer read that starts, never by a read waiting on typing; a
+  focused composer keeps its focus and selection through any replacement). In `work_sessions` (migration 5) or in memory without `DATA_DIR`. The Work
+  Sessions page (`/sessions`, beside Reset Conversations) lists them;
+  `/sessions/view` continues one, says when the radar shows other items for its
+  filters, and offers Retry, to the model the turn was sent to (`Session.Choices`).
+  The runtime must ship with the web tier.
 - Schema changes are a new numbered file in `internal/storage/migrations/`; never
   edit an applied one.
 - To ship a workload-only change (`internal/agent`, `internal/llm`,
@@ -2082,8 +2168,8 @@ Wired on the web-tier side; they define what a runtime must respect:
 
 ```
 make build   # go build ./...
-make test    # go test ./... (the radar swap's browser tests skip without Chrome)
-make browser-test  # those browser tests, required: fails without Chrome or Chromium (GOFER_CHROME)
+make test    # go test ./... (the radar and thread swap's browser tests skip without Chrome)
+make browser-test  # those browser tests (radar and thread), required: fails without Chrome or Chromium (GOFER_CHROME)
 make run     # run the web tier alone (local UI/OAuth; dispatch needs an aei-controller)
 make genkey  # an Ed25519 keypair for local runs (in-cluster, AEI's public key is used)
 make dev-up  # deploy web + runtime images and the AgentApp to kind (AEI must be installed first)

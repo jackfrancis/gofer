@@ -7,7 +7,7 @@ package webui
 // injected into the page, acts as the user would (focus, check, open a menu), asks
 // for the refresh, and records what it finds; Go reads that back from the page Chrome
 // dumps. Chrome runs with a virtual-time budget, so the scripts' waits and polls
-// take no real time, and no Go dependency drives it.
+// take no real time, and no Go dependency drives it (chrome_test.go runs it).
 //
 // Chrome or Chromium is found through GOFER_CHROME, then the usual names on PATH,
 // then the macOS application. Without one the tests skip, unless
@@ -37,6 +37,7 @@ import (
 	"github.com/jackfrancis/gofer/internal/k8sorg"
 	"github.com/jackfrancis/gofer/internal/session"
 	"github.com/jackfrancis/gofer/internal/worklist"
+	"github.com/jackfrancis/gofer/internal/worksession"
 )
 
 // chromePath is the browser the tests run, or "".
@@ -112,6 +113,9 @@ type swapScenario struct {
 	lateSuccess bool
 	// then, when set, is a third render, served after a second T.next().
 	then *browserPage
+	// sessions turns on work sessions (the box atop the radar), served by each
+	// render's own handler.
+	sessions bool
 }
 
 // swapHarness is the scenario script's prologue. Results go on <html>, which no
@@ -199,11 +203,47 @@ const noReload = `T.expect("the page is updated in place, never reloaded", false
 
 var testResult = regexp.MustCompile(`data-test-result="([^"]*)"`)
 
+// chromeAttempts is how many times a scenario runs Chrome before a crash fails it.
+const chromeAttempts = 3
+
 // runSwapScenario serves sc and runs Chrome on it, failing t on every expectation
-// the scenario recorded as unmet.
-func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
-	now := time.Now()
-	var revs []string // each render's refresh times, named as RefreshStatus names them
+// the scenario recorded as unmet. fixedAt is the time sc's items were built
+// against: the handler's clock, however long the scenario waited to run. Only a Chrome that crashed before the scenario
+// recorded its result is run again (on a fresh server): a result, met or not, is
+// judged as it is, whatever Chrome did after writing it.
+func runSwapScenario(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario) {
+	for attempt := 1; ; attempt++ {
+		results, crash := swapAttempt(t, chrome, fixedAt, sc)
+		if crash == nil {
+			if len(results) == 0 {
+				t.Fatal("the scenario checked nothing")
+			}
+			for name, ok := range results {
+				if !ok {
+					t.Errorf("%s: not so", name)
+				}
+			}
+			return
+		}
+		if attempt == chromeAttempts {
+			t.Fatalf("attempt %d of %d: %v", attempt, chromeAttempts, crash)
+		}
+		t.Logf("attempt %d of %d, running again: %v", attempt, chromeAttempts, crash)
+	}
+}
+
+// swapAttempt serves sc and runs Chrome on it once, returning the results the
+// scenario recorded, or why Chrome recorded none (it crashed or hung).
+func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario) (map[string]bool, error) {
+	// Two clocks. The items were built against fixedAt, so the handler judges them
+	// at that time (a turn asked 10s before stays pending, whenever the scenario
+	// runs). The refresh times the browser rewords against its own clock are
+	// stamped from the real one, after the slot is taken, so waiting for Chrome
+	// never ages them.
+	slot := takeChromeSlot()
+	defer slot.release()
+	var revs []string       // each render's refresh times, named as RefreshStatus names them
+	var handlers []*Handler // each render's handler, which serves its work session box
 	render := func(p browserPage, done uint64) []byte {
 		user := p.user
 		if user == "" {
@@ -221,8 +261,19 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 				pipe = browserHistoryPipe{browserItemPipe{base}, at, p.settling}
 			}
 		}
+		if sc.sessions {
+			pipe = browserSessionPipe{base}
+		}
+		var opts []ModelOption // a work session's composer offers two models and Effort
+		if sc.sessions {
+			opts = []ModelOption{{Value: "c|m1", Label: "m1", Endpoint: "https://e", Model: "m1", Effort: true}, {Value: "c|m2", Label: "m2", Endpoint: "https://e", Model: "m2", Effort: true}}
+		}
 		h := New(fakeSessions{&session.User{ID: user, Provider: "github", Login: "octocat"}}, store,
-			pipe, reconnectProviders{}, true, nil)
+			pipe, reconnectProviders{}, true, opts)
+		if sc.sessions {
+			h.UseWorkSessions(worksession.NewMemoryStore())
+		}
+		handlers = append(handlers, h)
 		if sc.commenter != nil {
 			h.UseCommenter(sc.commenter)
 		} else {
@@ -231,7 +282,7 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		if p.members != nil {
 			h.UseMemberships(p.members)
 		}
-		h.now = func() time.Time { return now }
+		h.now = func() time.Time { return fixedAt }
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		if sc.thread != "" {
@@ -342,6 +393,12 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 		}
 		mu.Unlock()
 	})
+	mux.HandleFunc("GET /sessions/panel", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		h := handlers[version-1]
+		mu.Unlock()
+		h.SessionPanel(w, r)
+	})
 	mux.HandleFunc("GET /test/scenario.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
 		w.Write([]byte(script))
@@ -389,31 +446,27 @@ func runSwapScenario(t *testing.T, chrome string, sc swapScenario) {
 	if window == "" {
 		window = "1280,900"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, chrome, "--headless", "--disable-gpu", "--no-first-run",
+	out, stderr, err := runChrome(slot, chrome, "--headless", "--disable-gpu", "--no-first-run",
 		"--no-default-browser-check", "--disable-extensions", "--window-size="+window,
 		"--user-data-dir="+t.TempDir(), "--virtual-time-budget=60000", "--dump-dom", srv.URL+start)
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("chrome: %v", err)
-	}
+	// The scenario sets its result once, when it is done, and Chrome dumps the page
+	// before it shuts down: a result in the dump is the whole result, even when
+	// Chrome's shutdown then failed (its teardown watchdog exits 2).
 	m := testResult.FindSubmatch(out)
 	if m == nil {
+		if err != nil {
+			return nil, fmt.Errorf("chrome: %v, with no result recorded; its stderr:\n%s", err, stderr)
+		}
 		t.Fatalf("the scenario recorded no result; page:\n%.2000s", out)
+	}
+	if err != nil {
+		t.Logf("chrome: %v, after the scenario recorded its result", err)
 	}
 	var results map[string]bool
 	if err := json.Unmarshal([]byte(html.UnescapeString(string(m[1]))), &results); err != nil {
 		t.Fatalf("result: %v", err)
 	}
-	if len(results) == 0 {
-		t.Fatal("the scenario checked nothing")
-	}
-	for name, ok := range results {
-		if !ok {
-			t.Errorf("%s: not so", name)
-		}
-	}
+	return results, nil
 }
 
 // threadPath is the address of an item's Discuss thread.
@@ -457,6 +510,18 @@ var _ RefreshHistory = browserHistoryPipe{}
 func (p browserHistoryPipe) LastRefresh(string) (time.Time, map[string]time.Time) { return p.at, nil }
 
 func (p browserHistoryPipe) LastRefreshSettling(string) bool { return p.settling }
+
+// browserSessionPipe dispatches work session turns (nothing runs).
+type browserSessionPipe struct{ browserPipe }
+
+var _ SessionDispatcher = browserSessionPipe{}
+
+func (browserSessionPipe) ConverseSession(context.Context, string, string, string, string, string) error {
+	return nil
+}
+func (browserSessionPipe) SessionRunning(context.Context, string, string, string, bool) bool {
+	return false
+}
 
 func (p browserPipe) RefreshState(context.Context, string) (uint64, bool, error) {
 	return p.done, false, nil
@@ -521,6 +586,12 @@ func TestRadarSwapInBrowser(t *testing.T) {
 		}
 		return out
 	}
+	// One path, two GitHub items: the original, and another item GitHub put at its
+	// repository and number (the same row ID, another issue ID).
+	heldOriginal := pr("o/b", 77, "Original at 77", 0.95, "bug")
+	heldOriginal.GitHub.IssueID = 7701
+	heldReplacement := pr("o/b", 77, "Replacement at 77", 0.95, "bug")
+	heldReplacement.GitHub.IssueID = 7702
 	without := func(items []worklist.WorkItem, id string) []worklist.WorkItem {
 		var out []worklist.WorkItem
 		for _, it := range items {
@@ -580,6 +651,369 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("an untouched comment form takes the new render's key", T.q("#zz-bulk-comment input[name=key]").value !== key);
 			T.expect("the row on screen keeps its place", T.anchorKept(a));
 			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:     "the work session box follows the search and keeps typed text through a swap",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen2", pr("o/b", 99, "PR 1 brand new", 0.99, "bug"))},
+		js: `
+			var about = function (n) { return T.q("[data-session-box]").textContent.indexOf("about the " + n + " items") >= 0; };
+			var search = function () { var i = T.q("[data-session-box] input[name=q]"); return i && i.value; };
+			T.expect("the radar shows the box for its 14 items", about(14));
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1500);
+			T.expect("the box follows the search", search() === "pr 1" && about(6));
+			T.expect("its form names the search", T.q("[data-session-box] input[name=q]").value === "pr 1");
+			var ta = T.q("[data-session-box] textarea"); ta.focus(); ta.value = "draft question";
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			await T.wait(2500);
+			T.expect("the box keeps the typed text", T.q("[data-session-box] textarea").value === "draft question" && about(6));
+			T.q("[data-session-box] textarea").value = ""; ta.blur();
+			await T.wait(3000);
+			T.expect("once the text is gone the box catches up with the refresh", about(7) && search() === "pr 1");
+			T.expect("without reloading", T.same());
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:     "the work session box offers no composer about rows the page does not show yet",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen2", pr("o/b", 99, "PR 1 brand new", 0.99, "bug"))},
+		js: `
+			var box = T.q("[data-session-box]");
+			var matching = function () {
+				var q = T.q("[data-search-input]").value.trim().toLowerCase();
+				return T.all("[data-member]").filter(function (el) { return !box.contains(el) && (!q || el.getAttribute("data-member-title").toLowerCase().indexOf(q) >= 0); }).length;
+			};
+			var about = function () { var m = box.textContent.match(/about the (\d+) items?/); return m ? +m[1] : -1; };
+			var broken = false, sawBehind = false;
+			new MutationObserver(function () {
+				var p = T.q("[data-session-panel]");
+				if (p && p.getAttribute("data-state") === "behind") { sawBehind = true; }
+				if (box.querySelector("textarea[name=content]") && about() !== matching()) { broken = true; }
+			}).observe(box, { childList: true, subtree: true });
+			await T.next(); // gofer has a new matching item; the page does not show it yet
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(6000);
+			T.expect("the box said the page was behind", sawBehind);
+			T.expect("the radar was swapped in, and the box is about the rows it shows", matching() === 7 && about() === 7);
+			T.expect("the box never offered a session about other rows than shown", !broken);
+			T.expect("without reloading", T.same());`,
+	}, {
+		name:     "the work session box follows a filter a swap changed",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen2"), cookie: filterCookie("o/b")},
+		js: `
+			var about = function () { var m = T.q("[data-session-box]").textContent.match(/about the (\d+) items?/); return m ? +m[1] : -1; };
+			T.expect("the box is about the 14 items of every project", about() === 14);
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			await T.wait(2000);
+			var scope = T.q("[data-session-box] form[data-session-form] input[name=scope]");
+			T.expect("the box was read again for the project the radar shows now", !!scope && about() === 7 && T.all("[data-member]").length === 7);
+			T.expect("without reloading", T.same());`,
+	}, {
+		name:     "an unsent work session message survives a search that selects nothing",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "zzz"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			T.expect("the box waits while the user has typed", T.q("[data-session-box] textarea[name=content]").value === "keep me");
+			T.q("[data-session-box] form[data-session-form]").requestSubmit();
+			await T.wait(1500);
+			var held = T.q("[data-session-unsent] textarea");
+			T.expect("with no session to send it to, the text stays on screen, marked unsent", !T.q("[data-session-box] textarea[name=content]") && !!held && held.value === "keep me");
+			s.value = ""; s.dispatchEvent(new Event("input"));
+			await T.wait(1500);
+			var back = T.q("[data-session-box] textarea[name=content]");
+			T.expect("once a box can take it, the text goes back into the composer", !!back && back.value === "keep me" && !T.q("[data-session-unsent]"));
+			T.expect("nothing was sent and the page stayed", T.same());`,
+	}, {
+		name:     "a held row of an item replaced at its path keeps the work session box from offering the replacement",
+		sessions: true,
+		before:   browserPage{items: many("gen1", heldOriginal)},
+		after:    browserPage{items: many("gen2", heldReplacement)},
+		js: `
+			var cb = T.box("o/b", 77); cb.click(); // checked: the swap keeps its row whole
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			await T.wait(2500);
+			T.expect("the held row still shows the original item", T.title("o/b", 77) === "Original at 77");
+			var p = T.q("[data-session-panel]");
+			T.expect("the box offers no session while the page shows the original", p.getAttribute("data-state") === "behind" && !T.q("[data-session-box] textarea[name=content]"));
+			T.box("o/b", 77).click(); // let go
+			T.expect("letting go catches up", await T.swapped(8000));
+			await T.wait(2500);
+			T.expect("then the box offers a session about the replacement the page shows", T.title("o/b", 77) === "Replacement at 77" && !!T.q("[data-session-box] textarea[name=content]"));
+			T.expect("without reloading", T.same());`,
+	}, {
+		name:     "an edit made while the work session box is read again is kept",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "first";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // the box is read for the search first
+			ta.value = "first, amended"; // typed while that read is out
+			await T.wait(1500);
+			var now = T.q("[data-session-box] textarea[name=content]");
+			T.expect("the new box is about the search", T.q("[data-session-box]").textContent.indexOf("about the 6 items") >= 0);
+			T.expect("it holds the text as it was when the read landed", !!now && now.value === "first, amended");
+			T.expect("nothing was sent", T.same());`,
+	}, {
+		name:     "the work session box keeps the chosen model and effort through a refresh",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen2")},
+		js: `
+			var pick = function (name) { return T.q('[data-session-box] form[data-session-form] select[name="' + name + '"]'); };
+			pick("choice").value = "c|m2"; pick("effort").value = "max";
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			await T.wait(2500);
+			T.expect("the box was read again", T.q("[data-session-box]").textContent.indexOf("about the 14 items") >= 0);
+			T.expect("it keeps the chosen model and effort", pick("choice").value === "c|m2" && pick("effort").value === "max");`,
+	}, {
+		name:     "the chosen model and effort stay with an unsent work session message",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var pick = function (name) { return T.q('[data-session-box] form[data-session-form] select[name="' + name + '"]'); };
+			pick("choice").value = "c|m2"; pick("effort").value = "max";
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "zzz"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			T.q("[data-session-box] form[data-session-form]").requestSubmit();
+			await T.wait(1500);
+			T.expect("with no session to send it to, the text is held unsent", !pick("choice") && !!T.q("[data-session-unsent]"));
+			s.value = ""; s.dispatchEvent(new Event("input"));
+			await T.wait(1500);
+			var back = T.q("[data-session-box] textarea[name=content]");
+			T.expect("the text comes back into the composer", !!back && back.value === "keep me");
+			T.expect("with the model and effort chosen for it", pick("choice").value === "c|m2" && pick("effort").value === "max");`,
+	}, {
+		name:     "a search changed while a send reads the work session box again is followed",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			// Hold the box's next read open until released, as a slow network would (a
+			// pending fetch would stop the test's virtual clock; a held promise does not).
+			var hold = false, release = null, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (hold && String(u).indexOf("/sessions/panel") >= 0) {
+					hold = false;
+					return new Promise(function (r) { release = function () { r(orig(u, o)); }; });
+				}
+				return orig(u, o);
+			};
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "zzz"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			hold = true;
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // reads the box for "zzz", held
+			s.value = "PR 1"; s.dispatchEvent(new Event("input")); // while that read is out
+			await T.wait(5000); // every check the page has pending runs, and finds a read under way
+			T.expect("the send's read was held open", !!release);
+			release();
+			await T.wait(2500);
+			var now = T.q("[data-session-box] textarea[name=content]");
+			T.expect("the box is about the search the page shows", T.q("[data-session-box]").textContent.indexOf("about the 6 items") >= 0);
+			T.expect("with a composer holding the text", !!now && now.value === "keep me");
+			T.expect("nothing was sent", T.same());`,
+	}, {
+		name:     "a deleted work session stops the box polling and says so",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			// Put a session's own page box in place, pending, for a session no longer
+			// stored (deleted in another tab), and count the box's reads.
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0) { reads++; }
+				return orig(u, o);
+			};
+			var box = T.q("[data-session-box]");
+			box.innerHTML = '<section class="zz-session" data-session-panel data-mode="page" data-state="ready" data-id="0123456789abcdef0123456789abcdef" data-pending="1">' +
+				'<div class="zz-msg zz-msg--agent zz-pending">Working on a reply</div>' +
+				'<form data-session-form><textarea name="content"></textarea></form></section>';
+			document.dispatchEvent(new Event("gofer:swapped")); // the box reads itself again
+			await T.wait(12000);
+			T.expect("the box read the session once and stopped", reads === 1);
+			T.expect("it says the session was deleted, linking back", /was deleted/.test(box.textContent) && !!T.q('[data-session-box] a[href="/sessions"]') && !/Working on a reply/.test(box.textContent));`,
+	}, {
+		name:     "work sessions turned off take the radar box's Send away and keep the text",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			// The box's reads answer 404 from now on, as when work sessions are turned off.
+			var orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0) { return Promise.resolve(new Response("", { status: 404 })); }
+				return orig(u, o);
+			};
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000); // the box waits while the user has typed
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // the box is read for the search first
+			await T.wait(1000);
+			var box = T.q("[data-session-box]");
+			T.expect("no Send is left to post into nothing", !T.q("[data-session-box] form[data-session-form]") && !T.q("[data-session-box] textarea[name=content]"));
+			T.expect("the box says work sessions are not available", /not available/.test(box.textContent));
+			var held = T.q("[data-session-unsent] textarea");
+			T.expect("the text written there is kept to copy", !!held && held.value === "keep me");
+			T.expect("nothing was sent", T.same());`,
+	}, {
+		name:     "a failed work session box read is tried again with nothing pending",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			// The box's first two reads fail (503: the search's own read, and the one
+			// the search's debounce makes); later ones answer.
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0 && ++reads <= 2) {
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			var about = function (n) { return T.q("[data-session-box]").textContent.indexOf("about the " + n + " items") >= 0; };
+			T.expect("the box starts about every row", about(14) && !T.q("[data-session-panel][data-pending]"));
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(6000);
+			T.expect("the box was read again after the failures", reads >= 3);
+			T.expect("and is about the search the page shows", about(6) && !!T.q("[data-session-box] textarea[name=content]"));`,
+	}, {
+		name:     "a Send's failed read of the work session box is tried again with the draft kept",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var about = function (n) { return T.q("[data-session-box]").textContent.indexOf("about the " + n + " items") >= 0; };
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000); // no read while the user has typed
+			// Send reads the box for the search first; that read fails once (503).
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0 && ++reads === 1) {
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			T.q("[data-session-box] form[data-session-form]").requestSubmit();
+			await T.wait(5000);
+			var now = T.q("[data-session-box] textarea[name=content]");
+			T.expect("the read was tried again", reads >= 2);
+			T.expect("the box is about the search the page shows", about(6));
+			T.expect("with the draft still in the composer", !!now && now.value === "keep me");
+			T.expect("nothing was sent", T.same());`,
+	}, {
+		name:     "a search update right after Send keeps Send's retry of the work session box",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var about = function (n) { return T.q("[data-session-box]").textContent.indexOf("about the " + n + " items") >= 0; };
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0 && ++reads === 1) {
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(100); // Send before the search's own (debounced) read
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // fails once
+			await T.wait(6000);
+			var now = T.q("[data-session-box] textarea[name=content]");
+			T.expect("Send's read was tried again", reads >= 2);
+			T.expect("the box is about the search the page shows", about(6));
+			T.expect("with the draft still in the composer", !!now && now.value === "keep me");
+			T.expect("nothing was sent", T.same());`,
+	}, {
+		name:     "a newer read of the work session box cancels the retry of an older one",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0 && ++reads === 1) {
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // fails: a retry in 2s
+			await T.wait(200);
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // read again at once: it answers
+			await T.wait(300);
+			s.focus(); // the user goes back to the search
+			await T.wait(5000);
+			T.expect("no third read: the newer read took over from the retry (" + reads + " reads)", reads === 2);
+			T.expect("focus stays in the search", document.activeElement === s);
+			T.expect("nothing was sent", T.same());`,
+	}, {
+		name:     "a retry that replaces the work session box keeps the caret in the draft",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0 && ++reads === 1) {
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me here";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // fails: a retry in 2s
+			await T.wait(200);
+			ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.setSelectionRange(5, 7); // back to editing, mid-draft
+			await T.wait(4000);
+			var now = T.q("[data-session-box] textarea[name=content]");
+			T.expect("the retry replaced the box", reads >= 2 && T.q("[data-session-box]").textContent.indexOf("about the 6 items") >= 0);
+			T.expect("the draft keeps the focus", !!now && document.activeElement === now && now.value === "keep me here");
+			T.expect("and its selection (" + (now && now.selectionStart) + "-" + (now && now.selectionEnd) + ")", !!now && now.selectionStart === 5 && now.selectionEnd === 7);
+			T.expect("nothing was sent", T.same());`,
+	}, {
+		name:     "failed reads of a pending work session back off without the reply poll",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			// A session's own page box, a reply pending, whose every read fails (503).
+			var at = [], orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0) {
+					at.push(performance.now());
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			T.q("[data-session-box]").innerHTML = '<section class="zz-session" data-session-panel data-mode="page" data-state="ready" data-id="0123456789abcdef0123456789abcdef" data-pending="1">' +
+				'<div class="zz-msg zz-msg--agent zz-pending">Working on a reply</div></section>';
+			document.dispatchEvent(new Event("gofer:swapped")); // the box reads itself
+			await T.wait(15000);
+			var gaps = [];
+			for (var i = 1; i < at.length; i++) { gaps.push(Math.round((at[i] - at[i - 1]) / 1000)); }
+			T.expect("reads back off 2s, 4s, 8s (gaps " + gaps.join(",") + ")", gaps.length === 3 && gaps[0] === 2 && gaps[1] === 4 && gaps[2] === 8);`,
 	}, {
 		name:   "a focused bulk button keeps its action",
 		before: browserPage{items: []worklist.WorkItem{unreviewed, pr("o/b", 90, "Threaded", 0.2)}},
@@ -1112,7 +1546,7 @@ func TestRadarSwapInBrowser(t *testing.T) {
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
-			runSwapScenario(t, chrome, sc)
+			runSwapScenario(t, chrome, now, sc)
 		})
 	}
 }
@@ -1207,6 +1641,9 @@ func TestThreadSwapInBrowser(t *testing.T) {
 	claimed := drafted(false, false)
 	claimed.items[0].Thread[3].DraftReceipt = &worklist.DraftReceipt{State: worklist.DraftCreating, At: now}
 	released := drafted(false, false)
+	// The question answered, the draft unchanged.
+	draftAnswered := drafted(false, false)
+	draftAnswered.items[0].Thread = append(draftAnswered.items[0].Thread, worklist.Message{ID: "r3", ReplyTo: "u3", Role: worklist.RoleAgent, Content: "Two are missing.", At: now})
 
 	// The item awaits a refresh (after Unhide), so the thread watches one, while its
 	// reply poll swaps every few seconds.
@@ -1353,6 +1790,29 @@ T.expect("exactly one selection is offered", T.all('form[action="/items/draft-re
 T.expect("the page is never loaded again", T.same());
 `,
 	}, {
+		name:      "text typed into the offered draft is kept, and still sends, across a swap",
+		before:    drafted(false, false),
+		after:     draftAnswered,
+		thread:    draftItemID,
+		commenter: &fakeReviewCommenter{fakeCommenter: fakeCommenter{enabled: true, connected: true}},
+		js: `
+var formA = T.q('form[action="/items/draft-review/create"]');
+var box = formA.querySelector("textarea[name=body-0]");
+T.expect("the draft's text is offered in a box to edit", !!box && box.value === "Rename x.");
+box.focus();
+box.value = "Rename x to count.";
+box.dispatchEvent(new Event("input", { bubbles: true }));
+await T.next();
+var ok = await T.swapped(15000);
+T.expect("the reply is swapped in", ok && !!T.turn("r3"));
+T.expect("the typed text stays in its box", box.isConnected && formA.contains(box) && box.value === "Rename x to count.");
+T.expect("the box keeps the focus", document.activeElement === box);
+T.expect("the form is still the draft's, and can be sent", formA.isConnected && !formA.hasAttribute("data-swap-retired") && formA.getAttribute("id") === "draft-review" &&
+  Array.prototype.every.call(formA.querySelectorAll("button[type=submit]"), function (b) { return !b.disabled; }));
+T.expect("exactly one draft form is offered", T.all('form[action="/items/draft-review/create"]').length === 1);
+T.expect("the page is never loaded again", T.same());
+`,
+	}, {
 		name:      "a held selection of a draft edited since is kept to see, not to send",
 		before:    drafted(false, false),
 		after:     drafted(false, true),
@@ -1363,12 +1823,17 @@ var formA = T.q('form[action="/items/draft-review/create"]');
 var cb = formA.querySelector("input[type=checkbox]");
 cb.checked = !cb.checked;
 cb.dispatchEvent(new Event("change", { bubbles: true }));
+var box = formA.querySelector("textarea[name=summary-text]");
+box.value = "My own summary.";
+box.dispatchEvent(new Event("input", { bubbles: true }));
 await T.next();
 var ok = await T.swapped(15000);
 T.expect("the reply is swapped in", ok && !!T.turn("r3"));
 var forms = T.all('form[action="/items/draft-review/create"]');
 var live = forms.filter(function (f) { return !f.hasAttribute("data-swap-retired"); });
 T.expect("the held selection stays, as the user left it", formA.isConnected && cb.isConnected && cb.checked !== cb.defaultChecked);
+T.expect("the typed text stays, to copy", box.isConnected && formA.contains(box) && box.value === "My own summary.");
+T.expect("the edited draft's form shows its saved text", live.length === 1 && live[0].querySelector("textarea[name=summary-text]").value === "- Add a test, please.");
 T.expect("it is marked as out of date, its buttons disabled", formA.hasAttribute("data-swap-retired") && !!formA.querySelector(".zz-stalled") &&
   Array.prototype.every.call(formA.querySelectorAll("button"), function (b) { return b.disabled; }));
 T.expect("exactly one form can be sent: the edited draft's", live.length === 1 && live[0] !== formA && Array.prototype.every.call(live[0].querySelectorAll("button[type=submit]"), function (b) { return !b.disabled; }));
@@ -1568,7 +2033,7 @@ T.expect("the page is never loaded again", T.same());
 	for _, sc := range append(scenarios, custom...) {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
-			runSwapScenario(t, chrome, sc)
+			runSwapScenario(t, chrome, now, sc)
 		})
 	}
 }

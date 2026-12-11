@@ -79,6 +79,7 @@ func work(ctx context.Context, rt *aeiruntime.Runtime) error {
 		ItemID:      spec.Parameters["item"],
 		Items:       refreshItems(spec.Parameters),
 		Turn:        strings.TrimSpace(spec.Parameters["turn"]),
+		Session:     strings.TrimSpace(spec.Parameters[ingest.SessionParam]),
 		Independent: strings.TrimSpace(spec.Parameters["independent"]) == "true",
 		Attempt:     strings.TrimSpace(spec.Parameters["attempt"]),
 		Bots:        splitBots(spec.Parameters["bots"]),

@@ -109,6 +109,7 @@ type Params struct {
 	ItemID        string                     // target item for a per-item job (github-converse/research), or the one item a github-ingest refreshes (runIngestItems), to which its enrich, turn reading and rank are then scoped (readTargets)
 	Items         []string                   // github-ingest: the items it refreshes alone (run parameter items), as ItemID names one; its enrich, turn reading and rank are then scoped to them (readTargets). Takes precedence over ItemID
 	Turn          string                     // converse: Key of the user turn to answer; empty answers the latest unanswered one
+	Session       string                     // converse: the work session whose turn Turn is (run parameter session, ADR 0015); empty for an item's turn
 	Model         string                     // chat-model identifier stamped on agent replies (converse)
 	Converser     worklist.Conversationalist // github-converse assistant; required for that job
 	Independent   bool                       // converse: answer blind — omit prior thread turns (independent review)
@@ -254,6 +255,9 @@ func Run(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	case JobRank:
 		return runRank(ctx, p, sink)
 	case JobConverse:
+		if p.Session != "" {
+			return runSession(ctx, p, vendor, sink)
+		}
 		return runConverse(ctx, p, vendor, sink)
 	case JobResearch:
 		return runResearch(ctx, p, sink)
