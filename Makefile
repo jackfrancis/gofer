@@ -128,33 +128,31 @@ KUBE_CONTEXT ?= $(if $(KUBECONFIG_GIVEN),,kind-$(KIND_CLUSTER))
 # given empty), the kubeconfig's current context is read once, here, and every kubectl
 # call and sub-make uses it: otherwise each command would follow the file's current
 # context as it is then, and a switch mid-deploy could check one cluster and write to
-# another. If it cannot be read, every goal but the local ones stops here, before any
-# prerequisite runs. The file's path (when read) and the context, whatever its source,
-# are checked before they reach a shell: letters, digits and . _ - : @ / + = , only,
-# so kubectl gets the context as one argument.
+# another. If it cannot be read, the run stops here, before any prerequisite runs. The
+# file's path (when read) and the context, whatever its source, are checked before they
+# reach a shell: letters, digits and . _ - : @ / + = , only, so kubectl gets the context
+# as one argument. A run of only local goals (they never reach a cluster; the default
+# goal is build) skips all of this, and never reads a kubeconfig.
+LOCAL_GOALS := build test browser-test vet tidy run runtime genkey clean engine kind-engine \
+	build-linux image image-runtime push-check push model-gateway-test
 SELECTOR_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . _ - : @ / + = ,
 SELECTOR_STRIP = $(if $(2),$(call SELECTOR_STRIP,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
 SELECTOR_BAD = $(or $(filter-out 0 1,$(words $(1))),$(call SELECTOR_STRIP,$(1),$(SELECTOR_CHARS)))
+ifneq ($(filter-out $(LOCAL_GOALS),$(MAKECMDGOALS)),)
 ifeq ($(strip $(KUBE_CONTEXT)),)
 ifneq ($(KUBECONFIG_GIVEN),)
 ifneq ($(call SELECTOR_BAD,$(abspath $(KUBECONFIG))),)
-$(error KUBECONFIG must be a plain path (letters, digits and . _ - : @ / + = , only) to read its current context; move the file, or name the context with KUBE_CONTEXT=<context>)
+$(error KUBECONFIG must be a plain path (letters, digits and . _ - : @ / + = , only) to read its current context; move the file, or name the context with KUBE_CONTEXT=<context>. Nothing was run)
 endif
 endif
 PINNED_CONTEXT := $(shell kubectl $(if $(KUBECONFIG_GIVEN),--kubeconfig '$(abspath $(KUBECONFIG))') config current-context 2>/dev/null)
-ifneq ($(PINNED_CONTEXT),)
+ifeq ($(PINNED_CONTEXT),)
+$(error could not read the kubeconfig's current context, so this run has no fixed cluster: name it with KUBE_CONTEXT=<context>$(if $(KUBECONFIG_GIVEN), (and check KUBECONFIG names a readable kubeconfig)). Nothing was run)
+endif
 ifneq ($(call SELECTOR_BAD,$(PINNED_CONTEXT)),)
-$(error the kubeconfig's current context is not a plain name (letters, digits and . _ - : @ / + = , only); name the context with KUBE_CONTEXT=<context>)
+$(error the kubeconfig's current context is not a plain name (letters, digits and . _ - : @ / + = , only), so kubectl would not get it as one argument; rename it (kubectl config rename-context) or name another with KUBE_CONTEXT=<context>. Nothing was run)
 endif
 override KUBE_CONTEXT := $(PINNED_CONTEXT)
-endif
-endif
-# The goals that never reach a cluster (the default goal is build).
-LOCAL_GOALS := build test browser-test vet tidy run runtime genkey clean engine kind-engine \
-	build-linux image image-runtime push-check push
-ifneq ($(filter-out $(LOCAL_GOALS),$(MAKECMDGOALS)),)
-ifeq ($(strip $(KUBE_CONTEXT)),)
-$(error could not read the kubeconfig's current context, so this run has no fixed cluster: name it with KUBE_CONTEXT=<context>$(if $(KUBECONFIG_GIVEN), (and check KUBECONFIG names a readable kubeconfig)). Nothing was run)
 endif
 ifneq ($(call SELECTOR_BAD,$(KUBE_CONTEXT)),)
 $(error the kube context this run would use is not a plain name (letters, digits and . _ - : @ / + = , only), so kubectl would not get it as one argument; rename it in the kubeconfig (kubectl config rename-context) and pass the new name. Nothing was run)

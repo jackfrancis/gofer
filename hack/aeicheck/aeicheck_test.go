@@ -806,10 +806,30 @@ func TestMakeRefusesAnUnfixedContext(t *testing.T) {
 			}
 		})
 	}
-	t.Run("a local goal", func(t *testing.T) {
-		r := runWith(t, "ok", map[string]string{"contexts": "FAIL\n"}, nil, "KUBE_CONTEXT=Nightly QA", "-n", "vet")
-		if r.err != nil {
-			t.Fatalf("make -n vet refused a context it never uses: %v\n%s", r.err, r.output)
-		}
-	})
+	// A run of only local goals never reads a kubeconfig or checks a context: not a
+	// named one, not a current context that would be refused, not a failed lookup.
+	for _, tc := range []struct {
+		name     string
+		contexts string
+		args     []string
+	}{
+		{name: "a named context with a space", args: []string{"KUBE_CONTEXT=Nightly QA", "-n", "vet"}},
+		{name: "a current context with a space", contexts: "Nightly QA\n", args: []string{"KUBECONFIG=/fake/kubeconfig", "KUBE_CONTEXT=", "-n", "vet"}},
+		{name: "a failed lookup", contexts: "FAIL\n", args: []string{"KUBE_CONTEXT=", "-n", "test"}},
+		{name: "model-gateway-test", contexts: "Nightly QA\n", args: []string{"KUBE_CONTEXT=", "-n", "model-gateway-test"}},
+	} {
+		t.Run("a local goal, "+tc.name, func(t *testing.T) {
+			files := map[string]string{}
+			if tc.contexts != "" {
+				files["contexts"] = tc.contexts
+			}
+			r := runWith(t, "ok", files, nil, tc.args...)
+			if r.err != nil {
+				t.Fatalf("make %q refused a context it never uses: %v\n%s", tc.args, r.err, r.output)
+			}
+			if len(r.calls) > 0 {
+				t.Errorf("a local goal ran kubectl:\n%s", strings.Join(r.calls, "\n"))
+			}
+		})
+	}
 }

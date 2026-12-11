@@ -421,14 +421,22 @@ afterwards. When upgrading an install made before this:
        kubectl --kubeconfig <file> api-resources --verbs=list --namespaced -o name |
          xargs -n1 kubectl --kubeconfig <file> get -n gofer-runtime --ignore-not-found --show-kind
        kubectl --kubeconfig <file> get ns gofer-runtime --show-labels
+       # every policy object of every policy kind, listed, and saved whole for reading
        for kind in $(kubectl --kubeconfig <file> api-resources --verbs=list -o name | grep -i networkpolic); do
-         echo "== $kind"; kubectl --kubeconfig <file> get "$kind" -A -o yaml | grep -n -e 'gofer-runtime' -e 'namespaceSelector' -e 'NamespaceSelector'
+         kubectl --kubeconfig <file> get "$kind" -A --no-headers \
+           -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name | sed "s|^|$kind |"
+         kubectl --kubeconfig <file> get "$kind" -A -o yaml > "policies-$kind.yaml"
        done
        ```
 
-       The loop names each policy that mentions the old namespace by name, and each
-       that selects namespaces by labels: read those, and compare their selectors with
-       the old namespace's labels.
+       Read each policy whole: a search for the old name finds only some of the
+       policies that apply to it. A policy can select the old namespace by its name
+       (`kubernetes.io/metadata.name`), by any of its labels, or by selecting every
+       namespace, and in a policy engine's own form too: Cilium matches a
+       namespace's labels as `io.cilium.k8s.namespace.labels.<label>` in an endpoint
+       selector, and a `CiliumNetworkPolicy` in gofer's namespace may admit the old
+       namespace's runs to gofer's API that way. Note each policy that selects it, by
+       kind, namespace and name.
 
     3. Stage the new namespace, unless all three hold: it does not exist yet, the
        old owner and the class's `runtimeEgress` are both `aei` (the default), and
