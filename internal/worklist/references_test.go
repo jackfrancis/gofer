@@ -539,6 +539,11 @@ func TestItemLinkRef(t *testing.T) {
 		{"https://github.com/o/../pull/1", RefKey{}, false},
 		{"https://github.com/o/r/pull/0", RefKey{}, false},
 		{"/items/thread?id=github:o/r%2342", RefKey{}, false},
+		{"https://GitHub.com/o/r/pull/5", RefKey{"o/r", 5}, true},
+		{"https://www.github.com/o/r/issues/6", RefKey{"o/r", 6}, true},
+		{"HTTPS://WWW.GITHUB.COM/o/r/pull/7", RefKey{"o/r", 7}, true},
+		{"https://gist.github.com/o/r/pull/8", RefKey{}, false},
+		{"https://notgithub.com/o/r/pull/8", RefKey{}, false},
 	} {
 		got, ok := ItemLinkRef(tc.dest)
 		if ok != tc.ok || got != tc.want {
@@ -566,5 +571,47 @@ func TestItemURLs(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("ItemURLs:\n got %q\nwant %q", got, want)
+	}
+}
+
+// Each URL's span is its own: one never runs into the next (so a thread link lands
+// beside the URL it names), nor past a space of any kind into the prose after it.
+func TestItemURLsKeepEachSpan(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		want       []string
+	}{
+		{"comma pair", "https://github.com/o/r/pull/1,https://github.com/o/r/pull/2",
+			[]string{"https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"}},
+		{"suffix then comma pair", "https://github.com/o/r/pull/1/files,https://github.com/o/r/pull/2#x",
+			[]string{"https://github.com/o/r/pull/1/files", "https://github.com/o/r/pull/2#x"}},
+		{"back to back", "https://github.com/o/r/pull/1/https://github.com/o/r/pull/2",
+			[]string{"https://github.com/o/r/pull/1/", "https://github.com/o/r/pull/2"}},
+		{"nonbreaking space", "https://github.com/o/r/pull/1/files\u00a0and more",
+			[]string{"https://github.com/o/r/pull/1/files"}},
+		{"ideographic space", "https://github.com/o/r/pull/1#x\u3000next",
+			[]string{"https://github.com/o/r/pull/1#x"}},
+		{"prose glued after the number", "https://github.com/o/r/pull/1\u00e9t\u00e9",
+			[]string{"https://github.com/o/r/pull/1"}},
+		{"quote after a query", `"https://github.com/o/r/pull/1?w=1"`,
+			[]string{"https://github.com/o/r/pull/1?w=1"}},
+		{"number runs on", "https://github.com/o/r/pull/1-2 https://github.com/o/r/pull/3_", nil},
+		{"host case and www", "https://GitHub.com/o/r/pull/1 and http://www.github.com/o/r/issues/2.",
+			[]string{"https://GitHub.com/o/r/pull/1", "http://www.github.com/o/r/issues/2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			prev := 0
+			for _, u := range ItemURLs(tc.text) {
+				if u.Start < prev {
+					t.Fatalf("spans overlap at %d", u.Start)
+				}
+				prev = u.End
+				got = append(got, tc.text[u.Start:u.End])
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

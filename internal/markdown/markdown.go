@@ -192,7 +192,9 @@ func addCompanions(doc ast.Node, source []byte, c Companion) {
 		}
 		switch v := n.(type) {
 		case *ast.Link:
-			places = append(places, place{v, string(v.Destination)})
+			// Judged as the href goldmark renders it: escapes resolved
+			// ("r\_x" is r_x), as renderLink writes the destination.
+			places = append(places, place{v, string(util.URLEscape(v.Destination, true))})
 			return ast.WalkSkipChildren, nil
 		case *ast.AutoLink:
 			if v.AutoLinkType == ast.AutoLinkURL && !inLink(v) {

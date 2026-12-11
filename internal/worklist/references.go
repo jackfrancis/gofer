@@ -749,11 +749,19 @@ func (p *prose) inline(n ast.Node, src []byte) {
 	}
 }
 
-// ItemLinkRef is the issue or pull request a link destination names: a github.com
+// Patterns ItemLinkRef and ItemURLs read: an issue or pull request URL on GitHub
+// as Add Work reads one (webui.parseWorkRef), the host in any case and with or
+// without "www.". ParseReferences keeps its own, stricter patterns.
+var (
+	itemURLRE  = regexp.MustCompile(`(?i:https?://(?:www\.)?github\.com)/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/(?:issues|pull)/([0-9]{1,10})`)
+	itemDestRE = regexp.MustCompile(`^` + itemURLRE.String() + `(?:[/?#].*)?$`)
+)
+
+// ItemLinkRef is the issue or pull request a link destination names: a GitHub
 // issue or pull request URL, anything after its number allowed (a comment's
 // fragment, a pull request's /files). Anything else names none.
 func ItemLinkRef(dest string) (RefKey, bool) {
-	m := refDestRE.FindStringSubmatch(dest)
+	m := itemDestRE.FindStringSubmatch(dest)
 	if m == nil {
 		return RefKey{}, false
 	}
@@ -772,30 +780,33 @@ func itemRef(owner, name, num string) (RefKey, bool) {
 	return r, true
 }
 
-// ItemURL is a github.com issue or pull request URL found in plain text: text[Start:End]
-// is the whole URL (anything after the number up to a space, less trailing
-// punctuation), naming Ref.
+// ItemURL is a GitHub issue or pull request URL found in plain text: text[Start:End]
+// is the whole URL, naming Ref.
 type ItemURL struct {
 	Start, End int
 	Ref        RefKey
 }
 
-// ItemURLs finds the github.com issue and pull request URLs in plain text, in order.
-// A URL whose number runs on into more digits or letters names none.
+// ItemURLs finds the GitHub issue and pull request URLs in plain text, in order,
+// each span its own: a URL ends at its number unless a path, query or fragment
+// follows ("/", "?" or "#"), which runs over URL characters only (ASCII, never a
+// space of any kind) and never into the next URL, less trailing sentence
+// punctuation. A URL whose number runs on ("…/pull/12x", "…/pull/12-3") names none.
 func ItemURLs(text string) []ItemURL {
+	ms := itemURLRE.FindAllStringSubmatchIndex(text, -1)
 	var out []ItemURL
-	for _, m := range refURLRE.FindAllStringSubmatchIndex(text, -1) {
+	for i, m := range ms {
+		limit := len(text)
+		if i+1 < len(ms) {
+			limit = ms[i+1][0]
+		}
 		end := m[1]
 		if end < len(text) {
-			if c := text[end]; c != '/' && c != '?' && c != '#' && !urlEnds(c) {
-				continue // "…/pull/12x": not that item
-			}
-			for end < len(text) && !isSpace(text[end]) && text[end] != '<' && text[end] != '>' {
-				end++
-			}
-			// Sentence punctuation after a URL is not part of it.
-			for end > m[1] && strings.IndexByte(".,;:!?)]}'\"", text[end-1]) >= 0 {
-				end--
+			switch c := text[end]; {
+			case c == '/' || c == '?' || c == '#':
+				end = urlSuffixEnd(text, end, limit, m[1])
+			case isAlnum(c) || c == '-' || c == '_' || c == '~' || c == '%':
+				continue // the number runs on: not that item
 			}
 		}
 		r, ok := itemRef(text[m[2]:m[3]], text[m[4]:m[5]], text[m[6]:m[7]])
@@ -807,11 +818,27 @@ func ItemURLs(text string) []ItemURL {
 	return out
 }
 
-// urlEnds reports whether c may follow a URL's last character without joining it.
-func urlEnds(c byte) bool {
-	return isSpace(c) || strings.IndexByte(".,;:!?)]}'\"<>", c) >= 0
+// urlSuffixEnd is where a URL's path, query or fragment starting at from ends: at
+// the first byte that is not a URL character (RFC 3986's, which leaves out every
+// space and any non-ASCII byte), or at limit, less trailing sentence punctuation,
+// never before min.
+func urlSuffixEnd(text string, from, limit, min int) int {
+	end := from
+	for end < limit && isURLChar(text[end]) {
+		end++
+	}
+	for end > min && strings.IndexByte(".,;:!?)]'", text[end-1]) >= 0 {
+		end--
+	}
+	return end
 }
 
-func isSpace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+func isAlnum(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// isURLChar reports whether c may appear in a URL as written: unreserved and
+// reserved characters, and "%" of a percent-encoding.
+func isURLChar(c byte) bool {
+	return isAlnum(c) || strings.IndexByte("-._~:/?#[]@!$&'()*+,;=%", c) >= 0
 }

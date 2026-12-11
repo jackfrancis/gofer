@@ -741,14 +741,18 @@ Wired on the web-tier side; they define what a runtime must respect:
   included; never a thread's own item), a small "gofer thread" link to that item's
   thread follows it. A work session's box and page build theirs from the
   `Resolution` the handler already read (`sessionLinks`: `Items`, `Waiting` and
-  `OffRadar` are every stored item); the box's read by session ID lists the store,
-  and a failed read only leaves the turns unlinked. Agent replies get it through
+  `OffRadar` are every stored item); the box's read by session ID, which it polls
+  while a reply is pending, reads `Store.Briefs` (no conversations), and a failed
+  read only leaves the turns unlinked. Agent replies get it through
   `markdown.ToSafeHTMLWith` and a `markdown.Companion` (after each Markdown link and
   URL autolink, never inside a link, image or code; `markdown.CompanionClass` is the
   only class the sanitizer keeps, and raw HTML is escaped, so no text can forge
   one); the owner's plain-text messages and posted comments through `turnText`
-  (escaped text, URLs found by `worklist.ItemURLs`). Destinations are read by
-  `worklist.ItemLinkRef` and matched to items by repository and number
+  (escaped text, URLs found by `worklist.ItemURLs`: each span its own, never into
+  the next URL nor past any space or non-ASCII byte). Destinations (a Markdown
+  link's as goldmark renders its href, escapes resolved) are read by
+  `worklist.ItemLinkRef`, the host as Add Work reads it (any case, `www.` allowed),
+  and matched to items by repository and number
   (`itemLinkKey`, case ignored; an item on the radar wins a tie). The title
   names no item: bluemonday keeps a title only in plain words (no `#`).
 - The Discuss thread keeps its scroll position across its own reloads

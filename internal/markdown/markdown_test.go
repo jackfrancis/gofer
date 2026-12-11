@@ -3,6 +3,8 @@ package markdown
 import (
 	"strings"
 	"testing"
+
+	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
 func TestRendersFormatting(t *testing.T) {
@@ -69,7 +71,7 @@ func TestImagesRenderAsLinks(t *testing.T) {
 // outside the link, and is the only class the sanitizer keeps.
 func TestCompanionLinks(t *testing.T) {
 	c := func(dest string) (string, string, string, bool) {
-		if strings.HasPrefix(dest, "https://github.com/o/r/pull/") {
+		if r, ok := worklist.ItemLinkRef(dest); ok && strings.HasPrefix(r.Repo, "o/r") && r.Number == 42 {
 			return "/items/thread?id=github%3Ao%2Fr%2342", "gofer thread", `Open this item's thread in gofer`, true
 		}
 		return "", "", "", false
@@ -87,6 +89,10 @@ func TestCompanionLinks(t *testing.T) {
 		{"image", "![pic](https://github.com/o/r/pull/42)", `>pic</a></p>`, 0},
 		{"code", "`https://github.com/o/r/pull/42`", `<code>https://github.com/o/r/pull/42</code>`, 0},
 		{"in a table", "| a |\n|---|\n| [p](https://github.com/o/r/pull/42) |", comp, 1},
+		{"escaped destination", `[x](https://github.com/o/r\_x/pull/42)`, `r_x/pull/42" rel="nofollow noreferrer noopener" target="_blank">x</a>` + comp, 1},
+		{"www link text", "[www.github.com/o/r/pull/42](https://www.github.com/o/r/pull/42)", comp, 1},
+		{"host case", "[pr](https://GitHub.com/o/r/pull/42)", `pr</a>` + comp, 1},
+		{"www autolink", "see www.github.com/o/r/pull/42 now", comp, 1},
 		{"raw class", `<a class="zz-thread-link" href="/x">y</a>`, `<p>y</p>`, 0}, // goldmark omits raw HTML
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -366,8 +366,10 @@ func (h *Handler) SessionPanel(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound) // deleted: session.js stops
 			return
 		}
-		// The links are a courtesy: a failed read only leaves the turns unlinked.
-		if items, err := h.store.List(r.Context(), user.ID); err == nil {
+		// The links are a courtesy: a failed read only leaves the turns unlinked. The
+		// box polls this read while a reply is pending, so it reads briefs: every
+		// stored item, hidden and retired included, without its conversation.
+		if items, err := h.store.Briefs(r.Context(), user.ID, worklist.BriefQuery{}); err == nil {
 			p.Links = newThreadLinks(nil, items)
 		}
 	} else {
