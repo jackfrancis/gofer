@@ -410,19 +410,25 @@ afterwards. When upgrading an install made before this:
        included, so a policy engine's own (a `CiliumNetworkPolicy`, a Calico
        `NetworkPolicy`) is not missed: pull secrets, a ServiceAccount the class
        names, its RBAC, egress restrictions. Then find what selects it from
-       elsewhere, by name or by its labels: a NetworkPolicy admitting gofer's runs,
-       and the policy engine's cluster-wide policies (Cilium's
-       `CiliumClusterwideNetworkPolicy`, Calico's `GlobalNetworkPolicy`), which a new
-       namespace with another name and other labels may fall outside of.
+       elsewhere, by name or by its labels, in every policy kind the cluster has:
+       Kubernetes NetworkPolicies and the policy engine's own, namespaced ones in
+       every namespace (a `CiliumNetworkPolicy` in gofer's namespace admitting its
+       runs to gofer's API, say) and cluster-wide ones (Cilium's
+       `CiliumClusterwideNetworkPolicy`, Calico's `GlobalNetworkPolicy`). A new
+       namespace with another name and other labels may fall outside of any of them.
 
        ```sh
        kubectl --kubeconfig <file> api-resources --verbs=list --namespaced -o name |
          xargs -n1 kubectl --kubeconfig <file> get -n gofer-runtime --ignore-not-found --show-kind
-       kubectl --kubeconfig <file> get networkpolicy -A -o yaml | grep -n 'gofer-runtime'
-       kubectl --kubeconfig <file> api-resources -o name | grep -i -E 'clusterwidenetworkpolic|globalnetworkpolic'
-       # for each kind that lists, check its selectors against gofer-runtime's name and labels:
-       kubectl --kubeconfig <file> get <kind> -o yaml
+       kubectl --kubeconfig <file> get ns gofer-runtime --show-labels
+       for kind in $(kubectl --kubeconfig <file> api-resources --verbs=list -o name | grep -i networkpolic); do
+         echo "== $kind"; kubectl --kubeconfig <file> get "$kind" -A -o yaml | grep -n -e 'gofer-runtime' -e 'namespaceSelector' -e 'NamespaceSelector'
+       done
        ```
+
+       The loop names each policy that mentions the old namespace by name, and each
+       that selects namespaces by labels: read those, and compare their selectors with
+       the old namespace's labels.
 
     3. Stage the new namespace, unless all three hold: it does not exist yet, the
        old owner and the class's `runtimeEgress` are both `aei` (the default), and
@@ -454,12 +460,23 @@ afterwards. When upgrading an install made before this:
        select the new namespace too (by its exact name: every template of the same
        app gives a namespace with the same AEI labels). AEI's `make preflight` warns
        for the old namespace.
-    5. Before gofer dispatches again, check that the new namespace has the
-       restrictions the old one had: list its policies as in step 2, and from a pod
-       there, confirm that what was blocked still is: on IPv4,
+    5. Check that the new namespace has the restrictions the old one had, each
+       when it can exist. From a pod there, what was blocked must still be: on IPv4,
        `http://169.254.169.254/` (the cloud instance metadata endpoint) and any
        destination your policies deny should time out; on a dual-stack AWS or GCP
        cluster, check the IPv6 metadata endpoints too.
+       - **Administrator-owned egress** (and anything else you recreated in step 4)
+         is in place before any run: check it before gofer dispatches again.
+       - **AEI-owned egress** is not: AEI installs `aei-runtime-egress` (and
+         `aei-default-deny-ingress`) when it launches the first run there, and the
+         namespace itself may not exist until then. So let one harmless run go
+         first, a single Refresh, with nothing else dispatching, then check:
+
+         ```sh
+         kubectl --kubeconfig <file> -n gofer-gofer-runtime-24wlkaumebqsz get networkpolicy aei-runtime-egress aei-default-deny-ingress
+         ```
+
+         and probe from a pod there as above, before resuming normal work.
 
     Once no run is left in `gofer-runtime`, check that it holds nothing else and
     delete it. AEI's README, "Upgrading from an AEI that named these

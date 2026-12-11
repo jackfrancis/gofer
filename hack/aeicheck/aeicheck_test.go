@@ -64,10 +64,15 @@ case "$*" in
 *"get secret aei-signing"*) printf 'eA==' ;;
 *"config current-context"*)
 	# A scripted series of current contexts, one per read (a context switch while the
-	# check runs); review-fake once it runs out.
+	# check runs; FAIL makes that read fail); review-fake once it runs out.
 	if [ -s "$MOCK_DIR/contexts" ]; then
-		head -n 1 "$MOCK_DIR/contexts"
+		next=$(head -n 1 "$MOCK_DIR/contexts")
 		tail -n +2 "$MOCK_DIR/contexts" > "$MOCK_DIR/contexts.next" && mv "$MOCK_DIR/contexts.next" "$MOCK_DIR/contexts"
+		if [ "$next" = FAIL ]; then
+			echo 'error: current-context is not set' >&2
+			exit 1
+		fi
+		printf '%s\n' "$next"
 	else
 		echo review-fake
 	fi ;;
@@ -634,7 +639,6 @@ func TestAEICheckPinsTheTenantCommand(t *testing.T) {
 		{name: "a kubeconfig, its current context", args: []string{"KUBECONFIG=" + kc, "KUBE_CONTEXT="},
 			want: "make allow-tenant KUBECONFIG=" + kc + " KUBE_CONTEXT=review-fake CLASS=isolated"},
 		{name: "a list of kubeconfigs", args: []string{"KUBE_CONTEXT=staging"}, env: []string{"KUBECONFIG=" + kc + ":" + kc}},
-		{name: "a context make cannot carry", args: []string{"KUBE_CONTEXT=prod admin"}},
 		{name: "a kubeconfig make cannot carry", args: []string{"KUBECONFIG=" + kc + ";x", "KUBE_CONTEXT=prod"}},
 		{name: "a KUBECTL given to make", args: []string{"KUBECTL=kubectl --context other"}},
 	} {
@@ -769,4 +773,43 @@ func TestDeployRefusesAnUnsafeCurrentContext(t *testing.T) {
 			t.Errorf("make ran kubectl after refusing the context: %q", c)
 		}
 	}
+}
+
+// make stops a cluster goal, before any prerequisite runs, when it cannot fix the
+// run's context: the kubeconfig's current context cannot be read (here only the first
+// read fails; later ones would answer east, then west), or the context, from any
+// source, is not a plain name kubectl would get as one argument. Local goals are not
+// affected.
+func TestMakeRefusesAnUnfixedContext(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		contexts string
+		args     []string
+		want     string
+	}{
+		{name: "the lookup fails", contexts: "FAIL\neast\n" + strings.Repeat("west\n", 20), args: []string{"KUBE_CONTEXT=", "deploy"},
+			want: "could not read the kubeconfig's current context"},
+		{name: "a named context with a space", args: []string{"KUBE_CONTEXT=Nightly QA", "deploy"}, want: "not a plain name"},
+		{name: "a kind cluster name with a space", args: []string{"KUBE_CONTEXT=kind-dev x", "aei-check"}, want: "not a plain name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{}
+			if tc.contexts != "" {
+				files["contexts"] = tc.contexts
+			}
+			r := runWith(t, "ok", files, nil, tc.args...)
+			checkOutput(t, r, false, []string{tc.want, "Nothing was run"}, nil)
+			for _, c := range r.calls {
+				if !strings.HasSuffix(c, "config current-context") {
+					t.Errorf("make ran kubectl although it had no fixed context: %q", c)
+				}
+			}
+		})
+	}
+	t.Run("a local goal", func(t *testing.T) {
+		r := runWith(t, "ok", map[string]string{"contexts": "FAIL\n"}, nil, "KUBE_CONTEXT=Nightly QA", "-n", "vet")
+		if r.err != nil {
+			t.Fatalf("make -n vet refused a context it never uses: %v\n%s", r.err, r.output)
+		}
+	})
 }
