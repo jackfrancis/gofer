@@ -544,6 +544,8 @@ func TestItemLinkRef(t *testing.T) {
 		{"HTTPS://WWW.GITHUB.COM/o/r/pull/7", RefKey{"o/r", 7}, true},
 		{"https://gist.github.com/o/r/pull/8", RefKey{}, false},
 		{"https://notgithub.com/o/r/pull/8", RefKey{}, false},
+		{"http\u017f://github.com/o/r/pull/8", RefKey{}, false},
+		{"https://github.\u212aom/o/r/pull/8", RefKey{}, false},
 		{"https://github.com/o/r/pull/9.patch", RefKey{"o/r", 9}, true},
 		{"https://github.com/o/r/pull/9.diff?w=1", RefKey{"o/r", 9}, true},
 		{"https://github.com/o/r/pull/9.patches", RefKey{}, false},
@@ -588,8 +590,22 @@ func TestItemURLsKeepEachSpan(t *testing.T) {
 			[]string{"https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"}},
 		{"suffix then comma pair", "https://github.com/o/r/pull/1/files,https://github.com/o/r/pull/2#x",
 			[]string{"https://github.com/o/r/pull/1/files", "https://github.com/o/r/pull/2#x"}},
-		{"back to back", "https://github.com/o/r/pull/1/https://github.com/o/r/pull/2",
-			[]string{"https://github.com/o/r/pull/1/", "https://github.com/o/r/pull/2"}},
+		{"a scheme after URL text is that URL's", "https://github.com/o/r/pull/1/https://github.com/o/r/pull/2",
+			[]string{"https://github.com/o/r/pull/1/https://github.com/o/r/pull/2"}},
+		{"a URL in the query", "See https://github.com/o/r/pull/1?ref=https://example.org/news today",
+			[]string{"https://github.com/o/r/pull/1?ref=https://example.org/news"}},
+		{"an item URL in the query", "https://github.com/o/r/pull/1?next=https://github.com/o/r/pull/2&x=1",
+			[]string{"https://github.com/o/r/pull/1?next=https://github.com/o/r/pull/2&x=1"}},
+		{"a quoted URL after a fragment", `https://github.com/o/r/pull/1#a"https://github.com/o/r/pull/2"`,
+			[]string{"https://github.com/o/r/pull/1#a", "https://github.com/o/r/pull/2"}},
+		{"ideographic full stop", "https://github.com/o/r/pull/1/files\u3002\u6b21\u306b\u9032\u3080\u3002",
+			[]string{"https://github.com/o/r/pull/1/files"}},
+		{"closing quotes", "\u201chttps://github.com/o/r/issues/1#r\u00e9sum\u00e9\u201d and \u300chttps://github.com/o/r/pull/2/files\u300d",
+			[]string{"https://github.com/o/r/issues/1#r\u00e9sum\u00e9", "https://github.com/o/r/pull/2/files"}},
+		{"ideographic comma before the next URL", "https://github.com/o/r/pull/1/files\u3001https://github.com/o/r/pull/2",
+			[]string{"https://github.com/o/r/pull/1/files", "https://github.com/o/r/pull/2"}},
+		{"Unicode case folding is no host", "https://github.com/o/r/pull/1?x=http\u017f://github.com/o/r/pull/2 https://github.com/o/r/pull/3",
+			[]string{"https://github.com/o/r/pull/1?x=http\u017f://github.com/o/r/pull/2", "https://github.com/o/r/pull/3"}},
 		{"nonbreaking space", "https://github.com/o/r/pull/1/files\u00a0and more",
 			[]string{"https://github.com/o/r/pull/1/files"}},
 		{"ideographic space", "https://github.com/o/r/pull/1#x\u3000next",
@@ -630,4 +646,33 @@ func TestItemURLsKeepEachSpan(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Whatever the text, ItemURLs' spans are in bounds, in order and never overlap,
+// each starting with the URL it names: the thread page slices the text by them.
+func FuzzItemURLs(f *testing.F) {
+	for _, seed := range []string{
+		"https://github.com/o/r/pull/1,https://github.com/o/r/pull/2",
+		"https://github.com/o/r/pull/1?ref=https://github.com/o/r/pull/2",
+		"https://github.com/o/r/pull/1?x=httpſ://github.com/o/r/pull/2 https://GITHUB.com/o/r/pull/3",
+		"https://github.com/o/r/pull/1.patch。https://www.github.com/o/r/issues/2#résumé”",
+		"http://github.com/a/b/issues/1/https://github.com/a/b/issues/1",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, text string) {
+		prev := 0
+		for _, u := range ItemURLs(text) {
+			if u.Start < prev || u.End < u.Start || u.End > len(text) {
+				t.Fatalf("span [%d,%d) after %d in %q", u.Start, u.End, prev, text)
+			}
+			if r, ok := ItemLinkRef(text[u.Start:u.End]); !ok || r != u.Ref {
+				// A span is the URL it names (its own suffix included).
+				if m := itemURLRE.FindStringSubmatchIndex(text[u.Start:u.End]); m == nil || m[0] != 0 {
+					t.Fatalf("span %q does not start with its URL", text[u.Start:u.End])
+				}
+			}
+			prev = u.End
+		}
+	})
 }

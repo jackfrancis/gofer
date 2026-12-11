@@ -136,6 +136,9 @@ func TestTurnTextLinkFollowsItsWholeURL(t *testing.T) {
 		{"https://github.com/o/r/pull/1.patch", "https://github.com/o/r/pull/1.patch" + link},
 		{"https://github.com/o/r/pull/1/files,https://github.com/o/r/actions/runs/123", "https://github.com/o/r/pull/1/files" + link},
 		{"https://github.com/o/r/issues/1#résumé done", "https://github.com/o/r/issues/1#résumé" + link},
+		{"https://github.com/o/r/pull/1?ref=https://example.org/news today", "https://github.com/o/r/pull/1?ref=https://example.org/news" + link},
+		{"https://github.com/o/r/pull/1/files。次に進む。", "https://github.com/o/r/pull/1/files" + link},
+		{"“https://github.com/o/r/pull/1”", "“https://github.com/o/r/pull/1" + link},
 	} {
 		got := string(turnText(l, tc.src))
 		if !strings.HasPrefix(got, tc.want) {

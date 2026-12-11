@@ -755,7 +755,9 @@ func (p *prose) inline(n ast.Node, src []byte) {
 // as Add Work reads one (webui.parseWorkRef), the host in any case and with or
 // without "www.". ParseReferences keeps its own, stricter patterns.
 var (
-	itemURLRE  = regexp.MustCompile(`(?i:https?://(?:www\.)?github\.com)/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/(?:issues|pull)/([0-9]{1,10})`)
+	// The host's case is matched in ASCII only, never by (?i), whose Unicode folding
+	// would also take "ſ" for "s" and the Kelvin sign for "k".
+	itemURLRE  = regexp.MustCompile(`[Hh][Tt][Tt][Pp][Ss]?://(?:[Ww][Ww][Ww]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/(?:issues|pull)/([0-9]{1,10})`)
 	itemDestRE = regexp.MustCompile(`^` + itemURLRE.String() + `(?:\.(?:patch|diff))?(?:[/?#].*)?$`)
 	// schemeRE finds where any URL starts ("https://", "ftp://"), work item or not,
 	// so no URL's span runs into the next.
@@ -793,19 +795,24 @@ type ItemURL struct {
 }
 
 // ItemURLs finds the GitHub issue and pull request URLs in plain text, in order,
-// each span its own and whole:
+// each span whole, and no two overlapping (a URL inside another's span, such as one
+// in its query, is part of that span and names nothing of its own):
 //
 //   - after the number, a pull request's ".patch" or ".diff" is part of the URL;
 //   - a path, query or fragment ("/", "?" or "#") runs to the first space (any
-//     Unicode space) or character no URL holds as written ("<", ">", a quote, …),
-//     non-ASCII letters included ("#résumé"), but never into the next URL,
-//     whatever it is (any "scheme://"), less trailing sentence punctuation;
+//     Unicode space), character no URL holds as written ("<", ">", a quote, …) or
+//     non-ASCII punctuation ("。", "”"), keeping non-ASCII letters ("#résumé"), but
+//     never into a separate URL (nextURL), less trailing sentence punctuation;
 //   - anything else ends the URL at its number, unless the number runs on into a
 //     letter, digit or "-_~%" ("…/pull/12x", "…/pull/12é"): that names no item.
 func ItemURLs(text string) []ItemURL {
 	ms := itemURLRE.FindAllStringSubmatchIndex(text, -1)
 	var out []ItemURL
+	consumed := 0 // the end of the last span: nothing before it starts a URL
 	for _, m := range ms {
+		if m[0] < consumed {
+			continue
+		}
 		end := m[1]
 		if ext := downloadSuffix(text[end:]); ext > 0 {
 			end += ext
@@ -819,6 +826,7 @@ func ItemURLs(text string) []ItemURL {
 				continue // the number runs on: not that item
 			}
 		}
+		consumed = end
 		r, ok := itemRef(text[m[2]:m[3]], text[m[4]:m[5]], text[m[6]:m[7]])
 		if !ok {
 			continue
@@ -843,23 +851,52 @@ func downloadSuffix(rest string) int {
 	return 0
 }
 
-// nextURL is where the next URL after from starts (any "scheme://"), or the end.
+// nextURL is where the next separate URL after from starts, or the end: a
+// "scheme://" (of any kind, a work item or not) that something outside a URL sets
+// apart, such as a comma ("…/files,https://…"). One that only follows URL text
+// ("?ref=https://…", "…/https://…") is part of the URL being read.
 func nextURL(text string, from int) int {
-	if loc := schemeRE.FindStringIndex(text[from:]); loc != nil {
-		return from + loc[0]
+	for at := from; at < len(text); {
+		loc := schemeRE.FindStringIndex(text[at:])
+		if loc == nil {
+			break
+		}
+		start := at + loc[0]
+		if r, _ := utf8.DecodeLastRuneInString(text[:start]); start > from && setsURLApart(r) {
+			return start
+		}
+		at = start + 1
 	}
 	return len(text)
 }
 
+// setsURLApart reports whether r, just before a "scheme://", sets it apart as a
+// URL of its own: a list or bracket separator, a quote, or any space or punctuation
+// outside ASCII. Characters a URL's own path or query holds ("=", "&", "/", …) do not.
+func setsURLApart(r rune) bool {
+	if r >= utf8.RuneSelf {
+		return proseStop(r)
+	}
+	return unicode.IsSpace(r) || strings.ContainsRune(",;|()[]{}<>\"'`!", r)
+}
+
+// proseStop reports whether a non-ASCII rune is prose around a URL rather than
+// part of it: a space, punctuation ("。", "”", "」") or a symbol. Letters, marks
+// and digits stay in a URL ("#résumé").
+func proseStop(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r)
+}
+
 // urlSuffixEnd is where a URL's path, query or fragment starting at from ends: at
-// the first space (any Unicode space, a nonbreaking one included) or character no
-// URL holds as written, or at limit, less trailing sentence punctuation, never
-// before min.
+// the first space (any Unicode space, a nonbreaking one included), character no
+// URL holds as written or non-ASCII punctuation or symbol (proseStop), or at limit,
+// less trailing sentence punctuation, never before min.
 func urlSuffixEnd(text string, from, limit, min int) int {
 	end := from
 	for end < limit {
 		c, n := utf8.DecodeRuneInString(text[end:])
-		if c == utf8.RuneError && n <= 1 || unicode.IsSpace(c) || unicode.IsControl(c) || strings.ContainsRune("<>\"`{}|\\^", c) {
+		if c == utf8.RuneError && n <= 1 || unicode.IsSpace(c) || unicode.IsControl(c) || strings.ContainsRune("<>\"`{}|\\^", c) ||
+			c >= utf8.RuneSelf && proseStop(c) {
 			break
 		}
 		end += n

@@ -118,8 +118,8 @@ func turnText(l *threadLinks, src string) template.HTML {
 	if l != nil {
 		for _, u := range worklist.ItemURLs(src) {
 			id, ok := l.thread(u.Ref)
-			if !ok {
-				continue
+			if !ok || u.Start < at || u.End > len(src) {
+				continue // ItemURLs never overlaps spans; never slice backwards if it did
 			}
 			b.WriteString(template.HTMLEscapeString(src[at:u.End]))
 			b.WriteString(` <a class="` + markdown.CompanionClass + `" href="`)
