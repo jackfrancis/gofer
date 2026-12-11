@@ -748,8 +748,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   URL autolink, never inside a link, image or code; `markdown.CompanionClass` is the
   only class the sanitizer keeps, and raw HTML is escaped, so no text can forge
   one); the owner's plain-text messages and posted comments through `turnText`
-  (escaped text, URLs found by `worklist.ItemURLs`: each span its own, never into
-  the next URL nor past any space or non-ASCII byte). Destinations (a Markdown
+  (escaped text, URLs found by `worklist.ItemURLs`: each span whole and its own,
+  a pull request's `.patch`/`.diff` and a non-ASCII fragment included, ending at any
+  Unicode space and never running into the next URL of any kind, `schemeRE`). Destinations (a Markdown
   link's as goldmark renders its href, escapes resolved) are read by
   `worklist.ItemLinkRef`, the host as Add Work reads it (any case, `www.` allowed),
   and matched to items by repository and number

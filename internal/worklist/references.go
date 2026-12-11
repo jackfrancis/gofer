@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
@@ -754,12 +756,15 @@ func (p *prose) inline(n ast.Node, src []byte) {
 // without "www.". ParseReferences keeps its own, stricter patterns.
 var (
 	itemURLRE  = regexp.MustCompile(`(?i:https?://(?:www\.)?github\.com)/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/(?:issues|pull)/([0-9]{1,10})`)
-	itemDestRE = regexp.MustCompile(`^` + itemURLRE.String() + `(?:[/?#].*)?$`)
+	itemDestRE = regexp.MustCompile(`^` + itemURLRE.String() + `(?:\.(?:patch|diff))?(?:[/?#].*)?$`)
+	// schemeRE finds where any URL starts ("https://", "ftp://"), work item or not,
+	// so no URL's span runs into the next.
+	schemeRE = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://`)
 )
 
 // ItemLinkRef is the issue or pull request a link destination names: a GitHub
 // issue or pull request URL, anything after its number allowed (a comment's
-// fragment, a pull request's /files). Anything else names none.
+// fragment, a pull request's /files, its .patch or .diff). Anything else names none.
 func ItemLinkRef(dest string) (RefKey, bool) {
 	m := itemDestRE.FindStringSubmatch(dest)
 	if m == nil {
@@ -788,24 +793,29 @@ type ItemURL struct {
 }
 
 // ItemURLs finds the GitHub issue and pull request URLs in plain text, in order,
-// each span its own: a URL ends at its number unless a path, query or fragment
-// follows ("/", "?" or "#"), which runs over URL characters only (ASCII, never a
-// space of any kind) and never into the next URL, less trailing sentence
-// punctuation. A URL whose number runs on ("…/pull/12x", "…/pull/12-3") names none.
+// each span its own and whole:
+//
+//   - after the number, a pull request's ".patch" or ".diff" is part of the URL;
+//   - a path, query or fragment ("/", "?" or "#") runs to the first space (any
+//     Unicode space) or character no URL holds as written ("<", ">", a quote, …),
+//     non-ASCII letters included ("#résumé"), but never into the next URL,
+//     whatever it is (any "scheme://"), less trailing sentence punctuation;
+//   - anything else ends the URL at its number, unless the number runs on into a
+//     letter, digit or "-_~%" ("…/pull/12x", "…/pull/12é"): that names no item.
 func ItemURLs(text string) []ItemURL {
 	ms := itemURLRE.FindAllStringSubmatchIndex(text, -1)
 	var out []ItemURL
-	for i, m := range ms {
-		limit := len(text)
-		if i+1 < len(ms) {
-			limit = ms[i+1][0]
-		}
+	for _, m := range ms {
 		end := m[1]
+		if ext := downloadSuffix(text[end:]); ext > 0 {
+			end += ext
+		}
 		if end < len(text) {
-			switch c := text[end]; {
+			c, _ := utf8.DecodeRuneInString(text[end:])
+			switch {
 			case c == '/' || c == '?' || c == '#':
-				end = urlSuffixEnd(text, end, limit, m[1])
-			case isAlnum(c) || c == '-' || c == '_' || c == '~' || c == '%':
+				end = urlSuffixEnd(text, end, nextURL(text, end), end)
+			case end == m[1] && (unicode.IsLetter(c) || unicode.IsDigit(c) || strings.ContainsRune("-_~%", c)):
 				continue // the number runs on: not that item
 			}
 		}
@@ -818,27 +828,44 @@ func ItemURLs(text string) []ItemURL {
 	return out
 }
 
+// downloadSuffix is the length of a pull request's ".patch" or ".diff" at the start
+// of rest, when a word does not run on after it; else 0.
+func downloadSuffix(rest string) int {
+	for _, ext := range []string{".patch", ".diff"} {
+		if !strings.HasPrefix(rest, ext) {
+			continue
+		}
+		if c, _ := utf8.DecodeRuneInString(rest[len(ext):]); len(rest) > len(ext) && (unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_' || c == '-') {
+			return 0
+		}
+		return len(ext)
+	}
+	return 0
+}
+
+// nextURL is where the next URL after from starts (any "scheme://"), or the end.
+func nextURL(text string, from int) int {
+	if loc := schemeRE.FindStringIndex(text[from:]); loc != nil {
+		return from + loc[0]
+	}
+	return len(text)
+}
+
 // urlSuffixEnd is where a URL's path, query or fragment starting at from ends: at
-// the first byte that is not a URL character (RFC 3986's, which leaves out every
-// space and any non-ASCII byte), or at limit, less trailing sentence punctuation,
-// never before min.
+// the first space (any Unicode space, a nonbreaking one included) or character no
+// URL holds as written, or at limit, less trailing sentence punctuation, never
+// before min.
 func urlSuffixEnd(text string, from, limit, min int) int {
 	end := from
-	for end < limit && isURLChar(text[end]) {
-		end++
+	for end < limit {
+		c, n := utf8.DecodeRuneInString(text[end:])
+		if c == utf8.RuneError && n <= 1 || unicode.IsSpace(c) || unicode.IsControl(c) || strings.ContainsRune("<>\"`{}|\\^", c) {
+			break
+		}
+		end += n
 	}
 	for end > min && strings.IndexByte(".,;:!?)]'", text[end-1]) >= 0 {
 		end--
 	}
 	return end
-}
-
-func isAlnum(c byte) bool {
-	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
-}
-
-// isURLChar reports whether c may appear in a URL as written: unreserved and
-// reserved characters, and "%" of a percent-encoding.
-func isURLChar(c byte) bool {
-	return isAlnum(c) || strings.IndexByte("-._~:/?#[]@!$&'()*+,;=%", c) >= 0
 }

@@ -126,3 +126,23 @@ func TestWorkSessionLinksToItemsThreads(t *testing.T) {
 		}
 	}
 }
+
+// A thread link follows the whole URL it names: never inside a .patch or .diff URL
+// or a non-ASCII fragment, and never after another URL beside it.
+func TestTurnTextLinkFollowsItsWholeURL(t *testing.T) {
+	l := newThreadLinks(nil, []worklist.WorkItem{{ID: "github:o/r#1", GitHub: worklist.GitHubRef{Repo: "o/r", Number: 1}}})
+	link := ` <a class="zz-thread-link" href="/items/thread?id=` + url.QueryEscape("github:o/r#1") + `"`
+	for _, tc := range []struct{ src, want string }{
+		{"https://github.com/o/r/pull/1.patch", "https://github.com/o/r/pull/1.patch" + link},
+		{"https://github.com/o/r/pull/1/files,https://github.com/o/r/actions/runs/123", "https://github.com/o/r/pull/1/files" + link},
+		{"https://github.com/o/r/issues/1#résumé done", "https://github.com/o/r/issues/1#résumé" + link},
+	} {
+		got := string(turnText(l, tc.src))
+		if !strings.HasPrefix(got, tc.want) {
+			t.Errorf("turnText(%q) = %s\nwant it to start %s", tc.src, got, tc.want)
+		}
+		if n := strings.Count(got, "zz-thread-link"); n != 1 {
+			t.Errorf("turnText(%q): %d links, want 1: %s", tc.src, n, got)
+		}
+	}
+}
