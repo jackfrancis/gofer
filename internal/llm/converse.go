@@ -198,7 +198,12 @@ func (c *Converser) Reply(ctx context.Context, item worklist.WorkItem, viewerLog
 	} else {
 		msgs = append(msgs, chatMessage{Role: "user", Content: userText})
 	}
+	return c.answer(ctx, msgs, tools)
+}
 
+// answer runs the conversation msgs (system prompt, history, the user's new message)
+// to an answer: the bounded tool-calling loop Reply describes.
+func (c *Converser) answer(ctx context.Context, msgs []chatMessage, tools worklist.ToolBox) (string, error) {
 	chatTools := toolSchemas(tools)
 	if len(chatTools) > 0 {
 		msgs[0].Content += "\n\n" + toolBudgetNote

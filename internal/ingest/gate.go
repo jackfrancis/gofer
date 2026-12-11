@@ -11,6 +11,10 @@ const (
 	taskIngest   = "github-ingest"
 	taskConverse = "github-converse"
 	taskResearch = "github-research"
+	// taskSession keys a work session's runs in the gate (item: the session's ID). It
+	// is never dispatched as a TaskRef: a session turn is a github-converse run naming
+	// the session (SessionParam).
+	taskSession = "github-session"
 )
 
 // runKey names what a run does: the owner, the task, and for a converse run the item

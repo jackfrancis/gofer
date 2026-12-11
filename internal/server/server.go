@@ -26,6 +26,7 @@ import (
 	"github.com/jackfrancis/gofer/internal/vault"
 	"github.com/jackfrancis/gofer/internal/webui"
 	"github.com/jackfrancis/gofer/internal/worklist"
+	"github.com/jackfrancis/gofer/internal/worksession"
 )
 
 // The thread waits for a turn a run is still answering only through this optional
@@ -38,7 +39,14 @@ var _ webui.TurnProber = (*ingest.Ingestor)(nil)
 var (
 	_ webui.ItemRefresher          = (*ingest.Ingestor)(nil)
 	_ webui.FollowUpItemsRefresher = (*ingest.Ingestor)(nil)
+	_ webui.SessionDispatcher      = (*ingest.Ingestor)(nil)
 )
+
+// workSessionStores is a worklist store that also keeps work sessions in its
+// database (storage.WorklistStore); any other keeps them in memory.
+type workSessionStores interface {
+	WorkSessions() worksession.Store
+}
 
 // New builds the fully wired HTTP handler for the web tier over injected
 // dependencies. The agent-runtime backend is injected as an ingest.Dispatcher, so
@@ -145,6 +153,14 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 	// runtime (not the web tier) runs the model, vending the token from the broker.
 	convEnabled := cfg.ConversationEnabled
 	webHandler := webui.New(sessions, readStore, ingestor, authH, convEnabled, options)
+	// Work sessions (ADR 0015) live beside the worklist: in its database when it has
+	// one, else in memory.
+	var workSessions worksession.Store = worksession.NewMemoryStore()
+	if ws, ok := store.(workSessionStores); ok {
+		workSessions = ws.WorkSessions()
+	}
+	webHandler.UseWorkSessions(workSessions)
+	sessionHandler := api.NewSessionHandler(workSessions, readStore)
 	// Kubernetes org membership (ADR 0014): a roster of kubernetes and kubernetes-sigs
 	// members, read anonymously from kubernetes/org once a day, marks members'
 	// avatars. It starts below, once nothing else can fail.
@@ -231,6 +247,13 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 	mux.Handle("POST /items/draft-review/submit", http.HandlerFunc(webHandler.SubmitDraftReview))
 	mux.Handle("POST /items/review-again", http.HandlerFunc(webHandler.ReviewAgain))
 	mux.Handle("GET /items/mentions", http.HandlerFunc(webHandler.Mentions))
+	// Work sessions: the radar's box, its own read, a session's page, and the list.
+	mux.Handle("GET /sessions", http.HandlerFunc(webHandler.Sessions))
+	mux.Handle("GET /sessions/view", http.HandlerFunc(webHandler.SessionView))
+	mux.Handle("GET /sessions/panel", http.HandlerFunc(webHandler.SessionPanel))
+	mux.Handle("POST /sessions/message", http.HandlerFunc(webHandler.SessionPost))
+	mux.Handle("POST /sessions/retry", http.HandlerFunc(webHandler.SessionRetry))
+	mux.Handle("POST /sessions/delete", http.HandlerFunc(webHandler.SessionDelete))
 
 	// Auth lifecycle.
 	mux.HandleFunc("GET /auth/providers", func(w http.ResponseWriter, r *http.Request) {
@@ -288,6 +311,9 @@ func New(cfg *config.Config, log *slog.Logger, dispatcher ingest.Dispatcher, vlt
 	mux.Handle("POST /agent/worklist/research", authenticator.RequireScope(principal.ScopeMetadataWrite, http.HandlerFunc(ingestHandler.Research)))
 	mux.Handle("POST /agent/worklist/turns", authenticator.RequireScope(principal.ScopeMetadataWrite, http.HandlerFunc(ingestHandler.Turns)))
 	mux.Handle("POST /agent/worklist/refs", authenticator.RequireScope(principal.ScopeMetadataWrite, http.HandlerFunc(ingestHandler.Refs)))
+	// A work session run reads its session's window and items, and posts its answer.
+	mux.Handle("GET /agent/session", authenticator.RequireScope(principal.ScopeSignalsRead, http.HandlerFunc(sessionHandler.Read)))
+	mux.Handle("POST /agent/session/reply", authenticator.RequireScope(principal.ScopeMetadataWrite, http.HandlerFunc(sessionHandler.Reply)))
 	// The credential broker: a runtime vends the acting user's delegated provider
 	// token here, so it never holds a standing secret.
 	mux.Handle("GET /agent/credential", authenticator.RequireScope(principal.ScopeSignalsRead, http.HandlerFunc(credentialHandler.Vend)))
