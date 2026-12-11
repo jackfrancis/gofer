@@ -32,26 +32,28 @@ case "$*" in
 		exit 1 ;;
 	esac ;;
 *"get crd agentproviderclasses.agents.x-k8s.io"*)
+	# The check reads both fields' types at once: "<identityGrants>/<tenants>", each
+	# "array" where the CRD has the field. MOCK_GRANTS empty: an AEI from before
+	# identity grants; MOCK_TENANTS empty: one from before class tenants.
 	case "$MOCK_GRANTS" in
-	"") ;; # an AEI from before identity grants: the CRD has no identityGrants field
 	crd-forbidden)
 		echo 'Error from server (Forbidden): customresourcedefinitions.apiextensions.k8s.io "agentproviderclasses.agents.x-k8s.io" is forbidden: User "deployer" cannot get resource "customresourcedefinitions"' >&2
 		exit 1 ;;
-	*) printf 'array' ;;
-	esac ;;
-*"get agentproviderclasses -o json"*)
+	esac
+	printf '%s/%s' "${MOCK_GRANTS:+array}" "${MOCK_TENANTS:+array}" ;;
+*"get agentproviderclasses.agents.x-k8s.io -o json"*)
 	if [ -f "$MOCK_DIR/list.forbidden" ]; then
 		echo 'Error from server (Forbidden): agentproviderclasses.agents.x-k8s.io is forbidden: User "deployer" cannot list resource "agentproviderclasses"' >&2
 		exit 1
 	fi
 	cat "$MOCK_DIR/list.json" 2>/dev/null || printf '{"items":[]}' ;;
-*"get agentproviderclass "*)
+*"get agentproviderclasses.agents.x-k8s.io "*)
 	# A deployer with only 'list' (the default-class path) may not get a class.
 	if [ -f "$MOCK_DIR/get.forbidden" ]; then
 		echo 'Error from server (Forbidden): agentproviderclasses.agents.x-k8s.io is forbidden: User "deployer" cannot get resource "agentproviderclasses"' >&2
 		exit 1
 	fi
-	name=$(printf '%s\n' "$*" | sed 's/.*get agentproviderclass \([^ ]*\).*/\1/')
+	name=$(printf '%s\n' "$*" | sed 's/.*get agentproviderclasses\.agents\.x-k8s\.io \([^ ]*\).*/\1/')
 	if [ -f "$MOCK_DIR/class-$name.json" ]; then
 		cat "$MOCK_DIR/class-$name.json"
 	else
@@ -92,7 +94,7 @@ func run(t *testing.T, scenario string, env []string, args ...string) result {
 }
 
 // runWith is run with files the fake reads from its directory: class-<name>.json for
-// `get agentproviderclass <name>`, list.json for the list, and list.forbidden or
+// `get agentproviderclasses.agents.x-k8s.io <name>`, list.json for the list, and list.forbidden or
 // get.forbidden to refuse those reads.
 func runWith(t *testing.T, scenario string, files map[string]string, env []string, args ...string) result {
 	t.Helper()
@@ -454,7 +456,8 @@ func TestAEICheckResolvesTheDefaultClass(t *testing.T) {
 			r := runWith(t, "ok", tc.files, []string{"MOCK_GRANTS=on"}, "AGENT_PROVIDER_CLASS=", "aei-check")
 			checkOutput(t, r, tc.ok, tc.want, tc.not)
 			for _, c := range r.calls {
-				if strings.Contains(c, "get agentproviderclass ") {
+				// A read by name is any class read but the list (`... -o json` right after it).
+				if strings.Contains(c, "get agentproviderclasses.agents.x-k8s.io ") && !strings.Contains(c, "get agentproviderclasses.agents.x-k8s.io -o json") {
 					t.Errorf("read a class by name on the default-class path: %q", c)
 				}
 			}
@@ -481,5 +484,106 @@ func TestAEICheckRefusesAnotherNamespace(t *testing.T) {
 		if strings.Contains(r.output, "namespace: staging") || strings.Contains(r.output, "for staging/") {
 			t.Errorf("grants=%q: asks for a grant to staging:\n%s", grants, r.output)
 		}
+	}
+}
+
+// tenant is one entry of an AgentProviderClass's spec.tenants.
+type tenant map[string]string
+
+// withTenants sets a class's spec.tenants (nil: the class lists none).
+func withTenants(class map[string]any, tenants ...tenant) map[string]any {
+	if tenants != nil {
+		class["spec"].(map[string]any)["tenants"] = tenants
+	}
+	return class
+}
+
+// From agent-execution-interface PR #41 on, a class refuses every namespace and app
+// its spec.tenants does not list. The check admits gofer as AEI does: an entry whose
+// namespace is gofer's or "*" and whose app is gofer's or "*", compared whole; an
+// entry with no app admits only the namespace's declarative AgentRuns. It names the
+// entry to add and AEI's allow-tenant command, apart from anything the identity grant
+// lacks.
+func TestAEICheckRequiresTheClassTenant(t *testing.T) {
+	gofer := tenant{"namespace": "gofer", "app": "gofer"}
+	fix := []string{"- namespace: gofer", "app: gofer", "make allow-tenant CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer",
+		`README, "AEI class tenant"`, "Nothing was applied"}
+	notListed := append([]string{"does not list gofer/gofer as a tenant"}, fix...)
+	for _, tc := range []struct {
+		name    string
+		tenants []tenant // nil: the class lists none
+		grants  []grant
+		env     []string
+		ok      bool
+		want    []string
+		not     []string
+	}{
+		{name: "listed", tenants: []tenant{{"namespace": "team-a", "app": "pyfer"}, gofer}, grants: []grant{goferGrant()}, ok: true,
+			not: []string{"ERROR", "tenant"}},
+		{name: "any namespace", tenants: []tenant{{"namespace": "*", "app": "gofer"}}, grants: []grant{goferGrant()}, ok: true, not: []string{"ERROR"}},
+		{name: "any app", tenants: []tenant{{"namespace": "gofer", "app": "*"}}, grants: []grant{goferGrant()}, ok: true, not: []string{"ERROR"}},
+		{name: "anyone", tenants: []tenant{{"namespace": "*", "app": "*"}}, grants: []grant{goferGrant()}, ok: true, not: []string{"ERROR"}},
+		{name: "no tenants", grants: []grant{goferGrant()}, want: append([]string{"lists no tenants"}, fix...),
+			not: []string{"identity grant"}},
+		{name: "another tenant only", tenants: []tenant{{"namespace": "team-a", "app": "pyfer"}}, grants: []grant{goferGrant()},
+			want: notListed, not: []string{"identity grant"}},
+		{name: "the namespace's declarative runs", tenants: []tenant{{"namespace": "gofer"}}, grants: []grant{goferGrant()},
+			want: append([]string{"with no app admits only"}, notListed...)},
+		{name: "another app in the namespace", tenants: []tenant{{"namespace": "gofer", "app": "pyfer"}}, grants: []grant{goferGrant()}, want: notListed},
+		{name: "namespace with a trailing newline", tenants: []tenant{{"namespace": "gofer\n", "app": "gofer"}}, grants: []grant{goferGrant()}, want: notListed},
+		{name: "listed, but no identity grant", tenants: []tenant{gofer}, grants: []grant{otherGrant},
+			want: []string{"no identity grant for gofer/gofer", "spec.identityGrants needs exactly one entry"},
+			not:  []string{"tenant", "allow-tenant"}},
+		{name: "neither", grants: []grant{otherGrant},
+			want: append([]string{"no identity grant for gofer/gofer", "spec.identityGrants needs exactly one entry"}, fix[:3]...)},
+		{name: "an AEI with tenants but no grants, listed", tenants: []tenant{gofer}, env: []string{"MOCK_GRANTS="}, ok: true, not: []string{"ERROR"}},
+		{name: "an AEI with tenants but no grants, not listed", env: []string{"MOCK_GRANTS="}, want: append([]string{"lists no tenants"}, fix...),
+			not: []string{"identity grant"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"class-isolated.json": mustJSON(t, withTenants(classJSON(t, "isolated", false, tc.grants...), tc.tenants...))}
+			r := runWith(t, "ok", files, append([]string{"MOCK_GRANTS=on", "MOCK_TENANTS=on"}, tc.env...), "aei-check")
+			checkOutput(t, r, tc.ok, tc.want, tc.not)
+		})
+	}
+}
+
+// An AEI from before class tenants has none to check, and the cluster default is
+// judged from the list, tenants included.
+func TestAEICheckTenantReads(t *testing.T) {
+	t.Run("an AEI from before tenants", func(t *testing.T) {
+		files := map[string]string{"class-isolated.json": mustJSON(t, classJSON(t, "isolated", false, goferGrant()))}
+		r := runWith(t, "ok", files, []string{"MOCK_GRANTS=on"}, "aei-check")
+		checkOutput(t, r, true, nil, []string{"tenant", "ERROR"})
+	})
+	t.Run("default class, not a tenant", func(t *testing.T) {
+		list := mustJSON(t, map[string]any{"items": []any{
+			withTenants(classJSON(t, "isolated", true, goferGrant()), tenant{"namespace": "team-a", "app": "pyfer"}),
+			withTenants(classJSON(t, "k8s-job", false, goferGrant()), tenant{"namespace": "gofer", "app": "gofer"}),
+		}})
+		r := runWith(t, "ok", map[string]string{"list.json": list}, []string{"MOCK_GRANTS=on", "MOCK_TENANTS=on"}, "AGENT_PROVIDER_CLASS=", "aei-check")
+		checkOutput(t, r, false, []string{"AgentProviderClass isolated does not list gofer/gofer", "make allow-tenant CLASS=isolated"},
+			[]string{"k8s-job does not list"})
+	})
+	t.Run("default class, a tenant", func(t *testing.T) {
+		list := mustJSON(t, map[string]any{"items": []any{
+			withTenants(classJSON(t, "isolated", true, goferGrant()), tenant{"namespace": "gofer", "app": "gofer"}),
+		}})
+		r := runWith(t, "ok", map[string]string{"list.json": list}, []string{"MOCK_GRANTS=on", "MOCK_TENANTS=on"}, "AGENT_PROVIDER_CLASS=", "aei-check")
+		checkOutput(t, r, true, nil, []string{"ERROR"})
+	})
+}
+
+// A deploy onto a class that would refuse gofer applies nothing, even with the
+// identity grant in place.
+func TestDeployAppliesNothingWithoutTheClassTenant(t *testing.T) {
+	files := map[string]string{"class-isolated.json": mustJSON(t, withTenants(classJSON(t, "isolated", false, goferGrant()),
+		tenant{"namespace": "team-a", "app": "pyfer"}))}
+	r := runWith(t, "ok", files, []string{"MOCK_GRANTS=on", "MOCK_TENANTS=on"}, "-j4", "deploy")
+	if r.err == nil {
+		t.Fatalf("deploy passed although the class does not list gofer:\n%s", r.output)
+	}
+	if w := r.writes(); len(w) > 0 {
+		t.Errorf("deploy wrote to the cluster although the tenant check failed:\n%s", strings.Join(w, "\n"))
 	}
 }

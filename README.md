@@ -88,9 +88,14 @@ app whose callback is `http://localhost:8080/auth/github/callback`.
    For a lighter setup with no extra substrate, use `PROVIDERS=k8s-job` and skip the
    two installs, then pass `AGENT_PROVIDER_CLASS=k8s-job` below.
 
-   On an AEI with identity grants, the class also needs gofer's grant (see
-   [AEI identity grant](#aei-identity-grant)); `dev-up` stops and prints the entry
-   when it is missing.
+   On a current AEI, the class must also list gofer as a tenant and grant gofer's
+   identity (see [AEI class tenant](#aei-class-tenant) and
+   [AEI identity grant](#aei-identity-grant)); `dev-up` stops and prints what is
+   missing. On kind you are the AEI administrator, so from the AEI checkout:
+
+   ```sh
+   make allow-tenant KIND_CLUSTER=gofer CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer
+   ```
 
 2. Deploy gofer, from this checkout:
 
@@ -162,6 +167,41 @@ names another, and refuses to run without an explicit target. `dev-up` runs the
 same apply step after its kind-specific setup. The other kubectl targets
 (`dev-forward`, `dev-logs`, `dev-down`) accept `KUBECONFIG=` the same way.
 
+#### AEI class tenant
+
+From agent-execution-interface PR #41 on, an `AgentProviderClass` refuses every
+namespace and app its `spec.tenants` does not list, whatever identity the run asks
+for, and a class lists none until an administrator adds them. Without an entry for
+gofer, AEI refuses every gofer run: the web pod turns Ready, but refreshes say they
+were refused. An AEI administrator adds, on the class gofer dispatches to
+(`AGENT_PROVIDER_CLASS`):
+
+```yaml
+spec:
+  tenants:
+    - namespace: gofer
+      app: gofer
+```
+
+or, from an agent-execution-interface checkout, against the same cluster:
+
+```sh
+make allow-tenant KUBECONFIG=<file> CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer
+```
+
+`allow-tenant` only adds, and AEI's own class installs never change an existing
+class's tenants, so the entry survives later AEI deploys. An entry whose namespace or
+app is `"*"` admits any; one with no app admits only the namespace's declarative
+`AgentRun`s, never gofer. AEI also refuses a class that places runs in a protected
+namespace or under a named ServiceAccount without the administrator's
+`spec.placement` opt-in; AEI's `make preflight` reports that, and the default
+`isolated` class needs none.
+
+`deploy` and `dev-up` check the entry before they apply anything, with the identity
+grant (`make aei-check`, `hack/aeicheck/grant.sh`), comparing whole strings as AEI
+does, and print the entry and the `allow-tenant` command when it is missing. Against
+an AEI from before tenants there is nothing to check.
+
 #### AEI identity grant
 
 From agent-execution-interface PR #32 on, AEI mints a run credential with an
@@ -191,9 +231,10 @@ run and its radar offers GitHub sign-in (or, with GitHub sign-in disabled, says 
 operator must enable it). An
 administrator who wants AEI itself to bound the users can list exact `subjects`
 (`github:<numeric id>`) instead; then only those users can start runs. When upgrading
-AEI, install its CRDs, add the grant, and only then upgrade the controller: an
-upgraded controller refuses gofer's runs until the grant exists, and a grant applied
-before the CRD knows the field is silently dropped.
+AEI, install its CRDs, add the tenant entry and the grant, and only then upgrade the
+controller: an upgraded controller refuses gofer's runs until both exist, and an entry
+applied before the CRD knows the field is silently dropped. AEI's `make preflight`
+lists what an upgraded controller would refuse.
 
 `deploy` and `dev-up` check the grant before they apply anything (`make aei-check`,
 `hack/aeicheck/grant.sh`). Against an AEI from before grants there is nothing to
@@ -260,15 +301,15 @@ subjects:
     namespace: <its namespace>
 ```
 
-The identity-grant check reads cluster-scoped objects, which the same identity needs
-too, bound with a ClusterRoleBinding. It only reads: the grant itself is an AEI
-administrator's to write.
+The provider-class check (tenant and identity grant) reads cluster-scoped objects,
+which the same identity needs too, bound with a ClusterRoleBinding. It only reads:
+the tenant entry and the grant are an AEI administrator's to write.
 
 - **On every AEI, before you deploy this version of gofer:** `get` on the
   `agentproviderclasses.agents.x-k8s.io` CRD. The check reads it on every deploy to
-  learn whether AEI enforces identity grants at all, so an AEI from before grants
-  needs it too.
-- **Once AEI enforces grants:** `get` on the provider class gofer deploys with
+  learn whether AEI enforces class tenants and identity grants at all, so an AEI from
+  before them needs it too.
+- **Once AEI enforces either:** `get` on the provider class gofer deploys with
   (`AGENT_PROVIDER_CLASS`), or, if you deploy with it empty (the cluster default),
   `list` on `agentproviderclasses` to find the default.
 
@@ -326,56 +367,49 @@ afterwards. When upgrading an install made before this:
   `install-ingress` for this: it is a Helm upgrade, and without the original
   `INGRESS_SERVICE_ANNOTATIONS` it would render Traefik's Service without the static
   IP annotations, moving the public address.
-- **The runtime namespace.** AEI creates the namespace gofer's runs execute in
-  (`gofer-runtime`, its `<app>-runtime`), and from agent-execution-interface#35 on
-  labels it `restricted`, but only when it creates it: a `gofer-runtime` made by an
-  earlier AEI keeps its labels. Once AEI includes #35 (earlier run pods do not meet
-  `restricted`), label it once. A server-side dry run first lists any running pod the
-  profile would not admit:
+- **The runtime namespace.** AEI creates the namespace gofer's runs execute in.
+  From agent-execution-interface#37 on it is named after gofer's own namespace and
+  app, plus a hash: with AEI's `{app}-runtime` class template,
+  `gofer-gofer-runtime-24wlkaumebqsz`. The hash covers only the template, the
+  namespace and the app, so the name is the same on every cluster. List it with:
 
   ```sh
-  kubectl --kubeconfig <file> label namespace gofer-runtime --overwrite --dry-run=server \
-      pod-security.kubernetes.io/enforce=restricted \
-      pod-security.kubernetes.io/warn=restricted \
-      pod-security.kubernetes.io/audit=restricted
-  # no warnings: run it again without --dry-run=server
+  kubectl --kubeconfig <file> get ns -l agents.x-k8s.io/runtime-origin-namespace=gofer,agents.x-k8s.io/runtime-origin-app=gofer
   ```
 
-  A run namespace an administrator named in the provider class is never AEI's to
-  label; label it the same way.
-
-  That label is Pod Security only. Egress is a separate choice: AEI's
-  NetworkPolicy that keeps run pods off the cloud instance metadata endpoints
-  (`aei-runtime-egress`, which blocks 169.254.169.254 and, on IPv6, AWS's
+  AEI creates it on gofer's first run, owned by gofer's app and labelled Pod
+  Security `restricted`, and leaves its egress to AEI (label
+  `agents.x-k8s.io/runtime-egress=aei`) unless the class's `runtimeEgress` is
+  `admin`. There AEI keeps a NetworkPolicy, `aei-runtime-egress`, that keeps run pods
+  off the cloud instance metadata endpoints (169.254.169.254 and, on IPv6, AWS's
   `fd00:ec2::254` and GCP's `fd20:ce::254`, where a pod could take the node's cloud
-  credentials) is kept only in an AEI-managed namespace (`<app>-runtime`) whose
-  egress is AEI's, labelled `agents.x-k8s.io/runtime-egress=aei`. AEI sets that on
-  a managed namespace it creates, unless the class's `runtimeEgress` is `admin`
-  (`RUNTIME_EGRESS=admin` on AEI's `make deploy`, set before the first run when the
-  cluster's own policies govern runtime egress). An existing `gofer-runtime` lacks
-  the label, so it gets no such policy and can pass the check above unprotected.
-  Decide which applies (AEI's README covers the details):
+  credentials). The cluster needs a NetworkPolicy engine, or no policy is enforced.
 
-  - **Hand egress to AEI**, for the managed `gofer-runtime` only, when nothing else
-    restricts egress there (no other NetworkPolicy or policy-engine rule governing
-    it). Egress allow rules add up, so AEI's allow-all-but-metadata policy would
-    widen any restriction already there, and with the label any other NetworkPolicy
-    governing egress there stops the namespace's runs.
+  - **Upgrading from an AEI that named it `gofer-runtime`.** AEI does not reuse
+    `gofer-runtime`. If nothing was added to it, there is nothing to do: the next
+    run creates the new namespace with its own policies. If you added anything there
+    (egress policies, pull secrets), or something selects `gofer-runtime` by name (a
+    NetworkPolicy admitting gofer's runs, say), recreate it, or add the new name by
+    its exact name beside the old one, before upgrading AEI; AEI's `make preflight`
+    warns for the old namespace. Once no run is left in `gofer-runtime`, check that
+    it holds nothing else and delete it (AEI's README, "Upgrading from an AEI that
+    named these `<app>-runtime`").
+  - **A namespace an administrator named in the provider class** is never AEI's to
+    label or police. Label it `restricted` yourself, after a server-side dry run that
+    lists any running pod the profile would not admit:
 
     ```sh
-    kubectl --kubeconfig <file> label namespace gofer-runtime agents.x-k8s.io/runtime-egress=aei
+    kubectl --kubeconfig <file> label namespace <ns> --overwrite --dry-run=server \
+        pod-security.kubernetes.io/enforce=restricted \
+        pod-security.kubernetes.io/warn=restricted \
+        pod-security.kubernetes.io/audit=restricted
+    # no warnings: run it again without --dry-run=server
     ```
 
-    After the next run, `kubectl --kubeconfig <file> -n gofer-runtime get
-    networkpolicy aei-runtime-egress` shows AEI's policy.
-  - **Keep your own egress policy**, leaving the label off. This is the only choice
-    for a namespace an administrator named in the provider class: AEI manages no
-    policy in one, label or not. Confirm the policy blocks every metadata address
+    and keep egress with your own policy: confirm it blocks every metadata address
     your provider serves on each address family the cluster runs. On IPv4 a request
     from a pod in the namespace to `http://169.254.169.254/` should time out; on a
     dual-stack AWS or GCP cluster, check the IPv6 endpoint above too.
-
-  Either way the cluster needs a NetworkPolicy engine, or no policy is enforced.
 
 ### Example: AKS, end to end
 
