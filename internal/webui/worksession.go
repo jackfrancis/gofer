@@ -79,6 +79,9 @@ type sessionPanel struct {
 	Options     []ModelOption
 	Effort      bool
 	Stale       bool // page: the radar shows other items for these filters now
+	// Links follow each turn's links to the owner's GitHub items with a link to the
+	// item's gofer thread (threadlinks.go); nil links nothing.
+	Links *threadLinks
 	// The radar's filters, posted back so the server works out the same items.
 	ProjectScope, LabelScope, AuthorScope             string
 	ProjectsFiltered, LabelsFiltered, AuthorsFiltered bool
@@ -363,6 +366,10 @@ func (h *Handler) SessionPanel(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound) // deleted: session.js stops
 			return
 		}
+		// The links are a courtesy: a failed read only leaves the turns unlinked.
+		if items, err := h.store.List(r.Context(), user.ID); err == nil {
+			p.Links = newThreadLinks(nil, items)
+		}
 	} else {
 		res, err := worklist.Resolve(r.Context(), h.store, h.pipeline, h.now(), user.ID, worklist.DefaultSort, true)
 		if err != nil {
@@ -384,6 +391,9 @@ func (h *Handler) SessionPanel(w http.ResponseWriter, r *http.Request) {
 		if p != nil && p.State == "unread" {
 			w.WriteHeader(http.StatusServiceUnavailable) // the box on screen stays; session.js reads again
 			return
+		}
+		if p != nil {
+			p.Links = sessionLinks(res)
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -769,6 +779,7 @@ func (h *Handler) SessionView(w http.ResponseWriter, r *http.Request) {
 	if res, err := worklist.Resolve(r.Context(), h.store, h.pipeline, h.now(), user.ID, worklist.DefaultSort, true); err == nil {
 		now := worksession.Members(sessionItems(res, sessionScope(p.Filters), p.Filters.Search))
 		p.Stale = !worksession.SameItems(now, p.Members)
+		p.Links = sessionLinks(res)
 	}
 	data := pageData{View: "session", User: user, WorkSession: p, ConvEnabled: true}
 	if p.Pending {

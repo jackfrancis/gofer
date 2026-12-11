@@ -3,39 +3,65 @@ package webui
 import (
 	"html/template"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/jackfrancis/gofer/internal/markdown"
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
-// threadLinks links a thread's turns to gofer: wherever a turn links to a GitHub
-// issue or pull request the owner has a work item for, a link to that item's gofer
-// thread follows it (an agent reply's Markdown links and bare URLs, and the URLs in
-// the owner's own messages and comments, which render as plain text).
+// threadLinks links a conversation's turns to gofer: wherever a turn links to a
+// GitHub issue or pull request the owner has a work item for, a link to that item's
+// gofer thread follows it (an agent reply's Markdown links and bare URLs, and the
+// URLs in the owner's own messages and comments, which render as plain text). It
+// serves an item's thread and a work session's conversation alike.
 //
 // An item counts wherever its thread opens: on the radar, hidden or retired, but
 // never an archive (worklist.IsArchivedID), whose thread no read serves by its path.
-// The thread's own item gets no link: the page is already its thread. Matching is
-// by the item's ID, which names its repository (case ignored, as GitHub does) and
-// number.
+// An item's own thread gets no link to itself: the page is already its thread (a
+// work session, about several items, has no own item). Matching is
+// by the item's repository (case ignored, as GitHub does) and number.
 //
 // A nil threadLinks links nothing.
 type threadLinks struct {
-	self  string            // RefIndexKey of the thread's own item
-	items map[string]string // RefIndexKey of each item's ID → the ID
+	self  string            // itemLinkKey of the thread's own item; "" for a work session
+	items map[string]string // itemLinkKey of each item → its ID
 }
 
-// newThreadLinks is the thread of self's links to the owner's items.
-func newThreadLinks(self worklist.WorkItem, items []worklist.WorkItem) *threadLinks {
-	l := &threadLinks{self: worklist.RefIndexKey(self.ID), items: make(map[string]string, len(items))}
-	for _, it := range items {
-		if worklist.IsArchivedID(it.ID) {
+// newThreadLinks is the links to the owner's items (lists) of the thread of item
+// self, or of a work session (self nil).
+func newThreadLinks(self *worklist.WorkItem, lists ...[]worklist.WorkItem) *threadLinks {
+	l := &threadLinks{items: map[string]string{}}
+	if self != nil {
+		l.self = itemLinkKey(*self)
+	}
+	onRadar := map[string]bool{}
+	for _, it := range slices.Concat(lists...) {
+		if it.ID == "" || worklist.IsArchivedID(it.ID) {
 			continue
 		}
-		l.items[worklist.RefIndexKey(it.ID)] = it.ID
+		k := itemLinkKey(it)
+		if _, ok := l.items[k]; ok && onRadar[k] {
+			continue // the row on the radar wins over another of the same address
+		}
+		l.items[k], onRadar[k] = it.ID, it.OnRadar()
 	}
 	return l
+}
+
+// itemLinkKey is the address an item is linked by: its GitHub repository and
+// number (case ignored, as GitHub does), else its ID.
+func itemLinkKey(it worklist.WorkItem) string {
+	if it.GitHub.Repo != "" && it.GitHub.Number > 0 {
+		return worklist.RefIndexKey(worklist.GitHubItemID(it.GitHub.Repo, it.GitHub.Number))
+	}
+	return worklist.RefIndexKey(it.ID)
+}
+
+// sessionLinks is a work session's links: every item res read, on the radar or
+// off it (Resolution.OffRadar holds every stored item the radar leaves out).
+func sessionLinks(res worklist.Resolution) *threadLinks {
+	return newThreadLinks(nil, res.Items, res.Waiting, res.OffRadar)
 }
 
 // thread is the ID of the item r names, when the owner has one other than the
@@ -45,7 +71,7 @@ func (l *threadLinks) thread(r worklist.RefKey) (string, bool) {
 		return "", false
 	}
 	k := worklist.RefIndexKey(r.ID())
-	if k == l.self {
+	if l.self != "" && k == l.self {
 		return "", false
 	}
 	id, ok := l.items[k]

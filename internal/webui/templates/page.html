@@ -712,7 +712,8 @@
             {{range .}}
             {{if .Notice}}<div class="zz-notice" data-key="turn-{{.ID}}">{{.Content}}</div>
             {{else}}<div class="zz-msg zz-msg--{{.Role}}" data-key="turn-{{.ID}}">
-              {{if eq .Role "agent"}}{{markdown .Content}}{{else}}{{.Content}}{{end}}
+              {{/* A link to a GitHub item the owner has is followed by a link to its gofer thread (threadlinks.go). */}}
+              {{if eq .Role "agent"}}{{turnMarkdown $.Links .Content}}{{else}}{{turnText $.Links .Content}}{{end}}
               <div class="zz-msgfoot">{{if .Model}}<span class="zz-model">via {{.Model}}</span>{{end}}{{if and (eq .Role "user") (eq .Effort "max")}}<span class="zz-model" title="Asked at max reasoning effort">max effort</span>{{end}}</div>
             </div>{{end}}
             {{end}}

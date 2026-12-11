@@ -735,16 +735,21 @@ Wired on the web-tier side; they define what a runtime must respect:
   `data-reload-free` (the title search, whose query search.js restores); both stop
   once the page starts leaving, but not on a submit a form's script cancelled
   (`defaultPrevented`).
-- A thread's turns link to gofer (`internal/webui/threadlinks.go`): wherever a turn
-  links to a GitHub issue or pull request the owner has a work item for (any item
-  but an archive, hidden and retired included; never the thread's own), a small
-  "gofer thread" link to that item's thread follows it. Agent replies get it through
+- A conversation's turns link to gofer (`internal/webui/threadlinks.go`): wherever a
+  turn of an item's thread or a work session links to a GitHub issue or pull request
+  the owner has a work item for (any item but an archive, hidden and retired
+  included; never a thread's own item), a small "gofer thread" link to that item's
+  thread follows it. A work session's box and page build theirs from the
+  `Resolution` the handler already read (`sessionLinks`: `Items`, `Waiting` and
+  `OffRadar` are every stored item); the box's read by session ID lists the store,
+  and a failed read only leaves the turns unlinked. Agent replies get it through
   `markdown.ToSafeHTMLWith` and a `markdown.Companion` (after each Markdown link and
   URL autolink, never inside a link, image or code; `markdown.CompanionClass` is the
   only class the sanitizer keeps, and raw HTML is escaped, so no text can forge
   one); the owner's plain-text messages and posted comments through `turnText`
   (escaped text, URLs found by `worklist.ItemURLs`). Destinations are read by
-  `worklist.ItemLinkRef` and matched to items by `RefIndexKey` of the ID. The title
+  `worklist.ItemLinkRef` and matched to items by repository and number
+  (`itemLinkKey`, case ignored; an item on the radar wins a tie). The title
   names no item: bluemonday keeps a title only in plain words (no `#`).
 - The Discuss thread keeps its scroll position across its own reloads
   (`static/thread.js`): before a form on the page submits, and before a full reload,

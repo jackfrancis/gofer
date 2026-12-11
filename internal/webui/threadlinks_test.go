@@ -1,12 +1,15 @@
 package webui
 
 import (
+	"context"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackfrancis/gofer/internal/worklist"
+	"github.com/jackfrancis/gofer/internal/worksession"
 )
 
 // A turn's link to a GitHub item the owner has a work item for is followed by a link
@@ -69,5 +72,57 @@ func TestTurnRenderWithoutLinks(t *testing.T) {
 	}
 	if got := turnMarkdown(nil, "[x](https://github.com/o/r/pull/2)"); strings.Contains(string(got), "zz-thread-link") {
 		t.Errorf("turnMarkdown(nil) linked a thread: %s", got)
+	}
+}
+
+// A work session's turns link to the owner's items' threads too, wherever the box is
+// drawn: on the radar, in the box's own read, and on the session's page. A session
+// has no item of its own, so every item it links to gets one, its members included;
+// an item off the radar (hidden here) still does, and an unknown one does not.
+func TestWorkSessionLinksToItemsThreads(t *testing.T) {
+	s := newSessionHarness(t)
+	s.add(worklist.WorkItem{ID: "k-9", Type: worklist.TypeIssue, GitHub: worklist.GitHubRef{Repo: "kubernetes/kubernetes", Number: 9, Title: "Hidden", IssueID: 9, State: "open"},
+		Meta: worklist.Metadata{HiddenAt: s.now}})
+	key := s.key(url.Values{})
+	s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"Is https://github.com/kubernetes/test-infra/pull/38500 first?"}, "key": {key}}, s.h.SessionPost)
+	err := s.ws.Update(context.Background(), sessionOwner, key, func(ss *worksession.Session, found bool) (bool, error) {
+		if !found {
+			t.Fatal("the session was not stored")
+		}
+		ss.Thread = append(ss.Thread, worklist.Message{ID: "a1", Role: worklist.RoleAgent, ReplyTo: ss.Thread[0].ID, At: s.now,
+			Content: "Start with [the kubelet fix](https://github.com/Kubernetes/Kubernetes/pull/1200), then https://github.com/kubernetes/kubernetes/issues/9 and https://github.com/o/r/pull/1."})
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := func(id string) string {
+		return `<a class="zz-thread-link" href="/items/thread?id=` + url.QueryEscape(id) + `"`
+	}
+	wants := []string{
+		`Is https://github.com/kubernetes/test-infra/pull/38500 ` + link("ti-2"),
+		`the kubelet fix</a> ` + link("k-1"),
+		`issues/9</a> ` + link("k-9"),
+	}
+	for name, body := range map[string]string{
+		"radar":     s.do(http.MethodGet, "/", nil, s.h.Index).Body.String(),
+		"box":       s.do(http.MethodGet, "/sessions/panel", nil, s.h.SessionPanel).Body.String(),
+		"page":      s.do(http.MethodGet, "/sessions/view?id="+key, nil, s.h.SessionView).Body.String(),
+		"box by id": s.do(http.MethodGet, "/sessions/panel?id="+url.QueryEscape(key), nil, s.h.SessionPanel).Body.String(),
+	} {
+		i := strings.Index(body, "zz-session-chat")
+		if i < 0 {
+			t.Errorf("%s: no session conversation:\n%s", name, body)
+			continue
+		}
+		chat := body[i:]
+		for _, want := range wants {
+			if !strings.Contains(chat, want) {
+				t.Errorf("%s lacks %s:\n%s", name, want, chat)
+			}
+		}
+		if n := strings.Count(chat, `class="zz-thread-link"`); n != len(wants) {
+			t.Errorf("%s: %d thread links, want %d (none for an unknown item):\n%s", name, n, len(wants), chat)
+		}
 	}
 }
