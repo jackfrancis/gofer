@@ -443,11 +443,19 @@ afterwards. When upgrading an install made before this:
              -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name | sed "s|^|$kind |"
          done < policy-kinds.txt
        )
-       [ $? -eq 0 ] && echo "inventory complete" || echo "INVENTORY INCOMPLETE: a read failed (above); fix it before step 3"
+       inv_status=$?
+       if [ "$inv_status" -eq 0 ]; then
+         echo "inventory complete"
+       else
+         echo "INVENTORY INCOMPLETE: a read failed (above); fix it before step 3" >&2
+         (exit "$inv_status")
+       fi
        ```
 
-       Go on only after "inventory complete". (The check is on its own line: bash
-       ignores `set -e` inside a subshell that is tested with `&&` or `||`.)
+       Go on only after "inventory complete". The block's own status is the
+       inventory's, so a script can gate on it; `(exit ...)` sets it without closing
+       an interactive shell. (The status is read on its own line: bash ignores
+       `set -e` inside a subshell that is tested with `&&` or `||`.)
 
        Read each policy whole: a search for the old name finds only some of the
        policies that apply to it. A policy can select the old namespace by its name
