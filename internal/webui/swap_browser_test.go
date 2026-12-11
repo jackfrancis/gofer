@@ -778,6 +778,55 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the box was read again", T.q("[data-session-box]").textContent.indexOf("about the 14 items") >= 0);
 			T.expect("it keeps the chosen model and effort", pick("choice").value === "c|m2" && pick("effort").value === "max");`,
 	}, {
+		name:     "the chosen model and effort stay with an unsent work session message",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var pick = function (name) { return T.q('[data-session-box] form[data-session-form] select[name="' + name + '"]'); };
+			pick("choice").value = "c|m2"; pick("effort").value = "max";
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "zzz"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			T.q("[data-session-box] form[data-session-form]").requestSubmit();
+			await T.wait(1500);
+			T.expect("with no session to send it to, the text is held unsent", !pick("choice") && !!T.q("[data-session-unsent]"));
+			s.value = ""; s.dispatchEvent(new Event("input"));
+			await T.wait(1500);
+			var back = T.q("[data-session-box] textarea[name=content]");
+			T.expect("the text comes back into the composer", !!back && back.value === "keep me");
+			T.expect("with the model and effort chosen for it", pick("choice").value === "c|m2" && pick("effort").value === "max");`,
+	}, {
+		name:     "a search changed while a send reads the work session box again is followed",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			// Hold the box's next read open until released, as a slow network would (a
+			// pending fetch would stop the test's virtual clock; a held promise does not).
+			var hold = false, release = null, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (hold && String(u).indexOf("/sessions/panel") >= 0) {
+					hold = false;
+					return new Promise(function (r) { release = function () { r(orig(u, o)); }; });
+				}
+				return orig(u, o);
+			};
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "zzz"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			hold = true;
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // reads the box for "zzz", held
+			s.value = "PR 1"; s.dispatchEvent(new Event("input")); // while that read is out
+			await T.wait(5000); // every check the page has pending runs, and finds a read under way
+			T.expect("the send's read was held open", !!release);
+			release();
+			await T.wait(2500);
+			var now = T.q("[data-session-box] textarea[name=content]");
+			T.expect("the box is about the search the page shows", T.q("[data-session-box]").textContent.indexOf("about the 6 items") >= 0);
+			T.expect("with a composer holding the text", !!now && now.value === "keep me");
+			T.expect("nothing was sent", T.same());`,
+	}, {
 		name:   "a focused bulk button keeps its action",
 		before: browserPage{items: []worklist.WorkItem{unreviewed, pr("o/b", 90, "Threaded", 0.2)}},
 		after:  browserPage{items: []worklist.WorkItem{pr("o/b", 90, "Threaded", 0.2)}},

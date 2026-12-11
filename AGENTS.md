@@ -1950,8 +1950,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   a swap: the box is a `data-swap-keep` island, so the filters come from the radar's
   `[data-session-scope]` outside it) and while a reply is pending, never over typed
   text, and never loses it (text no composer can take is shown unsent; a new render
-  takes the text and the Model and Effort choices as they are when it lands, and only
-  the latest read's answer is used). Each item's own radar row (never its group,
+  takes the text and the Model and Effort choices as they are when it lands, holding
+  the choices with unsent text, and only the latest read's answer is used; a read
+  that lands reads again if the page moved on meanwhile). Each item's own radar row (never its group,
   which a swap updates around a held row) carries `data-member` (`worksession.Token`)
   and `data-member-title`, and every read and send names the
   rows shown (`shown`) and the account the page was rendered for (`account`): rows
@@ -1970,9 +1971,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   summaries and the read-only GitHub tools. Sessions write no item, score or
   research, and Reset Conversations leaves them. At most `MaxSessions` per owner: a
   first send's session is provisional until its dispatch is known not refused, then
-  confirmed, and the least recently active confirmed sessions go (`Store.Evict`,
-  `Evictable`, which never counts or drops a provisional one); a session with no turn
-  is removed (a refused first send leaves nothing). In `work_sessions` (migration 5) or in memory without `DATA_DIR`. The Work
+  confirmed (only while it still holds that send's turn: a deleted session started
+  again reuses its key), and the least recently active confirmed sessions go
+  (`Store.Evict`, `Evictable`, which never counts or drops a provisional one); a
+  session with no turn is removed (a refused first send leaves nothing). What a send
+  does after its dispatch runs detached from the request, bounded. A turn past the
+  window whose run ended is shown stalled only after the session is read again. In `work_sessions` (migration 5) or in memory without `DATA_DIR`. The Work
   Sessions page (`/sessions`, beside Reset Conversations) lists them;
   `/sessions/view` continues one, says when the radar shows other items for its
   filters, and offers Retry, to the model the turn was sent to (`Session.Choices`).

@@ -24,16 +24,41 @@ type sessionPipeline struct {
 	sessionModels []string // the model each was sent to
 	sessionErr    error
 	running       bool
+	duringSubmit  func() // runs while a dispatch is out, before it returns
+	duringProbe   func() // runs while a run's status is asked, before the answer
 }
 
 func (p *sessionPipeline) ConverseSession(_ context.Context, _, sessionID, turn, _, model string) error {
 	p.sessionTurns = append(p.sessionTurns, sessionID+"/"+turn)
 	p.sessionModels = append(p.sessionModels, model)
+	if p.duringSubmit != nil {
+		p.duringSubmit()
+	}
 	return p.sessionErr
 }
 
 func (p *sessionPipeline) SessionRunning(context.Context, string, string, string) bool {
+	if p.duringProbe != nil {
+		p.duringProbe()
+	}
 	return p.running
+}
+
+// ctxSessionStore is a session store that, like SQLite, refuses work on a done context.
+type ctxSessionStore struct{ *worksession.MemoryStore }
+
+func (c ctxSessionStore) Update(ctx context.Context, owner, id string, fn func(*worksession.Session, bool) (bool, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.MemoryStore.Update(ctx, owner, id, fn)
+}
+
+func (c ctxSessionStore) Evict(ctx context.Context, owner string, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.MemoryStore.Evict(ctx, owner, now)
 }
 
 const sessionOwner = "github:7"
@@ -465,5 +490,105 @@ func TestWorkSessionsOff(t *testing.T) {
 	}
 	if rec := s.do(http.MethodGet, "/sessions/panel", nil, s.h.SessionPanel); rec.Code != http.StatusNotFound {
 		t.Fatalf("the panel read answers 404, got %d", rec.Code)
+	}
+}
+
+// fillSessions stores n confirmed sessions, the oldest first, and returns the oldest's ID.
+func (s *sessionHarness) fillSessions(n int) string {
+	s.t.Helper()
+	for i := range n {
+		id := fmt.Sprintf("%032x", i+1)
+		at := s.now.Add(-time.Duration(n-i) * time.Minute)
+		if err := s.ws.Update(context.Background(), sessionOwner, id, func(cur *worksession.Session, _ bool) (bool, error) {
+			cur.UpdatedAt, cur.CreatedAt = at, at
+			return true, cur.AppendUser(worklist.Message{ID: "q", Content: "saved", At: at}, worksession.Choice{})
+		}); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	return fmt.Sprintf("%032x", 1)
+}
+
+// A late dispatch confirms only the session its own turn is in: when that session
+// was deleted and started again under the same filters (the same key) while the
+// dispatch was out, the replacement stays provisional, and nothing is evicted for it.
+// Its own refusal then leaves MaxSessions.
+func TestWorkSessionLateDispatchConfirmsOnlyItsTurn(t *testing.T) {
+	s := newSessionHarness(t)
+	ctx := context.Background()
+	oldest := s.fillSessions(worksession.MaxSessions)
+	key := s.key(url.Values{})
+	s.pipe.duringSubmit = func() {
+		s.pipe.duringSubmit = nil
+		// The owner deletes the new session, and another tab starts it again.
+		if err := s.ws.Delete(ctx, sessionOwner, key); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ws.Update(ctx, sessionOwner, key, func(cur *worksession.Session, _ bool) (bool, error) {
+			cur.Provisional, cur.CreatedAt, cur.UpdatedAt = true, s.now, s.now
+			return true, cur.AppendUser(worklist.Message{ID: "other-tab", Content: "again", At: s.now}, worksession.Choice{})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec := s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"first"}, "key": {key}}, s.h.SessionPost); rec.Code != http.StatusSeeOther {
+		t.Fatalf("post: %d", rec.Code)
+	}
+	got, found, _ := s.ws.Get(ctx, sessionOwner, key)
+	if !found || !got.Provisional {
+		t.Fatalf("the replacement is not confirmed by another send's dispatch, got %+v", got)
+	}
+	if _, found, _ := s.ws.Get(ctx, sessionOwner, oldest); !found {
+		t.Fatal("nothing is evicted for a session this send did not confirm")
+	}
+	// The replacement's own dispatch is refused: its turn goes, and so does it.
+	if err := s.ws.Update(ctx, sessionOwner, key, func(cur *worksession.Session, _ bool) (bool, error) {
+		return cur.DropTurn("other-tab"), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(s.sessions()); n != worksession.MaxSessions {
+		t.Fatalf("want %d saved sessions, got %d", worksession.MaxSessions, n)
+	}
+}
+
+// What follows a dispatch finishes after the browser has gone: a refused first send
+// whose request was canceled still takes its turn back, leaving no provisional
+// session.
+func TestWorkSessionRefusedAfterDisconnect(t *testing.T) {
+	s := newSessionHarness(t)
+	s.h.UseWorkSessions(ctxSessionStore{s.ws})
+	key := s.key(url.Values{})
+	reqCtx, cancel := context.WithCancel(context.Background())
+	s.pipe.sessionErr = fmt.Errorf("full: %w", ingest.ErrNotAccepted)
+	s.pipe.duringSubmit = cancel // the browser goes while the dispatch is out
+	form := url.Values{"content": {"hello"}, "key": {key}, "account": {sessionOwner}, "shown": s.lastShown}
+	req := httptest.NewRequest(http.MethodPost, "/sessions/message", strings.NewReader(form.Encode())).WithContext(reqCtx)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	s.h.SessionPost(httptest.NewRecorder(), req)
+	if _, found, _ := s.ws.Get(context.Background(), sessionOwner, key); found {
+		t.Fatal("the refused turn is taken back after the request was canceled")
+	}
+}
+
+// A reply that lands while gofer asks whether the run ended is shown, with no Retry:
+// the session is read again before a turn is called stalled.
+func TestWorkSessionReplyDuringProbe(t *testing.T) {
+	s := newSessionHarness(t)
+	ctx := context.Background()
+	key := s.key(url.Values{})
+	s.do(http.MethodPost, "/sessions/message", url.Values{"content": {"which first?"}, "key": {key}}, s.h.SessionPost)
+	_, turn, _ := strings.Cut(s.pipe.sessionTurns[0], "/")
+	s.h.now = func() time.Time { return s.now.Add(time.Hour) }
+	s.pipe.duringProbe = func() {
+		if err := s.ws.Update(ctx, sessionOwner, key, func(cur *worksession.Session, _ bool) (bool, error) {
+			return cur.ApplyReply(turn, worklist.Message{Content: "Start with test-infra.", At: s.now}, s.now), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	panel := s.do(http.MethodGet, "/sessions/panel", nil, s.h.SessionPanel).Body.String()
+	if !strings.Contains(panel, "Start with test-infra.") || strings.Contains(panel, `action="/sessions/retry"`) {
+		t.Fatalf("the answer that landed is shown, with no Retry:\n%s", panel)
 	}
 }

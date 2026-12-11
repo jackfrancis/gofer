@@ -96,3 +96,23 @@ func TestReadBriefs(t *testing.T) {
 		t.Fatal("nothing of the item now at the path is shown")
 	}
 }
+
+// A last word that asks nothing of anyone reads as the radar's "Nothing pending",
+// never as waiting on others: the model must not suggest chasing a reply nobody owes.
+func TestBriefNothingPending(t *testing.T) {
+	it := pr("a", 1, "Alpha")
+	it.Signals.AwaitingOthersSince = t0
+	it.Signals.LastWord = worklist.NewLastWord("comment:1", t0, false, nil, "LGTM, thanks!")
+	it.Signals.Turn = &worklist.TurnReading{LastWord: it.Signals.LastWord.Key(), Outcome: worklist.TurnNothingPending}
+	if w, ok := it.Waiting(); !ok || !w.NothingPending {
+		t.Fatalf("fixture: want nothing pending, got %+v %v", w, ok)
+	}
+	b := Brief(it, t0)
+	if !strings.Contains(b, "nothing pending") || strings.Contains(b, "waiting on") {
+		t.Fatalf("brief: %s", b)
+	}
+	it.Signals.Turn = nil
+	if b := Brief(it, t0); !strings.Contains(b, "waiting on") || strings.Contains(b, "nothing pending") {
+		t.Fatalf("an item waiting on someone says so: %s", b)
+	}
+}

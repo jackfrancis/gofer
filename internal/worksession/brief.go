@@ -279,11 +279,16 @@ func Brief(it worklist.WorkItem, now time.Time) string {
 		parts = append(parts, "on the radar because: "+oneLine(strings.Join(rs, ", ")))
 	}
 	if w, ok := it.Waiting(); ok {
-		who := "others"
-		if w.On != "" {
-			who = "@" + w.On
+		switch {
+		case w.NothingPending:
+			// The last word asks nothing of anyone, as the radar's "Nothing pending"
+			// says: not a reply anyone owes.
+			parts = append(parts, "nothing pending: the last word asks nothing of anyone")
+		case w.On != "":
+			parts = append(parts, "waiting on "+oneLine("@"+w.On))
+		default:
+			parts = append(parts, "waiting on others")
 		}
-		parts = append(parts, "waiting on "+oneLine(who))
 	}
 	if labels := it.Signals.Labels; len(labels) > 0 {
 		parts = append(parts, "labels: "+oneLine(strings.Join(labels, ", ")))

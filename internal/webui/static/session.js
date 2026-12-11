@@ -16,6 +16,7 @@
   var box, pollTimer, retryTimer, searchTimer;
   var reading = false;
   var seq = 0; // each box read's number: only the latest one's answer is put on screen
+  var heldPicks = null; // the composer's choices while a box without one holds its text
   var askedFor = null; // what the box on screen was read for (wanted())
   var behindFor = null; // the state for which a radar swap was last asked
 
@@ -167,13 +168,19 @@
   }
   // replace puts a new render of the box on screen, carrying over what the user did
   // in the old one as it is at this moment: the composer's text (or what an unsent
-  // block holds) and its Model and Effort choices.
+  // block holds) and its Model and Effort choices. Through a box with no composer
+  // the choices are held with the text, until a composer can take both back.
   function replace(html, focus) {
     var t = composer();
     var carry = (t && t.value) || unsentText();
-    var p = picks();
+    var p = t ? picks() : heldPicks || {};
     box.innerHTML = html;
-    putPicks(p);
+    if (composer()) {
+      putPicks(p);
+      heldPicks = null;
+    } else {
+      heldPicks = p;
+    }
     place(carry, focus);
   }
 
@@ -321,6 +328,9 @@
           askedFor = asked;
           behind(asked);
           schedule();
+          if (radarMode() && wanted() !== askedFor) {
+            read(); // the page moved on while this read was out (a search no read could start meanwhile)
+          }
         })
         .catch(function () {
           if (mine === seq) {

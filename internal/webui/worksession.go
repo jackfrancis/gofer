@@ -215,8 +215,8 @@ func (h *Handler) fillSession(ctx context.Context, user *session.User, store wor
 	if !found {
 		return
 	}
+	s, p.Pending, p.Stalled, p.StalledTurn = h.sessionPending(ctx, store, user.ID, s)
 	p.Session = &s
-	p.Pending, p.Stalled, p.StalledTurn = h.sessionPending(ctx, user.ID, s)
 	p.RetryChoice = h.turnChoice(s, p.StalledTurn).Value
 }
 
@@ -251,19 +251,33 @@ func (h *Handler) otherAccount(w http.ResponseWriter, user *session.User) {
 
 // sessionPending says whether the session's newest turn awaits an answer: pending
 // while it is younger than the thread's window (reviewStaleAfter) or a run is known to
-// be answering it, else stalled, with Retry offered.
-func (h *Handler) sessionPending(ctx context.Context, ownerID string, s worksession.Session) (pending, stalled bool, turn string) {
+// be answering it, else stalled, with Retry offered. A run found ended may have
+// answered while it was asked about, so before calling the turn stalled the session
+// is read again (store), and it returns the session as last read, which the caller
+// shows: never a Retry beside a thread that lacks the answer that landed.
+func (h *Handler) sessionPending(ctx context.Context, store worksession.Store, ownerID string, s worksession.Session) (cur worksession.Session, pending, stalled bool, turn string) {
 	m, ok := s.Unanswered()
 	if !ok {
-		return false, false, ""
+		return s, false, false, ""
 	}
 	if h.now().Sub(m.At) < reviewStaleAfter {
-		return true, false, ""
+		return s, true, false, ""
 	}
-	if _, d, ok := h.sessionsOn(); ok && d.SessionRunning(ctx, ownerID, s.ID, m.ID) {
-		return true, false, ""
+	if _, d, on := h.sessionsOn(); on && d.SessionRunning(ctx, ownerID, s.ID, m.ID) {
+		return s, true, false, ""
 	}
-	return false, true, m.ID
+	again, found, err := store.Get(ctx, ownerID, s.ID)
+	if err != nil || !found {
+		return s, false, true, m.ID
+	}
+	m2, ok := again.Unanswered()
+	switch {
+	case !ok:
+		return again, false, false, "" // answered meanwhile
+	case m2.ID != m.ID || h.now().Sub(m2.At) < reviewStaleAfter:
+		return again, true, false, "" // a newer turn, or one asked again since
+	}
+	return again, false, true, m2.ID
 }
 
 // SessionPanel handles GET /sessions/panel, the box's own read (static/session.js):
@@ -332,7 +346,8 @@ func (h *Handler) storedPanel(ctx context.Context, user *session.User, store wor
 	p := &sessionPanel{Mode: "page", State: "ready", Account: user.ID, Count: len(s.Items), Limit: worksession.MaxItems, ID: s.ID, Filters: s.Filters,
 		FiltersText: s.Filters.Text(), Members: s.Items, Session: &s}
 	p.Options, p.Effort = h.options, effortOffered(h.options)
-	p.Pending, p.Stalled, p.StalledTurn = h.sessionPending(ctx, user.ID, s)
+	s, p.Pending, p.Stalled, p.StalledTurn = h.sessionPending(ctx, store, user.ID, s)
+	p.Session = &s
 	p.RetryChoice = h.turnChoice(s, p.StalledTurn).Value
 	return p, true
 }
@@ -365,6 +380,10 @@ func parseSessionForm(w http.ResponseWriter, r *http.Request) bool {
 	}
 	return true
 }
+
+// sessionCleanupTimeout bounds what a send does after its dispatch (taking a refused
+// turn back, confirming the session, evicting), detached from the request.
+const sessionCleanupTimeout = 10 * time.Second
 
 // sessionURL is a session's own page.
 func sessionURL(id string) string { return "/sessions/view?id=" + url.QueryEscape(id) }
@@ -486,35 +505,51 @@ func (h *Handler) SessionPost(w http.ResponseWriter, r *http.Request) {
 			Failure: "This work session's conversation is full, so gofer did not send your message. Start a new session (change the filters) to keep going."})
 		return
 	}
-	if err := d.ConverseSession(r.Context(), user.ID, id, msg.ID, opt.Endpoint, opt.Model); errors.Is(err, ingest.ErrNotAccepted) {
+	err = d.ConverseSession(r.Context(), user.ID, id, msg.ID, opt.Endpoint, opt.Model)
+	// What follows the dispatch must finish whatever the browser does: a refused turn
+	// left stored would read as a question nothing answers (and keep a provisional
+	// session), so it runs detached from the request, bounded.
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), sessionCleanupTimeout)
+	defer cancel()
+	if errors.Is(err, ingest.ErrNotAccepted) {
 		// No run started: take the message back, so the conversation shows no question
 		// nothing will answer, and offer it to send again. A session this send created
 		// holds no turn then, and the store removes it; no other session was dropped
 		// for it (Evict runs only below).
-		if uerr := store.Update(r.Context(), user.ID, id, func(s *worksession.Session, exists bool) (bool, error) {
+		if uerr := store.Update(cctx, user.ID, id, func(s *worksession.Session, exists bool) (bool, error) {
 			return exists && s.DropTurn(msg.ID), nil
 		}); uerr != nil {
-			slog.WarnContext(r.Context(), "refused work session turn not removed", "user", user.ID, "session", id, "err", uerr)
+			slog.WarnContext(cctx, "refused work session turn not removed", "user", user.ID, "session", id, "err", uerr)
 		}
 		h.render(w, http.StatusServiceUnavailable, pageData{View: "error", User: user, Unsent: content, RetryURL: back,
 			Failure: "gofer could not start the assistant: the agent runtime refused the run, so nothing was sent. Try again in a moment."})
 		return
 	} else if err != nil {
-		slog.WarnContext(r.Context(), "work session turn dispatch uncertain", "user", user.ID, "session", id, "err", err)
+		slog.WarnContext(cctx, "work session turn dispatch uncertain", "user", user.ID, "session", id, "err", err)
 	}
 	// The run may have started: the session counts now, and the oldest confirmed
 	// sessions past the bound go. Another send's provisional session is neither
-	// counted nor dropped, so a send refused after this one never leaves fewer.
+	// counted nor dropped, so a send refused after this one never leaves fewer. Only
+	// the session this send's turn is in is confirmed: the key alone names the
+	// session, and a session deleted and started again under the same filters reuses
+	// it, so a late dispatch of the deleted one must not confirm (or evict for) its
+	// provisional replacement.
 	if fresh != nil {
-		if err := store.Update(r.Context(), user.ID, id, func(s *worksession.Session, exists bool) (bool, error) {
-			changed := exists && s.Provisional
+		ours := false
+		if err := store.Update(cctx, user.ID, id, func(s *worksession.Session, exists bool) (bool, error) {
+			if !exists || !s.HasTurn(msg.ID) {
+				return false, nil
+			}
+			ours = true
+			changed := s.Provisional
 			s.Provisional = false
 			return changed, nil
 		}); err != nil {
-			slog.WarnContext(r.Context(), "work session not confirmed", "user", user.ID, "session", id, "err", err)
-		}
-		if err := store.Evict(r.Context(), user.ID, h.now()); err != nil {
-			slog.WarnContext(r.Context(), "old work sessions not dropped", "user", user.ID, "err", err)
+			slog.WarnContext(cctx, "work session not confirmed", "user", user.ID, "session", id, "err", err)
+		} else if ours {
+			if err := store.Evict(cctx, user.ID, h.now()); err != nil {
+				slog.WarnContext(cctx, "old work sessions not dropped", "user", user.ID, "err", err)
+			}
 		}
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
@@ -551,7 +586,7 @@ func (h *Handler) SessionRetry(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
-	if _, stalled, stalledTurn := h.sessionPending(r.Context(), user.ID, s); stalled && stalledTurn == turn {
+	if s, _, stalled, stalledTurn := h.sessionPending(r.Context(), store, user.ID, s); stalled && stalledTurn == turn {
 		// The model the turn was sent to, unless the form picks one (the Retry form
 		// offers it first).
 		opt := h.turnChoice(s, turn)

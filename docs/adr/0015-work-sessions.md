@@ -45,7 +45,9 @@ about four because a refresh brought one in.
    answer is put on screen, and when the box must be read again before a send (the
    search, the filters or the rows moved on) the text stays in the composer, still
    editable, until a new one takes it; a new box without a composer (no items, too
-   many) shows it as unsent until one can. A search longer
+   many) shows it as unsent, holding the Model and Effort choices with it, until one
+   can. Whenever a read lands, the box is read again if what the page shows moved on
+   meanwhile, since a change made while a read is out cannot start one of its own. A search longer
    than `MaxSearchBytes` starts no session (it is refused, not cut, so the page and the
    server agree on what it matches), and the script reads the box again only when what
    the page shows changed, never because the server spelled the search differently.
@@ -81,7 +83,9 @@ about four because a refresh brought one in.
    rationale, why it is on the radar, waiting, labels, CI, the user's review) leaves out
    the item's research adjustment: research is derived from Discuss turns, and the read
    holds no thread to check them still visible (`ResearchReflectsVisibleThread`), so a
-   rationale from a turn the owner hid never reaches the model. A member whose ID is
+   rationale from a turn the owner hid never reaches the model. An item whose last word
+   asks nothing of anyone is described as nothing pending, as the radar labels it,
+   never as waiting on others. A member whose ID is
    gone or now holds another GitHub item is marked unavailable, and the model is told
    not to look it up: its address may name the other item. The run answers through
    `POST /agent/session/reply` (`Session.ApplyReply`: once per turn, dropped when the
@@ -95,7 +99,13 @@ about four because a refresh brought one in.
 7. **Sessions are kept per owner**, at most `MaxSessions` (200). A session a first
    send creates is provisional (`Session.Provisional`) until that send's dispatch is
    known not refused (accepted or unknown): then it is confirmed and the least recently
-   active confirmed sessions past the bound go (`Store.Evict`, `Evictable`). Eviction
+   active confirmed sessions past the bound go (`Store.Evict`, `Evictable`). Only a
+   session still holding that send's turn is confirmed, and only then does the send
+   evict: a session deleted and started again under the same filters has the same key,
+   so a late dispatch of the deleted one never confirms its replacement. Everything a
+   send does after its dispatch (taking a refused turn back, confirming, evicting) runs
+   detached from the request, bounded (`sessionCleanupTimeout`), so a browser that
+   leaves never strands a refused turn. Eviction
    neither counts nor drops a provisional session, so two first sends overlapping at the
    bound, one refused, still leave `MaxSessions`; one left provisional longer than any
    send takes (the web tier stopped mid-send) counts again. A session is stored only
@@ -119,7 +129,9 @@ about four because a refresh brought one in.
   (Retry).
 - A pending turn is judged as a Discuss turn is: pending for `reviewStaleAfter` or while
   the gate says its run is live (`Ingestor.SessionRunning`, asking the backend once),
-  else stalled. The gate keeps these records in memory.
+  else stalled. The gate keeps these records in memory. A run found ended may have
+  answered while it was asked about, so the session is read again before the turn is
+  shown as stalled, and the page shows that read.
 - A run the backend certainly refused takes the message back out of the session and
   offers it to send again; an unknown outcome keeps it, for Retry.
 - The search is matched on the server by the same rule as the browser's

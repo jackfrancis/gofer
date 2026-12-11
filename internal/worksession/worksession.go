@@ -313,6 +313,9 @@ func (s Session) turn(id string) int {
 	return -1
 }
 
+// HasTurn reports whether the thread holds the turn id.
+func (s Session) HasTurn(id string) bool { return s.turn(id) >= 0 }
+
 // Answered reports whether the user turn id has an answer: an agent turn replying
 // to it that is not a system notice.
 func (s Session) Answered(id string) bool {
