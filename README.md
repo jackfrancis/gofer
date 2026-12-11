@@ -404,27 +404,46 @@ afterwards. When upgrading an install made before this:
        kubectl --kubeconfig <file> get ns gofer-runtime -o jsonpath='{.metadata.labels.agents\.x-k8s\.io/runtime-egress}{"\n"}'
        ```
 
-    2. If that is `aei` and the class's `runtimeEgress` is `aei` (the default), the
-       next run creates the new namespace with the same owner, and there is nothing
-       to stage. Otherwise, create the new namespace now with the old owner (`aei`
-       or `admin`, from step 1) and the class's own `namespace` template (here
-       `{app}-runtime`), from an agent-execution-interface checkout, never by
-       applying over one:
+    2. List what the old namespace holds beyond AEI's own (the policies
+       `aei-default-deny-ingress` and `aei-runtime-egress`, the `default`
+       ServiceAccount, the `kube-root-ca.crt` ConfigMap): pull secrets, a
+       ServiceAccount the class names, its RBAC, your own policies. And find what
+       selects it by name elsewhere (a NetworkPolicy admitting gofer's runs, say):
+
+       ```sh
+       kubectl --kubeconfig <file> -n gofer-runtime get networkpolicy,serviceaccount,role,rolebinding,secret,configmap
+       kubectl --kubeconfig <file> get networkpolicy -A -o yaml | grep -n 'gofer-runtime'
+       ```
+
+    3. Stage the new namespace, unless all three hold: it does not exist yet, the
+       old owner and the class's `runtimeEgress` are both `aei` (the default), and
+       step 2 found nothing to carry over. Then the next run creates it with the
+       same owner, and there is nothing to stage. Otherwise, from an
+       agent-execution-interface checkout, with the old owner (`aei` or `admin`, from
+       step 1) and the class's own `namespace` template (here `{app}-runtime`):
 
        ```sh
        origin_uid="$(kubectl --kubeconfig <file> get ns gofer -o jsonpath='{.metadata.uid}')"
        ARGS=(-template '{app}-runtime' -namespace gofer -app gofer -origin-uid "$origin_uid" -runtime-egress <aei|admin>)
+       ```
+
+       If it exists already, whatever the owners, check its marks and egress owner
+       instead of overwriting them:
+
+       ```sh
+       kubectl --kubeconfig <file> get ns gofer-gofer-runtime-24wlkaumebqsz -o yaml | go -C providers run ./cmd/aei-runtime-namespace "${ARGS[@]}" -verify
+       ```
+
+       Otherwise create it, never by applying over one:
+
+       ```sh
        go -C providers run ./cmd/aei-runtime-namespace "${ARGS[@]}" -o yaml | kubectl --kubeconfig <file> create -f -
        ```
 
-       If it exists already, check its marks and egress owner instead of
-       overwriting them: `kubectl --kubeconfig <file> get ns
-       gofer-gofer-runtime-24wlkaumebqsz -o yaml | go -C providers run
-       ./cmd/aei-runtime-namespace "${ARGS[@]}" -verify`.
-    3. Recreate there anything added to `gofer-runtime` (egress policies, pull
-       secrets), and wherever something selects `gofer-runtime` by name (a
-       NetworkPolicy admitting gofer's runs, say), add the new name by its exact
-       name beside the old one. AEI's `make preflight` warns for the old namespace.
+    4. Recreate in it what step 2 found, before the first run there needs it, and
+       wherever something selects `gofer-runtime` by name, add the new name by its
+       exact name beside the old one. AEI's `make preflight` warns for the old
+       namespace.
 
     Once no run is left in `gofer-runtime`, check that it holds nothing else and
     delete it. AEI's README, "Upgrading from an AEI that named these

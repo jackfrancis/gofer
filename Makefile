@@ -404,6 +404,7 @@ aei-check:
 		GRANT_DEPLOY_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
 		GRANT_AUDIENCE="$(AGENT_AUDIENCE_NAME)" GRANT_SCOPES="$(AGENT_SCOPES)" \
 		GRANT_KUBECONFIG="$(if $(KUBECONFIG_GIVEN),$(abspath $(KUBECONFIG)))" GRANT_CONTEXT="$(KUBE_CONTEXT)" \
+		GRANT_KUBECTL_OVERRIDE="$(if $(filter-out file default undefined,$(origin KUBECTL)),1)" \
 		bash hack/aeicheck/grant.sh $(KUBECTL)
 
 # `deploy` does not create secrets: a real cluster's keys come from your secret manager,

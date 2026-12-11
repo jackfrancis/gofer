@@ -23,8 +23,13 @@
 # namespace the deploy targets), GRANT_APP (AEI_APP), GRANT_AUDIENCE (AGENT_AUDIENCE,
 # the AgentApp's audience), GRANT_SCOPES (the scopes gofer's runs request, space
 # separated), GRANT_KUBECONFIG (the absolute kubeconfig make was given, if any) and
-# GRANT_CONTEXT (the context it selects, if any), which pin the allow-tenant command
-# it prints to the cluster it read. Arguments: kubectl and its cluster-selection flags.
+# GRANT_CONTEXT (the context it selects, if any) and GRANT_KUBECTL_OVERRIDE (set when
+# make was given its own KUBECTL), which pin the allow-tenant command it prints to the
+# cluster it read. Arguments: kubectl and its cluster-selection flags.
+#
+# One target serves every read and the command printed: the context make selected,
+# or else the kubeconfig's current context, read once before anything else and then
+# passed to every read, so a context switch while the check runs cannot split them.
 #
 # A class being deleted is unavailable, as AEI resolves it: one named explicitly is
 # refused, and a terminating default is skipped.
@@ -70,6 +75,19 @@ fi
 
 errfile=$(mktemp)
 trap 'rm -f "$errfile"' EXIT
+
+# The target, pinned before the first read. Make's own kubectl already carries
+# --context when make selected one; otherwise the kubeconfig's current context is read
+# once and added. A KUBECTL given to make is used as given: its target is its own, so
+# no command is printed for it (below).
+context=""
+if [[ -z ${GRANT_KUBECTL_OVERRIDE:-} ]]; then
+    context=${GRANT_CONTEXT:-}
+    if [[ -z $context ]]; then
+        context=$("${kubectl[@]}" config current-context 2>/dev/null) || context=""
+        [[ -z $context ]] || kubectl+=(--context "$context")
+    fi
+fi
 
 # gofer dispatches runs only for "github:<numeric id>" subjects (ingest.GitHubSubject,
 # internal/auth); a subject prefix covers all of them when it is a prefix of this.
@@ -231,19 +249,16 @@ while IFS=$'\t' read -r c p; do
 done <<<"$problems"
 [[ -n $failed || -n $failed_tenant ]] || exit 0
 
-# The cluster this check read, as AEI's Makefile selects one: KUBECONFIG=<file> and
-# KUBE_CONTEXT=<context>, or KIND_CLUSTER=<name> for a kind context in the default
-# kubeconfig. AEI takes KUBECONFIG only from its command line (otherwise it assumes
-# kind), so a command without it could grant access on another cluster. Empty when
-# the cluster cannot be named that way: AEI's Makefile accepts only plain values.
+# The cluster this check read, for AEI's Makefile: always the absolute kubeconfig and
+# the pinned context, KUBECONFIG=<file> KUBE_CONTEXT=<context>, on the command line,
+# where they beat anything exported (AEI takes KUBECONFIG only from its command line,
+# and an exported KUBE_CONTEXT would otherwise choose the context, even beside
+# KIND_CLUSTER). Empty when the cluster cannot be named that way: a KUBECTL given to
+# make, no context, a list of kubeconfig files, or a value AEI's Makefile refuses.
 grant_target() {
-    local ctx=${GRANT_CONTEXT:-} kc=${GRANT_KUBECONFIG:-} plain='^[A-Za-z0-9._:@/+=,-]+$'
-    [[ -n $ctx ]] || ctx=$("${kubectl[@]}" config current-context 2>/dev/null) || ctx=""
+    local ctx=$context kc=${GRANT_KUBECONFIG:-} plain='^[A-Za-z0-9._:@/+=,-]+$'
+    [[ -z ${GRANT_KUBECTL_OVERRIDE:-} ]] || return 0
     [[ $ctx =~ $plain ]] || return 0
-    if [[ -z $kc && $ctx == kind-* ]]; then
-        printf 'KIND_CLUSTER=%s' "${ctx#kind-}"
-        return 0
-    fi
     if [[ -z $kc ]]; then
         kc=${KUBECONFIG:-$HOME/.kube/config}
         [[ $kc != *:* ]] || return 0 # a list of files: AEI takes one
@@ -266,9 +281,9 @@ for c in $failed_tenant; do
     else
         echo "       From an agent-execution-interface checkout, run make allow-tenant CLASS=$c" >&2
         echo "       TENANT_NS=$namespace TENANT_APP=$app, naming this cluster as AEI's Makefile does" >&2
-        echo "       (KUBECONFIG=<file> KUBE_CONTEXT=<context>, or KIND_CLUSTER=<name>): this check could" >&2
-        echo "       not name it that way (no current context, a list of kubeconfig files, or a name" >&2
-        echo "       with characters AEI's Makefile refuses)." >&2
+        echo "       (KUBECONFIG=<file> KUBE_CONTEXT=<context>): this check could not name it that way" >&2
+        echo "       (a KUBECTL given to make, no current context, a list of kubeconfig files, or a" >&2
+        echo "       name with characters AEI's Makefile refuses)." >&2
     fi
     echo "       (README, \"AEI class tenant\")." >&2
 done

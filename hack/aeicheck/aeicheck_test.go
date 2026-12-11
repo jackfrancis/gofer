@@ -62,7 +62,15 @@ case "$*" in
 	fi ;;
 *"get secret gofer-secrets"*) printf 'eA==' ;;
 *"get secret aei-signing"*) printf 'eA==' ;;
-*"config current-context"*) echo review-fake ;;
+*"config current-context"*)
+	# A scripted series of current contexts, one per read (a context switch while the
+	# check runs); review-fake once it runs out.
+	if [ -s "$MOCK_DIR/contexts" ]; then
+		head -n 1 "$MOCK_DIR/contexts"
+		tail -n +2 "$MOCK_DIR/contexts" > "$MOCK_DIR/contexts.next" && mv "$MOCK_DIR/contexts.next" "$MOCK_DIR/contexts"
+	else
+		echo review-fake
+	fi ;;
 *"get cronjob gofer-snapshot"*) exit 1 ;;
 *"get deployment gofer-model-gateway"*) ;; # not installed (--ignore-not-found: no output)
 esac
@@ -125,15 +133,17 @@ func runWith(t *testing.T, scenario string, files map[string]string, env []strin
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	// make's own kubectl (kubectl --context review-fake), so the checks see the target
+	// make selected.
 	cmd := exec.CommandContext(ctx, "make", append([]string{"--no-print-directory", "SHELL=/bin/sh",
-		"KUBE_NS=gofer", "KUBE_CONTEXT=review-fake", "KUBECTL=kubectl --context review-fake",
-		"ROLLOUT_TIMEOUT=1s"}, args...)...)
+		"KUBE_NS=gofer", "KUBE_CONTEXT=review-fake", "ROLLOUT_TIMEOUT=1s"}, args...)...)
 	cmd.Dir = filepath.Clean(filepath.Join(wd, "../.."))
 	// Keep only the tool search path: no Make overrides, shell hooks or deployment
-	// configuration from the caller.
+	// configuration from the caller. A fixed kubeconfig path (the fake never opens it)
+	// keeps the commands the checks print independent of the temporary directory.
 	cmd.Env = append([]string{
 		"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir, "LC_ALL=C",
-		"MOCK_DIR=" + dir, "MOCK_SCENARIO=" + scenario,
+		"KUBECONFIG=/fake/kubeconfig", "MOCK_DIR=" + dir, "MOCK_SCENARIO=" + scenario,
 	}, env...)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
@@ -512,9 +522,9 @@ func withTenants(class map[string]any, tenants ...tenant) map[string]any {
 // lacks.
 func TestAEICheckRequiresTheClassTenant(t *testing.T) {
 	gofer := tenant{"namespace": "gofer", "app": "gofer"}
-	// The harness selects context review-fake in the default kubeconfig ($HOME is the
-	// test's directory), so the command names both.
-	fix := []string{"- namespace: gofer", "app: gofer", "make allow-tenant KUBECONFIG=", "/.kube/config KUBE_CONTEXT=review-fake CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer",
+	// The harness selects context review-fake in the exported kubeconfig
+	// /fake/kubeconfig, so the command names both.
+	fix := []string{"- namespace: gofer", "app: gofer", "make allow-tenant KUBECONFIG=/fake/kubeconfig KUBE_CONTEXT=review-fake CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer",
 		`README, "AEI class tenant"`, "Nothing was applied"}
 	notListed := append([]string{"does not list gofer/gofer as a tenant"}, fix...)
 	for _, tc := range []struct {
@@ -596,30 +606,37 @@ func TestDeployAppliesNothingWithoutTheClassTenant(t *testing.T) {
 	}
 }
 
-// The allow-tenant command the check prints names the cluster it read, as AEI's
-// Makefile selects one: AEI takes KUBECONFIG only from its command line and otherwise
-// assumes kind, so a command without it could grant access on another cluster. When
-// the cluster cannot be named that way, it prints no command to copy.
+// The allow-tenant command the check prints names the cluster it read, for AEI's
+// Makefile: the absolute kubeconfig and the context, both on the command line, where
+// they beat anything exported (AEI takes KUBECONFIG only from its command line, and an
+// exported KUBE_CONTEXT would otherwise choose the context). When the cluster cannot be
+// named that way, it prints no command to copy.
 func TestAEICheckPinsTheTenantCommand(t *testing.T) {
 	files := map[string]string{"class-isolated.json": mustJSON(t, classJSON(t, "isolated", false, goferGrant()))}
 	env := []string{"MOCK_GRANTS=on", "MOCK_TENANTS=on"}
-	kc := filepath.Join(t.TempDir(), "prod.kubeconfig")
+	// Fixed paths (the fake never opens them), so the commands do not depend on where
+	// the test runs.
+	kc := "/fake/prod.kubeconfig"
 	for _, tc := range []struct {
 		name string
 		args []string
 		env  []string
 		want string
 	}{
-		{name: "kind", args: []string{"KUBE_CONTEXT=kind-gofer"}, want: "make allow-tenant KIND_CLUSTER=gofer CLASS=isolated"},
+		{name: "kind", args: []string{"KUBE_CONTEXT=kind-gofer"},
+			want: "make allow-tenant KUBECONFIG=/fake/kubeconfig KUBE_CONTEXT=kind-gofer CLASS=isolated"},
+		{name: "kind, with another context exported", args: []string{"KUBE_CONTEXT=kind-gofer"}, env: []string{"KUBE_CONTEXT=staging"},
+			want: "make allow-tenant KUBECONFIG=/fake/kubeconfig KUBE_CONTEXT=kind-gofer CLASS=isolated"},
+		{name: "the default kubeconfig", args: []string{"KUBE_CONTEXT=staging"}, env: []string{"KUBECONFIG=", "HOME=/fake/home"},
+			want: "make allow-tenant KUBECONFIG=/fake/home/.kube/config KUBE_CONTEXT=staging CLASS=isolated"},
 		{name: "a kubeconfig and context", args: []string{"KUBECONFIG=" + kc, "KUBE_CONTEXT=prod"},
 			want: "make allow-tenant KUBECONFIG=" + kc + " KUBE_CONTEXT=prod CLASS=isolated"},
 		{name: "a kubeconfig, its current context", args: []string{"KUBECONFIG=" + kc, "KUBE_CONTEXT="},
 			want: "make allow-tenant KUBECONFIG=" + kc + " KUBE_CONTEXT=review-fake CLASS=isolated"},
-		{name: "another context in an exported kubeconfig", args: []string{"KUBE_CONTEXT=staging"}, env: []string{"KUBECONFIG=" + kc},
-			want: "make allow-tenant KUBECONFIG=" + kc + " KUBE_CONTEXT=staging CLASS=isolated"},
 		{name: "a list of kubeconfigs", args: []string{"KUBE_CONTEXT=staging"}, env: []string{"KUBECONFIG=" + kc + ":" + kc}},
 		{name: "a context make cannot carry", args: []string{"KUBE_CONTEXT=prod admin"}},
 		{name: "a kubeconfig make cannot carry", args: []string{"KUBECONFIG=" + kc + ";x", "KUBE_CONTEXT=prod"}},
+		{name: "a KUBECTL given to make", args: []string{"KUBECTL=kubectl --context other"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := runWith(t, "ok", files, append(append([]string{}, env...), tc.env...), append(tc.args, "aei-check")...)
@@ -629,6 +646,32 @@ func TestAEICheckPinsTheTenantCommand(t *testing.T) {
 			}
 			checkOutput(t, r, false, []string{"naming this cluster as AEI's Makefile does", "not name it that way"}, []string{"make allow-tenant K"})
 		})
+	}
+}
+
+// With no context given, the check reads the kubeconfig's current context once,
+// before anything else, and uses it for every read and for the command it prints: a
+// context switch while it runs (the fake answers east, then west) cannot read the
+// class from one cluster and name another.
+func TestAEICheckPinsOneTarget(t *testing.T) {
+	files := map[string]string{
+		"class-isolated.json": mustJSON(t, classJSON(t, "isolated", false, goferGrant())),
+		"contexts":            "east\nwest\nwest\nwest\n",
+	}
+	kc := "/fake/kubeconfig" // fixed (the fake never opens it), wherever the test runs
+	r := runWith(t, "ok", files, []string{"MOCK_GRANTS=on", "MOCK_TENANTS=on"}, "KUBECONFIG="+kc, "KUBE_CONTEXT=", "aei-check")
+	checkOutput(t, r, false, []string{"make allow-tenant KUBECONFIG=" + kc + " KUBE_CONTEXT=east CLASS=isolated"}, []string{"west"})
+	read := false
+	for _, c := range r.calls {
+		if strings.Contains(c, "get agentproviderclasses.agents.x-k8s.io isolated") || strings.Contains(c, "get crd agentproviderclasses") {
+			read = true
+			if !strings.Contains(c, "--context east") {
+				t.Errorf("a class read did not use the pinned context: %q", c)
+			}
+		}
+	}
+	if !read {
+		t.Errorf("the class was never read:\n%s", strings.Join(r.calls, "\n"))
 	}
 }
 

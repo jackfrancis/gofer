@@ -471,10 +471,10 @@ the old one, as above) only when the old gofer serves the data you chose:
 
 - `curl -fsS https://<host>/healthz`.
 - Sign in. The radar shows the same items and conversations as before.
-- Refresh. A run starts in `gofer-gofer-runtime-24wlkaumebqsz` and the radar reloads
-  when it ends; `kubectl --kubeconfig $KC get ns gofer
-  gofer-gofer-runtime-24wlkaumebqsz --show-labels` shows Pod Security `restricted` on
-  both.
+- Refresh. A run starts in the runtime namespace recorded in step 3 and the radar
+  reloads when it ends; `kubectl --kubeconfig $KC get ns gofer $RUNTIME_NS
+  --show-labels` shows Pod Security `restricted` on both (on one an administrator
+  named, if its administrator labelled it).
 - Ask something in Discuss that makes the model check out a repository, so a run
   uses its scratch space.
 - Comment on something of your own, if commenting is on.
