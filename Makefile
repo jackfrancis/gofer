@@ -124,6 +124,44 @@ KUBE_NS ?= gofer
 # pointing at kind.
 KUBECONFIG_GIVEN := $(filter command line,$(origin KUBECONFIG))
 KUBE_CONTEXT ?= $(if $(KUBECONFIG_GIVEN),,kind-$(KIND_CLUSTER))
+# One context for the whole run. With none named (a KUBECONFIG alone, or KUBE_CONTEXT
+# given empty), the kubeconfig's current context is read once, here, and every kubectl
+# call and sub-make uses it: otherwise each command would follow the file's current
+# context as it is then, and a switch mid-deploy could check one cluster and write to
+# another. If it cannot be read, the run stops here, before any prerequisite runs. The
+# file's path (when read) and the context, whatever its source, are checked before they
+# reach a shell: letters, digits and . _ - : @ / + = , only, so kubectl gets the context
+# as one argument. A run of only local goals (they never reach a cluster; the default
+# goal is build) skips all of this, and never reads a kubeconfig.
+LOCAL_GOALS := build test browser-test vet tidy run runtime genkey clean engine kind-engine \
+	build-linux image image-runtime push-check push push-runtime model-gateway-test
+SELECTOR_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . _ - : @ / + = ,
+SELECTOR_STRIP = $(if $(2),$(call SELECTOR_STRIP,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
+SELECTOR_BAD = $(or $(filter-out 0 1,$(words $(1))),$(call SELECTOR_STRIP,$(1),$(SELECTOR_CHARS)))
+ifneq ($(filter-out $(LOCAL_GOALS),$(MAKECMDGOALS)),)
+ifeq ($(strip $(KUBE_CONTEXT)),)
+ifneq ($(KUBECONFIG_GIVEN),)
+ifneq ($(call SELECTOR_BAD,$(abspath $(KUBECONFIG))),)
+$(error KUBECONFIG must be a plain path (letters, digits and . _ - : @ / + = , only) to read its current context; move the file, or name the context with KUBE_CONTEXT=<context>. Nothing was run)
+endif
+endif
+PINNED_CONTEXT := $(shell kubectl $(if $(KUBECONFIG_GIVEN),--kubeconfig '$(abspath $(KUBECONFIG))') config current-context 2>/dev/null)
+ifeq ($(PINNED_CONTEXT),)
+$(error could not read the kubeconfig's current context, so this run has no fixed cluster: name it with KUBE_CONTEXT=<context>$(if $(KUBECONFIG_GIVEN), (and check KUBECONFIG names a readable kubeconfig)). Nothing was run)
+endif
+ifneq ($(call SELECTOR_BAD,$(PINNED_CONTEXT)),)
+$(error the kubeconfig's current context is not a plain name (letters, digits and . _ - : @ / + = , only), so kubectl would not get it as one argument; rename it (kubectl config rename-context) or name another with KUBE_CONTEXT=<context>. Nothing was run)
+endif
+override KUBE_CONTEXT := $(PINNED_CONTEXT)
+endif
+ifneq ($(call SELECTOR_BAD,$(KUBE_CONTEXT)),)
+$(error the kube context this run would use is not a plain name (letters, digits and . _ - : @ / + = , only), so kubectl would not get it as one argument; rename it in the kubeconfig (kubectl config rename-context) and pass the new name. Nothing was run)
+endif
+endif
+export KUBE_CONTEXT
+# Every sub-make gets the context on its own command line: one given empty to the outer
+# make (KUBE_CONTEXT=) stays in make's recursive flags and would beat the exported value.
+SUBMAKE_ARGS = KUBE_CONTEXT="$(KUBE_CONTEXT)"
 KUBECTL = kubectl $(if $(KUBECONFIG_GIVEN),--kubeconfig "$(abspath $(KUBECONFIG))") $(if $(KUBE_CONTEXT),--context $(KUBE_CONTEXT))
 KIND_CONFIG ?= deploy/kind/cluster.yaml
 # The AgentProviderClass gofer's runs dispatch to — a well-known, admin-published name
@@ -283,7 +321,7 @@ push: push-check image image-runtime  ## build + push the web and runtime images
 # not CONTAINER_ENGINE: the image has to be in the store kind loads from, and an
 # archive from Apple's CLI is not a format kind is known to import.
 kind-load: kind-engine
-	@$(MAKE) --no-print-directory image CONTAINER_ENGINE=$(KIND_ENGINE)
+	@$(MAKE) $(SUBMAKE_ARGS) --no-print-directory image CONTAINER_ENGINE=$(KIND_ENGINE)
 	$(KIND_ENGINE) save $(IMAGE) -o gofer-image.tar
 	kind load image-archive gofer-image.tar --name $(KIND_CLUSTER)
 	rm -f gofer-image.tar
@@ -291,7 +329,7 @@ kind-load: kind-engine
 # Load the runtime image into kind so a per-run launcher resolves it without a
 # registry pull.
 kind-load-runtime: kind-engine
-	@$(MAKE) --no-print-directory image-runtime CONTAINER_ENGINE=$(KIND_ENGINE)
+	@$(MAKE) $(SUBMAKE_ARGS) --no-print-directory image-runtime CONTAINER_ENGINE=$(KIND_ENGINE)
 	$(KIND_ENGINE) save $(RUNTIME_IMAGE) -o gofer-runtime-image.tar
 	kind load image-archive gofer-runtime-image.tar --name $(KIND_CLUSTER)
 	rm -f gofer-runtime-image.tar
@@ -303,6 +341,7 @@ kind-load-runtime: kind-engine
 # pushed digest automatically. This target is the manual build+push half.
 # Part of the kind loop (the registry is the kind-side one), so it uses KIND_ENGINE.
 push-runtime: kind-engine  ## build + push the runtime image to SUBSTRATE_REGISTRY (for durable)
+	@# Registry only, like push: no kube context reaches the build.
 	@$(MAKE) --no-print-directory image-runtime CONTAINER_ENGINE=$(KIND_ENGINE)
 	$(KIND_ENGINE) tag $(RUNTIME_IMAGE) $(RUNTIME_REGISTRY_IMAGE)
 	$(KIND_ENGINE) push $(RUNTIME_PUSH_FLAGS) $(RUNTIME_REGISTRY_IMAGE)
@@ -369,13 +408,15 @@ deploy-target:
 		exit 1; }
 	@[ -z "$(KUBECONFIG_GIVEN)" ] || [ -f "$(abspath $(KUBECONFIG))" ] || { \
 		echo "ERROR: kubeconfig not found: $(abspath $(KUBECONFIG))"; exit 1; }
-	@echo "cluster: context '$$($(KUBECTL) config current-context 2>/dev/null)' at $$($(KUBECTL) config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
+	@# The pinned context: `kubectl config current-context` ignores --context and would
+	@# name the file's current context instead.
+	@echo "cluster: context '$(KUBE_CONTEXT)' at $$($(KUBECTL) config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
 
 # The TCP port gofer dials for dispatch: the one in the base gofer-config's
 # AEI_DISPATCH_ENDPOINT, which no deploy step overrides.
 AEI_DISPATCH_PORT := $(shell sed -n 's|^ *AEI_DISPATCH_ENDPOINT: *"[a-z]*://[^/:"]*:\([0-9][0-9]*\).*|\1|p' deploy/k8s/base/configmap.yaml)
 
-# What gofer's runs ask AEI to mint, for the identity-grant check (hack/aeicheck/grant.sh):
+# What gofer's runs ask AEI to mint, for the provider-class check (hack/aeicheck/grant.sh):
 # the AgentApp gofer dispatches as and the audience its credentials carry (both from the
 # base gofer-config), and the scopes in the AgentApp's maxScopes, which every run asks for.
 AEI_APP_NAME := $(shell sed -n 's|^ *AEI_APP: *"\([^"]*\)".*|\1|p' deploy/k8s/base/configmap.yaml)
@@ -395,12 +436,16 @@ aei-check:
 	@# for the aei-dispatch audience. An AEI from before that listener has neither. This
 	@# reads the aei-controller Service in aei-system (README, "Deploy permissions").
 	@AEI_DISPATCH_PORT="$(AEI_DISPATCH_PORT)" bash hack/aeicheck/dispatch.sh $(KUBECTL)
-	@# From agent-execution-interface PR #32 on, AEI mints gofer's run credentials only
-	@# under an administrator's identity grant on the provider class; without one every
-	@# run is refused. This reads the class and its CRD (README, "Deploy permissions").
+	@# From agent-execution-interface PR #41 on, the provider class refuses every
+	@# namespace/app its spec.tenants does not list; from PR #32 on, AEI mints gofer's
+	@# run credentials only under an administrator's identity grant on the class.
+	@# Without either every run is refused. This reads the class and its CRD (README,
+	@# "AEI class tenant", "AEI identity grant", "Deploy permissions").
 	@GRANT_CLASS="$(AGENT_PROVIDER_CLASS)" GRANT_NAMESPACE="$(AGENTAPP_NS)" GRANT_POD_NAMESPACE="$(STATEFULSET_NS)" \
 		GRANT_DEPLOY_NAMESPACE="$(KUBE_NS)" GRANT_APP="$(AEI_APP_NAME)" \
 		GRANT_AUDIENCE="$(AGENT_AUDIENCE_NAME)" GRANT_SCOPES="$(AGENT_SCOPES)" \
+		GRANT_KUBECONFIG="$(if $(KUBECONFIG_GIVEN),$(abspath $(KUBECONFIG)))" GRANT_CONTEXT="$(KUBE_CONTEXT)" \
+		GRANT_KUBECTL_OVERRIDE="$(if $(filter-out file default undefined,$(origin KUBECTL)),1)" \
 		bash hack/aeicheck/grant.sh $(KUBECTL)
 
 # `deploy` does not create secrets: a real cluster's keys come from your secret manager,
@@ -418,7 +463,7 @@ secrets-check:
 # until every check has passed, also under `make -j`, where sibling prerequisites run
 # at the same time.
 deploy: deploy-target aei-check secrets-check
-	@$(MAKE) --no-print-directory deploy-apply
+	@$(MAKE) $(SUBMAKE_ARGS) --no-print-directory deploy-apply
 
 # The gofer namespace, applied from the base manifest so it keeps its Pod Security
 # labels: a client-side apply of a bare `kubectl create namespace` would remove labels
@@ -505,8 +550,8 @@ deploy-apply:
 	IMAGE="$(IMAGE)" $(MODEL_GATEWAY_SH) apply-base $(KUBECTL)
 	@[ -z "$(BASE_URL)" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc --arg v "$(BASE_URL)" '{data:{BASE_URL:$$v}}')"
 	@[ -z "$(ALLOWED_GITHUB_LOGINS)" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc --arg v "$(ALLOWED_GITHUB_LOGINS)" '{data:{ALLOWED_GITHUB_LOGINS:$$v}}')"
-	@[ "$(PUBLIC_SERVICE)" != true ] || $(MAKE) --no-print-directory deploy-public
-	@[ -z "$(TLS_HOST)" ] || $(MAKE) --no-print-directory deploy-tls
+	@[ "$(PUBLIC_SERVICE)" != true ] || $(MAKE) $(SUBMAKE_ARGS) --no-print-directory deploy-public
+	@[ -z "$(TLS_HOST)" ] || $(MAKE) $(SUBMAKE_ARGS) --no-print-directory deploy-tls
 	@# With the model gateway installed, confirm gofer-config routes every connection
 	@# through it before gofer restarts (a deploy never writes a key).
 	@$(MODEL_GATEWAY_SH) sync $(KUBECTL)
@@ -636,13 +681,22 @@ deploy-tls:
 tls-status:
 	@$(KUBECTL) -n $(KUBE_NS) get certificate,certificaterequest,order,challenge 2>&1
 
+# Under dev-up, the image loads wait for aei-check (and aei-check for the cluster):
+# loading replaces the live :dev tags, so an existing AgentApp on a class that still
+# admits it would start the new runtime even though dev-up then fails. Order-only
+# prerequisites hold under make -j too; `make kind-load` alone is unchanged.
+ifneq ($(filter dev-up,$(MAKECMDGOALS)),)
+kind-load kind-load-runtime: | aei-check
+aei-check: | cluster-up
+endif
+
 dev-up: DATA_RECLAIM_POLICY = Delete
 dev-up: cluster-up kind-load kind-load-runtime aei-check
 	@# Sub-makes, one per line, as in deploy: nothing writes to the cluster (the Secret,
 	@# then the apply) until aei-check has passed, also under make -j. A target-specific
 	@# variable does not reach a sub-make, so pass the reclaim policy on.
-	@$(MAKE) --no-print-directory dev-secrets
-	@$(MAKE) --no-print-directory deploy-apply DATA_RECLAIM_POLICY=$(DATA_RECLAIM_POLICY)
+	@$(MAKE) $(SUBMAKE_ARGS) --no-print-directory dev-secrets
+	@$(MAKE) $(SUBMAKE_ARGS) --no-print-directory deploy-apply DATA_RECLAIM_POLICY=$(DATA_RECLAIM_POLICY)
 	@# Durable pulls actor images from a registry BY DIGEST (a tag invalidates ate's golden
 	@# snapshot; kind-loaded images are not registry-pullable). So for the durable class,
 	@# push the runtime to the substrate registry and pin the AgentApp image to the pushed

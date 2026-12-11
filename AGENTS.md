@@ -39,7 +39,7 @@ cmd/server/          web tier entrypoint (HTTP, UI); selects the backend
 cmd/runtime/         agent runtime entrypoint (one-line shim over internal/runtime/aei)
 cmd/snapshot/        takes and prunes data-volume snapshots (the backup CronJob runs it from the web image)
 hack/restore/       guarded restore script + fake-kubectl regression tests (make restore)
-hack/aeicheck/      the deploy-time AEI checks (dispatch listener, identity grant) + fake-kubectl tests (make aei-check)
+hack/aeicheck/      the deploy-time AEI checks (dispatch listener, class tenant, identity grant) + fake-kubectl tests (make aei-check)
 internal/runtime/    the backend contract (doc.go)
 internal/runtime/aei/  the AEI backend: dispatcher (aei.go) + workload entrypoint (workload.go)
 internal/config/     env configuration
@@ -98,7 +98,8 @@ AEI itself (the aei-controller in `aei-system`, the `agents.x-k8s.io` CRDs, the 
 authority, and an `AgentProviderClass`) is installed from the AEI repository, not by
 gofer. gofer's `AgentApp` (`deploy/k8s/overlays/dev/agentapp.yaml`) names a provider
 class by capability; the default is `isolated` (agent-sandbox pods under gVisor, run in
-the `gofer-runtime` namespace), and `k8s-job` is the lighter alternative.
+the namespace AEI derives for gofer, `gofer-gofer-runtime-<hash>`), and `k8s-job` is the
+lighter alternative.
 
 ## The domain (100% gofer's own, unaffected by the runtime)
 
@@ -332,11 +333,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   namespace, and `AEI_APP`); with `AGENT_REQUIRE_ORIGIN=true` a token with no origin
   is refused too. `internal/server`'s `TestAgentPlaneRefusesForeignRunCredentials`
   holds every `/agent/*` route to it: add a new agent route to its list. On AEI's
-  side, an administrator's identity grant on the provider class for gofer's
-  namespace and app must cover what every run asks for (audience `gofer-agent`,
-  scopes `signals:read`/`metadata:write`, subjects under `github:`), or AEI refuses
-  every run; `make aei-check` (`hack/aeicheck/grant.sh`) checks it before deploying
-  (README, "AEI identity grant"): every class AEI could use (the cluster default,
+  side, the provider class must list gofer's namespace and app in `spec.tenants`
+  (namespace and app each gofer's or `"*"`; an entry with no app does not cover
+  gofer), and an administrator's identity grant on it for gofer's namespace and app
+  must cover what every run asks for (audience `gofer-agent`, scopes
+  `signals:read`/`metadata:write`, subjects under `github:`), or AEI refuses every
+  run. gofer only checks both, never writes them; `make aei-check`
+  (`hack/aeicheck/grant.sh`) checks them before deploying (README, "AEI class
+  tenant", "AEI identity grant"), each only where the CRD has its field: every class AEI could use (the cluster default,
   as AEI resolves it, when `AGENT_PROVIDER_CLASS` is empty), for the namespace the
   manifests deploy to (a different `KUBE_NS` is refused), judged as JSON with jq
   (whole strings, as AEI compares them; the default class from the list alone),
@@ -399,14 +403,14 @@ Wired on the web-tier side; they define what a runtime must respect:
   which runs without `--create-namespace`, in `install-ingress`, and alone as
   `make ingress-pod-security`); never apply a Namespace manifest, which would drop
   an administrator's labels and annotations. The runtime's pods are AEI's
-  (`<app>-runtime`); AEI labels that namespace `restricted`, and hands its egress to
-  AEI (`agents.x-k8s.io/runtime-egress=aei`, which AEI's metadata-blocking egress
-  policy needs, unless the class's `runtimeEgress` is `admin`), only when it creates
-  it (agent-execution-interface#35); a literal namespace named in the class gets no
-  AEI policy at all. So an existing `gofer-runtime` needs a one-time Pod Security
-  label, and its egress is the administrator's choice; never add the egress label
-  unconditionally, and never call an IPv4 check alone a complete metadata check
-  (README, "Pod Security"). Their size and scratch space come from AEI's class (README, AKS
+  (`gofer-gofer-runtime-<hash>` under an `{app}-runtime` class, from
+  agent-execution-interface#37 on; `gofer-runtime` before, which AEI no longer
+  reuses); AEI creates it labelled `restricted`, owned by gofer's app, with its
+  egress AEI's (`agents.x-k8s.io/runtime-egress=aei`, which AEI's metadata-blocking
+  egress policy needs, unless the class's `runtimeEgress` is `admin`). A literal
+  namespace named in the class gets no AEI policy at all: its Pod Security label and
+  egress are the administrator's; never add the egress label unconditionally, and
+  never call an IPv4 check alone a complete metadata check (README, "Pod Security"). Their size and scratch space come from AEI's class (README, AKS
   example).
 - gofer imports no client-go and no provider. The runtime socket is the
   `ingest.Dispatcher` interface; `cmd/server` wires `aei.Dispatcher`, and
