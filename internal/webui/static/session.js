@@ -15,7 +15,10 @@
 // Work Sessions and stops polling; only a failed read is tried again.
 (function () {
   "use strict";
-  var box, pollTimer, retryTimer, searchTimer;
+  // retryTimer is the backoff's (retryLater), and only a read that takes over cancels
+  // it; typingTimer is an ordinary read waiting for the composer to empty, which
+  // never cancels a retry (a Send's read must be tried again whatever the search does).
+  var box, pollTimer, retryTimer, typingTimer, searchTimer;
   var failures = 0; // box reads failed in a row (a 5xx, or no answer): the backoff's step
   var reading = false;
   var seq = 0; // each box read's number: only the latest one's answer is put on screen
@@ -233,6 +236,7 @@
     gone = true;
     clearTimeout(pollTimer);
     clearTimeout(retryTimer);
+    clearTimeout(typingTimer);
     var mode = radarMode() ? "radar" : "page";
     var t = composer();
     var carry = (t && t.value) || unsentText();
@@ -279,14 +283,16 @@
       return;
     }
     if (typing()) {
-      // The user is writing: keep the box, and try again shortly.
-      clearTimeout(retryTimer);
-      retryTimer = setTimeout(read, 2000);
+      // The user is writing: keep the box, and try again shortly. A retry the
+      // backoff holds (a Send's read, which carries the text) stays scheduled.
+      clearTimeout(typingTimer);
+      typingTimer = setTimeout(read, 2000);
       return;
     }
     var asked = radarMode() ? wanted() : null;
     var mine = ++seq;
     reading = true;
+    clearTimeout(retryTimer); // this read takes over from any retry
     fetchPanel(url)
       .then(function (html) {
         if (mine !== seq) {
@@ -304,8 +310,8 @@
         failures = 0;
         if (typing()) {
           if (radarMode() && wanted() !== askedFor) {
-            clearTimeout(retryTimer);
-            retryTimer = setTimeout(read, 2000); // the answer was set aside for the text typed meanwhile
+            clearTimeout(typingTimer);
+            typingTimer = setTimeout(read, 2000); // the answer was set aside for the text typed meanwhile
           }
           schedule();
           return;
@@ -331,14 +337,17 @@
   // message go when the box was read for something else: unlike read it does not wait
   // for the composer to be empty, since the text typed is carried into the new box
   // (replace), as it is when the answer lands. A failed one is tried again the same
-  // way, text and all.
-  function carryRead() {
+  // way, text and all. focus (Send's own read) puts the caret in the new composer; a
+  // retry or a follow-up read, which the user did not just ask for, leaves focus where
+  // it is.
+  function carryRead(focus) {
     if (gone) {
       return;
     }
     var asked = wanted();
     var mine = ++seq;
     reading = true;
+    clearTimeout(retryTimer); // this read takes over from any retry
     fetchPanel(readURL())
       .then(function (html) {
         if (mine !== seq) {
@@ -354,12 +363,12 @@
           return;
         }
         failures = 0;
-        replace(html, true);
+        replace(html, focus === true);
         askedFor = asked;
         behind(asked);
         schedule();
         if (radarMode() && wanted() !== askedFor) {
-          carryRead(); // the page moved on while this read was out (a search no read could start meanwhile)
+          carryRead(false); // the page moved on while this read was out (a search no read could start meanwhile)
         }
       })
       .catch(function () {
@@ -425,7 +434,7 @@
       // composer, still editable, and is carried into the new box as it is when the
       // answer lands (replace), never as it was when it was asked for.
       e.preventDefault();
-      carryRead();
+      carryRead(true);
     });
     // The server rendered the box for the radar's rows with no search. After
     // search.js has put back the search kept for the tab (its DOMContentLoaded

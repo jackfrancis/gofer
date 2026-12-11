@@ -1985,7 +1985,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   back; on the radar, work sessions turned off: no Send left), keeping typed text; a
   failed store read is never a missing session (503, or the radar's box `unread`,
   polling), and a failed box read is tried again, pending or not, with backoff (the
-  reply poll paused meanwhile; a Send's read retried as itself, the draft carried). In `work_sessions` (migration 5) or in memory without `DATA_DIR`. The Work
+  reply poll paused meanwhile; a Send's read retried as itself, the draft carried,
+  cancelled only by a newer read that starts, never by a read waiting on typing). In `work_sessions` (migration 5) or in memory without `DATA_DIR`. The Work
   Sessions page (`/sessions`, beside Reset Conversations) lists them;
   `/sessions/view` continues one, says when the radar shows other items for its
   filters, and offers Retry, to the model the turn was sent to (`Session.Choices`).

@@ -919,6 +919,55 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("with the draft still in the composer", !!now && now.value === "keep me");
 			T.expect("nothing was sent", T.same());`,
 	}, {
+		name:     "a search update right after Send keeps Send's retry of the work session box",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var about = function (n) { return T.q("[data-session-box]").textContent.indexOf("about the " + n + " items") >= 0; };
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0 && ++reads === 1) {
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(100); // Send before the search's own (debounced) read
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // fails once
+			await T.wait(6000);
+			var now = T.q("[data-session-box] textarea[name=content]");
+			T.expect("Send's read was tried again", reads >= 2);
+			T.expect("the box is about the search the page shows", about(6));
+			T.expect("with the draft still in the composer", !!now && now.value === "keep me");
+			T.expect("nothing was sent", T.same());`,
+	}, {
+		name:     "a newer read of the work session box cancels the retry of an older one",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0 && ++reads === 1) {
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000);
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // fails: a retry in 2s
+			await T.wait(200);
+			T.q("[data-session-box] form[data-session-form]").requestSubmit(); // read again at once: it answers
+			await T.wait(300);
+			s.focus(); // the user goes back to the search
+			await T.wait(5000);
+			T.expect("no third read: the newer read took over from the retry (" + reads + " reads)", reads === 2);
+			T.expect("focus stays in the search", document.activeElement === s);
+			T.expect("nothing was sent", T.same());`,
+	}, {
 		name:     "failed reads of a pending work session back off without the reply poll",
 		sessions: true,
 		before:   browserPage{items: many("gen1")},
