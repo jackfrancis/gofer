@@ -753,8 +753,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   link, so a link inside another URL, such as a search for it, names nothing: a URL
   runs from its `scheme://` to any Unicode space or non-ASCII punctuation
   (`proseStop`, a fragment's non-ASCII letters kept) or to the next URL a separator
-  sets apart (`setsURLApart`, never a scheme inside its own query), less trailing
-  punctuation and brackets; spans never overlap, held by `FuzzItemURLs`; the host's
+  sets apart (`setsURLApart`, never a scheme inside its own query), less what
+  trails it as prose (`trimURLEnd`: punctuation, brackets it does not balance
+  itself, an emphasis marker closing one just before it); spans never overlap, held by `FuzzItemURLs`; the host's
   case is matched in ASCII only). Destinations (a Markdown
   link's as goldmark renders its href, escapes resolved) are read by
   `worklist.ItemLinkRef`, the host as Add Work reads it (any case, `www.` allowed),

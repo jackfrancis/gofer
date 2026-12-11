@@ -134,6 +134,8 @@ func TestTurnTextLinkFollowsItsWholeURL(t *testing.T) {
 	link := ` <a class="zz-thread-link" href="/items/thread?id=` + url.QueryEscape("github:o/r#1") + `"`
 	for _, tc := range []struct{ src, want string }{
 		{"https://github.com/search?q=https://github.com/o/r/pull/1&type=code", "https://github.com/search?q=https://github.com/o/r/pull/1&amp;type=code"},
+		{"(see https://github.com/o/r/issues/1#:~:text=run())", "(see https://github.com/o/r/issues/1#:~:text=run()" + link},
+		{"**https://github.com/o/r/pull/1**", "**https://github.com/o/r/pull/1" + link},
 		{"https://github.com/o/r/pull/1.patch", "https://github.com/o/r/pull/1.patch" + link},
 		{"https://github.com/o/r/pull/1/files,https://github.com/o/r/actions/runs/123", "https://github.com/o/r/pull/1/files" + link},
 		{"https://github.com/o/r/issues/1#résumé done", "https://github.com/o/r/issues/1#résumé" + link},
@@ -143,8 +145,8 @@ func TestTurnTextLinkFollowsItsWholeURL(t *testing.T) {
 		{"[https://github.com/o/r/pull/1/files](https://github.com/o/r/pull/1/files)", "[https://github.com/o/r/pull/1/files" + link + ` title="Open this item&#39;s thread in gofer">gofer thread</a>](https://github.com/o/r/pull/1/files` + link},
 	} {
 		got := string(turnText(l, tc.src))
-		if !strings.HasPrefix(got, tc.want) {
-			t.Errorf("turnText(%q) = %s\nwant it to start %s", tc.src, got, tc.want)
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("turnText(%q) = %s\nwant it to contain %s", tc.src, got, tc.want)
 		}
 		if n := strings.Count(got, "zz-thread-link"); n != strings.Count(tc.want, "zz-thread-link") {
 			t.Errorf("turnText(%q): %d links, want %d: %s", tc.src, n, strings.Count(tc.want, "zz-thread-link"), got)

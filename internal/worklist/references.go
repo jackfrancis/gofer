@@ -807,7 +807,9 @@ type ItemURL struct {
 //   - the next URL, when a separator sets it apart (setsURLApart: a comma, bracket,
 //     quote, …); one after URL text ("?ref=https://…") is part of this one;
 //
-// less trailing punctuation and brackets (the "](" of a pasted Markdown link). A
+// less what trails it as prose (trimURLEnd: punctuation, unbalanced brackets such
+// as the "](" of a pasted Markdown link, an emphasis marker closing one opened
+// before it). A
 // pull request's .patch or .diff is part of its URL; a URL whose number runs on
 // ("…/pull/12x", "…/pull/1.patches") names no item.
 func ItemURLs(text string) []ItemURL {
@@ -837,14 +839,63 @@ func ItemURLs(text string) []ItemURL {
 		for i < len(schemes) && schemes[i][0] < end {
 			i++
 		}
-		for end > body && strings.IndexByte(".,;:!?'()[]", text[end-1]) >= 0 {
-			end--
-		}
+		end = trimURLEnd(text, start, body, end)
 		if r, ok := ItemLinkRef(text[start:end]); ok {
 			out = append(out, ItemURL{Start: start, End: end, Ref: r})
 		}
 	}
 	return out
+}
+
+// trimURLEnd is where the URL text[start:end] (its "scheme://" ending at body) ends
+// once what trails it as prose is dropped, over and over:
+//
+//   - sentence punctuation (".,;:!?'"), and an opening bracket;
+//   - a closing ")" or "]" the URL does not open itself, so a pair it holds stays
+//     ("#:~:text=run()" inside parentheses keeps its "()");
+//   - an emphasis marker ("*", "**", "_", "~~", …) closing the same marker just
+//     before the URL ("**https://…**"); without that opening marker, the URL's
+//     own "*", "_" or "~" are kept.
+//
+// Bracket counts are taken once and kept as characters are dropped, so trimming is
+// linear.
+func trimURLEnd(text string, start, body, end int) int {
+	span := text[start:end]
+	opens := map[byte]int{'(': strings.Count(span, "("), '[': strings.Count(span, "[")}
+	closes := map[byte]int{')': strings.Count(span, ")"), ']': strings.Count(span, "]")}
+	opener := map[byte]byte{')': '(', ']': '['}
+	marker := emphasisBefore(text, start)
+	for end > body {
+		switch c := text[end-1]; {
+		case strings.IndexByte(".,;:!?'", c) >= 0:
+			end--
+		case c == '(' || c == '[':
+			opens[c]--
+			end--
+		case (c == ')' || c == ']') && closes[c] > opens[opener[c]]:
+			closes[c]--
+			end--
+		case marker != "" && end-len(marker) > body && strings.HasSuffix(text[:end], marker):
+			end -= len(marker)
+			marker = "" // one pair closes
+		default:
+			return end
+		}
+	}
+	return end
+}
+
+// emphasisBefore is the Markdown emphasis or strikethrough marker run ("*", "**",
+// "_", "~~", at most three of one character) just before start, or "".
+func emphasisBefore(text string, start int) string {
+	if start == 0 || strings.IndexByte("*_~", text[start-1]) < 0 {
+		return ""
+	}
+	c, i := text[start-1], start-1
+	for i > 0 && text[i-1] == c && start-i < 3 {
+		i--
+	}
+	return text[i:start]
 }
 
 // setsURLApart reports whether r, just before a "scheme://", sets it apart as a
