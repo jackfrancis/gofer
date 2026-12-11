@@ -894,6 +894,53 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the box was read again after the failures", reads >= 3);
 			T.expect("and is about the search the page shows", about(6) && !!T.q("[data-session-box] textarea[name=content]"));`,
 	}, {
+		name:     "a Send's failed read of the work session box is tried again with the draft kept",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			var about = function (n) { return T.q("[data-session-box]").textContent.indexOf("about the " + n + " items") >= 0; };
+			var ta = T.q("[data-session-box] textarea[name=content]"); ta.focus(); ta.value = "keep me";
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			await T.wait(1000); // no read while the user has typed
+			// Send reads the box for the search first; that read fails once (503).
+			var reads = 0, orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0 && ++reads === 1) {
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			T.q("[data-session-box] form[data-session-form]").requestSubmit();
+			await T.wait(5000);
+			var now = T.q("[data-session-box] textarea[name=content]");
+			T.expect("the read was tried again", reads >= 2);
+			T.expect("the box is about the search the page shows", about(6));
+			T.expect("with the draft still in the composer", !!now && now.value === "keep me");
+			T.expect("nothing was sent", T.same());`,
+	}, {
+		name:     "failed reads of a pending work session back off without the reply poll",
+		sessions: true,
+		before:   browserPage{items: many("gen1")},
+		after:    browserPage{items: many("gen1")},
+		js: `
+			// A session's own page box, a reply pending, whose every read fails (503).
+			var at = [], orig = window.fetch;
+			window.fetch = function (u, o) {
+				if (String(u).indexOf("/sessions/panel") >= 0) {
+					at.push(performance.now());
+					return Promise.resolve(new Response("", { status: 503 }));
+				}
+				return orig(u, o);
+			};
+			T.q("[data-session-box]").innerHTML = '<section class="zz-session" data-session-panel data-mode="page" data-state="ready" data-id="0123456789abcdef0123456789abcdef" data-pending="1">' +
+				'<div class="zz-msg zz-msg--agent zz-pending">Working on a reply</div></section>';
+			document.dispatchEvent(new Event("gofer:swapped")); // the box reads itself
+			await T.wait(15000);
+			var gaps = [];
+			for (var i = 1; i < at.length; i++) { gaps.push(Math.round((at[i] - at[i - 1]) / 1000)); }
+			T.expect("reads back off 2s, 4s, 8s (gaps " + gaps.join(",") + ")", gaps.length === 3 && gaps[0] === 2 && gaps[1] === 4 && gaps[2] === 8);`,
+	}, {
 		name:   "a focused bulk button keeps its action",
 		before: browserPage{items: []worklist.WorkItem{unreviewed, pr("o/b", 90, "Threaded", 0.2)}},
 		after:  browserPage{items: []worklist.WorkItem{pr("o/b", 90, "Threaded", 0.2)}},

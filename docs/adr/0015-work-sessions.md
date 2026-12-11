@@ -148,7 +148,10 @@ about four because a refresh brought one in.
   box as unread (no composer, polling), and a session's page is an error to retry.
   A failed box read is tried again whether or not a reply is pending (the box on
   screen may be about another search than the page shows), waiting 2s, doubling to at
-  most 30s, reset by a read that succeeds. Text the user wrote is always kept to copy.
+  most 30s, reset by a read that succeeds; meanwhile the reply poll waits, so only the
+  backoff reads. The read retried is the one that failed: Send's read for what the page
+  shows carries the typed text into the new box, so it is retried with the text kept,
+  where an ordinary read waits for an empty composer. Text the user wrote is always kept to copy.
 - A run the backend certainly refused takes the message back out of the session and
   offers it to send again; an unknown outcome keeps it, for Retry.
 - The search is matched on the server by the same rule as the browser's

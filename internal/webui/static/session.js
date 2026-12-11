@@ -191,8 +191,8 @@
 
   function schedule() {
     clearTimeout(pollTimer);
-    if (gone) {
-      return;
+    if (gone || failures > 0) {
+      return; // after a failed read only the backoff (retryLater) reads again
     }
     var p = panel();
     if (p && p.getAttribute("data-pending") === "1") {
@@ -263,10 +263,14 @@
   // retryLater reads the box again after a failed read, whether or not a reply is
   // pending: the box on screen may be about other rows or another search than the
   // page shows (a read for a new search failed), and nothing else would ask again.
-  // The wait doubles from 2s to at most 30s, and a read that succeeds resets it.
-  function retryLater() {
+  // again is the read that failed: read, or carryRead for a Send's read, which keeps
+  // the text typed. The wait doubles from 2s to at most 30s, and the reply poll
+  // (schedule) waits meanwhile, so only this timer reads; a read that succeeds resets
+  // it and resumes the poll.
+  function retryLater(again) {
+    clearTimeout(pollTimer);
     clearTimeout(retryTimer);
-    retryTimer = setTimeout(read, Math.min(30000, 2000 * Math.pow(2, failures)));
+    retryTimer = setTimeout(again, Math.min(30000, 2000 * Math.pow(2, failures)));
     failures++;
   }
   function read() {
@@ -294,8 +298,7 @@
           return;
         }
         if (html === null) {
-          retryLater();
-          schedule();
+          retryLater(read);
           return;
         }
         failures = 0;
@@ -320,8 +323,49 @@
       .catch(function () {
         if (mine === seq) {
           reading = false;
-          retryLater();
-          schedule();
+          retryLater(read);
+        }
+      });
+  }
+  // carryRead reads the box for what the page shows, as Send does before it lets a
+  // message go when the box was read for something else: unlike read it does not wait
+  // for the composer to be empty, since the text typed is carried into the new box
+  // (replace), as it is when the answer lands. A failed one is tried again the same
+  // way, text and all.
+  function carryRead() {
+    if (gone) {
+      return;
+    }
+    var asked = wanted();
+    var mine = ++seq;
+    reading = true;
+    fetchPanel(readURL())
+      .then(function (html) {
+        if (mine !== seq) {
+          return; // superseded by a later read
+        }
+        reading = false;
+        if (html === GONE) {
+          goneNow();
+          return;
+        }
+        if (html === null) {
+          retryLater(carryRead);
+          return;
+        }
+        failures = 0;
+        replace(html, true);
+        askedFor = asked;
+        behind(asked);
+        schedule();
+        if (radarMode() && wanted() !== askedFor) {
+          carryRead(); // the page moved on while this read was out (a search no read could start meanwhile)
+        }
+      })
+      .catch(function () {
+        if (mine === seq) {
+          reading = false; // the old box and its text stay as they were
+          retryLater(carryRead);
         }
       });
   }
@@ -381,40 +425,7 @@
       // composer, still editable, and is carried into the new box as it is when the
       // answer lands (replace), never as it was when it was asked for.
       e.preventDefault();
-      var asked = wanted();
-      var mine = ++seq;
-      reading = true;
-      fetchPanel(readURL())
-        .then(function (html) {
-          if (mine !== seq) {
-            return; // superseded by a later read
-          }
-          reading = false;
-          if (html === GONE) {
-            goneNow();
-            return;
-          }
-          if (html === null) {
-            retryLater();
-            schedule();
-            return;
-          }
-          failures = 0;
-          replace(html, true);
-          askedFor = asked;
-          behind(asked);
-          schedule();
-          if (radarMode() && wanted() !== askedFor) {
-            read(); // the page moved on while this read was out (a search no read could start meanwhile)
-          }
-        })
-        .catch(function () {
-          if (mine === seq) {
-            reading = false; // the old box and its text stay as they were
-            retryLater();
-            schedule();
-          }
-        });
+      carryRead();
     });
     // The server rendered the box for the radar's rows with no search. After
     // search.js has put back the search kept for the tab (its DOMContentLoaded
