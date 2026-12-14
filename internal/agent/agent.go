@@ -368,6 +368,16 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// close, or the store's newer snapshot records a merge) is retired, partial fetch
 	// or not: the payload is positive evidence (retireClosed).
 	items = retireClosed(items, existing, now)
+	// A Dependabot update is on the radar for its project, which only the user's own
+	// work as reconciled above says still is one (a tie read may have confirmed open
+	// what a newer search copy showed closed): an open update of a project that is
+	// gone is left out, for a complete fetch to retire as missing, while a closed or
+	// merged one was retired above with what GitHub showed, project or not.
+	items, projectless, unsearched := dropProjectless(items, fetch)
+	if unsearched {
+		log.Info("ingest: a project was not searched for Dependabot updates; not retiring items missing from the fetch")
+		complete = false
+	}
 	// settlePins may leave a stale hit out of the write, after the search it showed is
 	// recorded in reviews.
 	items = settlePins(items, existing, pinned)
@@ -388,7 +398,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 		for id := range fetch.Closed {
 			gone[id] = true
 		}
-		retired := retireMissing(withoutIDs(fetch.Items, rr.redirected), withoutIDs(existing, gone), withoutKeys(fetch.OthersDrafts, rr.redirected), now)
+		retired := retireMissing(withoutIDs(withoutIDs(fetch.Items, rr.redirected), projectless), withoutIDs(existing, gone), withoutKeys(fetch.OthersDrafts, rr.redirected), now)
 		if len(retired) > 0 {
 			log.Info("ingest: retired items no longer open on GitHub", "count", len(retired))
 			items = append(items, retired...)
@@ -780,6 +790,49 @@ func withReviewMembership(old, hit worklist.WorkItem) worklist.WorkItem {
 	return it
 }
 
+// dropProjectless leaves out of items the open Dependabot updates whose project is
+// no longer one, returning the IDs it left out. A project is a repository holding
+// open work a relationship search returned (an item of fetch.Items that
+// fetch.DependabotOnly does not name), judged on items as the reconciliation left
+// them: open, not retired. An update the owner added stays (Add Work keeps it on
+// the radar while it is open), as does every closed or merged one, which is
+// positive evidence. unsearched reports a project the fetch did not search for
+// Dependabot (fetch.DependabotSearched): its updates are missing from the fetch.
+func dropProjectless(items []worklist.WorkItem, fetch github.Fetch) (_ []worklist.WorkItem, dropped map[string]bool, unsearched bool) {
+	if fetch.DependabotSearched == nil {
+		return items, nil, false // a fetch that searched for no updates (a test's)
+	}
+	related := make(map[string]bool, len(fetch.Items))
+	for _, it := range fetch.Items {
+		if !fetch.DependabotOnly[it.ID] {
+			related[it.ID] = true
+		}
+	}
+	open := func(it worklist.WorkItem) bool { return it.Meta.CompletedAt.IsZero() && !isClosed(it) }
+	projects := make(map[string]bool)
+	for _, it := range items {
+		if related[it.ID] && open(it) {
+			repo := strings.ToLower(it.GitHub.Repo)
+			projects[repo] = true
+			if !fetch.DependabotSearched[repo] {
+				unsearched = true
+			}
+		}
+	}
+	kept := items[:0:0]
+	for _, it := range items {
+		if fetch.DependabotOnly[it.ID] && open(it) && !it.IsAdded() && !projects[strings.ToLower(it.GitHub.Repo)] {
+			if dropped == nil {
+				dropped = make(map[string]bool)
+			}
+			dropped[it.ID] = true
+			continue
+		}
+		kept = append(kept, it)
+	}
+	return kept, dropped, unsearched
+}
+
 // settlePins leaves out of the write-back each item keepNewerState pinned to the
 // stored state that came out of reconcileFetched as stored: the write would change
 // nothing. One whose review request was confirmed removed (reconcileFetched clears
@@ -1103,7 +1156,9 @@ var involvement = []worklist.Reason{
 // (github.readFrom), since it proves no involvement, but it cannot disprove an
 // involves: match either: that stands until a relationship search replaces the
 // reasons. Any other read is returned as it is (its ReasonInvolved fallback is
-// already there). A new slice when anything is added.
+// already there). ReasonInvolved is only the residue of what is not known more
+// specifically: beside a specific involvement (a comment the timeline proved, say)
+// it goes, so one involvement never counts twice. A new slice when anything changes.
 func withInvolvement(read, from []worklist.Reason) []worklist.Reason {
 	if !slices.Contains(read, worklist.ReasonDependabot) {
 		return read
@@ -1120,7 +1175,16 @@ func withInvolvement(read, from []worklist.Reason) []worklist.Reason {
 	// Before the Dependabot reason, where a search hit lists it.
 	out := slices.DeleteFunc(slices.Clone(read), func(r worklist.Reason) bool { return r == worklist.ReasonDependabot })
 	out = append(out, add...)
+	if slices.ContainsFunc(out, specificInvolvement) {
+		out = slices.DeleteFunc(out, func(r worklist.Reason) bool { return r == worklist.ReasonInvolved })
+	}
 	return append(out, worklist.ReasonDependabot)
+}
+
+// specificInvolvement reports an involvement reason more specific than
+// ReasonInvolved, which it replaces.
+func specificInvolvement(r worklist.Reason) bool {
+	return r != worklist.ReasonInvolved && slices.Contains(involvement, r)
 }
 
 // retiredSince is the retirement time a write retiring stored item old keeps: the

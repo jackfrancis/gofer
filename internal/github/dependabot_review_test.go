@@ -80,9 +80,11 @@ func TestFetchWorklistPathReadsSharedAcrossPasses(t *testing.T) {
 	}
 }
 
-// A newer copy from the Dependabot search that closes a project's only qualifying
-// item takes the project, and so its other updates, off the radar.
-func TestFetchWorklistDependabotCopyClosesProject(t *testing.T) {
+// Which project an update belongs to is ingest's to judge (agent.dropProjectless,
+// after its tie reads): the fetch reports every update, closed or open, naming those
+// only the Dependabot search returned and the projects it searched, even when a
+// newer Dependabot copy shows the project's only qualifying item closed.
+func TestFetchWorklistReportsUpdatesForIngestToJudge(t *testing.T) {
 	const bot1 = `{"id":11,"number":1,"repository_url":"https://api.github.com/repos/o/r","state":"open","updated_at":"2026-12-01T09:00:00Z","user":{"login":"dependabot[bot]"},"pull_request":{"url":"x"},"body":"cc @me"}`
 	const bot2 = `{"id":22,"number":2,"repository_url":"https://api.github.com/repos/o/r","state":"open","updated_at":"2026-12-01T09:00:00Z","user":{"login":"dependabot[bot]"},"pull_request":{"url":"x"}}`
 	closed := strings.ReplaceAll(strings.ReplaceAll(bot1, `"open"`, `"closed"`), "09:00:00", "09:01:00")
@@ -96,10 +98,44 @@ func TestFetchWorklistDependabotCopyClosesProject(t *testing.T) {
 		}
 		return depNone
 	})
+	var got []string
 	for _, it := range f.Items {
-		t.Log(it.ID, it.GitHub.State, it.Signals.Reasons)
-		if it.GitHub.Number == 2 {
-			t.Errorf("kept bot-only PR when sole relationship closed")
+		got = append(got, it.ID)
+	}
+	slices.Sort(got)
+	if want := []string{"github:o/r#1", "github:o/r#2"}; !slices.Equal(got, want) {
+		t.Fatalf("items %v, want %v", got, want)
+	}
+	if !f.DependabotOnly["github:o/r#2"] || f.DependabotOnly["github:o/r#1"] || len(f.DependabotOnly) != 1 {
+		t.Errorf("DependabotOnly %v, want only #2", f.DependabotOnly)
+	}
+	if !f.DependabotSearched["o/r"] || len(f.DependabotSearched) != 1 {
+		t.Errorf("DependabotSearched %v, want o/r", f.DependabotSearched)
+	}
+}
+
+// Only the involves: pull request search says whether a pull request still
+// involves the user: a partial issue search leaves that whole.
+func TestFetchWorklistInvolvesCompleteIsThePullRequestSearch(t *testing.T) {
+	for _, tc := range []struct {
+		issues, pulls string
+		want          bool
+	}{
+		{`{"total_count":0,"incomplete_results":true,"items":[]}`, depNone, true},
+		{depNone, `{"total_count":0,"incomplete_results":true,"items":[]}`, false},
+	} {
+		f := depFetch(t, func(r *http.Request) string {
+			q := r.URL.Query().Get("q")
+			switch {
+			case strings.Contains(q, "is:issue is:open involves:"):
+				return tc.issues
+			case strings.Contains(q, "is:pr is:open involves:"):
+				return tc.pulls
+			}
+			return depNone
+		})
+		if f.InvolvesComplete != tc.want {
+			t.Errorf("issues %s, pulls %s: InvolvesComplete %v, want %v", tc.issues, tc.pulls, f.InvolvesComplete, tc.want)
 		}
 	}
 }

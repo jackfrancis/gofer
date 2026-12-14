@@ -194,11 +194,21 @@ type Fetch struct {
 	// payload shows it, for ingest to reconcile as any hit and then retire
 	// (agent.retireClosed).
 	Closed map[string]worklist.WorkItem
-	// InvolvesComplete reports that the involves: searches were walked whole. Only
-	// then does an item without ReasonInvolved prove the user is not involved: after
-	// a partial one, a Dependabot pull request may arrive through its own search
-	// alone, and the involvement a store recorded on it is kept (agent.withInvolvement).
+	// InvolvesComplete reports that the involves: pull request search was walked
+	// whole (the issue search's says nothing about a pull request). Only then does a
+	// pull request without ReasonInvolved prove the user is not involved: after a
+	// partial one, a Dependabot pull request may arrive through its own search alone,
+	// and the involvement a store recorded on it is kept (agent.withInvolvement).
 	InvolvesComplete bool
+	// DependabotOnly names, by ID, the Items only the Dependabot search returned: on
+	// the radar for their project alone. Whether that project still is one is judged
+	// by ingest (agent.dropProjectless), from the states its reconciliation leaves
+	// the user's own work in; a closed or merged one is positive evidence either way.
+	DependabotOnly map[string]bool
+	// DependabotSearched holds the projects searched for Dependabot pull requests,
+	// lower-cased: a project ingest finds that is not here was never searched, so its
+	// updates are missing and nothing may be retired by their absence.
+	DependabotSearched map[string]bool
 	// Viewer is the signed-in user's login the fetch judged relationships against,
 	// also for reading the items the owner added by hand (Client.Item) the way a hit
 	// is read.
@@ -230,7 +240,7 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		if s.reason == worklist.ReasonReviewRequested {
 			reviewsComplete = reviewsComplete && whole
 		}
-		if s.reason == worklist.ReasonInvolved {
+		if s.reason == worklist.ReasonInvolved && strings.Contains(s.query, "is:pr") {
 			involvesComplete = involvesComplete && whole
 		}
 		for _, it := range found {
@@ -300,18 +310,12 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		complete = complete && confirmed
 	}
 	f := c.reconcileHits(ctx, token, viewer, seen, verdicts, now, reads)
-	// The final states decide the projects (reconcileHits drops the updates of one
-	// that is gone). One they show that the relationship hits alone did not (an item
-	// a newer Dependabot copy shows open again) was never searched for Dependabot:
-	// its updates are missing, so nothing may be retired by their absence.
-	searched := make(map[string]bool, len(base.projects))
+	// Which projects the updates belong to is ingest's to judge, once it has
+	// reconciled the user's own work with the store and its direct reads (a tie a
+	// read settles open, say): every update is reported, with the projects searched.
+	f.DependabotSearched = make(map[string]bool, len(base.projects))
 	for _, p := range base.projects {
-		searched[strings.ToLower(p)] = true
-	}
-	for _, p := range f.projects {
-		if !searched[strings.ToLower(p)] {
-			complete = false
-		}
+		f.DependabotSearched[strings.ToLower(p)] = true
 	}
 	f.Complete = f.Complete && complete
 	f.InvolvesComplete = involvesComplete
@@ -351,8 +355,8 @@ type reconciled struct {
 // gate's verdicts on their repositories. A path two GitHub items claim is settled
 // by a direct read, at most once a fetch, within the fetch's maxPathReads (reads).
 // Its projects are the repositories of the open work a relationship search
-// returned, as reconciled here; an item only the Dependabot search returned is kept
-// only in one of them.
+// returned, as reconciled here; the items only the Dependabot search returned are
+// named (Fetch.DependabotOnly), for ingest to judge once it has reconciled the rest.
 func (c *Client) reconcileHits(ctx context.Context, token, viewer string, seen []observation, verdicts map[string]verdict, now time.Time, reads *pathReads) reconciled {
 	complete, reviewsComplete := true, true
 	var repos []string
@@ -450,7 +454,7 @@ func (c *Client) reconcileHits(ctx context.Context, token, viewer string, seen [
 	var projects []string
 	projectSeen := make(map[string]bool)
 	var drafts, closed map[string]worklist.WorkItem
-	byProject := make(map[string]bool) // the IDs in out no relationship search returned
+	var byProject map[string]bool // the IDs in out no relationship search returned
 	for _, path := range paths {
 		cands := byPath[path]
 		if len(cands) > 1 {
@@ -522,18 +526,15 @@ func (c *Client) reconcileHits(ctx context.Context, token, viewer string, seen [
 		}
 		out = append(out, wi)
 		if !h.related {
+			if byProject == nil {
+				byProject = make(map[string]bool)
+			}
 			byProject[wi.ID] = true
 		} else if !h.item.closed() && !projectSeen[strings.ToLower(repo)] {
 			projectSeen[strings.ToLower(repo)] = true
 			projects = append(projects, repo)
 		}
 	}
-	// An item only the Dependabot search returned is on the radar for its project,
-	// judged by the states that won here: when the user's own work there turned out
-	// closed (a newer copy, a path read), its project is gone, and so are its updates.
-	out = slices.DeleteFunc(out, func(w worklist.WorkItem) bool {
-		return byProject[w.ID] && !projectSeen[strings.ToLower(w.GitHub.Repo)]
-	})
 	// Deduplication runs through a map, so without this the result order is Go's
 	// randomized map iteration — and every downstream "first N" (the rank cap, any
 	// paging) would pick a different arbitrary subset on each run, reshuffling the
@@ -547,7 +548,7 @@ func (c *Client) reconcileHits(ctx context.Context, token, viewer string, seen [
 	})
 	slices.SortFunc(projects, func(a, b string) int { return strings.Compare(strings.ToLower(a), strings.ToLower(b)) })
 	return reconciled{
-		Fetch:    Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts, Renamed: renamed, Closed: closed, Viewer: viewer},
+		Fetch:    Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts, Renamed: renamed, Closed: closed, Viewer: viewer, DependabotOnly: byProject},
 		projects: projects,
 	}
 }

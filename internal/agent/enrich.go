@@ -495,12 +495,16 @@ func reviewLookupBudget(ctx context.Context) time.Duration {
 func upgradeInvolved(reasons []worklist.Reason) ([]worklist.Reason, bool) {
 	idx := -1
 	for i, r := range reasons {
-		if r == worklist.ReasonCommented {
-			return reasons, false // already known
-		}
 		if r == worklist.ReasonInvolved {
 			idx = i
 		}
+	}
+	if slices.Contains(reasons, worklist.ReasonCommented) {
+		if idx < 0 {
+			return reasons, false // already known
+		}
+		// Known twice: the comment is what involves: matched, not a second reason.
+		return slices.Delete(slices.Clone(reasons), idx, idx+1), true
 	}
 	if idx < 0 {
 		if len(reasons) == 1 && reasons[0] == worklist.ReasonDependabot {
