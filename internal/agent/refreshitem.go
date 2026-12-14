@@ -179,6 +179,9 @@ func refreshItem(p Params, stored worklist.WorkItem, read github.ItemRead) refre
 	}
 	// A one-item write must land on the item it was asked for.
 	fresh.ID, fresh.GitHub.Repo = stored.ID, stored.GitHub.Repo
+	// One read cannot disprove the involvement a search recorded on a Dependabot
+	// pull request (withInvolvement): it stands until the next full refresh.
+	fresh.Signals.Reasons = withInvolvement(fresh.Signals.Reasons, stored.Signals.Reasons)
 	if !sameItem(stored, fresh) {
 		// GitHub serves another item at this path now (a repository recreated or
 		// renamed onto it). One read cannot say whether that item is the user's work

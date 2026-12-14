@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -194,5 +195,163 @@ func TestReasonsForDependabot(t *testing.T) {
 	issue.PullRequest = nil
 	if issue.dependabot() {
 		t.Error("an issue counted as a Dependabot pull request")
+	}
+}
+
+// dependabotStub serves the involves: issue search one open item of the user's in
+// o/a, the other relationship searches nothing, and every Dependabot search through
+// bot (recording its query), with o/a's repository lookup through repo.
+func dependabotStub(t *testing.T, repo, bot http.HandlerFunc) (*httptest.Server, *[]string) {
+	t.Helper()
+	var mu sync.Mutex
+	var queries []string
+	srv := httptest.NewServer(githubtest.OnePull(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/o/a" && repo != nil {
+			repo(w, r)
+			return
+		}
+		if name, ok := githubtest.RepoLookup(r); ok {
+			fmt.Fprintf(w, `{"id":1,"full_name":%q,"private":false}`, name)
+			return
+		}
+		if r.URL.Path == "/user" {
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+			return
+		}
+		q := r.URL.Query().Get("q")
+		switch {
+		case strings.Contains(q, "author:app/dependabot"):
+			mu.Lock()
+			queries = append(queries, q)
+			mu.Unlock()
+			bot(w, r)
+		case strings.Contains(q, "is:issue") && strings.Contains(q, "involves:@me"):
+			_, _ = w.Write([]byte(`{"total_count":1,"items":[{"id":101,"number":1,"repository_url":"https://api.github.com/repos/o/a","state":"open","user":{"login":"me"}}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"total_count":0,"items":[]}`))
+		}
+	})))
+	t.Cleanup(srv.Close)
+	return srv, &queries
+}
+
+// A repository whose first visibility check got no answer is never searched for
+// Dependabot, so the fetch stays incomplete however a later check answers: its
+// updates are not retired by their absence.
+func TestFetchWorklistUncheckedProjectKeepsFetchIncomplete(t *testing.T) {
+	var lookups int
+	srv, queries := dependabotStub(t, func(w http.ResponseWriter, r *http.Request) {
+		lookups++
+		if lookups == 1 {
+			http.Error(w, `{"message":"unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1,"full_name":"o/a","private":false}`))
+	}, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"total_count":0,"items":[]}`))
+	})
+	f, err := NewClient(srv.Client(), srv.URL).FetchWorklistDetail(context.Background(), "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Complete {
+		t.Fatalf("complete after o/a went unchecked (Dependabot searches %q)", *queries)
+	}
+}
+
+// The Dependabot searches never start inside the time the fetch's own work needs:
+// the user's work is still gated and returned, and the fetch is incomplete.
+func TestFetchWorklistDependabotSearchYieldsToDeadline(t *testing.T) {
+	srv, queries := dependabotStub(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"total_count":0,"items":[]}`))
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), gateTimeReserve+searchTimeReserve-10*time.Second)
+	defer cancel()
+	f, err := NewClient(srv.Client(), srv.URL).FetchWorklistDetail(ctx, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(*queries) != 0 {
+		t.Errorf("Dependabot searches %q started inside the reserve", *queries)
+	}
+	if f.Complete {
+		t.Error("complete without the Dependabot search")
+	}
+	if len(f.Items) != 1 || f.Items[0].ID != "github:o/a#1" {
+		t.Fatalf("items %+v, want the user's own work", f.Items)
+	}
+}
+
+// A Dependabot search whose later page fails keeps the pages it read: their pull
+// requests are on the worklist, and the fetch is incomplete.
+func TestFetchWorklistDependabotKeepsPagesBeforeAFailure(t *testing.T) {
+	srv, _ := dependabotStub(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") != "1" {
+			http.Error(w, `{"message":"unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+		var items []string
+		for n := range searchPerPage {
+			items = append(items, fmt.Sprintf(`{"id":%d,"number":%d,"repository_url":"https://api.github.com/repos/o/a","state":"open","user":{"login":"dependabot[bot]"},"pull_request":{"url":"x"}}`, 1000+n, 100+n))
+		}
+		w.Header().Set("Link", `<https://api.github.com/search/issues?page=2>; rel="next"`)
+		fmt.Fprintf(w, `{"total_count":%d,"items":[%s]}`, searchPerPage+50, strings.Join(items, ","))
+	})
+	f, err := NewClient(srv.Client(), srv.URL).FetchWorklistDetail(context.Background(), "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Complete {
+		t.Error("complete after a failed page")
+	}
+	bots := 0
+	for _, it := range f.Items {
+		if slices.Equal(it.Signals.Reasons, []worklist.Reason{worklist.ReasonDependabot}) {
+			bots++
+		}
+	}
+	if bots != searchPerPage {
+		t.Fatalf("%d Dependabot pull requests kept, want the first page's %d", bots, searchPerPage)
+	}
+}
+
+// Projects are chosen from the reconciled hits: a repository whose only work is a
+// pull request a newer copy shows closed is not one, though an older copy matched
+// as open.
+func TestFetchWorklistProjectsFromReconciledHits(t *testing.T) {
+	const (
+		older = "2026-12-01T00:00:00Z"
+		newer = "2026-12-02T00:00:00Z"
+	)
+	var mu sync.Mutex
+	var bots []string
+	srv := httptest.NewServer(githubtest.PublicRepos(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			_, _ = w.Write([]byte(`{"login":"me"}`))
+			return
+		}
+		q := r.URL.Query().Get("q")
+		switch {
+		case strings.Contains(q, "author:app/dependabot"):
+			mu.Lock()
+			bots = append(bots, q)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"total_count":0,"items":[]}`))
+		case strings.Contains(q, "is:issue") && strings.Contains(q, "involves:@me"):
+			_, _ = w.Write([]byte(`{"total_count":1,"items":[{"id":101,"number":1,"repository_url":"https://api.github.com/repos/o/a","state":"open","user":{"login":"me"}}]}`))
+		case strings.Contains(q, "is:pr") && strings.Contains(q, "involves:@me"):
+			fmt.Fprintf(w, `{"total_count":1,"items":[{"id":205,"number":5,"repository_url":"https://api.github.com/repos/o/b","state":"open","updated_at":%q,"user":{"login":"me"},"pull_request":{"url":"x"}}]}`, older)
+		case strings.Contains(q, "review-requested:@me"):
+			fmt.Fprintf(w, `{"total_count":1,"items":[{"id":205,"number":5,"repository_url":"https://api.github.com/repos/o/b","state":"closed","updated_at":%q,"user":{"login":"me"},"pull_request":{"url":"x"}}]}`, newer)
+		default:
+			_, _ = w.Write([]byte(`{"total_count":0,"items":[]}`))
+		}
+	}))
+	defer srv.Close()
+	if _, err := NewClient(srv.Client(), srv.URL).FetchWorklistDetail(context.Background(), "tok"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{dependabotQuery + " repo:o/a is:public"}; !slices.Equal(bots, want) {
+		t.Fatalf("Dependabot searches %q, want %q", bots, want)
 	}
 }

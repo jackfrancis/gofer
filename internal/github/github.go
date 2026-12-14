@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -211,10 +212,6 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 	}
 	// Every observation is collected first: whether its repository is public decides
 	// whether it is evidence of anything, before any copy is chosen over another.
-	type observation struct {
-		item   searchItem
-		reason worklist.Reason
-	}
 	var seen []observation
 	var repos []string // every repository name a hit used, former names included
 	seenRepo := make(map[string]bool)
@@ -241,53 +238,95 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 	// definite private verdict overrides it), so it can neither stand for its item
 	// nor keep another copy of it out. The gate also names each repository
 	// canonically: an item seen under a repository's former name is kept under its
-	// current one, so one GitHub item is one row.
-	_, verdicts, _ := c.publicHits(ctx, token, nil, repos)
+	// current one, so one GitHub item is one row. A repository left unconfirmed makes
+	// the fetch incomplete, so nothing is retired by its absence, including the
+	// Dependabot updates of a project it would have made (below).
+	_, verdicts, confirmed := c.publicHits(ctx, token, nil, repos)
+	complete = complete && confirmed
+	settled := make(map[string]pathRead)
 	// Every open Dependabot pull request in a project on the radar is on the radar
-	// too. A project is a repository the searches above returned the user's own
-	// open work in (never a Dependabot hit's, so an update alone never keeps its
-	// project on the radar), named canonically. The searches below are like any
-	// other: a hit is reconciled with the rest by issue ID, and a project that
-	// leaves the radar retires its updates as a complete fetch retires any item it
-	// no longer returns. A search that fails or is cut short leaves the fetch
-	// incomplete rather than failing it, so nothing is retired by its absence.
-	projects := make(map[string]bool)
-	var radar []string
-	for _, o := range seen {
-		it := o.item
-		if verdicts[it.repo()] != verdictPublic || it.closed() || it.othersDraft(viewer) {
-			continue
-		}
-		repo := it.repo()
-		if canon := c.checkRepo(ctx, token, repo).fullName; canon != "" {
-			repo = canon
-		}
-		if !projects[strings.ToLower(repo)] {
-			projects[strings.ToLower(repo)] = true
-			radar = append(radar, repo)
-		}
+	// too. A project is a repository the relationship searches above put the user's
+	// own open work on the radar in: chosen from those hits reconciled as the fetch
+	// reconciles them (a newer closed copy, another contributor's draft or an
+	// unsettled path makes none), never from a Dependabot hit, so an update alone
+	// never keeps its project on the radar.
+	base := c.reconcileHits(ctx, token, viewer, seen, verdicts, now, settled)
+	// The Dependabot searches are optional: they stop gateTimeReserve before the
+	// run's deadline, as the gate and the path reads do, and a search that would
+	// start inside searchTimeReserve of that is not started, so the fetch's own work
+	// is still gated and written. One that fails, is cut short or is never started
+	// leaves the fetch incomplete (nothing is retired by its absence), keeping every
+	// hit it found; it never fails the fetch.
+	dctx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		dctx, cancel = context.WithDeadline(ctx, deadline.Add(-gateTimeReserve))
+		defer cancel()
 	}
-	slices.SortFunc(radar, func(a, b string) int { return strings.Compare(strings.ToLower(a), strings.ToLower(b)) })
-	for _, q := range dependabotQueries(radar) {
-		found, whole, err := c.searchIssues(ctx, token, q)
-		if err != nil {
+	var newRepos []string
+	for _, q := range dependabotQueries(base.projects) {
+		if dctx.Err() != nil || !fitsBudget(dctx, searchTimeReserve) {
 			complete = false
-			continue
+			break
 		}
-		complete = complete && whole
+		found, whole, err := c.searchIssues(dctx, token, q)
+		complete = complete && whole && err == nil
 		for _, it := range found {
 			if !seenRepo[it.repo()] {
 				seenRepo[it.repo()] = true
 				repos = append(repos, it.repo())
+				newRepos = append(newRepos, it.repo())
 			}
 			seen = append(seen, observation{it, worklist.ReasonDependabot})
 		}
 	}
-	// The gate again, over every repository now: the projects' verdicts are already
-	// known (checkRepo caches them per Client), and a Dependabot hit under a name the
-	// first pass did not see is checked like any other.
-	_, verdicts, confirmed := c.publicHits(ctx, token, nil, repos)
-	complete = complete && confirmed
+	// A Dependabot hit under a name the gate has not judged (a rename since the
+	// searches above) is checked like any other; every verdict already given stands.
+	if len(newRepos) > 0 {
+		_, more, confirmed := c.publicHits(ctx, token, nil, newRepos)
+		maps.Copy(verdicts, more)
+		complete = complete && confirmed
+	}
+	f := c.reconcileHits(ctx, token, viewer, seen, verdicts, now, settled)
+	f.Complete = f.Complete && complete
+	f.ReviewRequestsComplete = f.ReviewRequestsComplete && reviewsComplete
+	return f.Fetch, nil
+}
+
+// observation is one search's copy of an item, with the reason that search gives.
+type observation struct {
+	item   searchItem
+	reason worklist.Reason
+}
+
+// pathRead is a direct read of a path two GitHub items claimed (issueAt), kept for
+// the rest of the fetch: both of reconcileHits's passes settle a path by one read.
+type pathRead struct {
+	item searchItem
+	ok   bool
+}
+
+// reconciled is reconcileHits's result: the Fetch it builds (its Complete and
+// ReviewRequestsComplete false only for a contested path left unsettled), and the
+// projects, the canonical names of the repositories its open, non-draft work is in.
+type reconciled struct {
+	Fetch
+	projects []string
+}
+
+// reconcileHits builds the fetch from the observations of every search, given the
+// gate's verdicts on their repositories. A path two GitHub items claim is settled
+// by a direct read, at most once a fetch (settled).
+func (c *Client) reconcileHits(ctx context.Context, token, viewer string, seen []observation, verdicts map[string]verdict, now time.Time, settled map[string]pathRead) reconciled {
+	complete, reviewsComplete := true, true
+	var repos []string
+	seenRepo := make(map[string]bool)
+	for _, o := range seen {
+		if !seenRepo[o.item.repo()] {
+			seenRepo[o.item.repo()] = true
+			repos = append(repos, o.item.repo())
+		}
+	}
 	var renamed map[string]string
 	for _, repo := range repos {
 		if verdicts[repo] != verdictPublic {
@@ -370,6 +409,8 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		defer cancel()
 	}
 	out := make([]worklist.WorkItem, 0, len(paths))
+	var projects []string
+	projectSeen := make(map[string]bool)
 	var drafts, closed map[string]worklist.WorkItem
 	reads := 0
 	for _, path := range paths {
@@ -383,9 +424,12 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 			// retired or concluded from its absence.
 			var read searchItem
 			ok := false
-			if reads < maxPathReads && rctx.Err() == nil {
+			if pr, done := settled[path]; done {
+				read, ok = pr.item, pr.ok
+			} else if reads < maxPathReads && rctx.Err() == nil {
 				reads++
 				read, ok = c.issueAt(rctx, token, cands[0].repo, cands[0].h.item.Number)
+				settled[path] = pathRead{read, ok}
 			}
 			kept := cands[:0]
 			for _, cd := range cands {
@@ -446,6 +490,10 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 			continue
 		}
 		out = append(out, wi)
+		if !h.item.closed() && !projectSeen[strings.ToLower(repo)] {
+			projectSeen[strings.ToLower(repo)] = true
+			projects = append(projects, repo)
+		}
 	}
 	// Deduplication runs through a map, so without this the result order is Go's
 	// randomized map iteration — and every downstream "first N" (the rank cap, any
@@ -458,7 +506,11 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
-	return Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts, Renamed: renamed, Closed: closed, Viewer: viewer}, nil
+	slices.SortFunc(projects, func(a, b string) int { return strings.Compare(strings.ToLower(a), strings.ToLower(b)) })
+	return reconciled{
+		Fetch:    Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts, Renamed: renamed, Closed: closed, Viewer: viewer},
+		projects: projects,
+	}
 }
 
 // ErrItemChanged reports that the issue and pull request reads of one path named two
@@ -778,7 +830,8 @@ func avatarPath(avatarURL string) string {
 // rate-limit wait), GitHub never flagged a page incomplete, no page counted more
 // matches than the ceiling, total_count was the same on every page, no item came
 // back twice, and the distinct items collected reach that count. Anything else is
-// partial: everything found is still returned, and the caller skips retirement.
+// partial: everything found is still returned, and the caller skips retirement. A
+// page that fails returns the error with the pages already read.
 func (c *Client) searchIssues(ctx context.Context, token, q string) (out []searchItem, whole bool, err error) {
 	unsure := false // something says the walk may have missed a match
 	total := -1
@@ -795,7 +848,7 @@ func (c *Client) searchIssues(ctx context.Context, token, q string) (out []searc
 		}
 		sr, more, err := c.searchPage(ctx, token, q, page, searchPerPage)
 		if err != nil {
-			return nil, false, err
+			return out, false, err // the pages already read, for a caller that keeps them
 		}
 		out = append(out, sr.Items...)
 		if sr.IncompleteResults || sr.TotalCount > searchResultCap || (total >= 0 && sr.TotalCount != total) {

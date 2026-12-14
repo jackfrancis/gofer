@@ -1069,8 +1069,10 @@ func resolveTies(ctx context.Context, gh *github.Client, token string, fetched, 
 }
 
 // withHitMembership returns the direct read it with the review-request membership
-// of search hit hit, which only the search knows.
+// of search hit hit, which only the search knows, and the involvement it records
+// (withInvolvement).
 func withHitMembership(it, hit worklist.WorkItem) worklist.WorkItem {
+	it.Signals.Reasons = withInvolvement(it.Signals.Reasons, hit.Signals.Reasons)
 	if slices.Contains(hit.Signals.Reasons, worklist.ReasonReviewRequested) {
 		it.Signals.Reasons = slices.DeleteFunc(slices.Clone(it.Signals.Reasons), func(r worklist.Reason) bool { return r == worklist.ReasonInvolved })
 		if !slices.Contains(it.Signals.Reasons, worklist.ReasonReviewRequested) {
@@ -1078,6 +1080,39 @@ func withHitMembership(it, hit worklist.WorkItem) worklist.WorkItem {
 		}
 	}
 	return it
+}
+
+// involvement are the reasons only a search (involves:) or the timeline proves, which
+// a direct read never reports.
+var involvement = []worklist.Reason{
+	worklist.ReasonInvolved, worklist.ReasonCommented, worklist.ReasonMentioned,
+	worklist.ReasonTeamMentioned, worklist.ReasonCodeowner,
+}
+
+// withInvolvement returns the reasons of a direct read of a Dependabot pull request,
+// read, with the involvement an earlier copy of the item recorded (from: a search
+// hit's, or the stored item's). A direct read of one starts from ReasonDependabot
+// (github.readFrom), since it proves no involvement, but it cannot disprove an
+// involves: match either: that stands until a relationship search replaces the
+// reasons. Any other read is returned as it is (its ReasonInvolved fallback is
+// already there). A new slice when anything is added.
+func withInvolvement(read, from []worklist.Reason) []worklist.Reason {
+	if !slices.Contains(read, worklist.ReasonDependabot) {
+		return read
+	}
+	var add []worklist.Reason
+	for _, r := range from {
+		if slices.Contains(involvement, r) && !slices.Contains(read, r) && !slices.Contains(add, r) {
+			add = append(add, r)
+		}
+	}
+	if len(add) == 0 {
+		return read
+	}
+	// Before the Dependabot reason, where a search hit lists it.
+	out := slices.DeleteFunc(slices.Clone(read), func(r worklist.Reason) bool { return r == worklist.ReasonDependabot })
+	out = append(out, add...)
+	return append(out, worklist.ReasonDependabot)
 }
 
 // retiredSince is the retirement time a write retiring stored item old keeps: the
@@ -1486,7 +1521,9 @@ func returning(it, arch, obs worklist.WorkItem, othersDraft, wanted bool, login 
 	if len(reasons) == 0 {
 		reasons = []worklist.Reason{worklist.ReasonInvolved}
 	}
-	it.Signals.Reasons = reasons
+	// A Dependabot pull request's read proves no involvement; the observation's
+	// search may have (withInvolvement).
+	it.Signals.Reasons = withInvolvement(reasons, obs.Signals.Reasons)
 	it.GitHub.AtPath = true
 	if isClosed(it) || othersDraft {
 		return retireRead(it, completed), why
