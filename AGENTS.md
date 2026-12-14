@@ -130,9 +130,11 @@ the fetch incomplete, never failing it, and keeps the pages it read
 the hits and drafts only the Dependabot search returned (`Fetch.DependabotOnly`)
 and the projects it searched (`Fetch.DependabotSearched`), and ingest judges them
 last, after `relocate` (`agent.settleProjects`), from the final state of the
-user's own work by issue ID: an item a relationship search returned is open if its
-write is (any of them), or, with none (a stale hit, a draft observation the store's
-newer ready copy overrides), if a stored live row of it is, under whatever path. An
+user's own work by issue ID (with `sameItem` for legacy copies at the same path).
+A relationship hit qualifies if a final write for it is open and not another
+contributor's draft, or, with no write, if a stored live copy qualifies. This
+keeps a newer ready copy over a stale draft without letting Add Work's exception
+for someone else's draft extend to other updates in that repository. An
 open update whose project is no longer one leaves the radar: retired from its
 stored row after a complete fetch (a stale one left out of the write too), its
 write dropped after a partial one; a closed or merged one is positive evidence,

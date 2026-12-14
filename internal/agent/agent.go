@@ -797,7 +797,8 @@ func withReviewMembership(old, hit worklist.WorkItem) worklist.WorkItem {
 //
 //   - A project is a repository where an item a relationship search returned (one
 //     of fetch.Items or fetch.OthersDrafts that fetch.DependabotOnly does not name)
-//     is open in its final state, matched by issue ID: its write here when it has
+//     qualifies in its final state (open and not another contributor's draft),
+//     matched by issue ID or same-path legacy identity: its write here when it has
 //     one (open if any write of it is), else its stored live rows (a stale hit or a
 //     superseded draft left out of the write), under whatever path they hold it.
 //   - An open update only the Dependabot search returned whose repository is not a
@@ -813,33 +814,49 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 	if fetch.DependabotSearched == nil {
 		return items // a fetch that searched for no updates (a test's)
 	}
-	key := func(it worklist.WorkItem) string {
-		if it.GitHub.IssueID != 0 {
-			return "gh-" + strconv.FormatInt(it.GitHub.IssueID, 10)
+	// Use the relationship hit's ID as the key for all copies of that item.
+	// Only an immutable issue ID can match across a rename. At the same path,
+	// apply the same type/creation-time fallback as keepNewerState and retireDrafts.
+	byIssue := make(map[int64]string)
+	byPath := make(map[string]*worklist.WorkItem)
+	record := func(hit *worklist.WorkItem) {
+		if fetch.DependabotOnly[hit.ID] {
+			return
 		}
-		return it.ID
+		byPath[hit.ID] = hit
+		if id := hit.GitHub.IssueID; id != 0 {
+			byIssue[id] = hit.ID
+		}
 	}
-	related := make(map[string]bool)
-	for _, it := range fetch.Items {
-		if !fetch.DependabotOnly[it.ID] {
-			related[key(it)] = true
-		}
+	for i := range fetch.Items {
+		record(&fetch.Items[i])
 	}
-	for id, it := range fetch.OthersDrafts {
-		if !fetch.DependabotOnly[id] {
-			related[key(it)] = true
+	for _, d := range fetch.OthersDrafts {
+		record(&d)
+	}
+	relatedID := func(it worklist.WorkItem) (string, bool) {
+		if path, ok := byIssue[it.GitHub.IssueID]; ok {
+			return path, true
 		}
+		hit := byPath[it.ID]
+		return it.ID, hit != nil && sameItem(it, *hit)
 	}
 	open := func(it worklist.WorkItem) bool { return it.Meta.CompletedAt.IsZero() && !isClosed(it) }
+	// Add Work can keep somebody else's draft open, but that exception
+	// applies to the draft alone, not to the rest of the repository.
+	qualifies := func(it worklist.WorkItem) bool {
+		return open(it) && (it.Type != worklist.TypePullRequest || !it.GitHub.Draft ||
+			(it.GitHub.Author != "" && strings.EqualFold(it.GitHub.Author, fetch.Viewer)))
+	}
 	written := make(map[string]bool)
 	projects := make(map[string]bool)
 	for _, it := range items {
-		k := key(it)
-		if !related[k] {
+		k, ok := relatedID(it)
+		if !ok {
 			continue
 		}
 		written[k] = true
-		if open(it) {
+		if qualifies(it) {
 			projects[strings.ToLower(it.GitHub.Repo)] = true
 		}
 	}
@@ -849,7 +866,7 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 			continue
 		}
 		stored[it.ID] = it
-		if k := key(it); related[k] && !written[k] && open(it) {
+		if k, ok := relatedID(it); ok && !written[k] && qualifies(it) {
 			projects[strings.ToLower(it.GitHub.Repo)] = true
 		}
 	}
