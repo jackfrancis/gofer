@@ -179,9 +179,6 @@ func refreshItem(p Params, stored worklist.WorkItem, read github.ItemRead) refre
 	}
 	// A one-item write must land on the item it was asked for.
 	fresh.ID, fresh.GitHub.Repo = stored.ID, stored.GitHub.Repo
-	// One read cannot disprove the involvement a search recorded on a Dependabot
-	// pull request (withInvolvement): it stands until the next full refresh.
-	fresh.Signals.Reasons = withInvolvement(fresh.Signals.Reasons, stored.Signals.Reasons)
 	if !sameItem(stored, fresh) {
 		// GitHub serves another item at this path now (a repository recreated or
 		// renamed onto it). One read cannot say whether that item is the user's work
@@ -216,9 +213,11 @@ func refreshItem(p Params, stored worklist.WorkItem, read github.ItemRead) refre
 		// Open, or another contributor's draft the owner added (Add Work), which stays
 		// on the radar with its fresh fields, as a full refresh keeps one (retireDrafts
 		// skips it). No review search ran: reconcile as after a partial one, which
-		// keeps a stored request (carried) for the timeline to confirm.
+		// keeps a stored request (carried) for the timeline to confirm, and as after a
+		// partial involves: search, since one read cannot disprove the involvement a
+		// search recorded on a Dependabot pull request (withInvolvement).
 		kept, pinned := keepNewerState([]worklist.WorkItem{fresh}, existing, nil, nil)
-		kept, out.carried = reconcileFetched(kept, existing, false)
+		kept, out.carried = reconcileFetched(kept, existing, false, false)
 		out.writes = settlePins(kept, existing, pinned)
 		out.open = true
 	}
@@ -308,7 +307,7 @@ func markFailed(failed map[string]bool, id string) map[string]bool {
 // says what happened, so the thread page's state icon shows it.
 func retireItem(fresh, stored worklist.WorkItem, now time.Time) worklist.WorkItem {
 	// A closed item awaits no review: nothing pending is carried over.
-	items, _ := reconcileFetched([]worklist.WorkItem{fresh}, []worklist.WorkItem{stored}, true)
+	items, _ := reconcileFetched([]worklist.WorkItem{fresh}, []worklist.WorkItem{stored}, true, true)
 	return retireRead(items[0], now) // the read's body references stand
 }
 

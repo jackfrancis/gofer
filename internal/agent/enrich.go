@@ -335,16 +335,18 @@ func applyActivity(s *worklist.Signals, act github.Activity, carried bool) bool 
 	// timeline settles it: an item carrying only the generic "involved" reason is
 	// upgraded to "commented" once participation is proven.
 	reasons, reasonChanged := s.Reasons, false
+	if carried && act.RequestEnded && slices.Contains(reasons, worklist.ReasonReviewRequested) {
+		// The refresh kept a request its partial search did not show; the whole
+		// timeline shows it withdrawn or fulfilled. It goes first, so the upgrade
+		// below judges what is left (a Dependabot pull request the user reviewed is
+		// theirs by that review).
+		reasons = slices.DeleteFunc(slices.Clone(reasons), func(r worklist.Reason) bool { return r == worklist.ReasonReviewRequested })
+		reasonChanged = true
+	}
 	if act.Commented {
 		if upgraded, ok := upgradeInvolved(reasons); ok {
 			reasons, reasonChanged = upgraded, true
 		}
-	}
-	if carried && act.RequestEnded && slices.Contains(reasons, worklist.ReasonReviewRequested) {
-		// The refresh kept a request its partial search did not show; the whole
-		// timeline shows it withdrawn or fulfilled.
-		reasons = slices.DeleteFunc(slices.Clone(reasons), func(r worklist.Reason) bool { return r == worklist.ReasonReviewRequested })
-		reasonChanged = true
 	}
 	// Only a whole timeline says who requested the review; a partial one leaves
 	// what the store knows in place rather than reading as "nobody".

@@ -298,7 +298,7 @@ func TestRefreshKeepsWholeStoredCI(t *testing.T) {
 		{ID: "pr", Type: worklist.TypePullRequest, GitHub: worklist.GitHubRef{Title: "fresh"}},
 		{ID: "was-pr", Type: worklist.TypeIssue},
 	}
-	out, _ := reconcileFetched(fetched, read, true)
+	out, _ := reconcileFetched(fetched, read, true, true)
 	merged := worklist.MergeRunItems(stored, out)
 	if !merged[0].GitHub.CI.Equal(ci) {
 		t.Errorf("refresh must keep the stored CI whole, got %d names, %d omitted",

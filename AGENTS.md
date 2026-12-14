@@ -112,32 +112,41 @@ Ingest leaves out another contributor's draft pull request, whatever the user's
 relationship to it (`github.searchItem.othersDraft`); the user's own drafts stay.
 
 Every open Dependabot pull request in a project on the radar is on the radar too.
-A project is a repository the relationship searches (involves:, review-requested:)
-put the user's own open work on the radar in: chosen from those hits reconciled as
-the fetch reconciles them (`github.reconcileHits`, run once over them alone, then
-over every hit, a contested path read once for both, `pathRead`), by canonical
-name. A newer closed copy, another contributor's draft, an unsettled path and a
-Dependabot hit never make one, so an update alone never keeps its project on the
-radar. Ingest searches them (`github.dependabotQueries`: `author:app/dependabot`,
-the projects as `repo:` qualifiers, split so no query passes GitHub's 256
-characters with `is:public`) after the gate, whose verdicts stand: only a hit
-under a name it has not judged is checked again, and a repository left unconfirmed
-keeps the fetch incomplete. The searches are optional: they run on a context ending
-`gateTimeReserve` before the deadline and none starts inside `searchTimeReserve`
-of that; one that fails, is cut short or never starts leaves the fetch incomplete,
-never failing it, and keeps the pages it read (`searchIssues` returns them with its
-error). Hits are reconciled with the rest by issue ID, and a project that leaves
+A project is a repository a relationship search (involves:, review-requested:)
+returned the user's own open work in, by canonical name, as the fetch reconciles
+it (`github.reconcileHits`): once over those hits alone, to choose what to search,
+and again over every hit, whose winning states decide. An item only the Dependabot
+search returned is kept only in a project of that final pass, so a newer copy
+closing a project's only item takes its updates with it, and a project only the
+final pass shows (never searched) leaves the fetch incomplete. Both passes share
+one path-read budget (`pathReads`, `maxPathReads`, a path read once), and a path
+the first leaves unsettled leaves the fetch incomplete. A closed hit, another
+contributor's draft, an unsettled path and a Dependabot hit never make a project,
+so an update alone never keeps its project on the radar. Ingest searches them
+(`github.dependabotQueries`: `author:app/dependabot`, the projects as `repo:`
+qualifiers, split so no query passes GitHub's 256 characters with `is:public`)
+after the gate, whose verdicts stand: only a hit under a name it has not judged is
+checked again, and a repository left unconfirmed keeps the fetch incomplete. The
+searches are optional: they run on a context ending `gateTimeReserve` before the
+deadline and none starts inside `searchTimeReserve` of that; one that fails, is cut
+short or never starts leaves the fetch incomplete, never failing it, and keeps the
+pages it read (`searchIssues` returns them with its error). A project that leaves
 the radar retires its updates as a complete fetch retires anything it no longer
-returns. `worklist.ReasonDependabot` (relevance 0.3, the weakest) is read from the
-payload (author `worklist.DependabotLogin`, pull requests only) by
-`github.reasonsFor`, so every search and direct read carries it; it is not
-involvement: an involves: hit keeps `ReasonInvolved` beside it, while the
-Dependabot search and a direct read (`github.readFrom`) prove none, and cannot
-disprove any either: wherever a direct read replaces a copy (`withHitMembership`,
-`returning`, the one-item refresh) the involvement that copy recorded is kept
-(`agent.withInvolvement`) until a relationship search replaces the reasons. Enrich
-adds `ReasonCommented` to an item carrying only it once the timeline shows the user
-spoke (`agent.upgradeInvolved`).
+returns. An item's reasons are the searches' membership merged across its copies
+and what the winning copy's payload proves (`github.reasonsFrom`: author,
+assignee, Dependabot), so an older copy's assignment never outlives a newer copy.
+`worklist.ReasonDependabot` (relevance 0.3, the weakest) is read from the payload
+(author `worklist.DependabotLogin`, pull requests only), so every search and direct
+read carries it; it is not involvement: an involves: hit keeps `ReasonInvolved`
+beside it, while the Dependabot search and a direct read (`github.readFrom`) prove
+none, and cannot disprove any either: wherever a direct read replaces a copy
+(`withHitMembership`, `returning`, the one-item refresh), and after a partial
+involves: search (`github.Fetch.InvolvesComplete`, `reconcileFetched`), the
+involvement the store or that copy recorded is kept (`agent.withInvolvement`) until
+a whole involves: search replaces the reasons. Enrich drops a carried review
+request the timeline shows ended before it adds `ReasonCommented` to an item the
+user spoke on, including one carrying only `ReasonDependabot`
+(`agent.upgradeInvolved`).
 
 Every copy of an item, a search hit, a direct read, a stored row, an archive, is
 weighed by one order (`agent.newerState`, mirrored by `github.newerState` for the

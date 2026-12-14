@@ -359,7 +359,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	rr := confirmReturns(ctx, gh, holder.Token(), items, drafts, existing, fetch.ReviewRequestsComplete, now)
 	items, othersDrafts, occupantRetired := rr.items, rr.drafts, rr.retired
 	items, pinned := keepNewerState(items, existing, settled, held)
-	items, carried := reconcileFetched(items, existing, fetch.ReviewRequestsComplete)
+	items, carried := reconcileFetched(items, existing, fetch.ReviewRequestsComplete, fetch.InvolvesComplete)
 	// A returned item's request kept from its archive is carried like any other
 	// (confirmReturns).
 	maps.Copy(carried, rr.carried)
@@ -470,7 +470,12 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 // (github.Fetch.ReviewRequestsComplete); see carryPendingRequest. carried names the
 // items whose review request was kept from the store although this fetch did not
 // show it, so the chained enrich can drop it if the timeline shows it ended.
-func reconcileFetched(fetched, existing []worklist.WorkItem, reviewsComplete bool) (_ []worklist.WorkItem, carried map[string]bool) {
+//
+// involvesComplete reports whether the involves: searches were walked whole
+// (github.Fetch.InvolvesComplete). Only then does a fetched Dependabot pull request
+// without the involvement the store recorded on it prove that involvement ended;
+// otherwise it is kept (withInvolvement), as for any direct read.
+func reconcileFetched(fetched, existing []worklist.WorkItem, reviewsComplete, involvesComplete bool) (_ []worklist.WorkItem, carried map[string]bool) {
 	carried = make(map[string]bool)
 	prior := make(map[string]worklist.WorkItem, len(existing))
 	live := make(map[int64]worklist.WorkItem)   // issue ID -> its newest live row
@@ -540,6 +545,9 @@ func reconcileFetched(fetched, existing []worklist.WorkItem, reviewsComplete boo
 			// A retired item's request ended with it; a resurfaced item's request is new.
 			if carryPendingRequest(&fetched[i].Signals, old.Signals, reviewsComplete) {
 				carried[fetched[i].ID] = true
+			}
+			if !involvesComplete {
+				fetched[i].Signals.Reasons = withInvolvement(fetched[i].Signals.Reasons, old.Signals.Reasons)
 			}
 		}
 		// AwaitingMeSince dates the user's review request (github.Activity). With no
@@ -1267,7 +1275,7 @@ func confirmedClosures(closed map[string]worklist.WorkItem, existing []worklist.
 			// The item's owner state (its add, its thread) may be on a row under another
 			// path (a rename): reconciled by issue ID as a hit is, so the retirement
 			// carries the add the merge checks (StaleRetirement) when it moves there.
-			fresh, _ := reconcileFetched([]worklist.WorkItem{c}, existing, true)
+			fresh, _ := reconcileFetched([]worklist.WorkItem{c}, existing, true, true)
 			out = append(out, retireRead(fresh[0], now))
 		case newerState(c, cur):
 			out = append(out, retireItem(c, cur, retiredSince(cur, now)))
