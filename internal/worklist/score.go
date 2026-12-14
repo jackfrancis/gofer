@@ -185,6 +185,9 @@ func relevanceScore(s Signals, c *[]Contribution) float64 {
 		ReasonMentioned:       0.5,
 		ReasonInvolved:        0.5,
 		ReasonTeamMentioned:   0.4,
+		// A Dependabot update is on the radar for its project, not because anyone
+		// asked the user: the weakest relationship.
+		ReasonDependabot: 0.3,
 	}
 	if s.ReviewRequestedByBot {
 		// A bot's review request (e.g. CI assigning code owners) is not an explicit
@@ -395,6 +398,8 @@ func humanReason(r Reason) string {
 		return "a team mention"
 	case ReasonAdded:
 		return "work you added"
+	case ReasonDependabot:
+		return "a Dependabot update in your project"
 	default:
 		return string(r)
 	}

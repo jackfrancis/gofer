@@ -423,3 +423,11 @@ func TestAddItemKeepsOccupiedLegacyArchive(t *testing.T) {
 		}
 	}
 }
+
+// A Dependabot update is the weakest relationship, and says why it is on the radar.
+func TestRelevanceDependabot(t *testing.T) {
+	var c []Contribution
+	if got := relevanceScore(Signals{Reasons: []Reason{ReasonDependabot}}, &c); got != 0.3 || len(c) != 1 || c[0].Detail != "on your radar as a Dependabot update in your project" {
+		t.Fatalf("relevance %v, contributions %+v", got, c)
+	}
+}

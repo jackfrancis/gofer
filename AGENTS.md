@@ -110,6 +110,24 @@ github-ingest, github-enrich, llm-rank, github-converse, github-research.
 
 Ingest leaves out another contributor's draft pull request, whatever the user's
 relationship to it (`github.searchItem.othersDraft`); the user's own drafts stay.
+
+Every open Dependabot pull request in a project on the radar is on the radar too.
+A project is a repository the relationship searches (involves:, review-requested:)
+returned the user's own open work in, after the public-only gate, by its canonical
+name; a closed hit, another contributor's draft and a Dependabot hit never make
+one, so an update alone never keeps its project on the radar. Ingest searches them
+(`github.dependabotQueries`: `author:app/dependabot`, the projects as `repo:`
+qualifiers, split so no query passes GitHub's 256 characters with `is:public`)
+after the gate, and gates the hits like any other. A Dependabot search that fails
+or is cut short leaves the fetch incomplete, never failing it. Its hits are
+reconciled with the rest by issue ID, and a project that leaves the radar retires
+its updates as a complete fetch retires anything it no longer returns.
+`worklist.ReasonDependabot` (relevance 0.3, the weakest) is read from the payload
+(author `worklist.DependabotLogin`, pull requests only) by `github.reasonsFor`, so
+every search and direct read carries it; it is not involvement: an involves: hit
+keeps `ReasonInvolved` beside it, while the Dependabot search and a direct read
+(`github.readFrom`) prove none, and enrich adds `ReasonCommented` to an item
+carrying only it once the timeline shows the user spoke (`agent.upgradeInvolved`).
 Every copy of an item, a search hit, a direct read, a stored row, an archive, is
 weighed by one order (`agent.newerState`, mirrored by `github.newerState` for the
 fetch's own copies): a merge is final (a merged copy beats an unmerged one, whatever

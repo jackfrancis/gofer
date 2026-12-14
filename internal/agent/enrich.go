@@ -487,7 +487,9 @@ func reviewLookupBudget(ctx context.Context) time.Duration {
 // a NEW slice (the caller's may alias the store's backing array) and whether anything
 // changed. It reports false when the item never carried the generic reason — an item
 // already known to be authored, assigned or review-requested keeps that stronger
-// relationship untouched.
+// relationship untouched. A Dependabot pull request on the radar for its project
+// alone (ReasonDependabot and nothing else) gains ReasonCommented beside it: the
+// user spoke there, so it is their work too.
 func upgradeInvolved(reasons []worklist.Reason) ([]worklist.Reason, bool) {
 	idx := -1
 	for i, r := range reasons {
@@ -499,6 +501,9 @@ func upgradeInvolved(reasons []worklist.Reason) ([]worklist.Reason, bool) {
 		}
 	}
 	if idx < 0 {
+		if len(reasons) == 1 && reasons[0] == worklist.ReasonDependabot {
+			return []worklist.Reason{worklist.ReasonCommented, worklist.ReasonDependabot}, true
+		}
 		return reasons, false
 	}
 	out := make([]worklist.Reason, len(reasons))

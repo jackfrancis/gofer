@@ -59,7 +59,16 @@ const (
 	// WorkItem.AddedAt): ingest keeps it on the radar while it is open, whatever the
 	// searches return, and gives it this reason alongside any the payload proves.
 	ReasonAdded Reason = "added"
+	// ReasonDependabot marks a pull request Dependabot opened. Ingest searches every
+	// project (repository) the user's own work puts on the radar for the open ones
+	// (github.dependabotQueries), so each such update is on the radar whether or not
+	// the user is involved in it. It is read from the payload (the author is
+	// DependabotLogin), so every read of the item carries it, not only that search's.
+	ReasonDependabot Reason = "dependabot"
 )
+
+// DependabotLogin is the login GitHub gives Dependabot's pull requests' author.
+const DependabotLogin = "dependabot[bot]"
 
 // Origin records who set the metadata, so human overrides outrank agent values.
 const (

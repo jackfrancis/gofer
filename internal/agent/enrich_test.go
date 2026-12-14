@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -477,5 +478,22 @@ func TestRunRankOnlyNamedItems(t *testing.T) {
 	}
 	if got := ranked(sink); len(got) != 0 {
 		t.Fatalf("naming nothing ranked %v", got)
+	}
+}
+
+// A Dependabot pull request on the radar for its project alone gains "commented"
+// beside it once the timeline shows the user spoke; one already carrying a
+// relationship keeps it.
+func TestUpgradeInvolvedDependabot(t *testing.T) {
+	got, ok := upgradeInvolved([]worklist.Reason{worklist.ReasonDependabot})
+	if !ok || !slices.Equal(got, []worklist.Reason{worklist.ReasonCommented, worklist.ReasonDependabot}) {
+		t.Fatalf("dependabot alone: %v %v", got, ok)
+	}
+	got, ok = upgradeInvolved([]worklist.Reason{worklist.ReasonInvolved, worklist.ReasonDependabot})
+	if !ok || !slices.Equal(got, []worklist.Reason{worklist.ReasonCommented, worklist.ReasonDependabot}) {
+		t.Fatalf("involved: %v %v", got, ok)
+	}
+	if got, ok = upgradeInvolved([]worklist.Reason{worklist.ReasonAssignee, worklist.ReasonDependabot}); ok {
+		t.Fatalf("assigned: %v changed", got)
 	}
 }
