@@ -127,15 +127,18 @@ a context ending `gateTimeReserve` before the deadline and none starts inside
 `searchTimeReserve` of that; one that fails, is cut short or never starts leaves
 the fetch incomplete, never failing it, and keeps the pages it read
 (`searchIssues` returns them with its error). The fetch drops no update: it names
-those only the Dependabot search returned (`Fetch.DependabotOnly`) and the projects
-it searched (`Fetch.DependabotSearched`), and ingest judges them once its own
-reconciliation (tie reads, the store's newer states, `retireClosed`) has settled
-the user's work (`agent.dropProjectless`): an open update whose project is no
-longer one is left out of the write and of the observations, so a complete fetch
-retires it as missing and a partial one leaves it as stored; a closed or merged one
-is positive evidence, retired with its state, project or not; one the owner added
-stays; and a project ingest finds that was never searched leaves the fetch
-incomplete. An item's reasons are the searches' membership merged across its
+the hits and drafts only the Dependabot search returned (`Fetch.DependabotOnly`)
+and the projects it searched (`Fetch.DependabotSearched`), and ingest judges them
+last, after `relocate` (`agent.settleProjects`), from the final state of the
+user's own work by issue ID: an item a relationship search returned is open if its
+write is (any of them), or, with none (a stale hit, a draft observation the store's
+newer ready copy overrides), if a stored live row of it is, under whatever path. An
+open update whose project is no longer one leaves the radar: retired from its
+stored row after a complete fetch (a stale one left out of the write too), its
+write dropped after a partial one; a closed or merged one is positive evidence,
+retired with its state, project or not; one the owner added stays; and for a
+project the fetch never searched, a stored update retired only for its absence is
+left as stored. An item's reasons are the searches' membership merged across its
 copies and what the winning copy's payload proves (`github.reasonsFrom`: author,
 assignee, Dependabot), so an older copy's assignment never outlives a newer copy.
 `worklist.ReasonDependabot` (relevance 0.3, the weakest) is read from the payload

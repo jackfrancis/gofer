@@ -200,10 +200,10 @@ type Fetch struct {
 	// partial one, a Dependabot pull request may arrive through its own search alone,
 	// and the involvement a store recorded on it is kept (agent.withInvolvement).
 	InvolvesComplete bool
-	// DependabotOnly names, by ID, the Items only the Dependabot search returned: on
-	// the radar for their project alone. Whether that project still is one is judged
-	// by ingest (agent.dropProjectless), from the states its reconciliation leaves
-	// the user's own work in; a closed or merged one is positive evidence either way.
+	// DependabotOnly names, by ID, the Items and OthersDrafts only the Dependabot
+	// search returned: on the radar for their project alone. Whether that project
+	// still is one is judged by ingest (agent.settleProjects), from the final state of
+	// the user's own work; a closed or merged update is positive evidence either way.
 	DependabotOnly map[string]bool
 	// DependabotSearched holds the projects searched for Dependabot pull requests,
 	// lower-cased: a project ingest finds that is not here was never searched, so its
@@ -522,15 +522,15 @@ func (c *Client) reconcileHits(ctx context.Context, token, viewer string, seen [
 				drafts = make(map[string]worklist.WorkItem)
 			}
 			drafts[path] = wi
-			continue
+		} else {
+			out = append(out, wi)
 		}
-		out = append(out, wi)
 		if !h.related {
 			if byProject == nil {
 				byProject = make(map[string]bool)
 			}
 			byProject[wi.ID] = true
-		} else if !h.item.closed() && !projectSeen[strings.ToLower(repo)] {
+		} else if !h.item.othersDraft(viewer) && !h.item.closed() && !projectSeen[strings.ToLower(repo)] {
 			projectSeen[strings.ToLower(repo)] = true
 			projects = append(projects, repo)
 		}

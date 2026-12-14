@@ -368,16 +368,6 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// close, or the store's newer snapshot records a merge) is retired, partial fetch
 	// or not: the payload is positive evidence (retireClosed).
 	items = retireClosed(items, existing, now)
-	// A Dependabot update is on the radar for its project, which only the user's own
-	// work as reconciled above says still is one (a tie read may have confirmed open
-	// what a newer search copy showed closed): an open update of a project that is
-	// gone is left out, for a complete fetch to retire as missing, while a closed or
-	// merged one was retired above with what GitHub showed, project or not.
-	items, projectless, unsearched := dropProjectless(items, fetch)
-	if unsearched {
-		log.Info("ingest: a project was not searched for Dependabot updates; not retiring items missing from the fetch")
-		complete = false
-	}
 	// settlePins may leave a stale hit out of the write, after the search it showed is
 	// recorded in reviews.
 	items = settlePins(items, existing, pinned)
@@ -387,6 +377,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// Another contributor's draft is different: the fetch SAW it, so it is retired
 	// (and its draft state recorded, even with no stored row) by a partial fetch too,
 	// unless the store holds a newer ready state (retireDrafts).
+	var missing map[string]bool // retired for being absent from a complete fetch
 	if complete {
 		// An observation a direct read proved is not at its path (the path redirects)
 		// is no evidence the path is in use; the item displaced there is retired by
@@ -398,7 +389,13 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 		for id := range fetch.Closed {
 			gone[id] = true
 		}
-		retired := retireMissing(withoutIDs(withoutIDs(fetch.Items, rr.redirected), projectless), withoutIDs(existing, gone), withoutKeys(fetch.OthersDrafts, rr.redirected), now)
+		retired := retireMissing(withoutIDs(fetch.Items, rr.redirected), withoutIDs(existing, gone), withoutKeys(fetch.OthersDrafts, rr.redirected), now)
+		for _, r := range retired {
+			if missing == nil {
+				missing = make(map[string]bool)
+			}
+			missing[r.ID] = true
+		}
 		if len(retired) > 0 {
 			log.Info("ingest: retired items no longer open on GitHub", "count", len(retired))
 			items = append(items, retired...)
@@ -425,6 +422,10 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// state; a row a rename left holding another item's former address is retired
 	// (relocate).
 	items = relocate(items, existing, fetch, carried, now)
+	// A Dependabot update is on the radar for its project, which only the final state
+	// of the user's own work says still is one: settled last, once every stage above
+	// (tie reads, the store's newer states, drafts, renames) has decided it.
+	items = settleProjects(items, existing, fetch, complete, missing, now, log)
 	// An empty write-back does not mean there is nothing to enrich: a live item the
 	// search found as an older copy is left out when nothing about it changed
 	// (settlePins), yet its CI may have moved on the same commit, and a request kept
@@ -790,47 +791,115 @@ func withReviewMembership(old, hit worklist.WorkItem) worklist.WorkItem {
 	return it
 }
 
-// dropProjectless leaves out of items the open Dependabot updates whose project is
-// no longer one, returning the IDs it left out. A project is a repository holding
-// open work a relationship search returned (an item of fetch.Items that
-// fetch.DependabotOnly does not name), judged on items as the reconciliation left
-// them: open, not retired. An update the owner added stays (Add Work keeps it on
-// the radar while it is open), as does every closed or merged one, which is
-// positive evidence. unsearched reports a project the fetch did not search for
-// Dependabot (fetch.DependabotSearched): its updates are missing from the fetch.
-func dropProjectless(items []worklist.WorkItem, fetch github.Fetch) (_ []worklist.WorkItem, dropped map[string]bool, unsearched bool) {
+// settleProjects decides, from the final state of the user's own work, which
+// repositories are still projects, and applies that to the Dependabot updates in
+// the write-back items (which stores nothing yet):
+//
+//   - A project is a repository where an item a relationship search returned (one
+//     of fetch.Items or fetch.OthersDrafts that fetch.DependabotOnly does not name)
+//     is open in its final state, matched by issue ID: its write here when it has
+//     one (open if any write of it is), else its stored live rows (a stale hit or a
+//     superseded draft left out of the write), under whatever path they hold it.
+//   - An open update only the Dependabot search returned whose repository is not a
+//     project leaves the radar: after a complete fetch it is retired from its stored
+//     row, as an item missing from it would be, and after a partial one its write is
+//     dropped, leaving it as stored. A closed or merged update is positive evidence
+//     and stays retired with its state; an update the owner added stays.
+//   - A project the fetch did not search for Dependabot (fetch.DependabotSearched)
+//     has its updates missing from the fetch: a stored Dependabot pull request
+//     there that a complete fetch retired for its absence (missing) is left as
+//     stored.
+func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, complete bool, missing map[string]bool, now time.Time, log *slog.Logger) []worklist.WorkItem {
 	if fetch.DependabotSearched == nil {
-		return items, nil, false // a fetch that searched for no updates (a test's)
+		return items // a fetch that searched for no updates (a test's)
 	}
-	related := make(map[string]bool, len(fetch.Items))
+	key := func(it worklist.WorkItem) string {
+		if it.GitHub.IssueID != 0 {
+			return "gh-" + strconv.FormatInt(it.GitHub.IssueID, 10)
+		}
+		return it.ID
+	}
+	related := make(map[string]bool)
 	for _, it := range fetch.Items {
 		if !fetch.DependabotOnly[it.ID] {
-			related[it.ID] = true
+			related[key(it)] = true
+		}
+	}
+	for id, it := range fetch.OthersDrafts {
+		if !fetch.DependabotOnly[id] {
+			related[key(it)] = true
 		}
 	}
 	open := func(it worklist.WorkItem) bool { return it.Meta.CompletedAt.IsZero() && !isClosed(it) }
+	written := make(map[string]bool)
 	projects := make(map[string]bool)
 	for _, it := range items {
-		if related[it.ID] && open(it) {
-			repo := strings.ToLower(it.GitHub.Repo)
-			projects[repo] = true
-			if !fetch.DependabotSearched[repo] {
-				unsearched = true
-			}
-		}
-	}
-	kept := items[:0:0]
-	for _, it := range items {
-		if fetch.DependabotOnly[it.ID] && open(it) && !it.IsAdded() && !projects[strings.ToLower(it.GitHub.Repo)] {
-			if dropped == nil {
-				dropped = make(map[string]bool)
-			}
-			dropped[it.ID] = true
+		k := key(it)
+		if !related[k] {
 			continue
 		}
-		kept = append(kept, it)
+		written[k] = true
+		if open(it) {
+			projects[strings.ToLower(it.GitHub.Repo)] = true
+		}
 	}
-	return kept, dropped, unsearched
+	stored := make(map[string]worklist.WorkItem, len(existing))
+	for _, it := range existing {
+		if worklist.IsArchivedID(it.ID) {
+			continue
+		}
+		stored[it.ID] = it
+		if k := key(it); related[k] && !written[k] && open(it) {
+			projects[strings.ToLower(it.GitHub.Repo)] = true
+		}
+	}
+	unsearched := make(map[string]bool)
+	for repo := range projects {
+		if !fetch.DependabotSearched[repo] {
+			unsearched[repo] = true
+		}
+	}
+	update := func(it worklist.WorkItem) bool {
+		return it.GitHub.Author == worklist.DependabotLogin || slices.Contains(it.Signals.Reasons, worklist.ReasonDependabot)
+	}
+	out := items[:0:0]
+	for _, it := range items {
+		repo := strings.ToLower(it.GitHub.Repo)
+		switch {
+		case missing[it.ID] && unsearched[repo] && update(it) && !open(it):
+			// Retired only for its absence from a search that never ran: as stored.
+			log.Info("ingest: project not searched for Dependabot updates; keeping its update", "item", it.ID)
+			continue
+		case fetch.DependabotOnly[it.ID] && open(it) && !it.IsAdded() && !projects[repo]:
+			old, ok := stored[it.ID]
+			if ok && old.IsAdded() {
+				break // the owner's add keeps it while it is open
+			}
+			if complete && ok && sameItem(old, it) && open(old) {
+				out = append(out, retire(old, now))
+			}
+			// Otherwise nothing stored to retire (new work), or a partial fetch, which
+			// proves nothing gone: no write.
+			continue
+		}
+		out = append(out, it)
+	}
+	// A stale update (the store's newer state kept it out of the write) of a project
+	// that is gone is retired too, as one missing from a complete fetch would be.
+	if complete {
+		writes := make(map[string]bool, len(out))
+		for _, it := range out {
+			writes[it.ID] = true
+		}
+		for _, f := range fetch.Items {
+			old, ok := stored[f.ID]
+			if !fetch.DependabotOnly[f.ID] || writes[f.ID] || !ok || !sameItem(old, f) || !open(old) || old.IsAdded() || projects[strings.ToLower(old.GitHub.Repo)] {
+				continue
+			}
+			out = append(out, retire(old, now))
+		}
+	}
+	return out
 }
 
 // settlePins leaves out of the write-back each item keepNewerState pinned to the

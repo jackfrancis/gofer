@@ -80,7 +80,7 @@ func TestFetchWorklistPathReadsSharedAcrossPasses(t *testing.T) {
 	}
 }
 
-// Which project an update belongs to is ingest's to judge (agent.dropProjectless,
+// Which project an update belongs to is ingest's to judge (agent.settleProjects,
 // after its tie reads): the fetch reports every update, closed or open, naming those
 // only the Dependabot search returned and the projects it searched, even when a
 // newer Dependabot copy shows the project's only qualifying item closed.
