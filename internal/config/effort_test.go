@@ -74,7 +74,7 @@ func TestShippedConnectionsEffort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the shipped AI_CONNECTIONS does not load: %v", err)
 	}
-	want := map[string]string{"gpt-6.2-astra": "max", "gemini-4-neon": "xhigh", "claude-opus-5.5": "max"}
+	want := map[string]string{"gpt-6.3-astra": "max", "gemini-4-neon": "xhigh", "claude-opus-5.5": "max"}
 	for _, c := range conns {
 		for _, m := range c.Models {
 			e := c.Efforts(m)
