@@ -624,7 +624,11 @@ Wired on the web-tier side; they define what a runtime must respect:
   parsed outside quotes and code, never a team or an `@name[bot]` account), or an
   approving or changes-requested review on an item the user did not author. A bot's
   comment never takes the last word (GitHub type `Bot`, a `[bot]` login, or
-  `BOT_REVIEWERS`, sent to every run as run parameter `bots`). A review request still
+  `BOT_REVIEWERS`, sent to every run as run parameter `bots`), and neither does
+  anyone's comment that only instructs CI (`github.ciCommand`: every non-blank line
+  is `/test …`, `/retest`, `/release-note-none`, `/triage accepted` or `/label …`, in
+  any case); such a comment is no engagement with a review request either, though
+  the user's still proves participation (`Activity.Commented`). A review request still
   awaiting the user outranks any later word: their personal request with no comment
   or review by them since, or a team request attributed to them. A team request is
   the user's only on evidence: THIS refresh's `review-requested:@me` search returned

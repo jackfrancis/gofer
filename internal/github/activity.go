@@ -149,7 +149,9 @@ func (c *Client) ItemActivity(ctx context.Context, token, repo string, number in
 // whether or not the ball is in login's court.
 //
 // Whose turn it is comes from the last human word: comments and reviews by anyone but
-// a bot (opts.Bots). On a pull request login did not author, a push or marking it
+// a bot (opts.Bots). A comment that only instructs CI (ciCommand: /test, /retest,
+// /label, ...) is no word: it neither takes the last word nor counts as login's
+// engagement with a review request. On a pull request login did not author, a push or marking it
 // ready for review is the author answering, and so is the last word too. The ball is in others' court when login had the last
 // word (LastWord records it), or when someone's approving or changes-requested review
 // is the last word on an item login did not author, so progress is on its author.
@@ -214,6 +216,9 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	// so editing a comment never jumps it past someone's reply to it; against an
 	// answer, a comment counts from its last edit, which may ask something new.
 	var answeredAt time.Time
+	// commented records that login commented at all, a CI command included: it
+	// proves participation even where it is no word in the conversation.
+	var commented bool
 	answered := func(at time.Time) {
 		if !isAuthor && at.After(answeredAt) {
 			answeredAt = at
@@ -228,6 +233,14 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 				break
 			}
 			participants[l] = struct{}{}
+			if l == login {
+				commented = true
+			}
+			if ciCommand(e.Body) {
+				// An instruction to CI is no word in the conversation: it neither
+				// takes the last word nor answers a review request.
+				break
+			}
 			if !isBot(eventUser(e)) && e.CreatedAt.After(lastActivityAt) {
 				lastActivityAt, lastActor, lastActivityDecisive, lastEvent = e.CreatedAt, l, false, &events[i]
 			}
@@ -312,7 +325,7 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	}
 	a := Activity{Participants: len(participants), InboundRefs: inbound, OtherReviewers: len(otherReviewers)}
 	a.References = commentRefs(events, repo, number, isBot)
-	a.Commented = !myLastActivityAt.IsZero()
+	a.Commented = commented || !myLastActivityAt.IsZero()
 	if opts.PullRequest && !isAuthor {
 		a.MyReview = ReviewEvidence{Applies: true, Complete: complete, ID: mySubmitted}
 		if myReview != nil {
@@ -498,6 +511,29 @@ func (c *Client) reviewCommentText(ctx context.Context, token, repo string, numb
 		}
 	}
 	return "" // more pages than read: the review cannot be read whole
+}
+
+// ciCommand reports whether a comment's body only instructs CI or the repository's
+// automation: every non-blank line is one of /test (with any arguments), /retest,
+// /release-note-none, /triage accepted or /label (with any arguments), in any case,
+// as Prow reads its commands. A comment that also says anything else is a word.
+func ciCommand(body string) bool {
+	seen := false
+	for _, line := range strings.Split(body, "\n") {
+		f := strings.Fields(strings.ToLower(line))
+		if len(f) == 0 {
+			continue
+		}
+		switch {
+		case f[0] == "/test" || f[0] == "/label":
+		case len(f) == 1 && (f[0] == "/retest" || f[0] == "/release-note-none"):
+		case len(f) == 2 && f[0] == "/triage" && f[1] == "accepted":
+		default:
+			return false
+		}
+		seen = true
+	}
+	return seen
 }
 
 // decisive reports whether a review in state settles the turn by itself: an approval
