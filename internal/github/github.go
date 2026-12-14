@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -101,6 +102,37 @@ var signals = []struct {
 	{worklist.ReasonReviewRequested, "is:pr is:open review-requested:@me archived:false"},
 }
 
+// dependabotQuery finds the open Dependabot pull requests; dependabotQueries adds
+// the repositories to search.
+const dependabotQuery = "is:pr is:open author:app/dependabot archived:false"
+
+// maxSearchQuery is the longest query GitHub's search accepts, in characters.
+const maxSearchQuery = 256
+
+// dependabotQueries returns the searches for the open Dependabot pull requests of
+// repos: dependabotQuery with as many repo: qualifiers (which GitHub ORs) as fit in
+// maxSearchQuery once publicQuery has added is:public, so every repository is in
+// exactly one query, in the order given.
+func dependabotQueries(repos []string) []string {
+	var out []string
+	q := ""
+	for _, repo := range repos {
+		term := " repo:" + repo
+		if q != "" && len(publicQuery(q+term)) > maxSearchQuery {
+			out = append(out, q)
+			q = ""
+		}
+		if q == "" {
+			q = dependabotQuery
+		}
+		q += term
+	}
+	if q != "" {
+		out = append(out, q)
+	}
+	return out
+}
+
 // FetchWorklist retrieves the issues and pull requests on the user's radar —
 // everything they are involved in, plus everything awaiting their review —
 // deduplicated by item ID. When an item surfaces under more than one query, the
@@ -162,6 +194,21 @@ type Fetch struct {
 	// payload shows it, for ingest to reconcile as any hit and then retire
 	// (agent.retireClosed).
 	Closed map[string]worklist.WorkItem
+	// InvolvesComplete reports that the involves: pull request search was walked
+	// whole (the issue search's says nothing about a pull request). Only then does a
+	// pull request without ReasonInvolved prove the user is not involved: after a
+	// partial one, a Dependabot pull request may arrive through its own search alone,
+	// and the involvement a store recorded on it is kept (agent.withInvolvement).
+	InvolvesComplete bool
+	// DependabotOnly names, by ID, the Items and OthersDrafts only the Dependabot
+	// search returned: on the radar for their project alone. Whether that project
+	// still is one is judged by ingest (agent.settleProjects), from the final state of
+	// the user's own work; a closed or merged update is positive evidence either way.
+	DependabotOnly map[string]bool
+	// DependabotSearched holds the projects searched for Dependabot pull requests,
+	// lower-cased: a project ingest finds that is not here was never searched, so its
+	// updates are missing and nothing may be retired by their absence.
+	DependabotSearched map[string]bool
 	// Viewer is the signed-in user's login the fetch judged relationships against,
 	// also for reading the items the owner added by hand (Client.Item) the way a hit
 	// is read.
@@ -180,14 +227,10 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 	}
 	// Every observation is collected first: whether its repository is public decides
 	// whether it is evidence of anything, before any copy is chosen over another.
-	type observation struct {
-		item   searchItem
-		reason worklist.Reason
-	}
 	var seen []observation
 	var repos []string // every repository name a hit used, former names included
 	seenRepo := make(map[string]bool)
-	complete, reviewsComplete := true, true
+	complete, reviewsComplete, involvesComplete := true, true, true
 	for _, s := range signals {
 		found, whole, err := c.searchIssues(ctx, token, s.query)
 		if err != nil {
@@ -196,6 +239,9 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		complete = complete && whole
 		if s.reason == worklist.ReasonReviewRequested {
 			reviewsComplete = reviewsComplete && whole
+		}
+		if s.reason == worklist.ReasonInvolved && strings.Contains(s.query, "is:pr") {
+			involvesComplete = involvesComplete && whole
 		}
 		for _, it := range found {
 			if !seenRepo[it.repo()] {
@@ -210,9 +256,117 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 	// definite private verdict overrides it), so it can neither stand for its item
 	// nor keep another copy of it out. The gate also names each repository
 	// canonically: an item seen under a repository's former name is kept under its
-	// current one, so one GitHub item is one row.
+	// current one, so one GitHub item is one row. A repository left unconfirmed makes
+	// the fetch incomplete, so nothing is retired by its absence, including the
+	// Dependabot updates of a project it would have made (below).
 	_, verdicts, confirmed := c.publicHits(ctx, token, nil, repos)
 	complete = complete && confirmed
+	reads := &pathReads{done: make(map[string]pathRead)}
+	// Every open Dependabot pull request in a project on the radar is on the radar
+	// too. A project is a repository the relationship searches above put the user's
+	// own open work on the radar in: chosen from those hits reconciled as the fetch
+	// reconciles them (a newer closed copy, another contributor's draft or an
+	// unsettled path makes none), never from a Dependabot hit, so an update alone
+	// never keeps its project on the radar.
+	base := c.reconcileHits(ctx, token, viewer, seen, verdicts, now, reads)
+	// A path left unsettled here may hide a project: nothing may be retired by its
+	// absence, the final pass's own judgement notwithstanding.
+	complete = complete && base.Complete
+	reviewsComplete = reviewsComplete && base.ReviewRequestsComplete
+	// The Dependabot searches are optional: they stop gateTimeReserve before the
+	// run's deadline, as the gate and the path reads do, and a search that would
+	// start inside searchTimeReserve of that is not started, so the fetch's own work
+	// is still gated and written. One that fails, is cut short or is never started
+	// leaves the fetch incomplete (nothing is retired by its absence), keeping every
+	// hit it found; it never fails the fetch.
+	dctx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		dctx, cancel = context.WithDeadline(ctx, deadline.Add(-gateTimeReserve))
+		defer cancel()
+	}
+	var newRepos []string
+	for _, q := range dependabotQueries(base.projects) {
+		if dctx.Err() != nil || !fitsBudget(dctx, searchTimeReserve) {
+			complete = false
+			break
+		}
+		found, whole, err := c.searchIssues(dctx, token, q)
+		complete = complete && whole && err == nil
+		for _, it := range found {
+			if !seenRepo[it.repo()] {
+				seenRepo[it.repo()] = true
+				repos = append(repos, it.repo())
+				newRepos = append(newRepos, it.repo())
+			}
+			seen = append(seen, observation{it, worklist.ReasonDependabot})
+		}
+	}
+	// A Dependabot hit under a name the gate has not judged (a rename since the
+	// searches above) is checked like any other; every verdict already given stands.
+	if len(newRepos) > 0 {
+		_, more, confirmed := c.publicHits(ctx, token, nil, newRepos)
+		maps.Copy(verdicts, more)
+		complete = complete && confirmed
+	}
+	f := c.reconcileHits(ctx, token, viewer, seen, verdicts, now, reads)
+	// Which projects the updates belong to is ingest's to judge, once it has
+	// reconciled the user's own work with the store and its direct reads (a tie a
+	// read settles open, say): every update is reported, with the projects searched.
+	f.DependabotSearched = make(map[string]bool, len(base.projects))
+	for _, p := range base.projects {
+		f.DependabotSearched[strings.ToLower(p)] = true
+	}
+	f.Complete = f.Complete && complete
+	f.InvolvesComplete = involvesComplete
+	f.ReviewRequestsComplete = f.ReviewRequestsComplete && reviewsComplete
+	return f.Fetch, nil
+}
+
+// observation is one search's copy of an item, with the reason that search gives.
+type observation struct {
+	item   searchItem
+	reason worklist.Reason
+}
+
+// pathRead is a direct read of a path two GitHub items claimed (issueAt), kept for
+// the rest of the fetch: both of reconcileHits's passes settle a path by one read.
+type pathRead struct {
+	item searchItem
+	ok   bool
+}
+
+// pathReads are a fetch's path reads, and how many it made: maxPathReads bounds
+// them across both of reconcileHits's passes.
+type pathReads struct {
+	done map[string]pathRead
+	n    int
+}
+
+// reconciled is reconcileHits's result: the Fetch it builds (its Complete and
+// ReviewRequestsComplete false only for a contested path left unsettled), and the
+// projects, the canonical names of the repositories its open, non-draft work is in.
+type reconciled struct {
+	Fetch
+	projects []string
+}
+
+// reconcileHits builds the fetch from the observations of every search, given the
+// gate's verdicts on their repositories. A path two GitHub items claim is settled
+// by a direct read, at most once a fetch, within the fetch's maxPathReads (reads).
+// Its projects are the repositories of the open work a relationship search
+// returned, as reconciled here; the items only the Dependabot search returned are
+// named (Fetch.DependabotOnly), for ingest to judge once it has reconciled the rest.
+func (c *Client) reconcileHits(ctx context.Context, token, viewer string, seen []observation, verdicts map[string]verdict, now time.Time, reads *pathReads) reconciled {
+	complete, reviewsComplete := true, true
+	var repos []string
+	seenRepo := make(map[string]bool)
+	for _, o := range seen {
+		if !seenRepo[o.item.repo()] {
+			seenRepo[o.item.repo()] = true
+			repos = append(repos, o.item.repo())
+		}
+	}
 	var renamed map[string]string
 	for _, repo := range repos {
 		if verdicts[repo] != verdictPublic {
@@ -229,12 +383,16 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 	// the same item can come back from two queries walked at different moments, and
 	// the copy GitHub updated last is its current state (a pull request marked draft,
 	// or ready, between the two walks), and from two paths (a repository renamed
-	// between the walks). Reasons are merged across every copy of that item, never
-	// across two items. A hit with no issue ID (an older fixture) is grouped by its
-	// path, as before IDs were read.
+	// between the walks). The searches' membership is merged across every copy of
+	// that item, never across two items, and what the payload proves is read from
+	// the copy that won (reasonsFrom). A hit with no issue ID (an older fixture) is
+	// grouped by its path, as before IDs were read.
 	type hit struct {
-		item    searchItem
-		reasons []worklist.Reason
+		item  searchItem
+		froms []worklist.Reason // the reason of every search that returned it
+		// related: a relationship search (not the Dependabot one) returned it, so it
+		// is the user's own work and its repository can be a project.
+		related bool
 	}
 	groups := make(map[string]*hit)
 	var order []string
@@ -253,17 +411,15 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 				reviewIDs[it.IssueID] = true
 			}
 		}
-		rs := reasonsFor(o.reason, it, viewer)
 		h, dup := groups[key]
 		if !dup {
-			groups[key] = &hit{item: it, reasons: rs}
+			h = &hit{item: it}
+			groups[key] = h
 			order = append(order, key)
-			continue
 		}
-		for _, r := range rs {
-			h.reasons = appendReason(h.reasons, r)
-		}
-		if newerState(it, h.item) {
+		h.froms = appendReason(h.froms, o.reason)
+		h.related = h.related || o.reason != worklist.ReasonDependabot
+		if dup && newerState(it, h.item) {
 			h.item = it
 		}
 	}
@@ -295,8 +451,10 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		defer cancel()
 	}
 	out := make([]worklist.WorkItem, 0, len(paths))
+	var projects []string
+	projectSeen := make(map[string]bool)
 	var drafts, closed map[string]worklist.WorkItem
-	reads := 0
+	var byProject map[string]bool // the IDs in out no relationship search returned
 	for _, path := range paths {
 		cands := byPath[path]
 		if len(cands) > 1 {
@@ -308,9 +466,12 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 			// retired or concluded from its absence.
 			var read searchItem
 			ok := false
-			if reads < maxPathReads && rctx.Err() == nil {
-				reads++
+			if pr, done := reads.done[path]; done {
+				read, ok = pr.item, pr.ok
+			} else if reads.n < maxPathReads && rctx.Err() == nil {
+				reads.n++
 				read, ok = c.issueAt(rctx, token, cands[0].repo, cands[0].h.item.Number)
+				reads.done[path] = pathRead{read, ok}
 			}
 			kept := cands[:0]
 			for _, cd := range cands {
@@ -329,7 +490,7 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 					// Not open work: no hit stands for it. The confirmed close is
 					// reported (Fetch.Closed), so ingest records it and an older open
 					// hit later cannot undo it.
-					wi := read.workItem(h.reasons, now)
+					wi := read.workItem(reasonsFrom(h.froms, read, viewer), now)
 					wi.ID, wi.GitHub.Repo = path, cands[0].repo
 					if closed == nil {
 						closed = make(map[string]worklist.WorkItem)
@@ -337,15 +498,14 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 					closed[path] = wi
 					continue
 				}
-				h.item = read
 				// What the payload proves (author, assignee) comes from the copy that
-				// won, as its title and time do; the review search's membership is
-				// separate evidence, added by issue ID below.
-				h.reasons = reasonsFor(worklist.ReasonInvolved, read, viewer)
+				// won, as its title and time do; the searches' membership is separate
+				// evidence (reasonsFrom).
+				h.item = read
 			}
 		}
 		h, repo := cands[0].h, cands[0].repo
-		rs := h.reasons
+		rs := reasonsFrom(h.froms, h.item, viewer)
 		if reviewIDs[h.item.IssueID] && !slices.Contains(rs, worklist.ReasonReviewRequested) {
 			rs = append([]worklist.Reason{worklist.ReasonReviewRequested}, slices.DeleteFunc(slices.Clone(rs), func(r worklist.Reason) bool {
 				return r == worklist.ReasonInvolved // kept only when nothing else applies (reasonsFor)
@@ -362,9 +522,18 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 				drafts = make(map[string]worklist.WorkItem)
 			}
 			drafts[path] = wi
-			continue
+		} else {
+			out = append(out, wi)
 		}
-		out = append(out, wi)
+		if !h.related {
+			if byProject == nil {
+				byProject = make(map[string]bool)
+			}
+			byProject[wi.ID] = true
+		} else if !h.item.othersDraft(viewer) && !h.item.closed() && !projectSeen[strings.ToLower(repo)] {
+			projectSeen[strings.ToLower(repo)] = true
+			projects = append(projects, repo)
+		}
 	}
 	// Deduplication runs through a map, so without this the result order is Go's
 	// randomized map iteration — and every downstream "first N" (the rank cap, any
@@ -377,7 +546,11 @@ func (c *Client) FetchWorklistDetail(ctx context.Context, token string) (Fetch, 
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
-	return Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts, Renamed: renamed, Closed: closed, Viewer: viewer}, nil
+	slices.SortFunc(projects, func(a, b string) int { return strings.Compare(strings.ToLower(a), strings.ToLower(b)) })
+	return reconciled{
+		Fetch:    Fetch{Items: out, Complete: complete, ReviewRequestsComplete: reviewsComplete, OthersDrafts: drafts, Renamed: renamed, Closed: closed, Viewer: viewer, DependabotOnly: byProject},
+		projects: projects,
+	}
 }
 
 // ErrItemChanged reports that the issue and pull request reads of one path named two
@@ -466,24 +639,60 @@ func appendReason(rs []worklist.Reason, r worklist.Reason) []worklist.Reason {
 // A targeted query (review-requested:) already knows its own answer, and still
 // records what the payload proves: when the union search is partial, an item may
 // arrive only from the targeted one, and an assignment it carries must not be lost.
+//
+// A Dependabot pull request carries ReasonDependabot whichever search or read
+// returned it, since the payload proves it. That is not involvement: an involves:
+// hit still keeps ReasonInvolved beside it when nothing else applies, while the
+// Dependabot search and a direct read (readFrom), which prove no involvement, do not.
 func reasonsFor(from worklist.Reason, it searchItem, viewer string) []worklist.Reason {
+	return reasonsFrom([]worklist.Reason{from}, it, viewer)
+}
+
+// reasonsFrom is reasonsFor for an item several searches returned, each with the
+// reason it gives (froms, the searches' membership), and it the copy whose state
+// won: what the payload proves (author, assignee, Dependabot) is read from that
+// copy alone, so an older copy's assignment never outlives a newer copy without it.
+func reasonsFrom(froms []worklist.Reason, it searchItem, viewer string) []worklist.Reason {
 	var out []worklist.Reason
-	if from != worklist.ReasonInvolved {
-		out = append(out, from)
+	involves := false
+	for _, from := range froms {
+		if from == worklist.ReasonInvolved {
+			involves = true
+			continue
+		}
+		out = appendReason(out, from)
 	}
+	// involves:'s residue is what its payload cannot prove: author and assignee
+	// replace it, while another search's membership stands beside it.
+	proven := false
 	if it.User != nil && strings.EqualFold(it.User.Login, viewer) {
 		out = appendReason(out, worklist.ReasonAuthor)
+		proven = true
 	}
 	for _, a := range it.Assignees {
 		if strings.EqualFold(a.Login, viewer) {
 			out = appendReason(out, worklist.ReasonAssignee)
+			proven = true
 			break
 		}
 	}
-	if len(out) == 0 {
-		out = append(out, worklist.ReasonInvolved)
+	if it.dependabot() {
+		out = appendReason(out, worklist.ReasonDependabot)
+	}
+	if (involves && !proven) || len(out) == 0 {
+		out = append([]worklist.Reason{worklist.ReasonInvolved}, out...)
 	}
 	return out
+}
+
+// readFrom is the reason a direct read of it starts from (reasonsFor): a read proves
+// no relationship of its own, so a Dependabot pull request is on the radar as one,
+// and any other item as work the user is involved in.
+func readFrom(it searchItem) worklist.Reason {
+	if it.dependabot() {
+		return worklist.ReasonDependabot
+	}
+	return worklist.ReasonInvolved
 }
 
 type searchResponse struct {
@@ -535,6 +744,11 @@ type searchItem struct {
 		URL      string     `json:"url"`
 		MergedAt *time.Time `json:"merged_at"`
 	} `json:"pull_request"`
+}
+
+// dependabot reports a pull request Dependabot opened.
+func (it searchItem) dependabot() bool {
+	return it.PullRequest != nil && it.User != nil && strings.EqualFold(it.User.Login, worklist.DependabotLogin)
 }
 
 // othersDraft reports a draft pull request someone other than the viewer opened.
@@ -673,7 +887,8 @@ func avatarPath(avatarURL string) string {
 // rate-limit wait), GitHub never flagged a page incomplete, no page counted more
 // matches than the ceiling, total_count was the same on every page, no item came
 // back twice, and the distinct items collected reach that count. Anything else is
-// partial: everything found is still returned, and the caller skips retirement.
+// partial: everything found is still returned, and the caller skips retirement. A
+// page that fails returns the error with the pages already read.
 func (c *Client) searchIssues(ctx context.Context, token, q string) (out []searchItem, whole bool, err error) {
 	unsure := false // something says the walk may have missed a match
 	total := -1
@@ -690,7 +905,7 @@ func (c *Client) searchIssues(ctx context.Context, token, q string) (out []searc
 		}
 		sr, more, err := c.searchPage(ctx, token, q, page, searchPerPage)
 		if err != nil {
-			return nil, false, err
+			return out, false, err // the pages already read, for a caller that keeps them
 		}
 		out = append(out, sr.Items...)
 		if sr.IncompleteResults || sr.TotalCount > searchResultCap || (total >= 0 && sr.TotalCount != total) {
@@ -965,7 +1180,7 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 		NodeID string `json:"node_id"`
 	}
 	_ = json.Unmarshal(body, &issueNode)
-	from := worklist.ReasonInvolved
+	from := readFrom(it)
 	if it.PullRequest != nil {
 		pbody, err := c.getPull(ctx, token, repo, number)
 		if err != nil {
@@ -1048,7 +1263,7 @@ func (c *Client) FetchItem(ctx context.Context, token, repo string, number int, 
 // that was read.
 func movedRead(it searchItem, repo, viewer string) ItemRead {
 	it.directAt = time.Now()
-	wi := it.workItem(reasonsFor(worklist.ReasonInvolved, it, viewer), time.Now().UTC())
+	wi := it.workItem(reasonsFor(readFrom(it), it, viewer), time.Now().UTC())
 	wi.ID = "github:" + repo + "#" + strconv.Itoa(it.Number)
 	wi.GitHub.Repo = repo
 	return ItemRead{Item: wi}
