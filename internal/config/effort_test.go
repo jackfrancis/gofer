@@ -74,7 +74,10 @@ func TestShippedConnectionsEffort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the shipped AI_CONNECTIONS does not load: %v", err)
 	}
-	want := map[string]string{"gpt-6.2-astra": "max", "gemini-4-neon": "xhigh", "claude-opus-5.5": "max"}
+	if got := (&Config{AIConnections: conns}).DefaultConnection().Default(); got != "gpt-6.3-astra" {
+		t.Errorf("the shipped default model is %q, want gpt-6.3-astra", got)
+	}
+	want := map[string]string{"gpt-6.3-astra": "max", "gemini-4-neon": "xhigh", "claude-opus-5.5": "max"}
 	for _, c := range conns {
 		for _, m := range c.Models {
 			e := c.Efforts(m)
