@@ -534,6 +534,47 @@ afterwards. When upgrading an install made before this:
     from a pod in the namespace to `http://169.254.169.254/` should time out; on a
     dual-stack AWS or GCP cluster, check the IPv6 endpoint above too.
 
+#### Old images
+
+Every `make push` adds two images to the registry, and nothing deletes them. On an
+Azure Container Registry, a scheduled task of the registry's own can: weekly, it
+deletes the commit tags (7 to 12 hex digits) of `gofer` and `gofer-runtime` beyond the
+newest 10 of each that are older than 14 days, then the images those tags leave
+behind. A deploy pushes the newest tag, so the running images are kept, with nine
+more of each to roll back to, and anything pushed in the last 14 days stays whatever
+the count. The two repositories count apart, so a runtime that stays deployed while
+only the web image changes keeps its place.
+
+The task touches no other repository and no other tag, so it is safe on a registry
+shared with other projects. A suffixed tag, such as a branch build
+`gofer:<sha>-<feature>`, is never deleted and does not count toward the 10: delete
+one by hand once nothing runs it
+(`az acr repository delete --name <registry> --image gofer:<tag>`). Attestations and
+signatures the registry attaches to an image are kept with it; the registry deletes
+those of a deleted image itself. The task runs inside the registry with its own
+access, so no credential is stored. Someone with Contributor on the registry installs
+it once:
+
+```sh
+make registry-purge-dry-run ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]   # lists what it would delete now
+make registry-purge-apply   ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]   # installs or updates the task
+make registry-purge-runs    ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]   # its recent runs
+make registry-purge-down    ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]   # removes it; deletes no image
+```
+
+`ACR_NAME` is the registry's name, without `.azurecr.io`. `PURGE_KEEP`, `PURGE_AGO`
+(days, as in `14d`; a dry run with `PURGE_AGO=0d` shows which tags the count alone
+would take), `PURGE_SCHEDULE` (cron, UTC; Sundays 04:00 by default) and `PURGE_REPOS`
+(with the registry namespace, if `IMAGE` has one) change what it keeps and when.
+Running apply again replaces the task with the new settings. None of these targets
+needs a cluster.
+
+The task keeps tags by age and count, not by what a cluster runs. Two things can fall
+behind and lose their image: the snapshot CronJob, which `make deploy` moves to the
+deployed web image but a `kubectl set image` of the StatefulSet does not (set
+`cronjob/gofer-snapshot` too, or run `make backup-apply` again), and an image
+deployed by digest, which is kept only while its tag is.
+
 ### Example: AKS, end to end
 
 From nothing to gofer at a stable public address with its database on an Azure
