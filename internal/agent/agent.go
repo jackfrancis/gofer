@@ -844,6 +844,15 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 		return it.ID, hit != nil && sameItem(it, *hit)
 	}
 	open := func(it worklist.WorkItem) bool { return it.Meta.CompletedAt.IsZero() && !isClosed(it) }
+	// A project is named canonically: a row still under a repository's former name
+	// (fetch.Renamed) belongs to the project under its current one.
+	canon := func(repo string) string {
+		repo = strings.ToLower(repo)
+		if c, ok := fetch.Renamed[repo]; ok {
+			return strings.ToLower(c)
+		}
+		return repo
+	}
 	// Add Work can keep somebody else's draft open, but that exception
 	// applies to the draft alone, not to the rest of the repository.
 	qualifies := func(it worklist.WorkItem) bool {
@@ -859,7 +868,7 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 		}
 		written[k] = true
 		if qualifies(it) {
-			projects[strings.ToLower(it.GitHub.Repo)] = true
+			projects[canon(it.GitHub.Repo)] = true
 		}
 	}
 	stored := make(map[string]worklist.WorkItem, len(existing))
@@ -869,7 +878,7 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 		}
 		stored[it.ID] = it
 		if k, ok := relatedID(it); ok && !written[k] && qualifies(it) {
-			projects[strings.ToLower(it.GitHub.Repo)] = true
+			projects[canon(it.GitHub.Repo)] = true
 		}
 	}
 	unsearched := make(map[string]bool)
@@ -878,13 +887,19 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 			unsearched[repo] = true
 		}
 	}
+	// Only a pull request is an update: no project search returns an issue, so an
+	// issue's absence is never one of a search that did not run.
 	update := func(it worklist.WorkItem) bool {
+		if it.Type != worklist.TypePullRequest {
+			return false
+		}
 		_, byAuthor := worklist.ProjectAuthorReason(it.GitHub.Author)
 		return byAuthor || slices.ContainsFunc(it.Signals.Reasons, worklist.IsProjectReason)
 	}
 	out := items[:0:0]
+	var asStored []worklist.WorkItem // updates a partial fetch leaves as stored
 	for _, it := range items {
-		repo := strings.ToLower(it.GitHub.Repo)
+		repo := canon(it.GitHub.Repo)
 		switch {
 		case missing[it.ID] && unsearched[repo] && update(it) && !open(it):
 			// Retired only for its absence from a search that never ran: as stored.
@@ -892,17 +907,53 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 			continue
 		case fetch.ProjectOnly[it.ID] && open(it) && !it.IsAdded() && !projects[repo]:
 			old, ok := stored[it.ID]
-			if ok && old.IsAdded() {
+			same := ok && sameItem(old, it)
+			if same && old.IsAdded() {
 				break // the owner's add keeps it while it is open
 			}
-			if complete && ok && sameItem(old, it) && open(old) {
+			switch {
+			case ok && !same && it.GitHub.AtPath:
+				// A direct read found this update where a stored row holds another item
+				// (a reused path): recorded retired, it displaces that row as any write
+				// of another item does, and the other item's add is not its own.
+				out = append(out, retireRead(it, now))
+			case complete && same && open(old):
 				out = append(out, retire(old, now))
+			case !complete:
+				// A partial fetch proves nothing gone: no write, and the update stays
+				// where it is stored (below).
+				asStored = append(asStored, it)
 			}
-			// Otherwise nothing stored to retire (new work), or a partial fetch, which
-			// proves nothing gone: no write.
+			// Otherwise nothing stored to retire (new work).
 			continue
 		}
 		out = append(out, it)
+	}
+	// An update left as stored keeps the rows relocate retired for its move: its
+	// former address (the same issue ID), and a row under a repository's former name
+	// whose canonical path it would have taken. Without its write there is no move,
+	// and retiring them would take it off the radar entirely.
+	if len(asStored) > 0 {
+		out = slices.DeleteFunc(out, func(w worklist.WorkItem) bool {
+			old, ok := stored[w.ID]
+			if !ok || w.Meta.CompletedAt.IsZero() || !open(old) || isClosed(w) || !sameItem(old, w) {
+				return false // not a retirement of a live row by its absence or a move
+			}
+			path := ""
+			if c, renamed := fetch.Renamed[strings.ToLower(w.GitHub.Repo)]; renamed {
+				path = "github:" + c + "#" + strconv.Itoa(w.GitHub.Number)
+			}
+			for _, k := range asStored {
+				switch {
+				case k.ID == w.ID:
+				case k.GitHub.IssueID != 0 && k.GitHub.IssueID == w.GitHub.IssueID:
+					return true
+				case path != "" && strings.EqualFold(path, k.ID) && !sameItem(k, w):
+					return true
+				}
+			}
+			return false
+		})
 	}
 	// A stale update (the store's newer state kept it out of the write) of a project
 	// that is gone is retired too, as one missing from a complete fetch would be.
@@ -913,7 +964,7 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 		}
 		for _, f := range fetch.Items {
 			old, ok := stored[f.ID]
-			if !fetch.ProjectOnly[f.ID] || writes[f.ID] || !ok || !sameItem(old, f) || !open(old) || old.IsAdded() || projects[strings.ToLower(old.GitHub.Repo)] {
+			if !fetch.ProjectOnly[f.ID] || writes[f.ID] || !ok || !sameItem(old, f) || !open(old) || old.IsAdded() || projects[canon(old.GitHub.Repo)] {
 				continue
 			}
 			out = append(out, retire(old, now))

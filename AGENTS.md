@@ -138,13 +138,18 @@ user's own work by issue ID (with `sameItem` for legacy copies at the same path)
 A relationship hit qualifies if a final write for it is open and not another
 contributor's draft, or, with no write, if a stored live copy qualifies. This
 keeps a newer ready copy over a stale draft without letting Add Work's exception
-for someone else's draft extend to other updates in that repository. An
-open update whose project is no longer one leaves the radar: retired from its
-stored row after a complete fetch (a stale one left out of the write too), its
-write dropped after a partial one; a closed or merged one is positive evidence,
-retired with its state, project or not; one the owner added stays; and for a
-project the fetch never searched, a stored update retired only for its absence is
-left as stored. An item's reasons are the searches' membership merged across its
+for someone else's draft extend to other updates in that repository. Projects
+are compared by canonical name (a stored row under a former name, through
+`Fetch.Renamed`). An open update whose project is no longer one leaves the radar:
+retired from its stored row after a complete fetch (a stale one left out of the
+write too), its write dropped after a partial one, which also keeps the rows
+`relocate` retired for that move (its former address, a former-name row its path
+displaced), so it stays where it is stored; a closed or merged one is positive
+evidence, retired with its state, project or not; one the owner added stays, only
+when the stored row is that same GitHub item: an update a direct read found at a
+path another item's row holds is recorded retired, displacing that row; and for a
+project the fetch never searched, a stored update (a pull request only) retired
+only for its absence is left as stored. An item's reasons are the searches' membership merged across its
 copies and what the winning copy's payload proves (`github.reasonsFrom`: author,
 assignee, project author), so an older copy's assignment never outlives a newer
 copy. A project author's reason (`worklist.IsProjectReason`; relevance 0.3, the
