@@ -433,3 +433,41 @@ func TestItemActivityStoredCommandKeepsPushEvidence(t *testing.T) {
 		t.Fatalf("a question edited after the command should wait, anchored to the head now: waiting %v, %+v", a.AwaitingOthersSince, a.LastWord)
 	}
 }
+
+// A stored command edited into another command before the upgraded refresh is still
+// the same comment, so its push evidence still passes to the question beneath it; a
+// review recovered beneath a stored command keeps its own commit.
+func TestItemActivityStoredCommandEditedOrOverAReview(t *testing.T) {
+	const q = `{"event":"commented","id":1,"actor":{"login":"me"},"body":"@owner can you add the test?","created_at":"2026-01-03T00:00:00Z"}`
+	const testAll = `{"event":"commented","id":2,"actor":{"login":"me"},"body":"/test all","created_at":"2026-01-04T00:00:00Z","updated_at":"2026-01-06T00:00:00Z"}`
+	stored := func(head string, answered bool) ActivityOptions {
+		p := worklist.NewLastWord("comment:2", time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC), false, nil, "/retest")
+		p.Head, p.Answered = head, answered
+		return ActivityOptions{Author: "owner", PullRequest: true, Prior: p}
+	}
+	head := func(sha string) map[string]string {
+		return map[string]string{"/repos/o/r/pulls/1": `{"head":{"sha":"` + sha + `"}}`}
+	}
+
+	a := activityRoutes(t, "["+q+","+testAll+"]", head("bbbbbbb"), stored("aaaaaaa", false))
+	if !a.AwaitingOthersSince.IsZero() || a.LastWord == nil || a.LastWord.ID != "comment:1" || !a.LastWord.Answered {
+		t.Fatalf("an edited stored command lost its push evidence: waiting %v, %+v", a.AwaitingOthersSince, a.LastWord)
+	}
+	if a := activityRoutes(t, "["+q+","+testAll+"]", nil, stored("aaaaaaa", true)); !a.AwaitingOthersSince.IsZero() || a.LastWord == nil || !a.LastWord.Answered {
+		t.Fatalf("an edited stored command lost its recorded answer: waiting %v, %+v", a.AwaitingOthersSince, a.LastWord)
+	}
+	// A stored word that was no command is matched only as stored.
+	notCommand := stored("aaaaaaa", true)
+	notCommand.Prior = worklist.NewLastWord("comment:2", time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC), false, nil, "Ping?")
+	notCommand.Prior.Head, notCommand.Prior.Answered = "aaaaaaa", true
+	if a := activityRoutes(t, "["+q+","+testAll+"]", head("bbbbbbb"), notCommand); a.AwaitingOthersSince.IsZero() || a.LastWord.Answered || a.LastWord.Head != "bbbbbbb" {
+		t.Fatalf("a stored word edited into a command passed its evidence on: waiting %v, %+v", a.AwaitingOthersSince, a.LastWord)
+	}
+
+	const review = `{"event":"reviewed","id":1,"state":"commented","body":"Please add a test.","user":{"login":"me"},"submitted_at":"2026-01-03T00:00:00Z","commit_id":"aaaaaaa"}`
+	const retest = `{"event":"commented","id":2,"actor":{"login":"me"},"body":"/retest","created_at":"2026-01-04T00:00:00Z"}`
+	a = activityRoutes(t, "["+review+","+retest+"]", nil, stored("bbbbbbb", true))
+	if !a.AwaitingOthersSince.IsZero() || a.LastWord == nil || a.LastWord.ID != "review:1" || !a.LastWord.Answered || a.LastWord.Head != "aaaaaaa" {
+		t.Fatalf("the recovered review should stay answered on its own commit: waiting %v, %+v", a.AwaitingOthersSince, a.LastWord)
+	}
+}

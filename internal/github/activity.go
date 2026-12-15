@@ -418,6 +418,11 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 		if prior != nil && prior.Answered {
 			// A push already answered this version of the last word: nothing undoes that.
 			lastWord.Head, lastWord.Answered = prior.Head, true
+			if lastEvent != nil && lastEvent.Event == "reviewed" && lastEvent.CommitID != "" {
+				// A review names its own commit, which a prior recorded on a CI command
+				// stored above it (commandPrior) does not.
+				lastWord.Head = lastEvent.CommitID
+			}
 			othersSince = time.Time{}
 		} else {
 			head, headErr := c.pullHead(ctx, token, repo, number)
@@ -528,14 +533,20 @@ func (c *Client) reviewCommentText(ctx context.Context, token, repo string, numb
 // command, and whether a push since answered it. Otherwise the word would be anchored
 // afresh to the current head, and a push that answered it would be forgotten. A word
 // edited since the command was made is a new question, anchored afresh.
+//
+// The command is matched as stored (its Key), or by its comment ID alone when the
+// stored version was a command too: a command edited into another command since is
+// still no word, and the word beneath it is the same.
 func commandPrior(prior *worklist.LastWord, commands []timelineEvent, at time.Time, login string, bots map[string]bool) bool {
 	key := prior.Key()
+	storedCommand := ciCommand(prior.Text)
 	for _, e := range commands {
 		cmdAt := e.CreatedAt // as the earlier runtime dated it: from its last edit
 		if e.UpdatedAt.After(cmdAt) {
 			cmdAt = e.UpdatedAt
 		}
-		if newLastWord(e, cmdAt, login, bots).Key() == key {
+		lw := newLastWord(e, cmdAt, login, bots)
+		if lw.Key() == key || (e.ID != 0 && storedCommand && lw.ID == prior.ID) {
 			return at.Before(e.CreatedAt)
 		}
 	}

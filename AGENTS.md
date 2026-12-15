@@ -630,7 +630,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   any case); such a comment is no engagement with a review request either, though
   the user's still proves participation (`Activity.Commented`). A command an older
   runtime stored as the last word hands its push evidence (`Head`, `Answered`) to the
-  word beneath it, unless that word was edited since (`github.commandPrior`). A review request still
+  word beneath it, unless that word was edited since (`github.commandPrior`; a command
+  edited into another command is matched by its comment ID, and a review keeps its own
+  commit as `Head`). A review request still
   awaiting the user outranks any later word: their personal request with no comment
   or review by them since, or a team request attributed to them. A team request is
   the user's only on evidence: THIS refresh's `review-requested:@me` search returned
