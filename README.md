@@ -586,15 +586,21 @@ How the locks are kept (`hack/registrypurge/protect.sh`):
   records each lock as soon as it is set. A holder that died is replaced once its
   hold (ten minutes) has passed, and a run that finds it was replaced stops before
   changing anything more.
-- **Releases in flight.** A registry call cannot be recalled once sent, so a release
-  is recorded as in flight before it is made, with a deadline: the call is stopped
-  after two minutes, and the deadline is a minute past that. No run takes the record
-  over before a release's deadline, so a late release can never land after another
-  run locked the image again. A release that was stopped, or whose run died, is
-  decided again by the next run: locked if the image runs or is claimed, released
-  otherwise. A lock is recorded before it is set, and the record undone if the
-  registry refuses it, so a failure at any step leaves every lock either recorded or
-  never set, and `make registry-protect` finishes what a failed run left.
+- **Releases in flight, and failing closed.** A registry call cannot be recalled
+  once sent, so a release is recorded as in flight before it is made, with a deadline
+  three minutes ahead. The call starts only if its two minutes are not used up by
+  then, and is stopped when they end. No run takes the record over before the
+  deadline, so a late release cannot land after another run locked the image again.
+  The last minute is the time the registry is trusted to apply or drop a request after
+  gofer stopped waiting; that is the one assumption left. Only a confirmed answer
+  settles a call: success, or the registry saying the image does not exist (a
+  release is then done). Any other failure, a lost reply included, may have been
+  applied, so a release stays in flight until its deadline (the next deploy or
+  `make registry-protect` waits for it, or stops if its wait runs out), and a lock
+  stays recorded. Once the deadline has passed, the next run decides the image
+  again: it locks it if the cluster runs it or a deploy claims it, warning you to
+  check the lock held, and releases it otherwise. A lock is recorded before it is
+  set, so no lock gofer set is ever missing from the record.
 - **Claims.** Before it applies anything, a deploy claims the images it deploys, under
   an ID of its own, for up to an hour. A lock is released only when the cluster no
   longer runs the image and no deploy's claim on it is still open, so a deploy that

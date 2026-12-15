@@ -78,6 +78,29 @@ func (w world) consistent(t *testing.T) {
 	}
 }
 
+// recordedAll: after a failure, every lock on the registry that this script could
+// have set is in the record (a refused or unconfirmed lock may be recorded and not
+// set: it fails closed), and the record is free.
+func (w world) recordedAll(t *testing.T, manual ...string) {
+	t.Helper()
+	locks, _, holder := w.record(t)
+	have := strings.Join(locks, "|")
+outer:
+	for _, l := range w.locked(t) {
+		for _, m := range manual {
+			if l == m {
+				continue outer
+			}
+		}
+		if !strings.Contains(have, l) {
+			t.Errorf("%s is locked but not recorded: %v", l, locks)
+		}
+	}
+	if holder != "" {
+		t.Errorf("the record is still held: %q", holder)
+	}
+}
+
 func lines(s string) []string {
 	var out []string
 	for _, l := range strings.Split(s, "\n") {
@@ -389,8 +412,10 @@ func TestPartialFailureRecordsWhatWasLocked(t *testing.T) {
 	if r.err == nil {
 		t.Fatalf("passed: %s", r.output)
 	}
-	locks, _, _ := w.record(t)
-	equal(t, "recorded after the refusal", locks, entries(host+" gofer-runtime:xxx1111"))
+	w.recordedAll(t)
+	if !w.isLocked(t, host+" gofer-runtime:xxx1111") {
+		t.Errorf("the first lock was not set: %v", w.locked(t))
+	}
 	if r = w.protect(t); r.err != nil {
 		t.Fatal(r.output)
 	}
@@ -504,7 +529,7 @@ func TestNothingReleasedOnFailure(t *testing.T) {
 		{"record read", "could not read gofer-image-locks", []string{"MOCK_KFAIL=configmap"}, [3]string{}},
 		{"no web image", "names no image", nil, [3]string{"", "", acr + "gofer-runtime:bbb2222"}},
 		{"no runtime image", "names no image", nil, [3]string{acr + "gofer:bbb2222", "", ""}},
-		{"lock refused", "could not lock", []string{"MOCK_FAIL=lock"}, [3]string{}},
+		{"lock refused", "could not confirm the lock", []string{"MOCK_FAIL=lock"}, [3]string{}},
 		{"lock state unreadable", "could not read " + host, []string{"MOCK_FAIL=show"}, [3]string{}},
 		{"unreadable reference", "cannot read the image reference", nil, [3]string{acr + "Gofer:1", "", acr + "gofer-runtime:bbb2222"}},
 	} {
@@ -532,7 +557,7 @@ func TestNothingReleasedOnFailure(t *testing.T) {
 					t.Errorf("%s is no longer locked", l)
 				}
 			}
-			w.consistent(t)
+			w.recordedAll(t)
 		})
 	}
 }
@@ -542,7 +567,7 @@ func TestNothingReleasedOnFailure(t *testing.T) {
 func TestLockBeforeDeploy(t *testing.T) {
 	w := newWorld(t)
 	r := w.script(t, "lock", append([]string{"MOCK_FAIL=lock"}, deployEnv(acr+"gofer:abc1234", acr+"gofer-runtime:abc1234")...)...)
-	if r.err == nil || !strings.Contains(r.output, "could not lock") {
+	if r.err == nil || !strings.Contains(r.output, "could not confirm the lock") {
 		t.Errorf("a refused lock must stop the deploy: %v %s", r.err, r.output)
 	}
 	for _, mode := range []string{"lock", "sync"} {

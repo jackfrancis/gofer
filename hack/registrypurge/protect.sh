@@ -27,16 +27,24 @@
 # finds itself replaced stops before changing anything more.
 #
 # Renewing cannot recall a registry call already sent, so a release is recorded as
-# in flight before it is made, with a deadline: the call is stopped after
-# RELEASE_TIMEOUT seconds, and the deadline is RELEASE_MARGIN seconds past that. No
-# run takes the record over while a release's deadline is ahead, however its holder's
-# hold stands, so a late release can never land after another run locked the image
-# again. A release left in flight (its run died, or its call was stopped) is the
-# script's lock again for the next run: locked again if the image runs or is claimed,
-# released again otherwise.
+# in flight before it is made, with an absolute deadline RELEASE_TIMEOUT +
+# RELEASE_MARGIN seconds ahead. The call starts only if its share of that time
+# (everything but the margin) is not used up by the time the record is confirmed,
+# and is stopped when that share ends. No run takes the record over while a release's
+# deadline is ahead, however its holder's hold stands, so a late release can never
+# land after another run locked the image again; the margin is the time the registry
+# is trusted to apply or drop a request after its client stopped waiting.
 #
-# A lock is recorded before it is set, and the record undone if the registry refuses
-# it, so no lock this script set is ever missing from the record.
+# Only a confirmed outcome settles a call: success, or the image confirmed gone (a
+# tag or manifest the registry says does not exist, which completes a release). Any
+# other failure, a lost reply included, may have been applied, so it fails closed: a
+# release stays in flight until its deadline, and a lock stays recorded as this
+# script's. A release left in flight is the script's lock again for the next run
+# after its deadline: locked again (with a warning to check it) if the image runs or
+# is claimed, released again otherwise.
+#
+# A lock is recorded before it is set, so no lock this script set is ever missing
+# from the record.
 #
 # Only images on an Azure Container Registry are locked (<name>.azurecr.io, or its
 # hashed form <name>-<hash>.azurecr.io, with :443 or no port); any other registry,
@@ -127,12 +135,12 @@ az_image() {
 	az acr repository "$@" $(az_target "$h" "$i")
 }
 
-# with_timeout <seconds> <command...>: runs it, stopping it after that long; 124
-# when stopped, else its own status.
+# with_timeout <seconds> <command...>: runs it, its errors also kept in
+# $errf.out, stopping it after that long; 124 when stopped, else its own status.
 with_timeout() {
 	local secs=$1 pid watch rc=0
 	shift
-	"$@" &
+	"$@" 2>"$errf.out" &
 	pid=$!
 	# The watchdog holds no output open and takes its sleep with it when stopped, so
 	# nothing outlives this call.
@@ -147,9 +155,14 @@ with_timeout() {
 	wait "$pid" || rc=$?
 	kill -TERM "$watch" 2>/dev/null || true
 	wait "$watch" 2>/dev/null || true
+	cat "$errf.out" >&2
 	if [ -f "$errf.timeout" ]; then rm -f "$errf.timeout"; return 124; fi
 	return "$rc"
 }
+
+# gone: the last registry call's errors say the image does not exist (az exits 3
+# with these; the registry's own codes too). Nothing else counts as a refusal.
+gone() { grep -qiE 'tag does not exist|manifest unknown|TAG_UNKNOWN|MANIFEST_UNKNOWN' "$errf.out" 2>/dev/null; }
 
 managed() {
 	local r
@@ -234,13 +247,14 @@ load() {
 	json=$(held_json)
 	locks=$(jq -r '.data.locks // ""' <<<"$json" | awk 'NF == 2')
 	claims=$(jq -r '.data.claims // ""' <<<"$json" | awk 'NF == 4')
-	releasing=
+	releasing= unconfirmed=
 	# Taken only once every release in flight passed its deadline: what is left was
 	# never confirmed, so it is this script's lock again, decided afresh below.
 	left=$(jq -r '.data.releasing // ""' <<<"$json" | awk 'NF == 3 {print $1, $2}')
 	if [ -n "$left" ]; then
-		note "a release was not confirmed; deciding again: $(printf '%s ' $left)"
+		note "WARNING: a release was never confirmed, so it is decided again: $(printf '%s ' $left)"
 		locks=$(printf '%s\n%s\n' "$locks" "$left" | awk 'NF == 2 && !seen[$0]++')
+		unconfirmed=$left
 		store
 	fi
 }
@@ -257,7 +271,7 @@ store() {
 }
 
 release_hold() {
-	rm -f "$errf"
+	rm -f "$errf" "$errf.out"
 	[ -n "$held" ] || return 0
 	local json
 	json=$("${kubectl[@]}" -n "$KUBE_NS" get configmap "$cm" -o json 2>/dev/null) || return 0
@@ -286,18 +300,16 @@ protect() {
 			return 1
 		fi
 	fi
-	# Recorded first, so a lock set is never missing from the record.
-	local was_owned=1
-	owned "$h" "$i" || { was_owned=; locks=$(printf '%s\n%s\n' "$locks" "$h $i" | awk 'NF == 2'); }
+	# Recorded first, so a lock set is never missing from the record. A failed call
+	# may still have locked it (a lost reply), so the record stays either way.
+	owned "$h" "$i" || locks=$(printf '%s\n%s\n' "$locks" "$h $i" | awk 'NF == 2')
 	store
-	if ! az_image "$h" "$i" update --delete-enabled false -o none; then
-		if [ -z "$was_owned" ]; then
-			locks=$(printf '%s\n' "$locks" | awk -v h="$h" -v i="$i" 'NF == 2 && !($1 == h && $2 == i)')
-			store
-		fi
-		die "could not lock $h/$i; the registry purge could delete it."
-	fi
+	az_image "$h" "$i" update --delete-enabled false -o none ||
+		die "could not confirm the lock on $h/$i; the registry purge could delete it. It stays recorded as this script's; rerun once the registry answers."
 	note "locked $h/$i"
+	if printf '%s\n' "$unconfirmed" | grep -qxF "$h $i"; then
+		note "WARNING: $h/$i had a release that was never confirmed. It is locked again now; check it stays so (az acr repository show --image $i ... --query changeableAttributes.deleteEnabled says false)."
+	fi
 }
 
 take
@@ -354,27 +366,27 @@ for h_i in $(printf '%s\n' "$locks" | tr ' ' '|'); do
 		note "kept $h/$i (claimed by a deploy in progress)"
 		continue
 	fi
-	# Recorded in flight first, with a deadline no run takes the record over before.
+	# Recorded in flight first, with an absolute deadline no run takes the record over
+	# before.
 	locks=$(printf '%s\n' "$locks" | awk -v h="$h" -v i="$i" 'NF == 2 && !($1 == h && $2 == i)')
-	releasing="$h $i $(( $(now) + release_timeout + release_margin ))"
+	release_by=$(( $(now) + release_timeout + release_margin ))
+	releasing="$h $i $release_by"
 	store
+	# The call gets only what is left of its share: a record write answered late may
+	# have used it up, and then another run may already hold the record.
+	left=$(( release_by - release_margin - $(now) ))
+	[ "$left" -ge 1 ] ||
+		die "recording the release of $h/$i used up its time; nothing was released. It is left in flight, and the next run after $release_by decides it again."
 	rc=0
 	# az itself runs in the background, so stopping it stops the call.
 	# shellcheck disable=SC2046 # az_target's words
-	with_timeout "$release_timeout" az acr repository update --delete-enabled true -o none $(az_target "$h" "$i") || rc=$?
-	if [ "$rc" = 124 ]; then
-		# The call may still land: left in flight, so no run acts on the image before
-		# its deadline, and the next run decides it afresh.
-		die "releasing $h/$i took over ${release_timeout}s and was stopped; it is left in flight, and the next sync (make registry-protect) decides it again."
-	fi
-	if [ "$rc" != 0 ]; then
-		# Refused: the call is over, and the image is still locked, so it is a lock again.
-		locks=$(printf '%s\n%s\n' "$locks" "$h $i" | awk 'NF == 2')
-		releasing=
-		store
-		die "could not release $h/$i; it stays locked (kept), and make registry-protect tries again."
+	with_timeout "$left" az acr repository update --delete-enabled true -o none $(az_target "$h" "$i") || rc=$?
+	if [ "$rc" != 0 ] && ! { [ "$rc" != 124 ] && gone; }; then
+		# Stopped, or failed in a way that does not prove it was not applied: the call
+		# may still land, so it stays in flight until its deadline.
+		die "the release of $h/$i was not confirmed (exit $rc); it is left in flight, and the next run after $release_by decides it again (locking it if it runs)."
 	fi
 	releasing=
 	store
-	note "released $h/$i"
+	if [ "$rc" = 0 ]; then note "released $h/$i"; else note "released $h/$i (it no longer exists)"; fi
 done
