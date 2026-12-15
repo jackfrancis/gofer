@@ -99,7 +99,7 @@ case "$1 $2" in
 			\'*) v=${v#\'}; v=${v%\'}; v=${v//\'\'/\'} ;;
 			esac
 			cm=$(jq --arg k "$k" --arg v "$v" '.[$k] = $v' <<<"$cm")
-		done < <(grep -E '^  (AI_CONNECTIONS|AI_GATEWAY_URL|AI_CONNECTIONS_BEFORE_GATEWAY): ' "$3")
+		done < <(grep -E '^  (AI_CONNECTIONS|AI_GATEWAY_URL|AI_CONNECTIONS_BEFORE_GATEWAY|BASE_URL|COOKIE_SECURE): ' "$3")
 		printf '%s' "$cm" >"$S/configmap.json"
 	else
 		sed -n 's|.*gofer/model-gateway-upstream: "\(.*\)"|\1|p' "$3" >"$S/deployment"
@@ -681,6 +681,81 @@ func TestDeployWithTheModelOff(t *testing.T) {
 		if _, err := config.LoadConnections(func(k string) string { return env[k] }); err != nil {
 			t.Fatalf("gofer would refuse it: %v", err)
 		}
+	}
+}
+
+// make deploy sets BASE_URL and COOKIE_SECURE in the base it applies (DEPLOY_BASE_URL,
+// DEPLOY_COOKIE_SECURE), never by a patch after it: a new image starts a rollout at
+// the apply, so a pod would otherwise start with the base's localhost URL and
+// insecure cookie. With neither given the base's own values are applied.
+func TestDeploySetsTheBaseURLInTheAppliedBase(t *testing.T) {
+	const url = "https://gofer.example.test"
+	for name, base := range shippedBases(t) {
+		t.Run(name, func(t *testing.T) {
+			for _, gateway := range []bool{false, true} {
+				var c *cluster
+				if gateway {
+					c, _ = install(t)
+				} else {
+					c = newCluster(t, customConns, webKey)
+				}
+				if err, out := c.deploy(base, "DEPLOY_BASE_URL="+url, "DEPLOY_COOKIE_SECURE=true"); err != nil {
+					t.Fatalf("deploy (gateway %v): %v\n%s", gateway, err, out)
+				}
+				cfg := c.config()
+				if cfg["BASE_URL"] != url || cfg["COOKIE_SECURE"] != "true" {
+					t.Fatalf("config (gateway %v) = %v, want BASE_URL %s and COOKIE_SECURE true", gateway, cfg, url)
+				}
+				for _, call := range c.calls() {
+					if strings.Contains(call, "patch") && strings.Contains(call, "configmap") {
+						t.Fatalf("set by a patch, not the applied base: %s", call)
+					}
+				}
+				c.goferStarts()
+				// A later deploy without them applies the base's values.
+				if err, out := c.deploy(base); err != nil {
+					t.Fatalf("deploy without a base URL: %v\n%s", err, out)
+				}
+				if cfg := c.config(); cfg["BASE_URL"] != "http://localhost:8080" || cfg["COOKIE_SECURE"] != "false" {
+					t.Fatalf("config = %v, want the base's own BASE_URL and COOKIE_SECURE", cfg)
+				}
+			}
+		})
+	}
+	t.Run("only a base URL", func(t *testing.T) {
+		c := newCluster(t, customConns, webKey)
+		if err, out := c.deploy(shippedBases(t)["configmap.yaml"], "DEPLOY_BASE_URL=http://gofer.localhost:8080"); err != nil {
+			t.Fatalf("deploy: %v\n%s", err, out)
+		}
+		if cfg := c.config(); cfg["BASE_URL"] != "http://gofer.localhost:8080" || cfg["COOKIE_SECURE"] != "false" {
+			t.Fatalf("config = %v, want the given BASE_URL and the base's COOKIE_SECURE", cfg)
+		}
+	})
+	t.Run("a value needing quotes", func(t *testing.T) {
+		c := newCluster(t, customConns, webKey)
+		weird := `https://gofer.example.test/a "b" #c`
+		if err, out := c.deploy(shippedBases(t)["configmap.yaml"], "DEPLOY_BASE_URL="+weird); err != nil {
+			t.Fatalf("deploy: %v\n%s", err, out)
+		}
+		if got := c.config()["BASE_URL"]; got != weird {
+			t.Fatalf("BASE_URL = %q, want %q verbatim", got, weird)
+		}
+	})
+	// A base with no BASE_URL line to set, or two, applies nothing.
+	for name, base := range map[string]string{
+		"no line":   strings.Replace(string(shippedBases(t)["configmap.yaml"]), "  BASE_URL:", "  OTHER_URL:", 1),
+		"two lines": strings.Replace(string(shippedBases(t)["configmap.yaml"]), "  COOKIE_SECURE:", "  BASE_URL: \"x\"\n  COOKIE_SECURE:", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCluster(t, customConns, webKey)
+			err, out := c.deploy([]byte(base), "DEPLOY_BASE_URL="+url)
+			if err == nil || !strings.HasPrefix(out, "apply-base:") || !strings.Contains(out, "BASE_URL") {
+				t.Fatalf("deploy = %v, %s; want apply-base to refuse naming BASE_URL", err, out)
+			}
+			if has(c.calls(), "apply -f") {
+				t.Fatal("applied a base it could not set BASE_URL in")
+			}
+		})
 	}
 }
 

@@ -2241,7 +2241,12 @@ Wired on the web-tier side; they define what a runtime must respect:
   be re-run), and never write a key from `make deploy`. `make deploy` sets
   gofer-config's `AI_CONNECTIONS` in the rendered base (`model-gateway.sh render`)
   rather than patching after the apply; behind the gateway that value comes from the
-  saved provider connections, in the script's own temp directory (`apply-base`). A
+  saved provider connections, in the script's own temp directory (`apply-base`).
+  `BASE_URL` and `COOKIE_SECURE` (`DEPLOY_BASE_URL`, `DEPLOY_COOKIE_SECURE`: from
+  `BASE_URL` and `TLS_HOST`) are set in that rendered base too, never patched after
+  it: a new image starts a rollout at the apply, and its pod would otherwise run
+  with the base's localhost URL and insecure cookie. With `TLS_HOST`, the HTTPS
+  route's prerequisites (`TLS_PREFLIGHT`) are checked before anything is applied. A
   failed read is never "absent" (dev-secrets included), the key never appears in a
   process's arguments, gofer-secrets' key is removed by a test-and-remove JSON Patch
   (from the data and from the `last-applied-configuration` annotation),
