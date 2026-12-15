@@ -96,7 +96,7 @@ func TestFetchWorklistDerivesReasons(t *testing.T) {
 		case strings.Contains(q, "review-requested:@me"):
 			_, _ = w.Write([]byte(`{"items":[{"number":4,"repository_url":"https://api.github.com/repos/o/r","state":"open","user":{"login":"someone"},"pull_request":{"url":"x"}},
 				{"number":5,"repository_url":"https://api.github.com/repos/o/r","state":"open","user":{"login":"someone"},"assignees":[{"login":"Me"}],"pull_request":{"url":"x"}}]}`))
-		case strings.Contains(q, "author:app/dependabot"):
+		case strings.Contains(q, "author:app/dependabot"), strings.Contains(q, "author:k8s-infra-cherrypick-robot"):
 			_, _ = w.Write([]byte(`{"items":[]}`))
 		default:
 			t.Errorf("unexpected query %q", q)
