@@ -149,7 +149,9 @@ func (c *Client) ItemActivity(ctx context.Context, token, repo string, number in
 // whether or not the ball is in login's court.
 //
 // Whose turn it is comes from the last human word: comments and reviews by anyone but
-// a bot (opts.Bots). On a pull request login did not author, a push or marking it
+// a bot (opts.Bots). A comment that only instructs CI (ciCommand: /test, /retest,
+// /label, ...) is no word: it neither takes the last word nor counts as login's
+// engagement with a review request. On a pull request login did not author, a push or marking it
 // ready for review is the author answering, and so is the last word too. The ball is in others' court when login had the last
 // word (LastWord records it), or when someone's approving or changes-requested review
 // is the last word on an item login did not author, so progress is on its author.
@@ -214,6 +216,12 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	// so editing a comment never jumps it past someone's reply to it; against an
 	// answer, a comment counts from its last edit, which may ask something new.
 	var answeredAt time.Time
+	// commented records that login commented at all, a CI command included: it
+	// proves participation even where it is no word in the conversation.
+	var commented bool
+	// myCommands are login's CI command comments, which a runtime from before
+	// ciCommand may have stored as the last word (see commandPrior).
+	var myCommands []timelineEvent
 	answered := func(at time.Time) {
 		if !isAuthor && at.After(answeredAt) {
 			answeredAt = at
@@ -228,6 +236,17 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 				break
 			}
 			participants[l] = struct{}{}
+			if l == login {
+				commented = true
+			}
+			if ciCommand(e.Body) {
+				// An instruction to CI is no word in the conversation: it neither
+				// takes the last word nor answers a review request.
+				if l == login {
+					myCommands = append(myCommands, e)
+				}
+				break
+			}
 			if !isBot(eventUser(e)) && e.CreatedAt.After(lastActivityAt) {
 				lastActivityAt, lastActor, lastActivityDecisive, lastEvent = e.CreatedAt, l, false, &events[i]
 			}
@@ -312,7 +331,7 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	}
 	a := Activity{Participants: len(participants), InboundRefs: inbound, OtherReviewers: len(otherReviewers)}
 	a.References = commentRefs(events, repo, number, isBot)
-	a.Commented = !myLastActivityAt.IsZero()
+	a.Commented = commented || !myLastActivityAt.IsZero()
 	if opts.PullRequest && !isAuthor {
 		a.MyReview = ReviewEvidence{Applies: true, Complete: complete, ID: mySubmitted}
 		if myReview != nil {
@@ -391,13 +410,19 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	// What the stored last word recorded stands only for the same version of it: an
 	// edit is a new question, anchored afresh.
 	var prior *worklist.LastWord
-	if p := opts.Prior; p != nil && lastWord != nil && p.Key() == lastWord.Key() {
+	if p := opts.Prior; p != nil && lastWord != nil &&
+		(p.Key() == lastWord.Key() || commandPrior(p, myCommands, lastActivityAt, login, bots)) {
 		prior = p
 	}
 	if !othersSince.IsZero() && opts.PullRequest && !isAuthor {
 		if prior != nil && prior.Answered {
 			// A push already answered this version of the last word: nothing undoes that.
 			lastWord.Head, lastWord.Answered = prior.Head, true
+			if lastEvent != nil && lastEvent.Event == "reviewed" && lastEvent.CommitID != "" {
+				// A review names its own commit, which a prior recorded on a CI command
+				// stored above it (commandPrior) does not.
+				lastWord.Head = lastEvent.CommitID
+			}
 			othersSince = time.Time{}
 		} else {
 			head, headErr := c.pullHead(ctx, token, repo, number)
@@ -498,6 +523,57 @@ func (c *Client) reviewCommentText(ctx context.Context, token, repo string, numb
 		}
 	}
 	return "" // more pages than read: the review cannot be read whole
+}
+
+// commandPrior reports whether prior, the stored last word, is one of login's CI
+// command comments (commands) that a runtime from before ciCommand recorded as the
+// last word, made after the current version of the word now found to be the last
+// (made at). That word was the last word beneath the command all along, so the push
+// evidence recorded with the command stands for it: the head first seen with the
+// command, and whether a push since answered it. Otherwise the word would be anchored
+// afresh to the current head, and a push that answered it would be forgotten. A word
+// edited since the command was made is a new question, anchored afresh.
+//
+// The command is matched as stored (its Key), or by its comment ID alone when the
+// stored version was a command too: a command edited into another command since is
+// still no word, and the word beneath it is the same.
+func commandPrior(prior *worklist.LastWord, commands []timelineEvent, at time.Time, login string, bots map[string]bool) bool {
+	key := prior.Key()
+	storedCommand := ciCommand(prior.Text)
+	for _, e := range commands {
+		cmdAt := e.CreatedAt // as the earlier runtime dated it: from its last edit
+		if e.UpdatedAt.After(cmdAt) {
+			cmdAt = e.UpdatedAt
+		}
+		lw := newLastWord(e, cmdAt, login, bots)
+		if lw.Key() == key || (e.ID != 0 && storedCommand && lw.ID == prior.ID) {
+			return at.Before(e.CreatedAt)
+		}
+	}
+	return false
+}
+
+// ciCommand reports whether a comment's body only instructs CI or the repository's
+// automation: every non-blank line is one of /test (with any arguments), /retest,
+// /release-note-none, /triage accepted or /label (with any arguments), in any case,
+// as Prow reads its commands. A comment that also says anything else is a word.
+func ciCommand(body string) bool {
+	seen := false
+	for _, line := range strings.Split(body, "\n") {
+		f := strings.Fields(strings.ToLower(line))
+		if len(f) == 0 {
+			continue
+		}
+		switch {
+		case f[0] == "/test" || f[0] == "/label":
+		case len(f) == 1 && (f[0] == "/retest" || f[0] == "/release-note-none"):
+		case len(f) == 2 && f[0] == "/triage" && f[1] == "accepted":
+		default:
+			return false
+		}
+		seen = true
+	}
+	return seen
 }
 
 // decisive reports whether a review in state settles the turn by itself: an approval

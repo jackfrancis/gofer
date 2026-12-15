@@ -325,3 +325,77 @@ func TestItemActivityPendingRequestOutlivesComment(t *testing.T) {
 		t.Fatalf("RequestedByLogin = %q after the user's review, want none pending", a.RequestedByLogin)
 	}
 }
+
+func TestCICommand(t *testing.T) {
+	for body, want := range map[string]bool{
+		"/test pull-kubernetes-e2e":            true,
+		"/test all":                            true,
+		"/TEST all":                            true,
+		"/test":                                true,
+		"/retest":                              true,
+		"  /retest  \r\n":                      true,
+		"/release-note-none":                   true,
+		"/triage accepted":                     true,
+		"/label tide/merge-method-squash":      true,
+		"/retest\n\n/release-note-none":        true,
+		"/triage accepted\n/label area/foo":    true,
+		"":                                     false,
+		"  \n ":                                false,
+		"/testing":                             false,
+		"/retest please":                       false,
+		"/retest-required":                     false,
+		"/triage needs-information":            false,
+		"/release-note-none\nWhy is this red?": false,
+		"/test all\nLGTM once green":           false,
+		"Thanks! /retest":                      false,
+		"/lgtm":                                false,
+		"/hold":                                false,
+	} {
+		if got := ciCommand(body); got != want {
+			t.Errorf("ciCommand(%q) = %v, want %v", body, got, want)
+		}
+	}
+}
+
+// A CI command is no word: the user's /retest after their own question leaves the
+// question as the last word, and the author's /retest after it is no answer.
+func TestItemActivityCICommandsAreNoWord(t *testing.T) {
+	srv := timelineServer(`[
+		{"event":"commented","id":1,"created_at":"2026-01-01T00:00:00Z","actor":{"login":"bob"},"body":"Here it is."},
+		{"event":"commented","id":2,"created_at":"2026-01-02T00:00:00Z","actor":{"login":"me"},"body":"Why does this change the default?"},
+		{"event":"commented","id":3,"created_at":"2026-01-03T00:00:00Z","actor":{"login":"me"},"body":"/retest"},
+		{"event":"commented","id":4,"created_at":"2026-01-04T00:00:00Z","actor":{"login":"bob"},"body":"/test pull-e2e\n/label area/foo"}
+	]`)
+	defer srv.Close()
+	a, err := NewClient(srv.Client(), srv.URL).ItemActivity(context.Background(), "tok", "o/r", 1, "me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.LastWord == nil || a.LastWord.ID != "comment:2" {
+		t.Fatalf("LastWord = %+v, want the user's question (comment:2)", a.LastWord)
+	}
+	if want := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC); !a.AwaitingOthersSince.Equal(want) {
+		t.Fatalf("AwaitingOthersSince = %v, want %v", a.AwaitingOthersSince, want)
+	}
+
+	// The user's only words are CI commands: not waiting on anyone, a review request
+	// still awaits them, and they still took part.
+	srv2 := timelineServer(`[
+		{"event":"review_requested","created_at":"2026-01-01T00:00:00Z","requested_reviewer":{"login":"me"},"actor":{"login":"bob"}},
+		{"event":"commented","id":5,"created_at":"2026-01-02T00:00:00Z","actor":{"login":"me"},"body":"/triage accepted\n/release-note-none"}
+	]`)
+	defer srv2.Close()
+	a, err = NewClient(srv2.Client(), srv2.URL).ItemActivity(context.Background(), "tok", "o/r", 1, "me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.LastWord != nil || !a.AwaitingOthersSince.IsZero() {
+		t.Fatalf("a CI command took the last word: %+v, waiting since %v", a.LastWord, a.AwaitingOthersSince)
+	}
+	if a.AwaitingMeSince.IsZero() {
+		t.Fatal("a CI command answered the review request")
+	}
+	if !a.Commented {
+		t.Fatal("a CI command should still prove participation")
+	}
+}
