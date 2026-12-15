@@ -215,7 +215,7 @@ func refreshItem(p Params, stored worklist.WorkItem, read github.ItemRead) refre
 		// skips it). No review search ran: reconcile as after a partial one, which
 		// keeps a stored request (carried) for the timeline to confirm, and as after a
 		// partial involves: search, since one read cannot disprove the involvement a
-		// search recorded on a Dependabot pull request (withInvolvement).
+		// search recorded on a project author's pull request (withInvolvement).
 		kept, pinned := keepNewerState([]worklist.WorkItem{fresh}, existing, nil, nil)
 		kept, out.carried = reconcileFetched(kept, existing, false, false)
 		out.writes = settlePins(kept, existing, pinned)

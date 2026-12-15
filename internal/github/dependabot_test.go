@@ -15,6 +15,14 @@ import (
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
 
+// dependabotQuery is Dependabot's project search, before its repo: qualifiers.
+var dependabotQuery = projectQuery("author:app/dependabot")
+
+// dependabotQueries are Dependabot's project searches of repos.
+func dependabotQueries(repos []string) []string {
+	return projectQueries("author:app/dependabot", repos)
+}
+
 // Every repository is searched exactly once, in the order given, and no query is
 // longer than GitHub accepts once is:public is added.
 func TestDependabotQueries(t *testing.T) {
@@ -67,7 +75,7 @@ func TestFetchWorklistAddsDependabotPRsOfRadarProjects(t *testing.T) {
 			_, _ = w.Write([]byte(`{"total_count":2,"items":[
 				{"id":103,"number":3,"repository_url":"https://api.github.com/repos/o/drafts","state":"open","draft":true,"user":{"login":"someone"},"pull_request":{"url":"x"}},
 				{"id":104,"number":4,"repository_url":"https://api.github.com/repos/x/y","state":"open","user":{"login":"dependabot[bot]"},"pull_request":{"url":"x"}}]}`))
-		case strings.Contains(q, "review-requested:@me"):
+		case strings.Contains(q, "review-requested:@me"), strings.Contains(q, "author:k8s-infra-cherrypick-robot"):
 			_, _ = w.Write([]byte(`{"total_count":0,"items":[]}`))
 		case strings.Contains(q, "author:app/dependabot"):
 			mu.Lock()
@@ -193,7 +201,7 @@ func TestReasonsForDependabot(t *testing.T) {
 	// An issue opened by an account of that name is not a Dependabot pull request.
 	issue := bot
 	issue.PullRequest = nil
-	if issue.dependabot() {
+	if _, ok := issue.projectReason(); ok {
 		t.Error("an issue counted as a Dependabot pull request")
 	}
 }

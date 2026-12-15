@@ -59,16 +59,70 @@ const (
 	// WorkItem.AddedAt): ingest keeps it on the radar while it is open, whatever the
 	// searches return, and gives it this reason alongside any the payload proves.
 	ReasonAdded Reason = "added"
-	// ReasonDependabot marks a pull request Dependabot opened. Ingest searches every
-	// project (repository) the user's own work puts on the radar for the open ones
-	// (github.dependabotQueries), so each such update is on the radar whether or not
-	// the user is involved in it. It is read from the payload (the author is
-	// DependabotLogin), so every read of the item carries it, not only that search's.
+	// ReasonDependabot marks a pull request Dependabot opened (a ProjectAuthor).
+	// Ingest searches every project (repository) the user's own work puts on the
+	// radar for the open ones (github.projectQueries), so each such update is on the
+	// radar whether or not the user is involved in it. It is read from the payload
+	// (the author is DependabotLogin), so every read of the item carries it, not only
+	// that search's.
 	ReasonDependabot Reason = "dependabot"
+	// ReasonCherryPick marks a pull request the Kubernetes cherry-pick robot opened
+	// (CherryPickLogin): on the radar for its project, as a Dependabot update is.
+	ReasonCherryPick Reason = "cherry_pick"
 )
 
 // DependabotLogin is the login GitHub gives Dependabot's pull requests' author.
 const DependabotLogin = "dependabot[bot]"
+
+// CherryPickLogin is the Kubernetes cherry-pick robot's login, the author of the
+// pull requests its /cherry-pick command opens.
+const CherryPickLogin = "k8s-infra-cherrypick-robot"
+
+// ProjectAuthor is an account whose every open pull request in a project on the
+// radar is on the radar too, whether or not the user is involved in it. Ingest
+// searches each project for them (github.projectQueries), and the reason is read
+// from the payload (the author is Login), so every read of the item carries it, not
+// only that search's.
+type ProjectAuthor struct {
+	// Login is the pull requests' author as GitHub reports it.
+	Login string
+	// Search is the search qualifier that finds them.
+	Search string
+	// Reason is the reason such a pull request is on the radar.
+	Reason Reason
+}
+
+var projectAuthors = []ProjectAuthor{
+	{Login: DependabotLogin, Search: "author:app/dependabot", Reason: ReasonDependabot},
+	{Login: CherryPickLogin, Search: "author:" + CherryPickLogin, Reason: ReasonCherryPick},
+}
+
+// ProjectAuthors returns the accounts whose pull requests join the radar for their
+// project alone.
+func ProjectAuthors() []ProjectAuthor { return slices.Clone(projectAuthors) }
+
+// ProjectAuthorReason returns the reason a pull request login opened is on the radar
+// for its project, if login is a ProjectAuthor (case ignored, as GitHub compares
+// logins).
+func ProjectAuthorReason(login string) (Reason, bool) {
+	for _, a := range projectAuthors {
+		if login != "" && strings.EqualFold(login, a.Login) {
+			return a.Reason, true
+		}
+	}
+	return "", false
+}
+
+// IsProjectReason reports a reason that puts a pull request on the radar for its
+// project alone (a ProjectAuthor's): it proves no involvement of the user.
+func IsProjectReason(r Reason) bool {
+	for _, a := range projectAuthors {
+		if r == a.Reason {
+			return true
+		}
+	}
+	return false
+}
 
 // Origin records who set the metadata, so human overrides outrank agent values.
 const (

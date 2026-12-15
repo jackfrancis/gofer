@@ -106,11 +106,11 @@ func TestFetchWorklistReportsUpdatesForIngestToJudge(t *testing.T) {
 	if want := []string{"github:o/r#1", "github:o/r#2"}; !slices.Equal(got, want) {
 		t.Fatalf("items %v, want %v", got, want)
 	}
-	if !f.DependabotOnly["github:o/r#2"] || f.DependabotOnly["github:o/r#1"] || len(f.DependabotOnly) != 1 {
-		t.Errorf("DependabotOnly %v, want only #2", f.DependabotOnly)
+	if !f.ProjectOnly["github:o/r#2"] || f.ProjectOnly["github:o/r#1"] || len(f.ProjectOnly) != 1 {
+		t.Errorf("ProjectOnly %v, want only #2", f.ProjectOnly)
 	}
-	if !f.DependabotSearched["o/r"] || len(f.DependabotSearched) != 1 {
-		t.Errorf("DependabotSearched %v, want o/r", f.DependabotSearched)
+	if !f.ProjectSearched["o/r"] || len(f.ProjectSearched) != 1 {
+		t.Errorf("ProjectSearched %v, want o/r", f.ProjectSearched)
 	}
 }
 

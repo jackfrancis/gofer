@@ -111,42 +111,55 @@ github-ingest, github-enrich, llm-rank, github-converse, github-research.
 Ingest leaves out another contributor's draft pull request, whatever the user's
 relationship to it (`github.searchItem.othersDraft`); the user's own drafts stay.
 
-Every open Dependabot pull request in a project on the radar is on the radar too.
-A project is a repository holding open work a relationship search (involves:,
+Every open pull request a project author opened in a project on the radar is on
+the radar too. The project authors are `worklist.ProjectAuthors`: Dependabot
+(`DependabotLogin`, `ReasonDependabot`) and the Kubernetes cherry-pick robot
+(`CherryPickLogin`, k8s-infra-cherrypick-robot, `ReasonCherryPick`); add one there,
+with its reason's weight and wording in `score.go`. A project is a repository holding open work a relationship search (involves:,
 review-requested:) returned, by canonical name. The fetch chooses what to search
 from those hits reconciled as it reconciles them (`github.reconcileHits`, once over
 them alone; a closed copy, another contributor's draft, an unsettled path and a
-Dependabot hit make none), and both its passes share one path-read budget
+project author's hit make none), and both its passes share one path-read budget
 (`pathReads`, `maxPathReads`, a path read once); a path the first leaves unsettled
-leaves the fetch incomplete. It searches them (`github.dependabotQueries`:
-`author:app/dependabot`, the projects as `repo:` qualifiers, split so no query
-passes GitHub's 256 characters with `is:public`) after the gate, whose verdicts
+leaves the fetch incomplete. It searches them for each project author in turn (`github.projectQueries`: its
+`Search` qualifier, such as `author:app/dependabot`, since GitHub does not OR
+`author:`, the projects as `repo:` qualifiers, split so no query passes GitHub's
+256 characters with `is:public`) after the gate, whose verdicts
 stand: only a hit under a name it has not judged is checked again, and a repository
 left unconfirmed keeps the fetch incomplete. The searches are optional: they run on
 a context ending `gateTimeReserve` before the deadline and none starts inside
 `searchTimeReserve` of that; one that fails, is cut short or never starts leaves
 the fetch incomplete, never failing it, and keeps the pages it read
 (`searchIssues` returns them with its error). The fetch drops no update: it names
-the hits and drafts only the Dependabot search returned (`Fetch.DependabotOnly`)
-and the projects it searched (`Fetch.DependabotSearched`), and ingest judges them
+the hits and drafts only a project author search returned (`Fetch.ProjectOnly`)
+and the projects it searched (`Fetch.ProjectSearched`), and ingest judges them
 last, after `relocate` (`agent.settleProjects`), from the final state of the
 user's own work by issue ID (with `sameItem` for legacy copies at the same path).
 A relationship hit qualifies if a final write for it is open and not another
 contributor's draft, or, with no write, if a stored live copy qualifies. This
 keeps a newer ready copy over a stale draft without letting Add Work's exception
-for someone else's draft extend to other updates in that repository. An
-open update whose project is no longer one leaves the radar: retired from its
-stored row after a complete fetch (a stale one left out of the write too), its
-write dropped after a partial one; a closed or merged one is positive evidence,
-retired with its state, project or not; one the owner added stays; and for a
-project the fetch never searched, a stored update retired only for its absence is
-left as stored. An item's reasons are the searches' membership merged across its
+for someone else's draft extend to other updates in that repository. Projects
+are compared by canonical name (a stored row under a former name, through
+`Fetch.Renamed`). When a project leaves the radar, a complete fetch retires its
+open project-only updates, even stale ones omitted from the write. A partial
+fetch normally leaves them as stored, dropping only the retirements `relocate`
+made for the skipped move. Direct reads still count: a different occupant
+displaces the previous one, and if either end of a tracked update's move changed
+hands, the update moves to its observed address. The read proves where it is,
+not that involvement ended. A new, untracked update displacing another item is
+recorded retired. A closed or merged update is retired with its state whether
+or not its project remains. The owner's add applies only to the same item.
+When a project was not searched, a stored project-author PR absent from the
+results stays as stored unless the batch observes it elsewhere or records an
+occupant at its canonical address. An address alone never transfers owner state.
+An item's reasons are the searches' membership merged across its
 copies and what the winning copy's payload proves (`github.reasonsFrom`: author,
-assignee, Dependabot), so an older copy's assignment never outlives a newer copy.
-`worklist.ReasonDependabot` (relevance 0.3, the weakest) is read from the payload
-(author `worklist.DependabotLogin`, pull requests only), so every search and direct
-read carries it; it is not involvement: an involves: hit keeps `ReasonInvolved`
-beside it, while the Dependabot search and a direct read (`github.readFrom`) prove
+assignee, project author), so an older copy's assignment never outlives a newer
+copy. A project author's reason (`worklist.IsProjectReason`; relevance 0.3, the
+weakest) is read from the payload (`worklist.ProjectAuthorReason` on the author,
+case ignored, pull requests only, `github.searchItem.projectReason`), so every
+search and direct read carries it; it is not involvement: an involves: hit keeps
+`ReasonInvolved` beside it, while the project author search and a direct read (`github.readFrom`) prove
 none, and cannot disprove any either: wherever a direct read replaces a copy
 (`withHitMembership`, `returning`, the one-item refresh), and after a partial
 involves: pull request search (`github.Fetch.InvolvesComplete`, which the issue
@@ -157,7 +170,7 @@ specifically: beside `ReasonCommented` (or another specific involvement) it goes
 in `withInvolvement` and `agent.upgradeInvolved`, so one involvement never counts
 twice. Enrich drops a carried review request the timeline shows ended before it
 adds `ReasonCommented` to an item the user spoke on, including one carrying only
-`ReasonDependabot` (`agent.upgradeInvolved`).
+a project reason (`agent.upgradeInvolved`).
 
 Every copy of an item, a search hit, a direct read, a stored row, an archive, is
 weighed by one order (`agent.newerState`, mirrored by `github.newerState` for the

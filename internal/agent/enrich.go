@@ -338,7 +338,7 @@ func applyActivity(s *worklist.Signals, act github.Activity, carried bool) bool 
 	if carried && act.RequestEnded && slices.Contains(reasons, worklist.ReasonReviewRequested) {
 		// The refresh kept a request its partial search did not show; the whole
 		// timeline shows it withdrawn or fulfilled. It goes first, so the upgrade
-		// below judges what is left (a Dependabot pull request the user reviewed is
+		// below judges what is left (a project author's pull request the user reviewed is
 		// theirs by that review).
 		reasons = slices.DeleteFunc(slices.Clone(reasons), func(r worklist.Reason) bool { return r == worklist.ReasonReviewRequested })
 		reasonChanged = true
@@ -489,9 +489,9 @@ func reviewLookupBudget(ctx context.Context) time.Duration {
 // a NEW slice (the caller's may alias the store's backing array) and whether anything
 // changed. It reports false when the item never carried the generic reason — an item
 // already known to be authored, assigned or review-requested keeps that stronger
-// relationship untouched. A Dependabot pull request on the radar for its project
-// alone (ReasonDependabot and nothing else) gains ReasonCommented beside it: the
-// user spoke there, so it is their work too.
+// relationship untouched. A pull request on the radar for its project alone (a
+// project author's, ReasonDependabot or ReasonCherryPick and nothing else) gains
+// ReasonCommented beside it: the user spoke there, so it is their work too.
 func upgradeInvolved(reasons []worklist.Reason) ([]worklist.Reason, bool) {
 	idx := -1
 	for i, r := range reasons {
@@ -507,8 +507,8 @@ func upgradeInvolved(reasons []worklist.Reason) ([]worklist.Reason, bool) {
 		return slices.Delete(slices.Clone(reasons), idx, idx+1), true
 	}
 	if idx < 0 {
-		if len(reasons) == 1 && reasons[0] == worklist.ReasonDependabot {
-			return []worklist.Reason{worklist.ReasonCommented, worklist.ReasonDependabot}, true
+		if len(reasons) == 1 && worklist.IsProjectReason(reasons[0]) {
+			return []worklist.Reason{worklist.ReasonCommented, reasons[0]}, true
 		}
 		return reasons, false
 	}

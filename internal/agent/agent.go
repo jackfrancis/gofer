@@ -420,12 +420,13 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// An item now kept under another path than the rows that hold it (its repository
 	// renamed) takes its owner state from whichever holds it, and never an older
 	// state; a row a rename left holding another item's former address is retired
-	// (relocate).
-	items = relocate(items, existing, fetch, carried, now)
-	// A Dependabot update is on the radar for its project, which only the final state
+	// (relocate), which names the retirements it made for each move (moves).
+	items, moves := relocate(items, existing, fetch, carried, now)
+	// A project author's update (Dependabot's, the cherry-pick robot's) is on the
+	// radar for its project, which only the final state
 	// of the user's own work says still is one: settled last, once every stage above
 	// (tie reads, the store's newer states, drafts, renames) has decided it.
-	items = settleProjects(items, existing, fetch, complete, missing, now, log)
+	items = settleProjects(items, existing, fetch, complete, missing, moves, now, log)
 	// An empty write-back does not mean there is nothing to enrich: a live item the
 	// search found as an older copy is left out when nothing about it changed
 	// (settlePins), yet its CI may have moved on the same commit, and a request kept
@@ -483,7 +484,7 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 // show it, so the chained enrich can drop it if the timeline shows it ended.
 //
 // involvesComplete reports whether the involves: searches were walked whole
-// (github.Fetch.InvolvesComplete). Only then does a fetched Dependabot pull request
+// (github.Fetch.InvolvesComplete). Only then does a fetched project author's pull request
 // without the involvement the store recorded on it prove that involvement ended;
 // otherwise it is kept (withInvolvement), as for any direct read.
 func reconcileFetched(fetched, existing []worklist.WorkItem, reviewsComplete, involvesComplete bool) (_ []worklist.WorkItem, carried map[string]bool) {
@@ -792,26 +793,36 @@ func withReviewMembership(old, hit worklist.WorkItem) worklist.WorkItem {
 }
 
 // settleProjects decides, from the final state of the user's own work, which
-// repositories are still projects, and applies that to the Dependabot updates in
+// repositories are still projects, and applies that to the project authors' updates
+// (worklist.ProjectAuthors: Dependabot's, the cherry-pick robot's) in
 // the write-back items (which stores nothing yet):
 //
 //   - A project is a repository where an item a relationship search returned (one
-//     of fetch.Items or fetch.OthersDrafts that fetch.DependabotOnly does not name)
+//     of fetch.Items or fetch.OthersDrafts that fetch.ProjectOnly does not name)
 //     qualifies in its final state (open and not another contributor's draft),
 //     matched by issue ID or same-path legacy identity: its write here when it has
 //     one (open if any write of it is), else its stored live rows (a stale hit or a
 //     superseded draft left out of the write), under whatever path they hold it.
-//   - An open update only the Dependabot search returned whose repository is not a
+//     Repositories are compared by canonical name (fetch.Renamed).
+//   - An open update only a project author search returned whose repository is not a
 //     project leaves the radar: after a complete fetch it is retired from its stored
 //     row, as an item missing from it would be, and after a partial one its write is
-//     dropped, leaving it as stored. A closed or merged update is positive evidence
-//     and stays retired with its state; an update the owner added stays.
-//   - A project the fetch did not search for Dependabot (fetch.DependabotSearched)
-//     has its updates missing from the fetch: a stored Dependabot pull request
+//     dropped, leaving it as stored, with the retirements relocate made for that
+//     move (moves, by index in items) and no other. A closed or merged update is
+//     positive evidence and stays retired with its state; an update the owner added
+//     stays, when the stored row is that same GitHub item.
+//   - An update a direct read found at a path a stored row holds for another item
+//     (a reused path) displaces that row: recorded retired, or after a partial fetch
+//     written as observed when it is on the radar under another address, since the
+//     read proves where it is, not that the user's involvement ended. The same
+//     applies when the direct read confirms the former address was reused.
+//   - A project the fetch did not search for updates (fetch.ProjectSearched)
+//     has its updates missing from the fetch: a stored update (a pull request)
 //     there that a complete fetch retired for its absence (missing) is left as
-//     stored.
-func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, complete bool, missing map[string]bool, now time.Time, log *slog.Logger) []worklist.WorkItem {
-	if fetch.DependabotSearched == nil {
+//     stored, unless the batch observes that item elsewhere or writes an
+//     occupant at the row's canonical path.
+func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, complete bool, missing map[string]bool, moves map[int]string, now time.Time, log *slog.Logger) []worklist.WorkItem {
+	if fetch.ProjectSearched == nil {
 		return items // a fetch that searched for no updates (a test's)
 	}
 	// Use the relationship hit's ID as the key for all copies of that item.
@@ -820,7 +831,7 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 	byIssue := make(map[int64]string)
 	byPath := make(map[string]*worklist.WorkItem)
 	record := func(hit *worklist.WorkItem) {
-		if fetch.DependabotOnly[hit.ID] {
+		if fetch.ProjectOnly[hit.ID] {
 			return
 		}
 		byPath[hit.ID] = hit
@@ -842,6 +853,15 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 		return it.ID, hit != nil && sameItem(it, *hit)
 	}
 	open := func(it worklist.WorkItem) bool { return it.Meta.CompletedAt.IsZero() && !isClosed(it) }
+	// A project is named canonically: a row still under a repository's former name
+	// (fetch.Renamed) belongs to the project under its current one.
+	canon := func(repo string) string {
+		repo = strings.ToLower(repo)
+		if c, ok := fetch.Renamed[repo]; ok {
+			return strings.ToLower(c)
+		}
+		return repo
+	}
 	// Add Work can keep somebody else's draft open, but that exception
 	// applies to the draft alone, not to the rest of the repository.
 	qualifies := func(it worklist.WorkItem) bool {
@@ -857,49 +877,116 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 		}
 		written[k] = true
 		if qualifies(it) {
-			projects[strings.ToLower(it.GitHub.Repo)] = true
+			projects[canon(it.GitHub.Repo)] = true
 		}
 	}
 	stored := make(map[string]worklist.WorkItem, len(existing))
+	tracked := make(map[int64]bool)
 	for _, it := range existing {
 		if worklist.IsArchivedID(it.ID) {
 			continue
 		}
 		stored[it.ID] = it
+		if !complete && it.GitHub.IssueID != 0 && open(it) {
+			tracked[it.GitHub.IssueID] = true
+		}
 		if k, ok := relatedID(it); ok && !written[k] && qualifies(it) {
-			projects[strings.ToLower(it.GitHub.Repo)] = true
+			projects[canon(it.GitHub.Repo)] = true
 		}
 	}
 	unsearched := make(map[string]bool)
 	for repo := range projects {
-		if !fetch.DependabotSearched[repo] {
+		if !fetch.ProjectSearched[repo] {
 			unsearched[repo] = true
 		}
 	}
+	// Only a pull request is an update: no project search returns an issue, so an
+	// issue's absence is never one of a search that did not run.
 	update := func(it worklist.WorkItem) bool {
-		return it.GitHub.Author == worklist.DependabotLogin || slices.Contains(it.Signals.Reasons, worklist.ReasonDependabot)
+		if it.Type != worklist.TypePullRequest {
+			return false
+		}
+		_, byAuthor := worklist.ProjectAuthorReason(it.GitHub.Author)
+		return byAuthor || slices.ContainsFunc(it.Signals.Reasons, worklist.IsProjectReason)
 	}
-	out := items[:0:0]
-	for _, it := range items {
-		repo := strings.ToLower(it.GitHub.Repo)
-		switch {
-		case missing[it.ID] && unsearched[repo] && update(it) && !open(it):
-			// Retired only for its absence from a search that never ran: as stored.
-			log.Info("ingest: project not searched for Dependabot updates; keeping its update", "item", it.ID)
-			continue
-		case fetch.DependabotOnly[it.ID] && open(it) && !it.IsAdded() && !projects[repo]:
-			old, ok := stored[it.ID]
-			if ok && old.IsAdded() {
-				break // the owner's add keeps it while it is open
-			}
-			if complete && ok && sameItem(old, it) && open(old) {
-				out = append(out, retire(old, now))
-			}
-			// Otherwise nothing stored to retire (new work), or a partial fetch, which
-			// proves nothing gone: no write.
+	// A missing row may still name an observed item (a move) or an observed
+	// address (a legacy row or another occupant). Neither an absence nor a
+	// move's cleanup is itself evidence of which item holds a path.
+	observedID := make(map[int64]bool)
+	observedPath := make(map[string]bool)
+	reused := make(map[int64]bool)
+	for i, it := range items {
+		if _, cleanup := moves[i]; cleanup || missing[it.ID] {
 			continue
 		}
-		out = append(out, it)
+		if complete && len(unsearched) > 0 {
+			observedPath[strings.ToLower(it.ID)] = true
+			if it.GitHub.IssueID != 0 {
+				observedID[it.GitHub.IssueID] = true
+			}
+		}
+		// A direct read that confirms a change of occupant affects both
+		// items: the incoming one takes the path, the old one cannot stay.
+		if !complete && it.GitHub.AtPath {
+			if old, ok := stored[it.ID]; ok && !sameItem(old, it) {
+				reused[old.GitHub.IssueID] = true
+				reused[it.GitHub.IssueID] = true
+			}
+		}
+	}
+	type entry struct {
+		w   worklist.WorkItem
+		src int // the index in items it comes from
+	}
+	var kept []entry
+	asStored := make(map[string]bool) // the writes a partial fetch leaves as stored
+	for i, it := range items {
+		repo := canon(it.GitHub.Repo)
+		switch {
+		case missing[it.ID] && unsearched[repo] && update(it) && !open(it):
+			// Protect only PRs neither found elsewhere nor superseded at
+			// their canonical address. Path equality never moves owner state.
+			if observedID[it.GitHub.IssueID] || observedPath[worklist.GitHubItemID(repo, it.GitHub.Number)] {
+				break
+			}
+			log.Info("ingest: project not searched for updates; keeping its update", "item", it.ID)
+			continue
+		case fetch.ProjectOnly[it.ID] && open(it) && !it.IsAdded() && !projects[repo]:
+			old, ok := stored[it.ID]
+			same := ok && sameItem(old, it)
+			if same && old.IsAdded() {
+				break // the owner's add keeps it while it is open
+			}
+			switch {
+			case !complete && tracked[it.GitHub.IssueID] && reused[it.GitHub.IssueID]:
+				// The source or destination changed hands. Keep this known
+				// item at its observed path; it cannot stay at the old one.
+				kept = append(kept, entry{it, i})
+			case ok && !same && it.GitHub.AtPath:
+				// A direct read found this update where a stored row holds another item
+				// (a reused path): recorded retired, it displaces that row as any write
+				// of another item does, and the other item's add is not its own.
+				kept = append(kept, entry{retireRead(it, now), i})
+			case complete && same && open(old):
+				kept = append(kept, entry{retire(old, now), i})
+			case !complete:
+				// A partial fetch proves nothing gone: no write, and the update stays
+				// where it is stored, with every row its move would have retired.
+				asStored[it.ID] = true
+			}
+			// Otherwise nothing stored to retire (new work).
+			continue
+		}
+		kept = append(kept, entry{it, i})
+	}
+	// Only the retirements relocate made for a move left as stored go with it
+	// (moves): any other retirement of the same row, a direct read's, say, stands.
+	out := make([]worklist.WorkItem, 0, len(kept))
+	for _, e := range kept {
+		if dest, ok := moves[e.src]; ok && asStored[dest] {
+			continue
+		}
+		out = append(out, e.w)
 	}
 	// A stale update (the store's newer state kept it out of the write) of a project
 	// that is gone is retired too, as one missing from a complete fetch would be.
@@ -910,7 +997,7 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 		}
 		for _, f := range fetch.Items {
 			old, ok := stored[f.ID]
-			if !fetch.DependabotOnly[f.ID] || writes[f.ID] || !ok || !sameItem(old, f) || !open(old) || old.IsAdded() || projects[strings.ToLower(old.GitHub.Repo)] {
+			if !fetch.ProjectOnly[f.ID] || writes[f.ID] || !ok || !sameItem(old, f) || !open(old) || old.IsAdded() || projects[canon(old.GitHub.Repo)] {
 				continue
 			}
 			out = append(out, retire(old, now))
@@ -1236,9 +1323,10 @@ var involvement = []worklist.Reason{
 	worklist.ReasonTeamMentioned, worklist.ReasonCodeowner,
 }
 
-// withInvolvement returns the reasons of a direct read of a Dependabot pull request,
-// read, with the involvement an earlier copy of the item recorded (from: a search
-// hit's, or the stored item's). A direct read of one starts from ReasonDependabot
+// withInvolvement returns the reasons of a direct read of a project author's pull
+// request (worklist.IsProjectReason: Dependabot's, the cherry-pick robot's), read,
+// with the involvement an earlier copy of the item recorded (from: a search hit's,
+// or the stored item's). A direct read of one starts from its project reason
 // (github.readFrom), since it proves no involvement, but it cannot disprove an
 // involves: match either: that stands until a relationship search replaces the
 // reasons. Any other read is returned as it is (its ReasonInvolved fallback is
@@ -1246,7 +1334,7 @@ var involvement = []worklist.Reason{
 // specifically: beside a specific involvement (a comment the timeline proved, say)
 // it goes, so one involvement never counts twice. A new slice when anything changes.
 func withInvolvement(read, from []worklist.Reason) []worklist.Reason {
-	if !slices.Contains(read, worklist.ReasonDependabot) {
+	if !slices.ContainsFunc(read, worklist.IsProjectReason) {
 		return read
 	}
 	var add []worklist.Reason
@@ -1258,13 +1346,20 @@ func withInvolvement(read, from []worklist.Reason) []worklist.Reason {
 	if len(add) == 0 {
 		return read
 	}
-	// Before the Dependabot reason, where a search hit lists it.
-	out := slices.DeleteFunc(slices.Clone(read), func(r worklist.Reason) bool { return r == worklist.ReasonDependabot })
+	// Before the project reason, where a search hit lists it.
+	var project []worklist.Reason
+	out := slices.DeleteFunc(slices.Clone(read), func(r worklist.Reason) bool {
+		if worklist.IsProjectReason(r) {
+			project = append(project, r)
+			return true
+		}
+		return false
+	})
 	out = append(out, add...)
 	if slices.ContainsFunc(out, specificInvolvement) {
 		out = slices.DeleteFunc(out, func(r worklist.Reason) bool { return r == worklist.ReasonInvolved })
 	}
-	return append(out, worklist.ReasonDependabot)
+	return append(out, project...)
 }
 
 // specificInvolvement reports an involvement reason more specific than
@@ -1307,7 +1402,13 @@ func retiredSince(old worklist.WorkItem, now time.Time) time.Time {
 //     to move: the fetch saw the item at its path, and one GitHub item is one row.
 //     A row the batch already writes (retired, or replaced by another item) is left
 //     to that write.
-func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried map[string]bool, now time.Time) []worklist.WorkItem {
+//
+// It returns the items and, for each retirement it appended (by its index in the
+// items), the ID of the write it was made for: the observed item's at its path, or
+// the other item's at a former name's canonical path. A later stage that drops that
+// write drops those retirements with it, and nothing else (settleProjects).
+func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried map[string]bool, now time.Time) ([]worklist.WorkItem, map[int]string) {
+	made := make(map[int]string)
 	observed := make(map[string]bool, len(fetch.Items)+len(fetch.OthersDrafts)+len(fetch.Closed))
 	for _, it := range fetch.Items {
 		observed[it.ID] = true
@@ -1372,6 +1473,7 @@ func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried m
 			continue
 		}
 		items = append(items, retire(r, now))
+		made[len(items)-1] = at
 		writes[r.ID] = append(writes[r.ID], items[len(items)-1])
 	}
 	for _, r := range existing {
@@ -1393,9 +1495,10 @@ func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried m
 		}
 		if !retiredAlready {
 			items = append(items, retire(r, now))
+			made[len(items)-1] = path
 		}
 	}
-	return items
+	return items, made
 }
 
 // confirmedClosures is the write for each close a direct read confirmed at a
@@ -1679,7 +1782,7 @@ func returning(it, arch, obs worklist.WorkItem, othersDraft, wanted bool, login 
 	if len(reasons) == 0 {
 		reasons = []worklist.Reason{worklist.ReasonInvolved}
 	}
-	// A Dependabot pull request's read proves no involvement; the observation's
+	// A project author's pull request's read proves no involvement; the observation's
 	// search may have (withInvolvement).
 	it.Signals.Reasons = withInvolvement(reasons, obs.Signals.Reasons)
 	it.GitHub.AtPath = true

@@ -313,8 +313,10 @@ func TestFetchWorklistPublicOnly(t *testing.T) {
 		"is:issue is:open involves:@me archived:false is:public",
 		"is:pr is:open involves:@me archived:false is:public",
 		"is:pr is:open review-requested:@me archived:false is:public",
-		// Only the project the gate confirmed public is searched for Dependabot.
+		// Only the project the gate confirmed public is searched for each project
+		// author's pull requests.
 		"is:pr is:open author:app/dependabot archived:false repo:o/pub is:public",
+		"is:pr is:open author:k8s-infra-cherrypick-robot archived:false repo:o/pub is:public",
 	}
 	if strings.Join(queries, "|") != strings.Join(want, "|") {
 		t.Errorf("queries = %q, want %q", queries, want)
