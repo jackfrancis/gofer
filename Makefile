@@ -905,6 +905,9 @@ purge_number = $(if $(call purge_only,$(1),$(PURGE_DIGITS)),$(if $(filter-out 0,
 PURGE_REPOS_OK = $(if $(strip $(PURGE_REPOS)),$(if $(strip $(foreach r,$(PURGE_REPOS),$(if $(call purge_only,$(r),$(PURGE_LOWER) $(PURGE_DIGITS) _ - /),$(if $(filter -% /% %/,$(r)),x),x))),,yes))
 PURGE_KEEP_OK = $(if $(call purge_number,$(PURGE_KEEP)),$(filter-out 0,$(PURGE_KEEP)))
 PURGE_AGO_OK = $(if $(filter %d,$(PURGE_AGO)),$(call purge_number,$(PURGE_AGO:%d=%)))
+# One word, true or false: $(filter) alone would admit "false true".
+PURGE_UNTAGGED_OK = $(if $(filter 1,$(words $(PURGE_UNTAGGED))),$(filter true false,$(PURGE_UNTAGGED)))
+PURGE_UNTAGGED_ON = $(filter true,$(PURGE_UNTAGGED_OK))
 PURGE_SCHEDULE_OK = $(if $(filter 5,$(words $(PURGE_SCHEDULE))),$(if $(strip $(call SELECTOR_STRIP,$(PURGE_SCHEDULE),$(PURGE_DIGITS) * / - $(COMMA))),,yes))
 COMMA := ,
 # A recipe line: nothing when the condition holds, else the message and a failure.
@@ -918,7 +921,7 @@ AZ_ACR = --registry $(ACR_NAME) $(if $(ACR_SUBSCRIPTION),--subscription $(ACR_SU
 # It never deletes a locked tag or manifest (no --include-locked), a referrer (an
 # attestation or signature; the registry deletes those of a deleted image with it),
 # or an image inside a tagged index.
-PURGE_CMD = acr purge $(foreach r,$(PURGE_REPOS),--filter '$(r):^[0-9a-f]{7,12}\$$') --ago $(PURGE_AGO) --min-tags $(PURGE_KEEP)$(if $(filter true,$(PURGE_UNTAGGED)), --untagged)
+PURGE_CMD = acr purge $(foreach r,$(PURGE_REPOS),--filter '$(r):^[0-9a-f]{7,12}\$$') --ago $(PURGE_AGO) --min-tags $(PURGE_KEEP)$(if $(PURGE_UNTAGGED_ON), --untagged)
 
 registry-check:
 	@$(call purge_require,$(ACR_NAME),set ACR_NAME=<the registry's name> (README$(COMMA) \"Old images\").)
@@ -928,7 +931,7 @@ registry-check:
 	@$(call purge_require,$(PURGE_KEEP_OK),PURGE_KEEP must be a positive integer without a leading zero.)
 	@$(call purge_require,$(PURGE_AGO_OK),PURGE_AGO must be a number of days without a leading zero$(COMMA) such as 14d.)
 	@$(call purge_require,$(PURGE_SCHEDULE_OK),PURGE_SCHEDULE must be a five-field cron expression$(COMMA) e.g. \"0 4 * * 0\".)
-	@$(call purge_require,$(filter true false,$(PURGE_UNTAGGED)),PURGE_UNTAGGED must be true or false.)
+	@$(call purge_require,$(PURGE_UNTAGGED_OK),PURGE_UNTAGGED must be true or false.)
 	@# Only digits, * / - and commas are left, so the schedule is safe in quotes.
 	@printf '%s\n' '$(strip $(PURGE_SCHEDULE))' | awk -f hack/registrypurge/schedule.awk || { \
 		echo "ERROR: PURGE_SCHEDULE must be a five-field cron expression in range (minute 0-59$(COMMA) hour 0-23$(COMMA) day 1-31$(COMMA) month 1-12$(COMMA) weekday 0-6)$(COMMA) e.g. \"0 4 * * 0\"."; exit 1; }
@@ -942,12 +945,16 @@ registry-purge-dry-run: registry-check
 	az acr run $(AZ_ACR) --cmd "$(PURGE_CMD) --dry-run" /dev/null
 
 # Install the scheduled task, or update it in place with the current settings: its
-# command, then its timer's schedule. It is never deleted first, so a refused update
-# leaves the task as it was (or, if the schedule is refused, with the new command on
-# the old schedule). It runs in the registry with the registry's own access, so no
-# credential is stored.
+# command, then its timer's schedule. Whether it exists is read from the registry's
+# task list: only a list that succeeds without the task means create (a create
+# replaces a task of that name), and a failed read changes nothing. An existing task
+# is never deleted first, so a refused update leaves it as it was (or, if the
+# schedule is refused, with the new command on the old schedule). It runs in the
+# registry with the registry's own access, so no credential is stored.
 registry-purge-apply: registry-check
-	@if az acr task show --name $(PURGE_TASK) $(AZ_ACR) -o none 2>/dev/null; then \
+	@tasks=$$(az acr task list $(AZ_ACR) --query "[].name" -o tsv) || { \
+		echo "ERROR: could not list the tasks on $(ACR_NAME), so whether $(PURGE_TASK) exists is unknown; nothing was changed. Retry."; exit 1; }; \
+	if printf '%s\n' "$$tasks" | grep -qx '$(PURGE_TASK)'; then \
 		echo "updating task $(PURGE_TASK) on $(ACR_NAME)"; \
 		az acr task update --name $(PURGE_TASK) $(AZ_ACR) --context /dev/null --cmd "$(PURGE_CMD)" -o none || { \
 			echo "ERROR: the task's command was not updated; the task is unchanged."; exit 1; }; \
@@ -958,7 +965,7 @@ registry-purge-apply: registry-check
 		az acr task create --name $(PURGE_TASK) $(AZ_ACR) --context /dev/null \
 			--cmd "$(PURGE_CMD)" --schedule "$(strip $(PURGE_SCHEDULE))" -o none || exit 1; \
 	fi
-	@echo "task $(PURGE_TASK) on $(ACR_NAME): '$(strip $(PURGE_SCHEDULE))' (UTC), keeping the newest $(PURGE_KEEP) commit tags of $(PURGE_REPOS), any younger than $(PURGE_AGO), and every locked tag$(if $(filter true,$(PURGE_UNTAGGED)),; untagged manifests older than $(PURGE_AGO) go too,; deleting tags only (PURGE_UNTAGGED=false))."
+	@echo "task $(PURGE_TASK) on $(ACR_NAME): '$(strip $(PURGE_SCHEDULE))' (UTC), keeping the newest $(PURGE_KEEP) commit tags of $(PURGE_REPOS), any younger than $(PURGE_AGO), and every locked tag$(if $(PURGE_UNTAGGED_ON),; untagged manifests older than $(PURGE_AGO) go too,; deleting tags only (PURGE_UNTAGGED=false))."
 
 registry-purge-runs: registry-check
 	az acr task list-runs --name $(PURGE_TASK) $(AZ_ACR) --top 10 -o table

@@ -10,16 +10,22 @@ import (
 	"time"
 )
 
-// fakeAz records every call and answers the few the purge targets read. MOCK_TASK=1
-// says the task exists; MOCK_FAIL names one call that fails (create, update, timer,
-// registry).
+// fakeAz records every call and answers the few the purge targets read. The task list
+// always holds other tasks, one of them a name gofer-purge is a prefix of; MOCK_TASK=1
+// adds gofer-purge. MOCK_FAIL names one call that fails (create, update, timer,
+// registry, list: throttled).
 const fakeAz = `#!/bin/sh
 printf 'az %s\n' "$*" >> "$MOCK_DIR/calls"
 case "$*" in
 "acr show "*)
 	[ "$MOCK_FAIL" != registry ] || { echo "ERROR: The resource was not found" >&2; exit 1; } ;;
+"acr task list "*)
+	[ "$MOCK_FAIL" != list ] || { echo "ERROR: (TooManyRequests) Too many requests" >&2; exit 1; }
+	echo sc-purge
+	echo gofer-purge-old
+	[ -z "$MOCK_TASK" ] || echo gofer-purge ;;
 "acr task show "*)
-	[ -n "$MOCK_TASK" ] || { echo "ERROR: (ResourceNotFound) The task was not found" >&2; exit 1; } ;;
+	echo "a purge target read the task with show" >&2; exit 1 ;;
 "acr task create "*)
 	[ "$MOCK_FAIL" != create ] || { echo "ERROR: (BadRequest) invalid schedule" >&2; exit 1; } ;;
 "acr task update "*)
@@ -136,6 +142,13 @@ func TestRefusesBadValuesBeforeAz(t *testing.T) {
 		{"ago leading zero", "PURGE_AGO must be", target("registry-check", "PURGE_AGO=014d")},
 		{"ago 00d", "PURGE_AGO must be", target("registry-check", "PURGE_AGO=00d")},
 		{"untagged", "PURGE_UNTAGGED must be", target("registry-check", "PURGE_UNTAGGED=yes")},
+		{"untagged empty", "PURGE_UNTAGGED must be", target("registry-check", "PURGE_UNTAGGED=")},
+		{"untagged false true", "PURGE_UNTAGGED must be", target("registry-check", "PURGE_UNTAGGED=false true")},
+		{"untagged true false", "PURGE_UNTAGGED must be", target("registry-check", "PURGE_UNTAGGED=true false")},
+		{"untagged comment", "PURGE_UNTAGGED must be", target("registry-check", "PURGE_UNTAGGED=false # previously true")},
+		{"ago two words", "PURGE_AGO must be", target("registry-check", "PURGE_AGO=14d 1d")},
+		{"subscription two words", "ACR_SUBSCRIPTION must be", target("registry-check", "ACR_SUBSCRIPTION="+subscription+" "+subscription)},
+		{"registry two words", "ACR_NAME must be", []string{"registry-check", "ACR_NAME=a b"}},
 		{"schedule fields", "PURGE_SCHEDULE must be", target("registry-check", "PURGE_SCHEDULE=0 4 * *")},
 		{"schedule letters", "PURGE_SCHEDULE must be", target("registry-check", "PURGE_SCHEDULE=0 4 * * x")},
 		{"schedule backquote", "PURGE_SCHEDULE must be", target("registry-check", "PURGE_SCHEDULE=0 4 * * `id`")},
@@ -233,6 +246,24 @@ func TestApplyCreatesAMissingTask(t *testing.T) {
 	}
 }
 
+// Whether the task exists is read from a task list that succeeded: a failed read
+// (throttling, an outage) creates nothing, since a create replaces a task of that
+// name, and changes nothing.
+func TestApplyChangesNothingWhenTheListFails(t *testing.T) {
+	for _, task := range []string{"", "1"} {
+		r := run(t, []string{"MOCK_FAIL=list", "MOCK_TASK=" + task}, target("registry-purge-apply")...)
+		if r.err == nil || !strings.Contains(r.output, "nothing was changed") {
+			t.Errorf("task %q: want a refusal: %v %s", task, r.err, r.output)
+		}
+		if r.has("task create") || r.has("task update") || r.has("timer update") || r.has("task delete") {
+			t.Errorf("task %q: changed the task: %v", task, r.calls)
+		}
+		if strings.Contains(r.output, "(UTC), keeping") {
+			t.Errorf("task %q: reported success: %s", task, r.output)
+		}
+	}
+}
+
 // An existing task is updated in place, never deleted and created again.
 func TestApplyUpdatesTheTaskInPlace(t *testing.T) {
 	r := run(t, []string{"MOCK_TASK=1"}, target("registry-purge-apply", "PURGE_SCHEDULE=30 2 * * 6")...)
@@ -269,6 +300,9 @@ func TestApplyFailureKeepsTheTask(t *testing.T) {
 		}
 		if r.has("task delete") {
 			t.Errorf("%s: deleted the task: %v", tc.fail, r.calls)
+		}
+		if tc.task == "1" && r.has("task create") {
+			t.Errorf("%s: created over the existing task: %v", tc.fail, r.calls)
 		}
 		if tc.fail == "update" && r.has("timer update") {
 			t.Errorf("update failed but the timer was changed: %v", r.calls)

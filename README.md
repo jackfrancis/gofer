@@ -546,7 +546,9 @@ count apart, and anything pushed in the last 14 days stays whatever the count.
 The task keeps tags by count and age, not by what a cluster runs, so it can delete an
 image that is deployed. `make push` pushes both images, so ten pushes deployed only
 to the web tier (`kubectl set image`) leave the running runtime outside the newest 10,
-and 14 days later the next run deletes it and new runs cannot start. The same goes
+and the next run deletes it once it is older than 14 days, counted from the tag's
+last update, not from when it left the newest 10, so an old tag can go at the very
+next run; new runs then cannot start. The same goes
 for the snapshot CronJob's image, which `make deploy` moves to the deployed web image
 but `kubectl set image` of the StatefulSet does not, and for an image deployed by
 digest, which is kept only while a tag names it. To keep an image, lock its tag: the
