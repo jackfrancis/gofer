@@ -40,6 +40,7 @@ cmd/runtime/         agent runtime entrypoint (one-line shim over internal/runti
 cmd/snapshot/        takes and prunes data-volume snapshots (the backup CronJob runs it from the web image)
 hack/restore/       guarded restore script + fake-kubectl regression tests (make restore)
 hack/aeicheck/      the deploy-time AEI checks (dispatch listener, class tenant, identity grant) + fake-kubectl tests (make aei-check)
+hack/registrypurge/ the old-image purge's cron check + fake-az tests (make registry-purge-apply)
 internal/runtime/    the backend contract (doc.go)
 internal/runtime/aei/  the AEI backend: dispatcher (aei.go) + workload entrypoint (workload.go)
 internal/config/     env configuration

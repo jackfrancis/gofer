@@ -863,7 +863,9 @@ restore: deploy-target
 #
 # A scheduled task of the Azure Container Registry's own deletes gofer's old images:
 # weekly, each repository's commit tags beyond the newest PURGE_KEEP that are older
-# than PURGE_AGO, then the images those tags leave behind. It needs no cluster.
+# than PURGE_AGO, then every manifest in those repositories that no tag names and is
+# older than PURGE_AGO. It keeps tags by count and age, not by what a cluster runs:
+# lock a deployed tag to keep it (README). It needs no cluster.
 #
 #   make registry-purge-dry-run ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]  what it would delete now
 #   make registry-purge-apply   ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]  install or update the task
@@ -873,26 +875,36 @@ restore: deploy-target
 # ACR_NAME is the registry's name (without .azurecr.io) and ACR_SUBSCRIPTION the
 # subscription that holds it, when that is not az's default: parameters, never written
 # into this repository. The registry may be shared: the task touches only
-# PURGE_REPOS (with the registry namespace, if IMAGE has one), and in them only plain
-# commit tags (7 to 12 hex digits). A suffixed tag (a branch build such as
+# PURGE_REPOS (with the registry namespace, if IMAGE has one), and in them deletes
+# only plain commit tags (7 to 12 hex digits). A suffixed tag (a branch build such as
 # <sha>-<feature>) is never deleted, and does not count toward PURGE_KEEP.
+# PURGE_UNTAGGED=false deletes tags only, which frees no storage.
 ACR_NAME ?=
 ACR_SUBSCRIPTION ?=
 PURGE_REPOS ?= gofer gofer-runtime
 PURGE_KEEP ?= 10
 PURGE_AGO ?= 14d
 PURGE_SCHEDULE ?= 0 4 * * 0
+PURGE_UNTAGGED ?= true
 PURGE_TASK := gofer-purge
+# The timer `az acr task create --schedule` names, which apply updates in place.
+PURGE_TIMER := t1
 
 # Every value is checked here, in make, before any of it reaches a shell: each is
 # made only of the characters listed (SELECTOR_STRIP removes them; anything left is
 # refused), so none can carry quotes or shell syntax. Repository names admit no "."
-# either, since acr purge reads the name as a regular expression.
+# either, since acr purge reads the name as a regular expression. A number has no
+# leading zero: acr purge reads --min-tags as Go reads an integer literal, so 010 is
+# eight and 00 keeps nothing.
 PURGE_LOWER := a b c d e f g h i j k l m n o p q r s t u v w x y z
 PURGE_DIGITS := 0 1 2 3 4 5 6 7 8 9
 # $(call purge_only,<value>,<characters>): yes when the value is one word of only them.
 purge_only = $(if $(filter 1,$(words $(1))),$(if $(call SELECTOR_STRIP,$(1),$(2)),,yes))
+# $(call purge_number,<value>): yes when the value is a whole number without a leading zero.
+purge_number = $(if $(call purge_only,$(1),$(PURGE_DIGITS)),$(if $(filter-out 0,$(1)),$(if $(filter 0%,$(1)),,yes),yes))
 PURGE_REPOS_OK = $(if $(strip $(PURGE_REPOS)),$(if $(strip $(foreach r,$(PURGE_REPOS),$(if $(call purge_only,$(r),$(PURGE_LOWER) $(PURGE_DIGITS) _ - /),$(if $(filter -% /% %/,$(r)),x),x))),,yes))
+PURGE_KEEP_OK = $(if $(call purge_number,$(PURGE_KEEP)),$(filter-out 0,$(PURGE_KEEP)))
+PURGE_AGO_OK = $(if $(filter %d,$(PURGE_AGO)),$(call purge_number,$(PURGE_AGO:%d=%)))
 PURGE_SCHEDULE_OK = $(if $(filter 5,$(words $(PURGE_SCHEDULE))),$(if $(strip $(call SELECTOR_STRIP,$(PURGE_SCHEDULE),$(PURGE_DIGITS) * / - $(COMMA))),,yes))
 COMMA := ,
 # A recipe line: nothing when the condition holds, else the message and a failure.
@@ -900,19 +912,26 @@ purge_require = $(if $(1),:,echo "ERROR: $(2)"; exit 1)
 
 AZ_ACR = --registry $(ACR_NAME) $(if $(ACR_SUBSCRIPTION),--subscription $(ACR_SUBSCRIPTION))
 # Deletes each repository's commit tags beyond the newest PURGE_KEEP that are older
-# than PURGE_AGO, then the manifests left without a tag that are older than PURGE_AGO.
-# An attestation or signature attached to a kept image is never deleted (purge skips
-# referrers); the registry deletes those of a deleted image with it.
-PURGE_CMD = acr purge $(foreach r,$(PURGE_REPOS),--filter '$(r):^[0-9a-f]{7,12}\$$') --ago $(PURGE_AGO) --min-tags $(PURGE_KEEP) --untagged
+# than PURGE_AGO. With --untagged it then deletes every manifest in those
+# repositories that no tag names and that is older than PURGE_AGO: the images those
+# tags named, and any other, such as an image whose tag was moved or removed by hand.
+# It never deletes a locked tag or manifest (no --include-locked), a referrer (an
+# attestation or signature; the registry deletes those of a deleted image with it),
+# or an image inside a tagged index.
+PURGE_CMD = acr purge $(foreach r,$(PURGE_REPOS),--filter '$(r):^[0-9a-f]{7,12}\$$') --ago $(PURGE_AGO) --min-tags $(PURGE_KEEP)$(if $(filter true,$(PURGE_UNTAGGED)), --untagged)
 
 registry-check:
 	@$(call purge_require,$(ACR_NAME),set ACR_NAME=<the registry's name> (README$(COMMA) \"Old images\").)
 	@$(call purge_require,$(call purge_only,$(ACR_NAME),$(PURGE_LOWER) $(PURGE_DIGITS)),ACR_NAME must be a registry name: lowercase letters and digits$(COMMA) without .azurecr.io.)
 	@$(call purge_require,$(if $(ACR_SUBSCRIPTION),$(call purge_only,$(ACR_SUBSCRIPTION),$(PURGE_DIGITS) a b c d e f A B C D E F -),yes),ACR_SUBSCRIPTION must be a subscription ID.)
 	@$(call purge_require,$(PURGE_REPOS_OK),PURGE_REPOS must be one or more repository names: lowercase letters$(COMMA) digits$(COMMA) _ - and /.)
-	@$(call purge_require,$(if $(call purge_only,$(PURGE_KEEP),$(PURGE_DIGITS)),$(filter-out 0,$(PURGE_KEEP))),PURGE_KEEP must be a positive integer.)
-	@$(call purge_require,$(if $(filter %d,$(PURGE_AGO)),$(call purge_only,$(PURGE_AGO:%d=%),$(PURGE_DIGITS))),PURGE_AGO must be a number of days such as 14d.)
+	@$(call purge_require,$(PURGE_KEEP_OK),PURGE_KEEP must be a positive integer without a leading zero.)
+	@$(call purge_require,$(PURGE_AGO_OK),PURGE_AGO must be a number of days without a leading zero$(COMMA) such as 14d.)
 	@$(call purge_require,$(PURGE_SCHEDULE_OK),PURGE_SCHEDULE must be a five-field cron expression$(COMMA) e.g. \"0 4 * * 0\".)
+	@$(call purge_require,$(filter true false,$(PURGE_UNTAGGED)),PURGE_UNTAGGED must be true or false.)
+	@# Only digits, * / - and commas are left, so the schedule is safe in quotes.
+	@printf '%s\n' '$(strip $(PURGE_SCHEDULE))' | awk -f hack/registrypurge/schedule.awk || { \
+		echo "ERROR: PURGE_SCHEDULE must be a five-field cron expression in range (minute 0-59$(COMMA) hour 0-23$(COMMA) day 1-31$(COMMA) month 1-12$(COMMA) weekday 0-6)$(COMMA) e.g. \"0 4 * * 0\"."; exit 1; }
 	@command -v az >/dev/null 2>&1 || { echo "ERROR: the Azure CLI (az) is required."; exit 1; }
 	@az acr show --name $(ACR_NAME) $(if $(ACR_SUBSCRIPTION),--subscription $(ACR_SUBSCRIPTION)) -o none 2>/dev/null || { \
 		echo "ERROR: registry $(ACR_NAME) not found. Sign in with 'az login', or set ACR_SUBSCRIPTION to the subscription that holds it."; exit 1; }
@@ -922,14 +941,24 @@ registry-check:
 registry-purge-dry-run: registry-check
 	az acr run $(AZ_ACR) --cmd "$(PURGE_CMD) --dry-run" /dev/null
 
-# Install the scheduled task, or replace it with the current settings. It runs in the
-# registry with the registry's own access, so no credential is stored.
+# Install the scheduled task, or update it in place with the current settings: its
+# command, then its timer's schedule. It is never deleted first, so a refused update
+# leaves the task as it was (or, if the schedule is refused, with the new command on
+# the old schedule). It runs in the registry with the registry's own access, so no
+# credential is stored.
 registry-purge-apply: registry-check
 	@if az acr task show --name $(PURGE_TASK) $(AZ_ACR) -o none 2>/dev/null; then \
-		az acr task delete --name $(PURGE_TASK) $(AZ_ACR) --yes -o none || exit 1; fi
-	az acr task create --name $(PURGE_TASK) $(AZ_ACR) --context /dev/null \
-		--cmd "$(PURGE_CMD)" --schedule "$(strip $(PURGE_SCHEDULE))" -o none
-	@echo "task $(PURGE_TASK) on $(ACR_NAME): '$(strip $(PURGE_SCHEDULE))' (UTC), keeping the newest $(PURGE_KEEP) commit tags of $(PURGE_REPOS) and any younger than $(PURGE_AGO)."
+		echo "updating task $(PURGE_TASK) on $(ACR_NAME)"; \
+		az acr task update --name $(PURGE_TASK) $(AZ_ACR) --context /dev/null --cmd "$(PURGE_CMD)" -o none || { \
+			echo "ERROR: the task's command was not updated; the task is unchanged."; exit 1; }; \
+		az acr task timer update --name $(PURGE_TASK) $(AZ_ACR) --timer-name $(PURGE_TIMER) --schedule "$(strip $(PURGE_SCHEDULE))" -o none || { \
+			echo "ERROR: the task's command was updated, but not its schedule (timer $(PURGE_TIMER)); it runs the new command on the old schedule. Check it with 'az acr task timer list --name $(PURGE_TASK) --registry $(ACR_NAME)'."; exit 1; }; \
+	else \
+		echo "creating task $(PURGE_TASK) on $(ACR_NAME)"; \
+		az acr task create --name $(PURGE_TASK) $(AZ_ACR) --context /dev/null \
+			--cmd "$(PURGE_CMD)" --schedule "$(strip $(PURGE_SCHEDULE))" -o none || exit 1; \
+	fi
+	@echo "task $(PURGE_TASK) on $(ACR_NAME): '$(strip $(PURGE_SCHEDULE))' (UTC), keeping the newest $(PURGE_KEEP) commit tags of $(PURGE_REPOS), any younger than $(PURGE_AGO), and every locked tag$(if $(filter true,$(PURGE_UNTAGGED)),; untagged manifests older than $(PURGE_AGO) go too,; deleting tags only (PURGE_UNTAGGED=false))."
 
 registry-purge-runs: registry-check
 	az acr task list-runs --name $(PURGE_TASK) $(AZ_ACR) --top 10 -o table
