@@ -541,12 +541,13 @@ Azure Container Registry, gofer keeps only the images a cluster runs:
 
 - `make deploy` locks the images it deploys on their registry
   (`az acr repository update --delete-enabled false`) before it applies anything,
-  and once it has applied everything unlocks the images it replaced, so a lock in
-  `gofer` and `gofer-runtime` means "a cluster runs this". A refused lock stops the
-  deploy before anything changes; a failed unlock leaves the old images locked
-  (kept) and says so. It needs `az`, signed in with access to change the registry's
-  image attributes. Images on any other registry (kind's `localhost/...` included)
-  are left alone, and `REGISTRY_PROTECT=false` turns it off.
+  and once it has applied everything releases the locks it had set on the images it
+  replaced. A refused lock stops the deploy before anything changes; a failed
+  release leaves the old images locked (kept) and says so. It needs `az`, signed in
+  with access to change the registry's image attributes, and the deployer's rights
+  in the gofer namespace (it keeps a ConfigMap there, below). Images on any other
+  registry (kind's `localhost/...` included) are left alone, and
+  `REGISTRY_PROTECT=false` turns it off.
 - A scheduled task of the registry's own deletes, weekly, every tag of `gofer` and
   `gofer-runtime` that is not locked and is older than a day, suffixed branch builds
   included, then every manifest in those two repositories that no tag names and that
@@ -559,17 +560,35 @@ The day's grace covers the time between `make push` and `make deploy`.
 AgentApp patch, or anything else that changes what runs, run
 
 ```sh
-make registry-protect KUBECONFIG=<file> ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]
+make registry-protect KUBECONFIG=<file> [ACR_SUBSCRIPTION=<id>]
 ```
 
 which reads what the cluster runs (the StatefulSet, the snapshot CronJob and the
-AgentApp), locks it, and unlocks every other lock in the two repositories. Without
-it, the next weekly run deletes the image just deployed (it is unlocked), and the
-pod or the next agent run cannot pull it once a node drops its copy. It refuses to
-unlock anything when it cannot read what the cluster runs or lock it. Because it
-clears every other lock in `gofer` and `gofer-runtime`, a lock there cannot be used
-to keep anything else; to keep an extra image for a while, set `PURGE_KEEP` (that
-many of the newest tags of each repository are kept besides) or turn the task off.
+AgentApp), locks it, and releases the locks it set on images the cluster no longer
+runs. Without it, the next weekly run deletes the image just deployed (it is
+unlocked), and the pod or the next agent run cannot pull it once a node drops its
+copy. It releases nothing when it cannot read what the cluster runs or lock it.
+
+How the locks are kept (`hack/registrypurge/protect.sh`):
+
+- **Only its own.** Each lock it sets is recorded in the ConfigMap
+  `gofer-image-locks` in the gofer namespace, and only those are ever released. A
+  lock set by hand, or by another cluster, is left alone, even on an image this
+  cluster runs. Each cluster's record covers only its own deploys, so two clusters
+  running the same tag of a shared repository must not count on each other: one's
+  release unlocks it for both. Give each deployment its own tags (or its own
+  repositories, with `PURGE_REPOS`).
+- **One run at a time.** A run holds the record (its `holder` field) while it reads
+  the cluster and changes locks, so two deploys, or a deploy and
+  `make registry-protect`, never act on a stale view of each other; the second waits
+  up to two minutes, then stops with nothing changed. A holder that died is replaced
+  after ten minutes. A deploy's own locks are recorded as pending until it finishes,
+  for up to an hour, so another run never releases them in between.
+- **Azure addresses.** `<name>.azurecr.io` and the hashed form
+  `<name>-<hash>.azurecr.io`, with `:443` or no port, are one registry each; any
+  other Azure address stops the run rather than going unprotected. A tag reference
+  locks the tag; a digest reference locks the manifest, and the task keeps the
+  platform images of a locked index too (`--min-untagged-manifests 0`).
 
 The task touches no other repository, so it is safe on a registry shared with other
 projects. It never deletes a locked tag or manifest, an image inside a tagged index
@@ -594,13 +613,15 @@ make registry-purge-runs    ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]   # its 
 make registry-purge-down    ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]   # removes it; deletes no image
 ```
 
-`ACR_NAME` is the registry's name, without `.azurecr.io`. `PURGE_KEEP` (0 by
-default), `PURGE_AGO` (days, `1d` by default), `PURGE_SCHEDULE` (cron, UTC; Sundays
-04:00 by default), `PURGE_UNTAGGED` and `PURGE_REPOS` (with the registry namespace,
-if `IMAGE` has one) change what it keeps and when. Running apply again updates the
-task in place, its command and then its schedule, so a change the registry refuses
-never removes the task. `hack/registrypurge` tests the targets and the locking
-against a fake `az` and `kubectl`.
+`ACR_NAME` is the registry's name, without `.azurecr.io`. `PURGE_AGO` (days, `1d` by
+default), `PURGE_SCHEDULE` (cron, UTC; Sundays 04:00 by default), `PURGE_UNTAGGED` and
+`PURGE_REPOS` (with the registry namespace, if `IMAGE` has one) change what it keeps
+and when. `PURGE_KEEP` (0 by default) keeps the newest that many tags of each
+repository, locked ones included (acr purge counts them toward it): with the running
+tag the newest, `PURGE_KEEP=2` keeps one image to roll back to. Running apply again
+updates the task in place, its command and then its schedule, so a change the
+registry refuses never removes the task. `hack/registrypurge` tests the targets and
+the locking against a fake `az` and `kubectl`.
 
 ### Example: AKS, end to end
 

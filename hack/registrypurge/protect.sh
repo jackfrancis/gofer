@@ -2,131 +2,269 @@
 # Keeps the images gofer runs out of the registry purge (README, "Old images").
 #
 # The purge task deletes every tag of PURGE_REPOS that is not locked, so a lock is
-# what keeps an image: in those repositories it means "a cluster runs this", and
-# this script is what sets and clears it.
+# what keeps an image. This script sets those locks, and releases only the ones it
+# set: it records each in the ConfigMap gofer-image-locks in KUBE_NS, so a lock
+# someone else set (by hand, or another cluster's) is never released here.
 #
-#   protect.sh lock <kubectl...>  lock IMAGE and RUNTIME_IMAGE before a deploy applies
-#                                 anything; any failure stops the deploy
+#   protect.sh lock <kubectl...>  before a deploy applies anything: lock IMAGE and
+#                                 RUNTIME_IMAGE, recorded as pending for PENDING_TTL
+#                                 seconds, so no other run releases them meanwhile.
+#                                 Any failure stops the deploy.
 #   protect.sh sync <kubectl...>  lock every image the cluster runs (the StatefulSet,
-#                                 the snapshot CronJob and the AgentApp, in KUBE_NS),
-#                                 then unlock every other locked tag and manifest of
-#                                 PURGE_REPOS on that registry
+#                                 the snapshot CronJob and the AgentApp) and release
+#                                 every recorded lock it no longer runs, except other
+#                                 deploys' pending ones. After a deploy, IMAGE and
+#                                 RUNTIME_IMAGE name that deploy's own pending locks,
+#                                 which it settles now.
 #
-# Only images on an Azure Container Registry (<name>.azurecr.io) are locked; any
-# other reference is left alone, so a kind deploy (localhost/...) calls no az at all.
-# A tag reference locks the tag (an unlocked tag would be deleted, and the image
-# with it); a digest reference locks the manifest.
+# Every run holds the record (its holder field) while it reads the cluster and acts,
+# so two deploys, or a deploy and make registry-protect, never act on a stale view of
+# each other: a run that cannot take it within PROTECT_WAIT seconds stops. A holder
+# that died is replaced once its HOLD_TTL has passed.
 #
-# Environment: KUBE_NS; PURGE_REPOS; ACR_NAME (sync: the registry to act on; empty
-# means each registry the cluster's images are on); ACR_SUBSCRIPTION (optional);
-# IMAGE and RUNTIME_IMAGE (lock).
+# Only images on an Azure Container Registry are locked (<name>.azurecr.io, or its
+# hashed form <name>-<hash>.azurecr.io, with :443 or no port); any other registry,
+# kind's localhost included, is left alone, and an Azure address in another form
+# stops the run rather than going unprotected. A tag reference locks the tag (an
+# unlocked tag would be deleted, and its image with it); a digest reference locks the
+# manifest.
+#
+# Environment: KUBE_NS; PURGE_REPOS; ACR_SUBSCRIPTION (optional); IMAGE and
+# RUNTIME_IMAGE; PROTECT_DEPLOY (set by make deploy: with no Azure image to deploy,
+# do nothing); PROTECT_WAIT, HOLD_TTL, PENDING_TTL (seconds).
 set -euo pipefail
 
 mode=${1:-}
 shift || true
 
 die() { echo "ERROR: $*" >&2; exit 1; }
+note() { echo "$*" >&2; }
 
-[[ ${ACR_NAME:-} =~ ^([a-z0-9]{5,50})?$ ]] || die "ACR_NAME must be a registry name."
+case "$mode" in lock|sync) ;; *) die "usage: protect.sh <lock|sync> <kubectl...>" ;; esac
+[ $# -gt 0 ] || die "usage: protect.sh <lock|sync> <kubectl...>"
+[[ ${KUBE_NS:-} =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || die "KUBE_NS must be a namespace name."
 [[ ${ACR_SUBSCRIPTION:-} =~ ^([0-9a-fA-F-]+)?$ ]] || die "ACR_SUBSCRIPTION must be a subscription ID."
-sub=()
-[ -z "${ACR_SUBSCRIPTION:-}" ] || sub=(--subscription "$ACR_SUBSCRIPTION")
+for r in ${PURGE_REPOS:-}; do
+	[[ $r =~ ^[a-z0-9_]+([-/][a-z0-9_]+)*$ ]] || die "PURGE_REPOS must be repository names."
+done
+wait_secs=${PROTECT_WAIT:-120} hold_ttl=${HOLD_TTL:-600} pending_ttl=${PENDING_TTL:-3600}
+for n in "$wait_secs" "$hold_ttl" "$pending_ttl"; do
+	[[ $n =~ ^[0-9]+$ ]] || die "PROTECT_WAIT, HOLD_TTL and PENDING_TTL are seconds."
+done
 
-# parse <reference>: sets reg (empty when not on an Azure registry), repo, tag and
-# digest, or fails on an Azure reference it cannot read.
+kubectl=("$@")
+cm=gofer-image-locks
+me="$(hostname 2>/dev/null | tr -cd 'a-zA-Z0-9.-')-$$-$RANDOM"
+held=
+errf=$(mktemp)
+
+# parse <reference>: sets host (empty when not on an Azure registry), image
+# (repo:tag) and manifest (repo@digest, when pinned); fails on an Azure address or
+# reference it cannot read, so nothing on Azure goes unprotected.
 parse() {
-	local ref=$1 rest
-	reg= repo= tag= digest=
-	[[ $ref =~ ^([a-z0-9]{5,50})\.azurecr\.io/(.*)$ ]] || return 0
-	reg=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]}
+	local ref addr rest repo tag digest
+	ref=$(printf '%s' "$1" | tr -d '[:space:]')
+	host= image= manifest=
+	addr=${ref%%/*}
+	[ "$addr" != "$ref" ] || return 0 # no registry part: Docker Hub
+	case "$(printf '%s' "$addr" | tr 'A-Z' 'a-z')" in *azurecr*) ;; *) return 0 ;; esac
+	[[ $addr =~ ^([a-zA-Z0-9]{5,50})(-([a-zA-Z0-9]+))?\.[aA][zZ][uU][rR][eE][cC][rR]\.[iI][oO](:443)?$ ]] ||
+		die "unsupported Azure registry address in '$ref' (expected <name>.azurecr.io or <name>-<hash>.azurecr.io)."
+	host=$(printf '%s' "${BASH_REMATCH[1]}${BASH_REMATCH[2]}.azurecr.io" | tr 'A-Z' 'a-z')
+	rest=${ref#*/}
 	[[ $rest =~ ^([a-z0-9]+([._/-][a-z0-9]+)*)(:([A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?(@(sha256:[0-9a-f]{64}))?$ ]] ||
 		die "cannot read the image reference '$ref'."
 	repo=${BASH_REMATCH[1]} tag=${BASH_REMATCH[4]} digest=${BASH_REMATCH[6]}
 	[ -n "$tag" ] || [ -n "$digest" ] || tag=latest
+	image=${tag:+$repo:$tag}
+	manifest=${digest:+$repo@$digest}
 }
 
-# lock_ref <reference> [registry]: locks it (when on that registry, or any Azure
-# registry with none named) and prints the keys it keeps, repo:tag and repo@digest.
-lock_ref() {
-	parse "$1"
-	[ -n "$reg" ] || return 0
-	[ -z "${2:-}" ] || [ "$reg" = "$2" ] || return 0
-	local image
-	for image in ${tag:+"$repo:$tag"} ${digest:+"$repo@$digest"}; do
-		az acr repository update --name "$reg" --image "$image" --delete-enabled false -o none ${sub[@]+"${sub[@]}"} ||
-			die "could not lock $reg.azurecr.io/$image; the registry purge could delete it."
-		echo "locked $reg.azurecr.io/$image" >&2
-		echo "$reg $image"
-	done
-}
-
-case "$mode" in
-lock)
-	for ref in "${IMAGE:-}" "${RUNTIME_IMAGE:-}"; do
+# images_of <reference...>: "<host> <image>" for each Azure one, tag and digest apart.
+images_of() {
+	local ref i
+	for ref in "$@"; do
 		[ -n "$ref" ] || continue
-		lock_ref "$ref" >/dev/null
+		parse "$ref"
+		[ -n "$host" ] || continue
+		for i in $image $manifest; do echo "$host $i"; done
 	done
-	;;
-sync)
-	[ $# -gt 0 ] || die "usage: protect.sh sync <kubectl...>"
-	[[ ${KUBE_NS:-} =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || die "KUBE_NS must be a namespace name."
-	repos=${PURGE_REPOS:-}
-	for r in $repos; do
-		[[ $r =~ ^[a-z0-9_]+([-/][a-z0-9_]+)*$ ]] || die "PURGE_REPOS must be repository names."
+}
+
+# az_image <host> <image> <args...>: az acr repository <args> for one image. A
+# hashed address is <name>-<hash>, which az takes as the name and its suffix.
+az_image() {
+	local h=$1 i=$2 n s=
+	shift 2
+	n=${h%%.*}
+	case "$n" in *-*) s=${n#*-} n=${n%%-*} ;; esac
+	az acr repository "$@" --name "$n" ${s:+--suffix "$s"} --image "$i" \
+		${ACR_SUBSCRIPTION:+--subscription "$ACR_SUBSCRIPTION"}
+}
+
+managed() {
+	local r
+	for r in ${PURGE_REPOS:-}; do
+		case "$1" in "$r:"*|"$r@"*) return 0 ;; esac
 	done
-	[ -n "$repos" ] || die "PURGE_REPOS is empty."
+	return 1
+}
 
-	# What the cluster runs. A failed read is never "nothing": unlocking everything
-	# would let the purge delete the running images.
-	web=$("$@" -n "$KUBE_NS" get statefulset gofer \
-		-o jsonpath='{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{range .spec.template.spec.initContainers[*]}{.image}{"\n"}{end}') ||
-		die "could not read the gofer StatefulSet in $KUBE_NS; nothing was unlocked."
-	snapshot=$("$@" -n "$KUBE_NS" get cronjob gofer-snapshot --ignore-not-found \
-		-o jsonpath='{range .spec.jobTemplate.spec.template.spec.containers[*]}{.image}{"\n"}{end}') ||
-		die "could not read the gofer-snapshot CronJob in $KUBE_NS; nothing was unlocked."
-	runtime=$("$@" -n "$KUBE_NS" get agentapp gofer -o jsonpath='{.spec.image}') ||
-		die "could not read the gofer AgentApp in $KUBE_NS; nothing was unlocked."
-	[ -n "$(printf '%s' "$web" | tr -d '[:space:]')" ] || die "the gofer StatefulSet in $KUBE_NS names no image; nothing was unlocked."
-	[ -n "$(printf '%s' "$runtime" | tr -d '[:space:]')" ] || die "the gofer AgentApp in $KUBE_NS names no image; nothing was unlocked."
+# ---- the record: ConfigMap gofer-image-locks ----
+# data.holder: "<id> <until>" while a run works, else empty. data.locks: one line per
+# lock this script set, "<host> <image> <until>": until is 0 for an image the cluster
+# runs, and the end of the grace for a deploy's pending one.
 
-	refs=$(printf '%s\n%s\n%s\n' "$web" "$snapshot" "$runtime" | awk 'NF' | sort -u)
-	if [ -n "${ACR_NAME:-}" ]; then
-		registries=$ACR_NAME
-	else
-		registries=$(for ref in $refs; do parse "$ref"; [ -z "$reg" ] || echo "$reg"; done | sort -u)
+now() { date +%s; }
+
+holder_of() { jq -r '.data.holder // ""' <<<"$1"; }
+
+# Takes the record, creating it if it is missing; waits while another run holds it.
+take() {
+	local deadline json holder= until
+	deadline=$(( $(now) + wait_secs ))
+	while :; do
+		if json=$("${kubectl[@]}" -n "$KUBE_NS" get configmap "$cm" -o json 2>"$errf"); then
+			holder=$(holder_of "$json")
+			until=${holder##* }
+			if [ -z "$holder" ] || { [[ $until =~ ^[0-9]+$ ]] && [ "$until" -lt "$(now)" ]; }; then
+				if jq --arg h "$me $(( $(now) + hold_ttl ))" '.data.holder = $h' <<<"$json" |
+					"${kubectl[@]}" -n "$KUBE_NS" replace -f - -o name >/dev/null 2>"$errf"; then
+					held=1
+					return 0
+				fi
+				grep -qi conflict "$errf" || die "could not take $cm in $KUBE_NS: $(cat "$errf")"
+			fi
+		else
+			grep -qiE 'notfound|not found' "$errf" || die "could not read $cm in $KUBE_NS: $(cat "$errf")"
+			if jq -n --arg ns "$KUBE_NS" --arg h "$me $(( $(now) + hold_ttl ))" \
+				'{apiVersion: "v1", kind: "ConfigMap",
+				  metadata: {name: "gofer-image-locks", namespace: $ns, labels: {app: "gofer"}},
+				  data: {holder: $h, locks: ""}}' |
+				"${kubectl[@]}" -n "$KUBE_NS" create -f - -o name >/dev/null 2>"$errf"; then
+				held=1
+				return 0
+			fi
+			grep -qiE 'alreadyexists|already exists' "$errf" || die "could not create $cm in $KUBE_NS: $(cat "$errf")"
+		fi
+		[ "$(now)" -lt "$deadline" ] ||
+			die "another deploy or make registry-protect holds $cm in $KUBE_NS (${holder:-just created}); nothing was changed. Retry once it is done."
+		sleep 2
+	done
+}
+
+# The record as stored, read while holding it.
+held_json() {
+	local json
+	json=$("${kubectl[@]}" -n "$KUBE_NS" get configmap "$cm" -o json) || die "could not read $cm in $KUBE_NS."
+	[ "$(holder_of "$json" | cut -d' ' -f1)" = "$me" ] || die "lost hold of $cm in $KUBE_NS; nothing more was changed."
+	printf '%s\n' "$json"
+}
+
+read_locks() { held_json | jq -r '.data.locks // ""' | awk 'NF == 3'; }
+
+# write_locks <lines>: stores the recorded locks, still holding the record.
+write_locks() {
+	held_json | jq --arg l "$1" '.data.locks = $l' |
+		"${kubectl[@]}" -n "$KUBE_NS" replace -f - -o name >/dev/null || die "could not update $cm in $KUBE_NS."
+}
+
+release() {
+	rm -f "$errf"
+	[ -n "$held" ] || return 0
+	local json
+	json=$("${kubectl[@]}" -n "$KUBE_NS" get configmap "$cm" -o json 2>/dev/null) || return 0
+	[ "$(holder_of "$json" | cut -d' ' -f1)" = "$me" ] || return 0
+	jq '.data.holder = ""' <<<"$json" | "${kubectl[@]}" -n "$KUBE_NS" replace -f - -o name >/dev/null 2>&1 || true
+}
+trap release EXIT
+
+# recorded <locks> <host> <image>: that lock's until, or nothing.
+recorded() { printf '%s\n' "$1" | awk -v h="$2" -v i="$3" '$1 == h && $2 == i {print $3; exit}'; }
+# without <locks> <host> <image>: the locks but that one.
+without() { printf '%s\n' "$1" | awk -v h="$2" -v i="$3" 'NF == 3 && !($1 == h && $2 == i)'; }
+
+# own <locks> <host> <image> <until>: locks the image and prints the locks with it
+# recorded, unless someone else had locked it already: then it stays theirs.
+own() {
+	local locks=$1 h=$2 i=$3 until=$4 prev state
+	prev=$(recorded "$locks" "$h" "$i")
+	if [ -z "$prev" ]; then
+		state=$(az_image "$h" "$i" show --query changeableAttributes.deleteEnabled -o tsv) ||
+			die "could not read $h/$i; it is not protected."
+		state=$(printf '%s' "$state" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+		if [ "$state" = false ]; then
+			note "kept $h/$i (locked by someone else; left as theirs)"
+			printf '%s\n' "$locks"
+			return 0
+		fi
 	fi
-	[ -n "$registries" ] || { echo "no image here is on an Azure registry; nothing to lock." >&2; exit 0; }
+	az_image "$h" "$i" update --delete-enabled false -o none ||
+		die "could not lock $h/$i; the registry purge could delete it."
+	note "locked $h/$i"
+	# An image the cluster runs (0) is never turned back into a pending one.
+	if [ "$prev" = 0 ]; then until=0; fi
+	{ without "$locks" "$h" "$i"; echo "$h $i $until"; } | awk 'NF == 3'
+}
 
-	for registry in $registries; do
-		# Lock first: an image the cluster runs is never left unlocked, even briefly.
-		keep=$(for ref in $refs; do lock_ref "$ref" "$registry"; done | awk '{print $2}')
-		# A registry the cluster runs nothing from (a wrong ACR_NAME) keeps nothing, and
-		# unlocking there could let its purge delete what another deployment runs.
-		[ -n "$keep" ] || die "the cluster runs no image from $registry.azurecr.io; nothing was unlocked."
-		for r in $repos; do
-			tags=$(az acr repository show-tags --name "$registry" --repository "$r" --detail \
-				--query "[?changeableAttributes.deleteEnabled==\`false\`].name" -o tsv ${sub[@]+"${sub[@]}"}) ||
-				die "could not read the locked tags of $registry.azurecr.io/$r."
-			for t in $tags; do
-				printf '%s\n' "$keep" | grep -qxF "$r:$t" && continue
-				az acr repository update --name "$registry" --image "$r:$t" --delete-enabled true -o none ${sub[@]+"${sub[@]}"} ||
-					die "could not unlock $registry.azurecr.io/$r:$t."
-				echo "unlocked $registry.azurecr.io/$r:$t" >&2
-			done
-			digests=$(az acr manifest list-metadata --registry "$registry" --name "$r" \
-				--query "[?changeableAttributes.deleteEnabled==\`false\`].digest" -o tsv --only-show-errors ${sub[@]+"${sub[@]}"}) ||
-				die "could not read the locked manifests of $registry.azurecr.io/$r."
-			for d in $digests; do
-				printf '%s\n' "$keep" | grep -qxF "$r@$d" && continue
-				az acr repository update --name "$registry" --image "$r@$d" --delete-enabled true -o none ${sub[@]+"${sub[@]}"} ||
-					die "could not unlock $registry.azurecr.io/$r@$d."
-				echo "unlocked $registry.azurecr.io/$r@$d" >&2
-			done
-		done
-		echo "$registry.azurecr.io: kept (locked) $(printf '%s ' $keep)" >&2
-	done
-	;;
-*)
-	die "usage: protect.sh <lock|sync> [kubectl...]"
-	;;
-esac
+own_images=$(images_of "${IMAGE:-}" "${RUNTIME_IMAGE:-}")
+# A deploy from another registry (kind's included) has nothing here to lock or settle.
+if [ -n "${PROTECT_DEPLOY:-}" ] && [ -z "$own_images" ]; then exit 0; fi
+
+if [ "$mode" = lock ]; then
+	[ -n "$own_images" ] || exit 0
+	take
+	locks=$(read_locks)
+	until=$(( $(now) + pending_ttl ))
+	while read -r h i; do
+		locks=$(own "$locks" "$h" "$i" "$until")
+		write_locks "$locks"
+	done <<<"$own_images"
+	exit 0
+fi
+
+# sync. Hold the record before reading the cluster, so the view acted on is never
+# older than another run's.
+take
+# What the cluster runs. A failed read is never "nothing": releasing everything would
+# let the purge delete the running images.
+web=$("${kubectl[@]}" -n "$KUBE_NS" get statefulset gofer \
+	-o jsonpath='{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{range .spec.template.spec.initContainers[*]}{.image}{"\n"}{end}') ||
+	die "could not read the gofer StatefulSet in $KUBE_NS; nothing was released."
+snapshot=$("${kubectl[@]}" -n "$KUBE_NS" get cronjob gofer-snapshot --ignore-not-found \
+	-o jsonpath='{range .spec.jobTemplate.spec.template.spec.containers[*]}{.image}{"\n"}{end}') ||
+	die "could not read the gofer-snapshot CronJob in $KUBE_NS; nothing was released."
+runtime=$("${kubectl[@]}" -n "$KUBE_NS" get agentapp gofer -o jsonpath='{.spec.image}') ||
+	die "could not read the gofer AgentApp in $KUBE_NS; nothing was released."
+[ -n "$(printf '%s' "$web" | tr -d '[:space:]')" ] || die "the gofer StatefulSet in $KUBE_NS names no image; nothing was released."
+[ -n "$(printf '%s' "$runtime" | tr -d '[:space:]')" ] || die "the gofer AgentApp in $KUBE_NS names no image; nothing was released."
+# shellcheck disable=SC2086 # one reference per word
+running=$(images_of $web $snapshot $runtime | sort -u)
+
+locks=$(read_locks)
+# Lock what runs first, and record it, before anything is released.
+if [ -n "$running" ]; then
+	while read -r h i; do
+		managed "$i" || note "WARNING: the cluster runs $h/$i, outside PURGE_REPOS ($PURGE_REPOS): the purge does not manage it."
+		locks=$(own "$locks" "$h" "$i" 0)
+	done <<<"$running"
+	write_locks "$locks"
+else
+	note "no image the cluster runs is on an Azure registry; nothing to lock."
+fi
+
+# Release each lock this script set that nothing needs any more: not running, and not
+# another deploy's pending lock still in its grace (this deploy's own are settled).
+t=$(now)
+while read -r h i until; do
+	[ -n "$h" ] || continue
+	if printf '%s\n' "$running" | grep -qxF "$h $i"; then continue; fi
+	if [ "$until" != 0 ] && [ "$until" -ge "$t" ] && ! printf '%s\n' "$own_images" | grep -qxF "$h $i"; then
+		note "kept $h/$i (pending: a deploy in progress locked it)"
+		continue
+	fi
+	az_image "$h" "$i" update --delete-enabled true -o none || die "could not release $h/$i; it stays locked (kept)."
+	note "released $h/$i"
+	locks=$(without "$locks" "$h" "$i")
+	write_locks "$locks"
+done <<<"$locks"

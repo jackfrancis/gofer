@@ -2285,7 +2285,7 @@ make push IMAGE=... RUNTIME_IMAGE=... PLATFORM=linux/amd64  # build both images 
 make deploy KUBECONFIG=<file> IMAGE=... RUNTIME_IMAGE=...  # apply to any cluster (no kind, no secret creation); dev-up shares its apply step
 make backup-apply KUBECONFIG=<file> SNAPSHOT_CLASS=<class>  # scheduled data-volume snapshots (snapshot, snapshots, restore, backup-down)
 make registry-purge-apply ACR_NAME=<registry>  # weekly deletion of every gofer image a cluster does not run (make deploy locks what it deploys; README, "Old images"); registry-purge-dry-run first
-make registry-protect KUBECONFIG=<file> ACR_NAME=<registry>  # lock what the cluster runs, unlock the rest: after any deploy that is not make deploy
+make registry-protect KUBECONFIG=<file>  # lock what the cluster runs, release its own locks on what it no longer runs: after any deploy that is not make deploy
 make model-gateway-apply KUBECONFIG=<file>  # optional: agentgateway holds the model key + a shared budget (model-gateway-check, model-gateway-down)
 make model-gateway-test  # the gateway's end-to-end check on this machine (fetches the pinned agentgateway release)
 make install-ingress KUBECONFIG=<file>  # once per cluster: Traefik + cert-manager (pinned charts) for HTTPS
