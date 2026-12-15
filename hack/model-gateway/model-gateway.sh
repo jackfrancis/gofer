@@ -26,7 +26,8 @@
 #                enforce Pod Security "restricted" under a gateway whose template
 #                does not set runAsNonRoot.
 #     apply-base render deploy/k8s/base with IMAGE, then render and apply it from this
-#                invocation's own temporary directory.
+#                invocation's own temporary directory: gofer-config first (and the
+#                DEPLOY_ALLOWED_GITHUB_LOGINS patch), then the rest of the base.
 #     render     stdin -> stdout: the rendered base with gofer-config's AI_CONNECTIONS
 #                set to its final value (the AI_CONNECTIONS override, if given; and
 #                behind the gateway, the gateway endpoints built from the saved provider
@@ -535,6 +536,27 @@ yaml_replace() {
     ' "$file" || fail "the rendered base has no single line for each of $(printf '%s' "$keys" | tr '\n' ' ')in the gofer-config ConfigMap to set."
 }
 
+# yaml_split FILE CONFIG writes the gofer-config ConfigMap document of the rendered
+# base FILE to CONFIG and every other document to stdout. It fails unless FILE holds
+# exactly one such document.
+yaml_split() {
+    awk -v cfg="$2" '
+        function flush() {
+            if (doc == "") return
+            if (has_cm && has_name) { n++; printf "%s", doc >cfg }
+            else { if (out) print "---"; printf "%s", doc; out = 1 }
+            doc = ""; has_cm = has_name = 0
+        }
+        /^---$/ { flush(); next }
+        {
+            doc = doc $0 "\n"
+            if ($0 == "kind: ConfigMap") has_cm = 1
+            if ($0 == "  name: gofer-config") has_name = 1
+        }
+        END { flush(); if (n != 1) exit 3 }
+    ' "$1" || fail "the rendered base does not hold exactly one gofer-config ConfigMap."
+}
+
 do_render() {
     local dep provider new
     cat >"$tmp/base.yaml"
@@ -560,11 +582,17 @@ do_render() {
 
 # apply-base: make deploy's base apply. It renders deploy/k8s/base with IMAGE, sets
 # gofer-config's AI_CONNECTIONS (render) and, when given, its BASE_URL and
-# COOKIE_SECURE (DEPLOY_BASE_URL, DEPLOY_COOKIE_SECURE), and applies the result, all in
-# this invocation's own temporary directory, so concurrent deploys never read each
-# other's files. A failed render applies nothing. Setting BASE_URL and COOKIE_SECURE
-# here rather than patching them after means the rollout the apply starts (a new
-# image) never runs a pod with the base's localhost URL and insecure cookie.
+# COOKIE_SECURE (DEPLOY_BASE_URL, DEPLOY_COOKIE_SECURE), all in this invocation's own
+# temporary directory, so concurrent deploys never read each other's files. A failed
+# render applies nothing. It then applies gofer-config alone, patches in
+# ALLOWED_GITHUB_LOGINS when given (DEPLOY_ALLOWED_GITHUB_LOGINS: a patch, so the key
+# stays out of the applied manifest and persists across deploys that omit it), and
+# only then the rest of the base. A multi-object kubectl apply is not transactional
+# (it reports a refused object and goes on), so a StatefulSet applied with the
+# ConfigMap could start the new image on the old configuration: here a failed
+# ConfigMap write or allow-list patch applies nothing more, and the rollout the
+# StatefulSet starts never runs a pod with the base's localhost URL, insecure cookie
+# or a stale allow-list.
 do_apply_base() {
     local config=()
     : "${IMAGE:?IMAGE must be set}"
@@ -582,7 +610,16 @@ do_apply_base() {
     else
         (do_render <"$tmp/imaged.yaml") >"$tmp/base.rendered.yaml"
     fi
-    kube apply -f "$tmp/base.rendered.yaml"
+    (yaml_split "$tmp/base.rendered.yaml" "$tmp/base.config.yaml") >"$tmp/base.rest.yaml"
+    kube apply -f "$tmp/base.config.yaml" ||
+        fail "could not apply ConfigMap $ns/gofer-config; nothing else in the base was applied."
+    if [[ -n ${DEPLOY_ALLOWED_GITHUB_LOGINS:-} ]]; then
+        jq -n --arg v "$DEPLOY_ALLOWED_GITHUB_LOGINS" '{data: {ALLOWED_GITHUB_LOGINS: $v}}' >"$tmp/logins.json"
+        patch_config "$tmp/logins.json" "ALLOWED_GITHUB_LOGINS"
+    fi
+    if grep -q '^kind: ' "$tmp/base.rest.yaml"; then
+        kube apply -f "$tmp/base.rest.yaml"
+    fi
 }
 
 do_sync() {

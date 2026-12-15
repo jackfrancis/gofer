@@ -194,7 +194,8 @@ BASE_URL ?=
 # (the base's own value is applied).
 DEPLOY_BASE_URL = $(if $(BASE_URL),$(BASE_URL),$(if $(TLS_HOST),https://$(TLS_HOST)))
 DEPLOY_COOKIE_SECURE = $(if $(TLS_HOST),true)
-# Who may sign in: comma-separated GitHub logins, written into gofer-config when set.
+# Who may sign in: comma-separated GitHub logins, written into gofer-config when set,
+# by a patch right after gofer-config is applied and before the StatefulSet is.
 # It persists across later deploys that omit it (the key is not in the base manifest,
 # so `kubectl apply` leaves it alone); clear it with
 #   kubectl -n gofer patch configmap gofer-config --type=json -p '[{"op":"remove","path":"/data/ALLOWED_GITHUB_LOGINS"}]'
@@ -557,13 +558,15 @@ deploy-apply:
 	@# installed, the gateway endpoints built from the saved provider connections. The
 	@# script renders and applies from its own temporary directory, so concurrent
 	@# deploys never share files, and a failed render applies nothing.
-	@# BASE_URL and COOKIE_SECURE are set in the rendered base too (DEPLOY_BASE_URL), so
-	@# the rollout this apply starts never runs a pod with the base's values.
+	@# BASE_URL and COOKIE_SECURE are set in the rendered base too (DEPLOY_BASE_URL).
+	@# gofer-config is applied first, then ALLOWED_GITHUB_LOGINS patched into it, and only
+	@# then the StatefulSet, so the rollout a new image starts never runs a pod with the
+	@# base's values or a stale allow-list, and a failed config write starts nothing.
 	IMAGE="$(IMAGE)" DEPLOY_BASE_URL="$(DEPLOY_BASE_URL)" DEPLOY_COOKIE_SECURE="$(DEPLOY_COOKIE_SECURE)" \
-		$(MODEL_GATEWAY_SH) apply-base $(KUBECTL)
-	@[ -z "$(ALLOWED_GITHUB_LOGINS)" ] || $(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc --arg v "$(ALLOWED_GITHUB_LOGINS)" '{data:{ALLOWED_GITHUB_LOGINS:$$v}}')"
+		DEPLOY_ALLOWED_GITHUB_LOGINS="$(ALLOWED_GITHUB_LOGINS)" $(MODEL_GATEWAY_SH) apply-base $(KUBECTL)
 	@[ "$(PUBLIC_SERVICE)" != true ] || $(MAKE) $(SUBMAKE_ARGS) --no-print-directory deploy-public
-	@[ -z "$(TLS_HOST)" ] || $(MAKE) $(SUBMAKE_ARGS) --no-print-directory deploy-tls
+	@# deploy-apply restarts gofer itself, below.
+	@[ -z "$(TLS_HOST)" ] || $(MAKE) $(SUBMAKE_ARGS) TLS_RESTART=false --no-print-directory deploy-tls
 	@# With the model gateway installed, confirm gofer-config routes every connection
 	@# through it before gofer restarts (a deploy never writes a key).
 	@$(MODEL_GATEWAY_SH) sync $(KUBECTL)
@@ -669,8 +672,15 @@ ingress-pod-security: deploy-target
 	@$(INGRESS_POD_SECURITY)
 
 # The HTTPS route's prerequisites. deploy-apply runs them before it applies anything,
-# since the base it applies already carries the https BASE_URL.
+# since the base it applies already carries the https BASE_URL. TLS_HOST must be a
+# name the Ingress and Let's Encrypt accept: lowercase DNS labels (letters, digits,
+# inner hyphens, at most 63 characters each), at least two of them, the last starting
+# with a letter (so no IP address), at most 253 characters, and no port, scheme, path
+# or wildcard.
+TLS_HOST_PATTERN = ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z]([-a-z0-9]{0,61}[a-z0-9])?$$
 TLS_PREFLIGHT = [ -n "$(TLS_HOST)" ] || { echo "ERROR: TLS_HOST is empty"; exit 1; }; \
+	h='$(subst ','\'',$(TLS_HOST))'; printf '%s\n' "$$h" | awk 'length <= 253' | grep -Eqx '$(TLS_HOST_PATTERN)' || { \
+		echo "ERROR: TLS_HOST must be a DNS name such as gofer.example.com (lowercase, no port, scheme, path or wildcard); got '$$h'"; exit 1; }; \
 	[ "$(PUBLIC_SERVICE)" != true ] || { echo "ERROR: TLS_HOST and PUBLIC_SERVICE=true are alternatives; drop PUBLIC_SERVICE"; exit 1; }; \
 	[ -n "$(ACME_SERVER)" ] || { echo "ERROR: ACME_ENV must be production or staging (got '$(ACME_ENV)')"; exit 1; }; \
 	$(KUBECTL) get crd certificates.cert-manager.io middlewares.traefik.io >/dev/null 2>&1 || { \
@@ -679,8 +689,10 @@ TLS_PREFLIGHT = [ -n "$(TLS_HOST)" ] || { echo "ERROR: TLS_HOST is empty"; exit 
 # gofer's HTTPS route: the ACME Issuer, the allow-list, and the Ingress for TLS_HOST,
 # then BASE_URL=https://TLS_HOST (unless BASE_URL is given) and COOKIE_SECURE=true so
 # the session cookie never travels over plain HTTP. Run by deploy-apply when TLS_HOST
-# is set, where the applied base already holds both and the patch changes nothing; on
-# its own, the rollout restart that follows picks up the configuration.
+# is set (TLS_RESTART=false), where the applied base already holds both, the patch
+# changes nothing, and deploy-apply restarts gofer itself. Run on its own, it restarts
+# gofer so the new configuration is read.
+TLS_RESTART ?= true
 deploy-tls:
 	@$(TLS_PREFLIGHT)
 	@# gofer-public held the address before HTTPS; Traefik's Service holds it now.
@@ -692,6 +704,9 @@ deploy-tls:
 	sed 's|__TLS_HOST__|$(TLS_HOST)|g' deploy/k8s/tls/ingress.yaml | $(KUBECTL) apply -f -
 	$(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc \
 		--arg b "$(DEPLOY_BASE_URL)" '{data: {BASE_URL: $$b, COOKIE_SECURE: "true"}}')"
+	@if [ "$(TLS_RESTART)" != false ]; then \
+		$(KUBECTL) rollout restart statefulset/gofer -n $(KUBE_NS) && \
+		$(KUBECTL) rollout status statefulset/gofer -n $(KUBE_NS) --timeout=$(ROLLOUT_TIMEOUT); fi
 	@echo "HTTPS route applied for $(TLS_HOST) ($(ACME_ENV) certificate). Watch it with: make tls-status"
 
 # The certificate's progress: Ready once Let's Encrypt has issued it. Orders and

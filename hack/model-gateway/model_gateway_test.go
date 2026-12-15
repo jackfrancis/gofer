@@ -90,7 +90,6 @@ case "$1 $2" in
 	elif jq -e '.kind == "Secret"' "$3" >/dev/null 2>&1; then
 		jq '.data' "$3" >"$S/secret.$(jq -r .metadata.name "$3").json"
 	elif grep -q '^  name: gofer-config$' "$3"; then
-		grep -o 'image: .*' "$3" | head -1 >"$S/image" || true
 		cm=$(cat "$S/configmap.json")
 		while IFS= read -r line; do
 			k=${line%%: *}; k=${k#  }; v=${line#*: }
@@ -101,6 +100,8 @@ case "$1 $2" in
 			cm=$(jq --arg k "$k" --arg v "$v" '.[$k] = $v' <<<"$cm")
 		done < <(grep -E '^  (AI_CONNECTIONS|AI_GATEWAY_URL|AI_CONNECTIONS_BEFORE_GATEWAY|BASE_URL|COOKIE_SECURE): ' "$3")
 		printf '%s' "$cm" >"$S/configmap.json"
+	elif grep -q '^kind: StatefulSet$' "$3"; then
+		grep -o 'image: .*' "$3" | head -1 >"$S/image" || true
 	else
 		sed -n 's|.*gofer/model-gateway-upstream: "\(.*\)"|\1|p' "$3" >"$S/deployment"
 		rm -f "$S/deployment.root" "$S/deployment.json"
@@ -759,6 +760,117 @@ func TestDeploySetsTheBaseURLInTheAppliedBase(t *testing.T) {
 	}
 }
 
+// apply-base applies gofer-config alone, then patches ALLOWED_GITHUB_LOGINS into it,
+// and only then the rest of the base (the StatefulSet), so the rollout a new image
+// starts reads the final configuration; a failed write applies nothing after it.
+func TestDeployAppliesConfigBeforeTheStatefulSet(t *testing.T) {
+	statefulSet := "---\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: gofer\nspec:\n  template:\n    spec:\n      containers:\n        - image: localhost/gofer:dev\n"
+	bases := map[string][]byte{"configmap.yaml + StatefulSet": append(append([]byte{}, shippedBases(t)["configmap.yaml"]...), statefulSet...)}
+	if k, ok := shippedBases(t)["kustomize"]; ok {
+		bases["kustomize"] = k
+	}
+	const image = "registry.example/gofer:test"
+	order := func(t *testing.T, calls []string, steps ...string) {
+		t.Helper()
+		last := -1
+		for _, s := range steps {
+			i := index(calls, s)
+			if i <= last {
+				t.Fatalf("%q at %d, want it after the step before (at %d):\n%s", s, i, last, strings.Join(calls, "\n"))
+			}
+			last = i
+		}
+	}
+	for name, base := range bases {
+		t.Run(name, func(t *testing.T) {
+			c := newCluster(t, customConns, webKey)
+			if err, out := c.deploy(base, "DEPLOY_BASE_URL=https://gofer.example.test", "DEPLOY_COOKIE_SECURE=true", "DEPLOY_ALLOWED_GITHUB_LOGINS=alice,bob"); err != nil {
+				t.Fatalf("deploy: %v\n%s", err, out)
+			}
+			order(t, c.calls(), "base.config.yaml", "patch configmap gofer-config", "base.rest.yaml")
+			cfg := c.config()
+			if cfg["ALLOWED_GITHUB_LOGINS"] != "alice,bob" || cfg["BASE_URL"] != "https://gofer.example.test" {
+				t.Fatalf("config = %v, want the allow-list and base URL", cfg)
+			}
+			if got, _ := os.ReadFile(filepath.Join(c.state, "image")); strings.TrimSpace(string(got)) != "image: "+image {
+				t.Fatalf("StatefulSet image = %q, want %s", got, image)
+			}
+			// A later deploy that omits the allow-list keeps it and patches nothing.
+			if err, out := c.deploy(base); err != nil {
+				t.Fatalf("deploy without an allow-list: %v\n%s", err, out)
+			}
+			if has(c.calls(), "patch configmap") {
+				t.Fatal("patched gofer-config with no allow-list given")
+			}
+			if got := c.config()["ALLOWED_GITHUB_LOGINS"]; got != "alice,bob" {
+				t.Fatalf("ALLOWED_GITHUB_LOGINS = %q after a deploy that omitted it, want it kept", got)
+			}
+		})
+	}
+	base := bases["configmap.yaml + StatefulSet"]
+	for name, fail := range map[string]string{
+		"the ConfigMap apply is refused":  "MOCK_FAIL=base.config.yaml",
+		"the allow-list patch is refused": "MOCK_FAIL=patch configmap",
+		"the allow-list patch is dropped": "MOCK_DROP=patch configmap",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCluster(t, customConns, webKey)
+			err, out := c.deploy(base, "DEPLOY_ALLOWED_GITHUB_LOGINS=alice", fail)
+			calls := c.calls()
+			if !injected(calls, fail) {
+				t.Fatalf("the fake never saw %s:\n%s", fail, strings.Join(calls, "\n"))
+			}
+			if err == nil || !strings.HasPrefix(out, "apply-base:") || !strings.Contains(out, "gofer-config") {
+				t.Fatalf("deploy = %v, %s; want apply-base to fail naming gofer-config", err, out)
+			}
+			if has(calls, "base.rest.yaml") {
+				t.Fatal("applied the StatefulSet after a failed config write")
+			}
+		})
+	}
+	// A rendered base without exactly one gofer-config ConfigMap applies nothing.
+	cm := string(shippedBases(t)["configmap.yaml"])
+	for name, b := range map[string]string{
+		"no ConfigMap":   strings.TrimPrefix(statefulSet, "---\n"),
+		"two ConfigMaps": cm + "\n---\n" + cm + statefulSet,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCluster(t, customConns, webKey)
+			err, out := c.deploy([]byte(b))
+			if err == nil || !strings.Contains(out, "exactly one gofer-config ConfigMap") {
+				t.Fatalf("deploy = %v, %s; want apply-base to refuse the base", err, out)
+			}
+			if has(c.calls(), "apply -f") {
+				t.Fatal("applied a base without exactly one gofer-config")
+			}
+		})
+	}
+}
+
+// make deploy refuses a TLS_HOST the Ingress or Let's Encrypt would refuse before
+// it touches the cluster, since the base it applies already carries https://TLS_HOST.
+func TestDeployRefusesABadTLSHost(t *testing.T) {
+	for _, host := range []string{"app.example.org:443", "https://gofer.example.com", "Gofer.example.com", "*.example.com", "192.0.2.1", "localhost", "a b.example.com", "x-.example.com"} {
+		t.Run(host, func(t *testing.T) {
+			c := newCluster(t, customConns, webKey)
+			bin := t.TempDir()
+			if err := os.Symlink(c.fake, filepath.Join(bin, "kubectl")); err != nil {
+				t.Fatal(err)
+			}
+			x := exec.Command("make", "-s", "deploy-apply", "TLS_HOST="+host, "IMAGE=registry.example/gofer:test")
+			x.Dir = filepath.Join("..", "..")
+			x.Env = c.env("PATH=" + bin + ":" + c.shims + ":" + os.Getenv("PATH"))
+			out, err := x.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "TLS_HOST must be a DNS name") {
+				t.Fatalf("make deploy-apply TLS_HOST=%s = %v, %s; want it refused", host, err, out)
+			}
+			if calls := c.calls(); len(calls) > 1 || calls[0] != "" {
+				t.Fatalf("called kubectl before refusing TLS_HOST:\n%s", strings.Join(calls, "\n"))
+			}
+		})
+	}
+}
+
 // A deploy that cannot build a valid routed config applies nothing.
 func TestDeployRefusesBeforeApplying(t *testing.T) {
 	base := shippedBases(t)["configmap.yaml"]
@@ -819,7 +931,7 @@ func TestSyncChecksTheEndpoints(t *testing.T) {
 	cfg := c.config()
 	cfg["AI_CONNECTIONS"] = customConns // AI_GATEWAY_URL is still set
 	c.writeJSON("configmap.json", cfg)
-	err, out := c.deploy(base, "MOCK_DROP=base.rendered.yaml")
+	err, out := c.deploy(base, "MOCK_DROP=base.config.yaml")
 	if err == nil || !strings.HasPrefix(out, "sync:") {
 		t.Fatalf("deploy = %v, %s; want sync to catch the endpoints still on the provider", err, out)
 	}

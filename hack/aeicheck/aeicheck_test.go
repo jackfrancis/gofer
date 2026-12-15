@@ -78,6 +78,9 @@ case "$*" in
 	fi ;;
 *"get cronjob gofer-snapshot"*) exit 1 ;;
 *"get deployment gofer-model-gateway"*) ;; # not installed (--ignore-not-found: no output)
+# The base's render (make runs in the repository root): apply-base needs its
+# gofer-config ConfigMap, which it applies before the rest.
+*" kustomize deploy/k8s/base"*) cat deploy/k8s/base/configmap.yaml; echo ---; cat deploy/k8s/base/statefulset.yaml ;;
 esac
 exit 0
 `
