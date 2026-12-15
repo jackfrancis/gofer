@@ -2243,7 +2243,21 @@ Wired on the web-tier side; they define what a runtime must respect:
   be re-run), and never write a key from `make deploy`. `make deploy` sets
   gofer-config's `AI_CONNECTIONS` in the rendered base (`model-gateway.sh render`)
   rather than patching after the apply; behind the gateway that value comes from the
-  saved provider connections, in the script's own temp directory (`apply-base`). A
+  saved provider connections, in the script's own temp directory (`apply-base`).
+  `BASE_URL` and `COOKIE_SECURE` (`DEPLOY_BASE_URL`, `DEPLOY_COOKIE_SECURE`: from
+  `BASE_URL` and `TLS_HOST`) are set in that rendered base too, never patched after
+  it: a new image starts a rollout at the apply, and its pod would otherwise run
+  with the base's localhost URL and insecure cookie. `apply-base` applies gofer-config
+  alone, reads back every key of the rendered ConfigMap, the base's defaults included
+  (`kubectl create --dry-run=client -o json` reads it; an apply that exits 0 is not
+  proof of a write), then patches `ALLOWED_GITHUB_LOGINS` into it (a patch, so it persists across
+  deploys that omit it), and only then the rest of the base: a multi-object apply is
+  not transactional, so a StatefulSet applied beside a refused ConfigMap would start
+  the new image on the old configuration; a failed config write applies nothing after
+  it. With `TLS_HOST`, the HTTPS route's prerequisites (`TLS_PREFLIGHT`, a valid DNS
+  name included) are checked before anything is applied. `deploy-tls` sets `BASE_URL`
+  and `COOKIE_SECURE` through `model-gateway.sh tls-config`, a patch read back, before
+  it restarts gofer. A
   failed read is never "absent" (dev-secrets included), the key never appears in a
   process's arguments, gofer-secrets' key is removed by a test-and-remove JSON Patch
   (from the data and from the `last-applied-configuration` annotation),

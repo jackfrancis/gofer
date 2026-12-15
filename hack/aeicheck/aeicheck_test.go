@@ -78,6 +78,11 @@ case "$*" in
 	fi ;;
 *"get cronjob gofer-snapshot"*) exit 1 ;;
 *"get deployment gofer-model-gateway"*) ;; # not installed (--ignore-not-found: no output)
+# The base's render (make runs in the repository root): apply-base needs its
+# gofer-config ConfigMap, which it applies before the rest.
+*" kustomize deploy/k8s/base"*) cat deploy/k8s/base/configmap.yaml; echo ---; cat deploy/k8s/base/statefulset.yaml ;;
+# apply-base reads the rendered gofer-config back after applying it.
+*"create --dry-run=client"*|*"get configmap gofer-config"*) echo '{"data":{"BASE_URL":"http://localhost:8080"}}' ;;
 esac
 exit 0
 `
@@ -243,6 +248,9 @@ func TestDeployAppliesNothingUntilTheChecksPass(t *testing.T) {
 func (r result) writes() []string {
 	var w []string
 	for _, c := range r.calls {
+		if strings.Contains(c, "--dry-run") {
+			continue // reads a manifest, writes nothing
+		}
 		for _, verb := range []string{" apply ", " create ", " patch ", " delete ", "rollout"} {
 			if strings.Contains(" "+c+" ", verb) {
 				w = append(w, c)

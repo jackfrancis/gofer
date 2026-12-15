@@ -8,7 +8,8 @@
 #   script (set -e) instead of looking like "absent". Discovery uses
 #   --ignore-not-found, so absent and unreadable stay distinct.
 # - Every write is read back: a ConfigMap patch must leave every key it names at the
-#   value written, and a Secret must hold the key just written.
+#   value written, a gofer-config apply every key of the rendered ConfigMap (the
+#   base's defaults included), and a Secret must hold the key just written.
 # - The model key never appears in a process's arguments: it reaches jq on stdin and
 #   kubectl in a file.
 # - The steps run in an order that never loses the only copy of the key or of the
@@ -26,13 +27,18 @@
 #                enforce Pod Security "restricted" under a gateway whose template
 #                does not set runAsNonRoot.
 #     apply-base render deploy/k8s/base with IMAGE, then render and apply it from this
-#                invocation's own temporary directory.
+#                invocation's own temporary directory: gofer-config first, read back
+#                key by key against the rendered ConfigMap (and the
+#                DEPLOY_ALLOWED_GITHUB_LOGINS patch), then the rest of the base.
 #     render     stdin -> stdout: the rendered base with gofer-config's AI_CONNECTIONS
 #                set to its final value (the AI_CONNECTIONS override, if given; and
 #                behind the gateway, the gateway endpoints built from the saved provider
 #                connections, with AI_GATEWAY_URL), so one apply writes it whole.
 #     sync       after the apply: confirm gofer-config routes every connection through
 #                the gateway, before gofer restarts.
+#   make deploy-tls:
+#     tls-config set gofer-config's BASE_URL (DEPLOY_BASE_URL) and COOKIE_SECURE=true
+#                by a patch read back, before deploy-tls restarts gofer.
 #   check:   read-only check of a deployed profile.
 #   gateway-installed:  prints yes or no (a failed read stops it); dev-secrets uses it.
 #   pod-security:  fails if an installed gateway's template does not set runAsNonRoot
@@ -41,7 +47,7 @@
 #   validate:  exits 0 when gofer, with the model enabled, would accept $AI_CONNECTIONS.
 set -euo pipefail
 
-cmd=${1:?usage: model-gateway.sh apply|down|preflight|pod-security|render|apply-base|sync|check|gateway-installed kubectl [flags...]}
+cmd=${1:?usage: model-gateway.sh apply|down|preflight|pod-security|render|apply-base|tls-config|sync|check|gateway-installed kubectl [flags...]}
 shift
 [[ $# -gt 0 ]] || { echo "ERROR: pass kubectl and its cluster-selection flags." >&2; exit 1; }
 kubectl=("$@")
@@ -491,6 +497,71 @@ yaml_set() {
     ' "$file" || fail "the rendered base has no single AI_CONNECTIONS line in the gofer-config ConfigMap to set."
 }
 
+# yaml_replace FILE KEY=VALUE...: print FILE with the gofer-config ConfigMap's line for
+# each KEY replaced by KEY: VALUE. Each KEY must be on exactly one line of exactly that
+# ConfigMap, or nothing is printed and the script fails.
+yaml_replace() {
+    local file=$1 kv k v keys= lines=
+    shift
+    for kv in "$@"; do
+        k=${kv%%=*}
+        v=${kv#*=}
+        keys+="$k"$'\n'
+        lines+="  $k: $(printf '%s' "$v" | jq -Rs .)"$'\n'
+    done
+    KEYS=$keys LINES=$lines awk '
+        BEGIN {
+            nk = split(ENVIRON["KEYS"], key, "\n") - 1
+            split(ENVIRON["LINES"], val, "\n")
+        }
+        function flush(   m, l, i, j, out) {
+            if (doc == "") return
+            m = split(doc, l, "\n"); out = ""
+            for (i = 1; i < m; i++) {
+                for (j = 1; j <= nk; j++)
+                    if (index(l[i], "  " key[j] ": ") == 1) {
+                        if (has_cm && has_name) { found[j]++; l[i] = val[j] } else bad++
+                    }
+                out = out l[i] "\n"
+            }
+            printf "%s", out
+            doc = ""; has_cm = has_name = 0
+        }
+        /^---$/ { flush(); print; next }
+        {
+            doc = doc $0 "\n"
+            if ($0 == "kind: ConfigMap") has_cm = 1
+            if ($0 == "  name: gofer-config") has_name = 1
+        }
+        END {
+            flush()
+            for (j = 1; j <= nk; j++) if (found[j] != 1) bad++
+            if (bad) exit 3
+        }
+    ' "$file" || fail "the rendered base has no single line for each of $(printf '%s' "$keys" | tr '\n' ' ')in the gofer-config ConfigMap to set."
+}
+
+# yaml_split FILE CONFIG writes the gofer-config ConfigMap document of the rendered
+# base FILE to CONFIG and every other document to stdout. It fails unless FILE holds
+# exactly one such document.
+yaml_split() {
+    awk -v cfg="$2" '
+        function flush() {
+            if (doc == "") return
+            if (has_cm && has_name) { n++; printf "%s", doc >cfg }
+            else { if (out) print "---"; printf "%s", doc; out = 1 }
+            doc = ""; has_cm = has_name = 0
+        }
+        /^---$/ { flush(); next }
+        {
+            doc = doc $0 "\n"
+            if ($0 == "kind: ConfigMap") has_cm = 1
+            if ($0 == "  name: gofer-config") has_name = 1
+        }
+        END { flush(); if (n != 1) exit 3 }
+    ' "$1" || fail "the rendered base does not hold exactly one gofer-config ConfigMap."
+}
+
 do_render() {
     local dep provider new
     cat >"$tmp/base.yaml"
@@ -515,19 +586,71 @@ do_render() {
 }
 
 # apply-base: make deploy's base apply. It renders deploy/k8s/base with IMAGE, sets
-# gofer-config's AI_CONNECTIONS (render), and applies the result, all in this
-# invocation's own temporary directory, so concurrent deploys never read each other's
-# files. A failed render applies nothing.
+# gofer-config's AI_CONNECTIONS (render) and, when given, its BASE_URL and
+# COOKIE_SECURE (DEPLOY_BASE_URL, DEPLOY_COOKIE_SECURE), all in this invocation's own
+# temporary directory, so concurrent deploys never read each other's files. A failed
+# render applies nothing. It then applies gofer-config alone, reads back every key of
+# the rendered ConfigMap (an apply that exits 0 may still not have written them),
+# patches in
+# ALLOWED_GITHUB_LOGINS when given (DEPLOY_ALLOWED_GITHUB_LOGINS: a patch, so the key
+# stays out of the applied manifest and persists across deploys that omit it), and
+# only then the rest of the base. A multi-object kubectl apply is not transactional
+# (it reports a refused object and goes on), so a StatefulSet applied with the
+# ConfigMap could start the new image on the old configuration: here a failed
+# ConfigMap write or allow-list patch applies nothing more, and the rollout the
+# StatefulSet starts never runs a pod with the base's localhost URL, insecure cookie
+# or a stale allow-list.
 do_apply_base() {
+    local config=()
     : "${IMAGE:?IMAGE must be set}"
+    [[ -z ${DEPLOY_BASE_URL:-} ]] || config+=("BASE_URL=$DEPLOY_BASE_URL")
+    [[ -z ${DEPLOY_COOKIE_SECURE:-} ]] || config+=("COOKIE_SECURE=$DEPLOY_COOKIE_SECURE")
     kube kustomize deploy/k8s/base >"$tmp/kustomized.yaml" || fail "could not render deploy/k8s/base."
     IMAGE=$IMAGE awk '{
         s = "image: localhost/gofer:dev"; n = length($0) - length(s) + 1
         if (n > 0 && substr($0, n) == s) $0 = substr($0, 1, n - 1) "image: " ENVIRON["IMAGE"]
         print
     }' "$tmp/kustomized.yaml" >"$tmp/imaged.yaml"
-    (do_render <"$tmp/imaged.yaml") >"$tmp/base.rendered.yaml"
-    kube apply -f "$tmp/base.rendered.yaml"
+    if ((${#config[@]})); then
+        (do_render <"$tmp/imaged.yaml") >"$tmp/base.ai.yaml"
+        (yaml_replace "$tmp/base.ai.yaml" "${config[@]}") >"$tmp/base.rendered.yaml"
+    else
+        (do_render <"$tmp/imaged.yaml") >"$tmp/base.rendered.yaml"
+    fi
+    (yaml_split "$tmp/base.rendered.yaml" "$tmp/base.config.yaml") >"$tmp/base.rest.yaml"
+    # The rendered ConfigMap as JSON (kubectl reads the YAML on stdin; nothing is
+    # written), so the read-back below compares every key, the base's defaults included.
+    kube create --dry-run=client --validate=false -o json -f - <"$tmp/base.config.yaml" >"$tmp/base.config.json" &&
+        jq -e '.data | objects | length > 0' "$tmp/base.config.json" >/dev/null ||
+        fail "could not read the rendered gofer-config ConfigMap; nothing was applied."
+    kube apply -f "$tmp/base.config.yaml" ||
+        fail "could not apply ConfigMap $ns/gofer-config; nothing else in the base was applied."
+    # A successful exit is not a write: every rendered key must read back as rendered.
+    local live bad
+    live=$(config_get)
+    # -e: an empty or unreadable read produces no result, which is a failure, never
+    # an empty list of mismatches.
+    bad=$(jq -er --slurpfile w "$tmp/base.config.json" '.data as $l | $w[0].data | to_entries |
+        map(select($l[.key] != .value) | .key) | join(", ")' <<<"$live") ||
+        fail "could not read ConfigMap $ns/gofer-config back after applying it; nothing else in the base was applied."
+    [[ -z $bad ]] ||
+        fail "ConfigMap $ns/gofer-config does not hold what was just applied ($bad); nothing else in the base was applied."
+    if [[ -n ${DEPLOY_ALLOWED_GITHUB_LOGINS:-} ]]; then
+        jq -n --arg v "$DEPLOY_ALLOWED_GITHUB_LOGINS" '{data: {ALLOWED_GITHUB_LOGINS: $v}}' >"$tmp/logins.json"
+        patch_config "$tmp/logins.json" "ALLOWED_GITHUB_LOGINS"
+    fi
+    if grep -q '^kind: ' "$tmp/base.rest.yaml"; then
+        kube apply -f "$tmp/base.rest.yaml"
+    fi
+}
+
+# tls-config: deploy-tls's gofer-config update, BASE_URL (DEPLOY_BASE_URL) and
+# COOKIE_SECURE=true, as a patch read back like every other (patch_config), so a
+# write that did not land stops make before it restarts gofer.
+do_tls_config() {
+    : "${DEPLOY_BASE_URL:?DEPLOY_BASE_URL must be set}"
+    jq -n --arg b "$DEPLOY_BASE_URL" '{data: {BASE_URL: $b, COOKIE_SECURE: "true"}}' >"$tmp/tls.json"
+    patch_config "$tmp/tls.json" "BASE_URL, COOKIE_SECURE"
 }
 
 do_sync() {
@@ -597,6 +720,7 @@ case $cmd in
     pod-security) do_pod_security ;;
     render) do_render ;;
     apply-base) do_apply_base ;;
+    tls-config) do_tls_config ;;
     gateway-installed) dep=$(gateway_deployment); [[ -n $dep ]] && echo yes || echo no ;;
     validate) validate "${AI_CONNECTIONS:-}" ;;
     sync) do_sync ;;
