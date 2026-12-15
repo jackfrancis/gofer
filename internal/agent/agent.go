@@ -814,12 +814,13 @@ func withReviewMembership(old, hit worklist.WorkItem) worklist.WorkItem {
 //   - An update a direct read found at a path a stored row holds for another item
 //     (a reused path) displaces that row: recorded retired, or after a partial fetch
 //     written as observed when it is on the radar under another address, since the
-//     read proves where it is, not that the user's involvement ended.
+//     read proves where it is, not that the user's involvement ended. The same
+//     applies when the direct read confirms the former address was reused.
 //   - A project the fetch did not search for updates (fetch.ProjectSearched)
 //     has its updates missing from the fetch: a stored update (a pull request)
 //     there that a complete fetch retired for its absence (missing) is left as
-//     stored, unless the batch writes the same item at another path (it was observed
-//     there: the row is a former address).
+//     stored, unless the batch observes that item elsewhere or writes an
+//     occupant at the row's canonical path.
 func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, complete bool, missing map[string]bool, moves map[int]string, now time.Time, log *slog.Logger) []worklist.WorkItem {
 	if fetch.ProjectSearched == nil {
 		return items // a fetch that searched for no updates (a test's)
@@ -880,11 +881,15 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 		}
 	}
 	stored := make(map[string]worklist.WorkItem, len(existing))
+	tracked := make(map[int64]bool)
 	for _, it := range existing {
 		if worklist.IsArchivedID(it.ID) {
 			continue
 		}
 		stored[it.ID] = it
+		if !complete && it.GitHub.IssueID != 0 && open(it) {
+			tracked[it.GitHub.IssueID] = true
+		}
 		if k, ok := relatedID(it); ok && !written[k] && qualifies(it) {
 			projects[canon(it.GitHub.Repo)] = true
 		}
@@ -904,26 +909,30 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 		_, byAuthor := worklist.ProjectAuthorReason(it.GitHub.Author)
 		return byAuthor || slices.ContainsFunc(it.Signals.Reasons, worklist.IsProjectReason)
 	}
-	// writtenAt records, by issue ID, the paths the batch writes each item at: an item
-	// written at another path than a row was observed there, not missing.
-	writtenAt := make(map[int64][]string)
-	for _, it := range items {
-		if it.GitHub.IssueID != 0 {
-			writtenAt[it.GitHub.IssueID] = append(writtenAt[it.GitHub.IssueID], it.ID)
+	// A missing row may still name an observed item (a move) or an observed
+	// address (a legacy row or another occupant). Neither an absence nor a
+	// move's cleanup is itself evidence of which item holds a path.
+	observedID := make(map[int64]bool)
+	observedPath := make(map[string]bool)
+	reused := make(map[int64]bool)
+	for i, it := range items {
+		if _, cleanup := moves[i]; cleanup || missing[it.ID] {
+			continue
 		}
-	}
-	elsewhere := func(it worklist.WorkItem) bool {
-		return slices.ContainsFunc(writtenAt[it.GitHub.IssueID], func(id string) bool { return id != it.ID })
-	}
-	// tracked: an item with a live row on the radar under another ID than path (its
-	// former address), which a move would carry to path.
-	tracked := func(it worklist.WorkItem, path string) bool {
-		for _, r := range existing {
-			if r.ID != path && it.GitHub.IssueID != 0 && r.GitHub.IssueID == it.GitHub.IssueID && !worklist.IsArchivedID(r.ID) && open(r) {
-				return true
+		if complete && len(unsearched) > 0 {
+			observedPath[strings.ToLower(it.ID)] = true
+			if it.GitHub.IssueID != 0 {
+				observedID[it.GitHub.IssueID] = true
 			}
 		}
-		return false
+		// A direct read that confirms a change of occupant affects both
+		// items: the incoming one takes the path, the old one cannot stay.
+		if !complete && it.GitHub.AtPath {
+			if old, ok := stored[it.ID]; ok && !sameItem(old, it) {
+				reused[old.GitHub.IssueID] = true
+				reused[it.GitHub.IssueID] = true
+			}
+		}
 	}
 	type entry struct {
 		w   worklist.WorkItem
@@ -934,10 +943,12 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 	for i, it := range items {
 		repo := canon(it.GitHub.Repo)
 		switch {
-		case missing[it.ID] && unsearched[repo] && update(it) && !open(it) && !elsewhere(it):
-			// Retired only for its absence from a search that never ran: as stored.
-			// An item the batch writes at another path was observed there (a rename),
-			// so its row here is a former address, which stays retired.
+		case missing[it.ID] && unsearched[repo] && update(it) && !open(it):
+			// Protect only PRs neither found elsewhere nor superseded at
+			// their canonical address. Path equality never moves owner state.
+			if observedID[it.GitHub.IssueID] || observedPath[worklist.GitHubItemID(repo, it.GitHub.Number)] {
+				break
+			}
 			log.Info("ingest: project not searched for updates; keeping its update", "item", it.ID)
 			continue
 		case fetch.ProjectOnly[it.ID] && open(it) && !it.IsAdded() && !projects[repo]:
@@ -947,11 +958,9 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 				break // the owner's add keeps it while it is open
 			}
 			switch {
-			case ok && !same && it.GitHub.AtPath && !complete && tracked(it, it.ID):
-				// A direct read found the update where a stored row holds another
-				// item, and the update is on the radar under another address: the read
-				// proves where it is, while a partial fetch proves no involvement
-				// ended, so it moves there as observed, displacing that row.
+			case !complete && tracked[it.GitHub.IssueID] && reused[it.GitHub.IssueID]:
+				// The source or destination changed hands. Keep this known
+				// item at its observed path; it cannot stay at the old one.
 				kept = append(kept, entry{it, i})
 			case ok && !same && it.GitHub.AtPath:
 				// A direct read found this update where a stored row holds another item

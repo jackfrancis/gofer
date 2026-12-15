@@ -140,19 +140,19 @@ contributor's draft, or, with no write, if a stored live copy qualifies. This
 keeps a newer ready copy over a stale draft without letting Add Work's exception
 for someone else's draft extend to other updates in that repository. Projects
 are compared by canonical name (a stored row under a former name, through
-`Fetch.Renamed`). An open update whose project is no longer one leaves the radar:
-retired from its stored row after a complete fetch (a stale one left out of the
-write too), its write dropped after a partial one, which also drops the retirements `relocate`
-made for that move and no others (it reports them, by write, so a direct read's
-retirement of the same row stands), so it stays where it is stored; a closed or
-merged one is positive evidence, retired with its state, project or not; one the
-owner added stays, only when the stored row is that same GitHub item: an update a
-direct read found at a path another item's row holds displaces that row, recorded
-retired, or after a partial fetch, when it is on the radar under another address,
-moved there as observed (a read proves where it is, not that involvement ended);
-and for a project the fetch never searched, a stored update (a pull request only)
-retired only for its absence is left as stored, unless the batch writes the same
-item at another path (its former address stays retired). An item's reasons are the searches' membership merged across its
+`Fetch.Renamed`). When a project leaves the radar, a complete fetch retires its
+open project-only updates, even stale ones omitted from the write. A partial
+fetch normally leaves them as stored, dropping only the retirements `relocate`
+made for the skipped move. Direct reads still count: a different occupant
+displaces the previous one, and if either end of a tracked update's move changed
+hands, the update moves to its observed address. The read proves where it is,
+not that involvement ended. A new, untracked update displacing another item is
+recorded retired. A closed or merged update is retired with its state whether
+or not its project remains. The owner's add applies only to the same item.
+When a project was not searched, a stored project-author PR absent from the
+results stays as stored unless the batch observes it elsewhere or records an
+occupant at its canonical address. An address alone never transfers owner state.
+An item's reasons are the searches' membership merged across its
 copies and what the winning copy's payload proves (`github.reasonsFrom`: author,
 assignee, project author), so an older copy's assignment never outlives a newer
 copy. A project author's reason (`worklist.IsProjectReason`; relevance 0.3, the

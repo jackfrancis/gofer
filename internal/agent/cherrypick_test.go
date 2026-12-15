@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -10,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackfrancis/gofer/internal/github"
 	"github.com/jackfrancis/gofer/internal/github/githubtest"
 	"github.com/jackfrancis/gofer/internal/worklist"
 )
@@ -82,5 +85,37 @@ func TestCherryPickInvolvementAndUpgrade(t *testing.T) {
 	got, ok := upgradeInvolved([]worklist.Reason{worklist.ReasonCherryPick})
 	if !ok || !slices.Equal(got, []worklist.Reason{worklist.ReasonCommented, worklist.ReasonCherryPick}) {
 		t.Errorf("upgradeInvolved %v %v", got, ok)
+	}
+}
+
+// A stored cherry-pick missing from a complete fetch in a project that was never
+// searched is kept as stored, unless the fetch observed the same item elsewhere: a
+// transfer to another repository leaves nothing at the row's canonical path, but
+// the row is still only a former address, and stays retired.
+func TestSettleProjectsUnsearchedObservedElsewhere(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	one := prItem(1)
+	one.GitHub.Author, one.GitHub.IssueID = "me", 101
+	two := prItem(2)
+	two.GitHub.Author, two.GitHub.IssueID = worklist.CherryPickLogin, 102
+	two.Signals.Reasons = []worklist.Reason{worklist.ReasonCherryPick}
+	moved := two
+	moved.ID, moved.GitHub.Repo, moved.GitHub.Number = "github:o/x#5", "o/x", 5
+	moved.Signals.Reasons = []worklist.Reason{worklist.ReasonInvolved, worklist.ReasonCherryPick}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, observed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("observed=%t", observed), func(t *testing.T) {
+			fetch := github.Fetch{Items: []worklist.WorkItem{one}, ProjectSearched: map[string]bool{}, Viewer: "me"}
+			items := []worklist.WorkItem{one, retire(two, now)}
+			if observed {
+				fetch.Items = append(fetch.Items, moved)
+				items = append(items, moved)
+			}
+			out := settleProjects(items, []worklist.WorkItem{one, two}, fetch, true, map[string]bool{two.ID: true}, nil, now, log)
+			_, retired := worklist.Find(out, two.ID)
+			if retired != observed {
+				t.Errorf("former row retired=%t, want %t", retired, observed)
+			}
+		})
 	}
 }
