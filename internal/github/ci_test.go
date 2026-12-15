@@ -92,7 +92,8 @@ func TestCIStatusErrors(t *testing.T) {
 
 // Summary counts passing and pending jobs and names every failing one, failing jobs
 // in the order the checks are sorted; a status read with part missing says so.
-// Tide's pending status is no job in progress: it stays pending until the merge.
+// Tide's pending status is no job in progress: a merge gate can stay pending after
+// CI has finished.
 func TestCIStatusSummary(t *testing.T) {
 	srv := ciServer(t, http.StatusOK)
 	st, err := NewClient(srv.Client(), srv.URL).CIStatusForPR(context.Background(), "tok", "o/r", 42)

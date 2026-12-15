@@ -255,8 +255,9 @@ func checkClass(status, conclusion string) string {
 // are sorted), within worklist.CISummary's bounds. It counts each job by the outcome
 // GitHub reported, not by its sorting class: a skipped, neutral or stale check
 // neither succeeded nor is running, so it is in no count. Prow's tide status is
-// not counted as running either (isTide): it stays pending until the pull
-// request merges, so it would never let the count reach zero.
+// not counted as running either (isTide): it is a merge gate that can stay
+// pending ("Not mergeable") long after every CI job has finished, so it would
+// keep the count from reaching zero.
 func (s CIStatus) Summary() worklist.CISummary {
 	sum := worklist.CISummary{SHA: s.SHA, Partial: len(s.Partial) > 0}
 	if s.Head != "" && s.SHA == s.Head {
@@ -283,9 +284,9 @@ func (s CIStatus) Summary() worklist.CISummary {
 // every pull request it tracks.
 const tideStatus = "tide"
 
-// isTide reports whether c is tide's status: a merge gate, not a CI job, that
-// is pending ("Not mergeable", "In merge pool") for as long as the pull request is
-// open, so it never says anything is still running.
+// isTide reports whether c is tide's status: a merge gate, not a CI job. It
+// reports success once the pull request is in the merge pool, but until then it
+// can stay pending after CI has finished, so its pending says nothing is running.
 func isTide(c CICheck) bool {
 	return c.Kind == "status" && c.Name == tideStatus
 }

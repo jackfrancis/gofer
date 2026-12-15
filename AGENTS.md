@@ -1383,7 +1383,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`worklist.CIJobURL`), since they reach an href. Counts follow the
   outcome GitHub reported (`github.ciOutcome`: skipped, neutral and stale are in no
   count), not the sorting class, and Prow's `tide` status is never counted in progress
-  (`github.isTide`: it stays pending until the merge; its failure still shows). Enrich sets it from `github.CIStatusForPR`
+  (`github.isTide`: a merge gate, it can stay pending after CI has finished; its
+  failure still shows). Enrich sets it from `github.CIStatusForPR`
   (`CIStatus.Summary`, bounded by `CISummary.AddFailed`) in a second pass, after
   every timeline read, so CI never costs an item its ranking signals. Statuses and
   check runs are read independently (one unreadable = `Partial`; both = error, and
