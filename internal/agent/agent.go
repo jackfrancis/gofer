@@ -420,13 +420,13 @@ func runIngest(ctx context.Context, p Params, vendor Vendor, sink Sink) error {
 	// An item now kept under another path than the rows that hold it (its repository
 	// renamed) takes its owner state from whichever holds it, and never an older
 	// state; a row a rename left holding another item's former address is retired
-	// (relocate).
-	items = relocate(items, existing, fetch, carried, now)
+	// (relocate), which names the retirements it made for each move (moves).
+	items, moves := relocate(items, existing, fetch, carried, now)
 	// A project author's update (Dependabot's, the cherry-pick robot's) is on the
 	// radar for its project, which only the final state
 	// of the user's own work says still is one: settled last, once every stage above
 	// (tie reads, the store's newer states, drafts, renames) has decided it.
-	items = settleProjects(items, existing, fetch, complete, missing, now, log)
+	items = settleProjects(items, existing, fetch, complete, missing, moves, now, log)
 	// An empty write-back does not mean there is nothing to enrich: a live item the
 	// search found as an older copy is left out when nothing about it changed
 	// (settlePins), yet its CI may have moved on the same commit, and a request kept
@@ -803,16 +803,24 @@ func withReviewMembership(old, hit worklist.WorkItem) worklist.WorkItem {
 //     matched by issue ID or same-path legacy identity: its write here when it has
 //     one (open if any write of it is), else its stored live rows (a stale hit or a
 //     superseded draft left out of the write), under whatever path they hold it.
+//     Repositories are compared by canonical name (fetch.Renamed).
 //   - An open update only a project author search returned whose repository is not a
 //     project leaves the radar: after a complete fetch it is retired from its stored
 //     row, as an item missing from it would be, and after a partial one its write is
-//     dropped, leaving it as stored. A closed or merged update is positive evidence
-//     and stays retired with its state; an update the owner added stays.
+//     dropped, leaving it as stored, with the retirements relocate made for that
+//     move (moves, by index in items) and no other. A closed or merged update is
+//     positive evidence and stays retired with its state; an update the owner added
+//     stays, when the stored row is that same GitHub item.
+//   - An update a direct read found at a path a stored row holds for another item
+//     (a reused path) displaces that row: recorded retired, or after a partial fetch
+//     written as observed when it is on the radar under another address, since the
+//     read proves where it is, not that the user's involvement ended.
 //   - A project the fetch did not search for updates (fetch.ProjectSearched)
-//     has its updates missing from the fetch: a stored update
+//     has its updates missing from the fetch: a stored update (a pull request)
 //     there that a complete fetch retired for its absence (missing) is left as
-//     stored.
-func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, complete bool, missing map[string]bool, now time.Time, log *slog.Logger) []worklist.WorkItem {
+//     stored, unless the batch writes the same item at another path (it was observed
+//     there: the row is a former address).
+func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, complete bool, missing map[string]bool, moves map[int]string, now time.Time, log *slog.Logger) []worklist.WorkItem {
 	if fetch.ProjectSearched == nil {
 		return items // a fetch that searched for no updates (a test's)
 	}
@@ -896,13 +904,40 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 		_, byAuthor := worklist.ProjectAuthorReason(it.GitHub.Author)
 		return byAuthor || slices.ContainsFunc(it.Signals.Reasons, worklist.IsProjectReason)
 	}
-	out := items[:0:0]
-	var asStored []worklist.WorkItem // updates a partial fetch leaves as stored
+	// writtenAt records, by issue ID, the paths the batch writes each item at: an item
+	// written at another path than a row was observed there, not missing.
+	writtenAt := make(map[int64][]string)
 	for _, it := range items {
+		if it.GitHub.IssueID != 0 {
+			writtenAt[it.GitHub.IssueID] = append(writtenAt[it.GitHub.IssueID], it.ID)
+		}
+	}
+	elsewhere := func(it worklist.WorkItem) bool {
+		return slices.ContainsFunc(writtenAt[it.GitHub.IssueID], func(id string) bool { return id != it.ID })
+	}
+	// tracked: an item with a live row on the radar under another ID than path (its
+	// former address), which a move would carry to path.
+	tracked := func(it worklist.WorkItem, path string) bool {
+		for _, r := range existing {
+			if r.ID != path && it.GitHub.IssueID != 0 && r.GitHub.IssueID == it.GitHub.IssueID && !worklist.IsArchivedID(r.ID) && open(r) {
+				return true
+			}
+		}
+		return false
+	}
+	type entry struct {
+		w   worklist.WorkItem
+		src int // the index in items it comes from
+	}
+	var kept []entry
+	asStored := make(map[string]bool) // the writes a partial fetch leaves as stored
+	for i, it := range items {
 		repo := canon(it.GitHub.Repo)
 		switch {
-		case missing[it.ID] && unsearched[repo] && update(it) && !open(it):
+		case missing[it.ID] && unsearched[repo] && update(it) && !open(it) && !elsewhere(it):
 			// Retired only for its absence from a search that never ran: as stored.
+			// An item the batch writes at another path was observed there (a rename),
+			// so its row here is a former address, which stays retired.
 			log.Info("ingest: project not searched for updates; keeping its update", "item", it.ID)
 			continue
 		case fetch.ProjectOnly[it.ID] && open(it) && !it.IsAdded() && !projects[repo]:
@@ -912,48 +947,37 @@ func settleProjects(items, existing []worklist.WorkItem, fetch github.Fetch, com
 				break // the owner's add keeps it while it is open
 			}
 			switch {
+			case ok && !same && it.GitHub.AtPath && !complete && tracked(it, it.ID):
+				// A direct read found the update where a stored row holds another
+				// item, and the update is on the radar under another address: the read
+				// proves where it is, while a partial fetch proves no involvement
+				// ended, so it moves there as observed, displacing that row.
+				kept = append(kept, entry{it, i})
 			case ok && !same && it.GitHub.AtPath:
 				// A direct read found this update where a stored row holds another item
 				// (a reused path): recorded retired, it displaces that row as any write
 				// of another item does, and the other item's add is not its own.
-				out = append(out, retireRead(it, now))
+				kept = append(kept, entry{retireRead(it, now), i})
 			case complete && same && open(old):
-				out = append(out, retire(old, now))
+				kept = append(kept, entry{retire(old, now), i})
 			case !complete:
 				// A partial fetch proves nothing gone: no write, and the update stays
-				// where it is stored (below).
-				asStored = append(asStored, it)
+				// where it is stored, with every row its move would have retired.
+				asStored[it.ID] = true
 			}
 			// Otherwise nothing stored to retire (new work).
 			continue
 		}
-		out = append(out, it)
+		kept = append(kept, entry{it, i})
 	}
-	// An update left as stored keeps the rows relocate retired for its move: its
-	// former address (the same issue ID), and a row under a repository's former name
-	// whose canonical path it would have taken. Without its write there is no move,
-	// and retiring them would take it off the radar entirely.
-	if len(asStored) > 0 {
-		out = slices.DeleteFunc(out, func(w worklist.WorkItem) bool {
-			old, ok := stored[w.ID]
-			if !ok || w.Meta.CompletedAt.IsZero() || !open(old) || isClosed(w) || !sameItem(old, w) {
-				return false // not a retirement of a live row by its absence or a move
-			}
-			path := ""
-			if c, renamed := fetch.Renamed[strings.ToLower(w.GitHub.Repo)]; renamed {
-				path = "github:" + c + "#" + strconv.Itoa(w.GitHub.Number)
-			}
-			for _, k := range asStored {
-				switch {
-				case k.ID == w.ID:
-				case k.GitHub.IssueID != 0 && k.GitHub.IssueID == w.GitHub.IssueID:
-					return true
-				case path != "" && strings.EqualFold(path, k.ID) && !sameItem(k, w):
-					return true
-				}
-			}
-			return false
-		})
+	// Only the retirements relocate made for a move left as stored go with it
+	// (moves): any other retirement of the same row, a direct read's, say, stands.
+	out := make([]worklist.WorkItem, 0, len(kept))
+	for _, e := range kept {
+		if dest, ok := moves[e.src]; ok && asStored[dest] {
+			continue
+		}
+		out = append(out, e.w)
 	}
 	// A stale update (the store's newer state kept it out of the write) of a project
 	// that is gone is retired too, as one missing from a complete fetch would be.
@@ -1369,7 +1393,13 @@ func retiredSince(old worklist.WorkItem, now time.Time) time.Time {
 //     to move: the fetch saw the item at its path, and one GitHub item is one row.
 //     A row the batch already writes (retired, or replaced by another item) is left
 //     to that write.
-func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried map[string]bool, now time.Time) []worklist.WorkItem {
+//
+// It returns the items and, for each retirement it appended (by its index in the
+// items), the ID of the write it was made for: the observed item's at its path, or
+// the other item's at a former name's canonical path. A later stage that drops that
+// write drops those retirements with it, and nothing else (settleProjects).
+func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried map[string]bool, now time.Time) ([]worklist.WorkItem, map[int]string) {
+	made := make(map[int]string)
 	observed := make(map[string]bool, len(fetch.Items)+len(fetch.OthersDrafts)+len(fetch.Closed))
 	for _, it := range fetch.Items {
 		observed[it.ID] = true
@@ -1434,6 +1464,7 @@ func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried m
 			continue
 		}
 		items = append(items, retire(r, now))
+		made[len(items)-1] = at
 		writes[r.ID] = append(writes[r.ID], items[len(items)-1])
 	}
 	for _, r := range existing {
@@ -1455,9 +1486,10 @@ func relocate(items, existing []worklist.WorkItem, fetch github.Fetch, carried m
 		}
 		if !retiredAlready {
 			items = append(items, retire(r, now))
+			made[len(items)-1] = path
 		}
 	}
-	return items
+	return items, made
 }
 
 // confirmedClosures is the write for each close a direct read confirmed at a
