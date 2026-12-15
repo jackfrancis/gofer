@@ -8,8 +8,8 @@
 #   script (set -e) instead of looking like "absent". Discovery uses
 #   --ignore-not-found, so absent and unreadable stay distinct.
 # - Every write is read back: a ConfigMap patch must leave every key it names at the
-#   value written, a gofer-config apply every key the render set (rendered), and a
-#   Secret must hold the key just written.
+#   value written, a gofer-config apply every key of the rendered ConfigMap (the
+#   base's defaults included), and a Secret must hold the key just written.
 # - The model key never appears in a process's arguments: it reaches jq on stdin and
 #   kubectl in a file.
 # - The steps run in an order that never loses the only copy of the key or of the
@@ -27,7 +27,8 @@
 #                enforce Pod Security "restricted" under a gateway whose template
 #                does not set runAsNonRoot.
 #     apply-base render deploy/k8s/base with IMAGE, then render and apply it from this
-#                invocation's own temporary directory: gofer-config first (and the
+#                invocation's own temporary directory: gofer-config first, read back
+#                key by key against the rendered ConfigMap (and the
 #                DEPLOY_ALLOWED_GITHUB_LOGINS patch), then the rest of the base.
 #     render     stdin -> stdout: the rendered base with gofer-config's AI_CONNECTIONS
 #                set to its final value (the AI_CONNECTIONS override, if given; and
@@ -35,6 +36,9 @@
 #                connections, with AI_GATEWAY_URL), so one apply writes it whole.
 #     sync       after the apply: confirm gofer-config routes every connection through
 #                the gateway, before gofer restarts.
+#   make deploy-tls:
+#     tls-config set gofer-config's BASE_URL (DEPLOY_BASE_URL) and COOKIE_SECURE=true
+#                by a patch read back, before deploy-tls restarts gofer.
 #   check:   read-only check of a deployed profile.
 #   gateway-installed:  prints yes or no (a failed read stops it); dev-secrets uses it.
 #   pod-security:  fails if an installed gateway's template does not set runAsNonRoot
@@ -43,7 +47,7 @@
 #   validate:  exits 0 when gofer, with the model enabled, would accept $AI_CONNECTIONS.
 set -euo pipefail
 
-cmd=${1:?usage: model-gateway.sh apply|down|preflight|pod-security|render|apply-base|sync|check|gateway-installed kubectl [flags...]}
+cmd=${1:?usage: model-gateway.sh apply|down|preflight|pod-security|render|apply-base|tls-config|sync|check|gateway-installed kubectl [flags...]}
 shift
 [[ $# -gt 0 ]] || { echo "ERROR: pass kubectl and its cluster-selection flags." >&2; exit 1; }
 kubectl=("$@")
@@ -458,11 +462,6 @@ deploy_provider() {
     printf '%s' "$provider"
 }
 
-# rendered KEY VALUE records that the render set gofer-config's KEY to VALUE, in this
-# invocation's temporary directory, for apply-base to read back after its apply. The
-# value reaches jq on stdin, never in its arguments.
-rendered() { printf '%s' "$2" | jq -Rs --arg k "$1" '{($k): .}' >>"$tmp/rendered.json"; }
-
 # yaml_set FILE KEY=VALUE... replaces gofer-config's AI_CONNECTIONS line in the
 # rendered manifests FILE with one line per KEY (values as YAML double-quoted
 # scalars, which JSON strings are) and prints the result. It fails unless exactly one
@@ -473,7 +472,6 @@ yaml_set() {
     for kv in "$@"; do
         k=${kv%%=*}
         v=${kv#*=}
-        rendered "$k" "$v"
         lines+="  $k: $(printf '%s' "$v" | jq -Rs .)"$'\n'
     done
     REPLACEMENT=$lines awk '
@@ -508,7 +506,6 @@ yaml_replace() {
     for kv in "$@"; do
         k=${kv%%=*}
         v=${kv#*=}
-        rendered "$k" "$v"
         keys+="$k"$'\n'
         lines+="  $k: $(printf '%s' "$v" | jq -Rs .)"$'\n'
     done
@@ -592,8 +589,9 @@ do_render() {
 # gofer-config's AI_CONNECTIONS (render) and, when given, its BASE_URL and
 # COOKIE_SECURE (DEPLOY_BASE_URL, DEPLOY_COOKIE_SECURE), all in this invocation's own
 # temporary directory, so concurrent deploys never read each other's files. A failed
-# render applies nothing. It then applies gofer-config alone, reads back every key the
-# render set (an apply that exits 0 may still not have written them), patches in
+# render applies nothing. It then applies gofer-config alone, reads back every key of
+# the rendered ConfigMap (an apply that exits 0 may still not have written them),
+# patches in
 # ALLOWED_GITHUB_LOGINS when given (DEPLOY_ALLOWED_GITHUB_LOGINS: a patch, so the key
 # stays out of the applied manifest and persists across deploys that omit it), and
 # only then the rest of the base. A multi-object kubectl apply is not transactional
@@ -620,17 +618,20 @@ do_apply_base() {
         (do_render <"$tmp/imaged.yaml") >"$tmp/base.rendered.yaml"
     fi
     (yaml_split "$tmp/base.rendered.yaml" "$tmp/base.config.yaml") >"$tmp/base.rest.yaml"
+    # The rendered ConfigMap as JSON (kubectl reads the YAML on stdin; nothing is
+    # written), so the read-back below compares every key, the base's defaults included.
+    kube create --dry-run=client --validate=false -o json -f - <"$tmp/base.config.yaml" >"$tmp/base.config.json" &&
+        jq -e '.data | objects | length > 0' "$tmp/base.config.json" >/dev/null ||
+        fail "could not read the rendered gofer-config ConfigMap; nothing was applied."
     kube apply -f "$tmp/base.config.yaml" ||
         fail "could not apply ConfigMap $ns/gofer-config; nothing else in the base was applied."
-    # A successful exit is not a write: read back every key the render set.
-    if [[ -s $tmp/rendered.json ]]; then
-        local live bad
-        live=$(config_get)
-        bad=$(jq -r --slurpfile w "$tmp/rendered.json" '.data as $l | $w | add | to_entries |
-            map(select($l[.key] != .value) | .key) | join(", ")' <<<"$live")
-        [[ -z $bad ]] ||
-            fail "ConfigMap $ns/gofer-config does not hold what was just applied ($bad); nothing else in the base was applied."
-    fi
+    # A successful exit is not a write: every rendered key must read back as rendered.
+    local live bad
+    live=$(config_get)
+    bad=$(jq -r --slurpfile w "$tmp/base.config.json" '.data as $l | $w[0].data | to_entries |
+        map(select($l[.key] != .value) | .key) | join(", ")' <<<"$live")
+    [[ -z $bad ]] ||
+        fail "ConfigMap $ns/gofer-config does not hold what was just applied ($bad); nothing else in the base was applied."
     if [[ -n ${DEPLOY_ALLOWED_GITHUB_LOGINS:-} ]]; then
         jq -n --arg v "$DEPLOY_ALLOWED_GITHUB_LOGINS" '{data: {ALLOWED_GITHUB_LOGINS: $v}}' >"$tmp/logins.json"
         patch_config "$tmp/logins.json" "ALLOWED_GITHUB_LOGINS"
@@ -638,6 +639,15 @@ do_apply_base() {
     if grep -q '^kind: ' "$tmp/base.rest.yaml"; then
         kube apply -f "$tmp/base.rest.yaml"
     fi
+}
+
+# tls-config: deploy-tls's gofer-config update, BASE_URL (DEPLOY_BASE_URL) and
+# COOKIE_SECURE=true, as a patch read back like every other (patch_config), so a
+# write that did not land stops make before it restarts gofer.
+do_tls_config() {
+    : "${DEPLOY_BASE_URL:?DEPLOY_BASE_URL must be set}"
+    jq -n --arg b "$DEPLOY_BASE_URL" '{data: {BASE_URL: $b, COOKIE_SECURE: "true"}}' >"$tmp/tls.json"
+    patch_config "$tmp/tls.json" "BASE_URL, COOKIE_SECURE"
 }
 
 do_sync() {
@@ -707,6 +717,7 @@ case $cmd in
     pod-security) do_pod_security ;;
     render) do_render ;;
     apply-base) do_apply_base ;;
+    tls-config) do_tls_config ;;
     gateway-installed) dep=$(gateway_deployment); [[ -n $dep ]] && echo yes || echo no ;;
     validate) validate "${AI_CONNECTIONS:-}" ;;
     sync) do_sync ;;

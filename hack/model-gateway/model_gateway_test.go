@@ -57,9 +57,24 @@ arg_after() { local want=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] &&
 # patch_file writes the patch from --patch-file or inline -p to $S/patch.json (by file,
 # so the fake's own jq calls never carry a key in their arguments either).
 patch_file() { local f; f=$(arg_after --patch-file "$@"); if [ -n "$f" ]; then cat "$f"; else arg_after -p "$@"; fi >"$S/patch.json"; }
+# cm_data FILE prints, as a JSON object, the gofer-config keys the fake keeps that the
+# manifest FILE sets (for apply, and for the dry-run conversion apply-base reads back).
+cm_data() {
+	local d='{}' line k v
+	while IFS= read -r line; do
+		k=${line%%: *}; k=${k#  }; v=${line#*: }
+		case $v in
+		\"*) v=$(jq -r . <<<"$v") ;;
+		\'*) v=${v#\'}; v=${v%\'}; v=${v//\'\'/\'} ;;
+		esac
+		d=$(jq --arg k "$k" --arg v "$v" '.[$k] = $v' <<<"$d")
+	done < <(grep -E '^  (AI_CONNECTIONS|AI_GATEWAY_URL|AI_CONNECTIONS_BEFORE_GATEWAY|BASE_URL|COOKIE_SECURE): ' "$1")
+	printf '%s' "$d"
+}
 if [ "$1 $2 ${3:-}" = "apply -f -" ]; then cat >/dev/null; exit 0; fi
 case "$1 $2" in
 "create namespace") ;;
+"create --dry-run=client") cat >"$S/dry.yaml"; jq -n --argjson d "$(cm_data "$S/dry.yaml")" '{data: $d}' ;;
 "create secret")
 	name=$4; d='{}'; shift 4
 	for a in "$@"; do case $a in --from-literal=*) kv=${a#--from-literal=}; d=$(jq --arg k "${kv%%=*}" --arg v "${kv#*=}" '.[$k] = ($v | @base64)' <<<"$d");; esac; done
@@ -90,16 +105,7 @@ case "$1 $2" in
 	elif jq -e '.kind == "Secret"' "$3" >/dev/null 2>&1; then
 		jq '.data' "$3" >"$S/secret.$(jq -r .metadata.name "$3").json"
 	elif grep -q '^  name: gofer-config$' "$3"; then
-		cm=$(cat "$S/configmap.json")
-		while IFS= read -r line; do
-			k=${line%%: *}; k=${k#  }; v=${line#*: }
-			case $v in
-			\"*) v=$(jq -r . <<<"$v") ;;
-			\'*) v=${v#\'}; v=${v%\'}; v=${v//\'\'/\'} ;;
-			esac
-			cm=$(jq --arg k "$k" --arg v "$v" '.[$k] = $v' <<<"$cm")
-		done < <(grep -E '^  (AI_CONNECTIONS|AI_GATEWAY_URL|AI_CONNECTIONS_BEFORE_GATEWAY|BASE_URL|COOKIE_SECURE): ' "$3")
-		printf '%s' "$cm" >"$S/configmap.json"
+		jq --argjson d "$(cm_data "$3")" '. + $d' "$S/configmap.json" >"$S/cm.new" && mv "$S/cm.new" "$S/configmap.json"
 	elif grep -q '^kind: StatefulSet$' "$3"; then
 		grep -o 'image: .*' "$3" | head -1 >"$S/image" || true
 	else
@@ -808,21 +814,23 @@ func TestDeployAppliesConfigBeforeTheStatefulSet(t *testing.T) {
 		})
 	}
 	base := bases["configmap.yaml + StatefulSet"]
-	for name, fail := range map[string]string{
-		"the ConfigMap apply is refused":  "MOCK_FAIL=base.config.yaml",
-		"the ConfigMap apply is dropped":  "MOCK_DROP=base.config.yaml",
-		"the allow-list patch is refused": "MOCK_FAIL=patch configmap",
-		"the allow-list patch is dropped": "MOCK_DROP=patch configmap",
+	for name, tc := range map[string]struct{ fail, want string }{
+		"the ConfigMap apply is refused":     {"MOCK_FAIL=base.config.yaml", "could not apply ConfigMap gofer/gofer-config"},
+		"the ConfigMap apply is dropped":     {"MOCK_DROP=base.config.yaml", "does not hold what was just applied (BASE_URL, COOKIE_SECURE"},
+		"the rendered config cannot be read": {"MOCK_FAIL=create --dry-run", "could not read the rendered gofer-config"},
+		"the allow-list patch is refused":    {"MOCK_FAIL=patch configmap", "could not update ConfigMap gofer/gofer-config (ALLOWED_GITHUB_LOGINS)"},
+		"the allow-list patch is dropped":    {"MOCK_DROP=patch configmap", "does not hold what was just written (ALLOWED_GITHUB_LOGINS)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newCluster(t, customConns, webKey)
+			fail := tc.fail
 			err, out := c.deploy(base, "DEPLOY_BASE_URL=https://gofer.example.test", "DEPLOY_COOKIE_SECURE=true", "DEPLOY_ALLOWED_GITHUB_LOGINS=alice", fail)
 			calls := c.calls()
 			if !injected(calls, fail) {
 				t.Fatalf("the fake never saw %s:\n%s", fail, strings.Join(calls, "\n"))
 			}
-			if err == nil || !strings.HasPrefix(out, "apply-base:") || !strings.Contains(out, "gofer-config") {
-				t.Fatalf("deploy = %v, %s; want apply-base to fail naming gofer-config", err, out)
+			if err == nil || !strings.HasPrefix(out, "apply-base:") || !strings.Contains(out, tc.want) {
+				t.Fatalf("deploy = %v, %s; want apply-base to fail with %q", err, out, tc.want)
 			}
 			if has(calls, "base.rest.yaml") {
 				t.Fatal("applied the StatefulSet after a failed config write")
@@ -839,6 +847,23 @@ func TestDeployAppliesConfigBeforeTheStatefulSet(t *testing.T) {
 		err, out := c.deploy(base, "MOCK_DROP=base.config.yaml")
 		if err == nil || !strings.HasPrefix(out, "apply-base:") || !strings.Contains(out, "AI_CONNECTIONS") {
 			t.Fatalf("deploy = %v, %s; want apply-base to name AI_CONNECTIONS unwritten", err, out)
+		}
+		if has(c.calls(), "base.rest.yaml") {
+			t.Fatal("applied the StatefulSet after a dropped config write")
+		}
+	})
+	// A deploy with no overrides puts the base's defaults back, and those are read back
+	// too: a dropped apply after a deploy with a custom BASE_URL leaves that URL, so it
+	// stops before the StatefulSet.
+	t.Run("a dropped apply of the base's defaults", func(t *testing.T) {
+		c := newCluster(t, customConns, webKey)
+		if err, out := c.deploy(base, "DEPLOY_BASE_URL=https://gofer.example.test", "DEPLOY_COOKIE_SECURE=true"); err != nil {
+			t.Fatalf("deploy: %v\n%s", err, out)
+		}
+		c.calls() // only the second deploy's calls below
+		err, out := c.deploy(base, "MOCK_DROP=base.config.yaml")
+		if err == nil || !strings.Contains(out, "does not hold what was just applied (BASE_URL, COOKIE_SECURE") {
+			t.Fatalf("deploy = %v, %s; want apply-base to name the defaults it did not write", err, out)
 		}
 		if has(c.calls(), "base.rest.yaml") {
 			t.Fatal("applied the StatefulSet after a dropped config write")
@@ -882,6 +907,61 @@ func TestDeployRefusesABadTLSHost(t *testing.T) {
 			}
 			if calls := c.calls(); len(calls) > 1 || calls[0] != "" {
 				t.Fatalf("called kubectl before refusing TLS_HOST:\n%s", strings.Join(calls, "\n"))
+			}
+		})
+	}
+}
+
+// make deploy-tls on its own sets BASE_URL and COOKIE_SECURE by a patch it reads
+// back, and restarts gofer only once that write is confirmed.
+func TestDeployTLSVerifiesItsPatchBeforeRestarting(t *testing.T) {
+	deployTLS := func(c *cluster, env ...string) (error, string) {
+		bin := t.TempDir()
+		if err := os.Symlink(c.fake, filepath.Join(bin, "kubectl")); err != nil {
+			t.Fatal(err)
+		}
+		x := exec.Command("make", "-s", "deploy-tls", "TLS_HOST=gofer.example.test")
+		x.Dir = filepath.Join("..", "..")
+		x.Env = c.env(append([]string{"PATH=" + bin + ":" + c.shims + ":" + os.Getenv("PATH")}, env...)...)
+		out, err := x.CombinedOutput()
+		return err, string(out)
+	}
+	restarts := func(calls []string) (n int) {
+		for _, c := range calls {
+			if strings.Contains(c, "rollout restart statefulset/gofer") {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("the patch lands", func(t *testing.T) {
+		c := newCluster(t, customConns, webKey)
+		if err, out := deployTLS(c); err != nil {
+			t.Fatalf("make deploy-tls: %v\n%s", err, out)
+		}
+		if cfg := c.config(); cfg["BASE_URL"] != "https://gofer.example.test" || cfg["COOKIE_SECURE"] != "true" {
+			t.Fatalf("config = %v, want the https URL and a secure cookie", cfg)
+		}
+		if n := restarts(c.calls()); n != 1 {
+			t.Fatalf("restarted gofer %d times, want once", n)
+		}
+	})
+	for name, fail := range map[string]string{
+		"the patch is refused": "MOCK_FAIL=patch configmap gofer-config",
+		"the patch is dropped": "MOCK_DROP=patch configmap gofer-config",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCluster(t, customConns, webKey)
+			err, out := deployTLS(c, fail)
+			calls := c.calls()
+			if !injected(calls, fail) {
+				t.Fatalf("the fake never saw %s:\n%s", fail, strings.Join(calls, "\n"))
+			}
+			if err == nil || !strings.Contains(out, "(BASE_URL, COOKIE_SECURE)") {
+				t.Fatalf("make deploy-tls = %v, %s; want it to fail naming BASE_URL and COOKIE_SECURE", err, out)
+			}
+			if n := restarts(calls); n != 0 {
+				t.Fatal("restarted gofer after an unconfirmed config write")
 			}
 		})
 	}

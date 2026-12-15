@@ -702,8 +702,7 @@ deploy-tls:
 		'{spec: {ipAllowList: {sourceRange: (if $$r == "" then ["0.0.0.0/0", "::/0"] else ($$r | split(",") | map(select(. != ""))) end)}}}')" | \
 		$(KUBECTL) apply -f -
 	sed 's|__TLS_HOST__|$(TLS_HOST)|g' deploy/k8s/tls/ingress.yaml | $(KUBECTL) apply -f -
-	$(KUBECTL) -n $(KUBE_NS) patch configmap gofer-config --type=merge -p "$$(jq -nc \
-		--arg b "$(DEPLOY_BASE_URL)" '{data: {BASE_URL: $$b, COOKIE_SECURE: "true"}}')"
+	@DEPLOY_BASE_URL="$(DEPLOY_BASE_URL)" $(MODEL_GATEWAY_SH) tls-config $(KUBECTL)
 	@if [ "$(TLS_RESTART)" != false ]; then \
 		$(KUBECTL) rollout restart statefulset/gofer -n $(KUBE_NS) && \
 		$(KUBECTL) rollout status statefulset/gofer -n $(KUBE_NS) --timeout=$(ROLLOUT_TIMEOUT); fi
