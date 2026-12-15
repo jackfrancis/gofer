@@ -12,8 +12,10 @@ import (
 
 // fakeAz records every call and answers the few the purge targets read. The task list
 // always holds other tasks, one of them a name gofer-purge is a prefix of; MOCK_TASK=1
-// adds gofer-purge. MOCK_FAIL names one call that fails (create, update, timer,
-// registry, list: throttled).
+// adds gofer-purge. MOCK_LOCKED_TAGS (repo:tag ...) and MOCK_LOCKED_DIGESTS
+// (repo@digest ...) are what the registry reports locked. MOCK_FAIL names one call
+// that fails (create, update, timer, registry, list: throttled; lock, unlock,
+// show-tags, manifests).
 const fakeAz = `#!/bin/sh
 printf 'az %s\n' "$*" >> "$MOCK_DIR/calls"
 case "$*" in
@@ -32,21 +34,48 @@ case "$*" in
 	[ "$MOCK_FAIL" != update ] || { echo "ERROR: (BadRequest) refused" >&2; exit 1; } ;;
 "acr task timer update "*)
 	[ "$MOCK_FAIL" != timer ] || { echo "ERROR: (BadRequest) invalid schedule" >&2; exit 1; } ;;
+"acr repository update "*"--delete-enabled false"*)
+	[ "$MOCK_FAIL" != lock ] || { echo "ERROR: (DENIED) not allowed" >&2; exit 1; } ;;
+"acr repository update "*"--delete-enabled true"*)
+	[ "$MOCK_FAIL" != unlock ] || { echo "ERROR: (DENIED) not allowed" >&2; exit 1; } ;;
+"acr repository show-tags "*)
+	[ "$MOCK_FAIL" != show-tags ] || { echo "ERROR: (TooManyRequests) Too many requests" >&2; exit 1; }
+	repo=$(printf '%s\n' "$*" | sed 's/.*--repository \([^ ]*\).*/\1/')
+	for x in $MOCK_LOCKED_TAGS; do case "$x" in "$repo":*) echo "${x#"$repo":}" ;; esac; done ;;
+"acr manifest list-metadata "*)
+	[ "$MOCK_FAIL" != manifests ] || { echo "ERROR: (TooManyRequests) Too many requests" >&2; exit 1; }
+	repo=$(printf '%s\n' "$*" | sed 's/.*--name \([^ ]*\).*/\1/')
+	for x in $MOCK_LOCKED_DIGESTS; do case "$x" in "$repo"@*) echo "${x#"$repo"@}" ;; esac; done ;;
 esac
 exit 0
 `
 
-// fakeKubectl records a call: the purge targets need no cluster, so none may happen.
+// fakeKubectl records every call and answers what registry-protect reads: the
+// images of the StatefulSet (MOCK_WEB), the snapshot CronJob (MOCK_SNAPSHOT, none
+// when empty) and the AgentApp (MOCK_RUNTIME). MOCK_KFAIL names a read that fails.
+// The purge targets need no cluster, so they may call it not at all.
 const fakeKubectl = `#!/bin/sh
 printf 'kubectl %s\n' "$*" >> "$MOCK_DIR/calls"
-exit 1
+case "$*" in
+*"config view"*) echo https://fake ;;
+*"get statefulset gofer "*)
+	[ "$MOCK_KFAIL" != statefulset ] || { echo "error: the server is currently unable to handle the request" >&2; exit 1; }
+	[ -z "$MOCK_WEB" ] || printf '%s\n' "$MOCK_WEB" ;;
+*"get cronjob gofer-snapshot "*)
+	[ "$MOCK_KFAIL" != cronjob ] || { echo "error: the server is currently unable to handle the request" >&2; exit 1; }
+	[ -z "$MOCK_SNAPSHOT" ] || printf '%s\n' "$MOCK_SNAPSHOT" ;;
+*"get agentapp gofer "*)
+	[ "$MOCK_KFAIL" != agentapp ] || { echo "error: the server is currently unable to handle the request" >&2; exit 1; }
+	printf '%s' "$MOCK_RUNTIME" ;;
+*) exit 1 ;;
+esac
 `
 
 const (
 	registry     = "fakeregistry"
 	subscription = "00000000-0000-0000-0000-000000000000"
 	// The purge command the defaults build, as az receives it.
-	defaultCmd = `acr purge --filter 'gofer:^[0-9a-f]{7,12}$' --filter 'gofer-runtime:^[0-9a-f]{7,12}$' --ago 14d --min-tags 10 --untagged`
+	defaultCmd = `acr purge --filter 'gofer:.*' --filter 'gofer-runtime:.*' --ago 1d --min-tags 0 --untagged`
 )
 
 type result struct {
@@ -69,9 +98,24 @@ func (r result) index(part string) int {
 
 // run drives the real make target with az and kubectl replaced by the fakes, found
 // through PATH. No registry or cluster is touched. Arguments are make's command line.
+// Only registry-protect may call kubectl.
 func run(t *testing.T, env []string, args ...string) result {
 	t.Helper()
-	for _, tool := range []string{"make", "awk"} {
+	r := runTool(t, env, "make", append([]string{"--no-print-directory", "SHELL=/bin/sh"}, args...)...)
+	if len(args) == 0 || args[0] != "registry-protect" {
+		for _, c := range r.calls {
+			if strings.HasPrefix(c, "kubectl ") {
+				t.Errorf("a purge target called kubectl: %s", c)
+			}
+		}
+	}
+	return r
+}
+
+// runTool runs a command from the repository root with the fakes first on PATH.
+func runTool(t *testing.T, env []string, name string, args ...string) result {
+	t.Helper()
+	for _, tool := range []string{"make", "awk", "bash"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("registry purge tests need %s: %v", tool, err)
 		}
@@ -88,7 +132,7 @@ func run(t *testing.T, env []string, args ...string) result {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "make", append([]string{"--no-print-directory", "SHELL=/bin/sh"}, args...)...)
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = filepath.Clean(filepath.Join(wd, "../.."))
 	cmd.Env = append([]string{
 		"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir, "LC_ALL=C",
@@ -96,16 +140,11 @@ func run(t *testing.T, env []string, args ...string) result {
 	}, env...)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
-		t.Fatalf("make timed out: %s", out)
+		t.Fatalf("%s timed out: %s", name, out)
 	}
 	r := result{output: string(out), err: err}
 	if b, readErr := os.ReadFile(filepath.Join(dir, "calls")); readErr == nil {
 		r.calls = strings.Split(strings.TrimSpace(string(b)), "\n")
-	}
-	for _, c := range r.calls {
-		if strings.HasPrefix(c, "kubectl ") {
-			t.Errorf("a purge target called kubectl: %s", c)
-		}
 	}
 	return r
 }
@@ -128,7 +167,6 @@ func TestRefusesBadValuesBeforeAz(t *testing.T) {
 		{"repository with a quote", "PURGE_REPOS must be", target("registry-check", "PURGE_REPOS=gofer 'x")},
 		{"repository flag", "PURGE_REPOS must be", target("registry-check", "PURGE_REPOS=-x")},
 		{"no repository", "PURGE_REPOS must be", target("registry-check", "PURGE_REPOS=")},
-		{"keep zero", "PURGE_KEEP must be", target("registry-check", "PURGE_KEEP=0")},
 		// acr purge reads --min-tags as a Go integer literal: 00 keeps nothing, 010 is
 		// eight, 08 is an error.
 		{"keep 00", "PURGE_KEEP must be", target("registry-check", "PURGE_KEEP=00")},
@@ -186,6 +224,7 @@ func TestAcceptsValidValues(t *testing.T) {
 	for _, overrides := range [][]string{
 		nil,
 		{"PURGE_AGO=0d"},
+		{"PURGE_KEEP=0"},
 		{"PURGE_KEEP=1", "PURGE_AGO=1d"},
 		{"PURGE_REPOS=team/gofer team/gofer_runtime"},
 		{"PURGE_SCHEDULE=*/15 0-23/2 1,15 1-12 0-6"},
@@ -225,7 +264,7 @@ func TestDryRunRunsTheTaskCommand(t *testing.T) {
 	if r.err != nil {
 		t.Fatal(r.output)
 	}
-	want = "--cmd acr purge --filter 'gofer:^[0-9a-f]{7,12}$' --filter 'gofer-runtime:^[0-9a-f]{7,12}$' --ago 0d --min-tags 3 --dry-run /dev/null"
+	want = "--cmd acr purge --filter 'gofer:.*' --filter 'gofer-runtime:.*' --ago 0d --min-tags 3 --dry-run /dev/null"
 	if !r.has(want) || r.has("--untagged") {
 		t.Errorf("want %q and no --untagged in %v", want, r.calls)
 	}

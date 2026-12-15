@@ -40,7 +40,7 @@ cmd/runtime/         agent runtime entrypoint (one-line shim over internal/runti
 cmd/snapshot/        takes and prunes data-volume snapshots (the backup CronJob runs it from the web image)
 hack/restore/       guarded restore script + fake-kubectl regression tests (make restore)
 hack/aeicheck/      the deploy-time AEI checks (dispatch listener, class tenant, identity grant) + fake-kubectl tests (make aei-check)
-hack/registrypurge/ the old-image purge's cron check + fake-az tests (make registry-purge-apply)
+hack/registrypurge/ the old-image purge: cron check, image locking (protect.sh) + fake-az/kubectl tests (make registry-purge-apply, registry-protect)
 internal/runtime/    the backend contract (doc.go)
 internal/runtime/aei/  the AEI backend: dispatcher (aei.go) + workload entrypoint (workload.go)
 internal/config/     env configuration
@@ -2284,7 +2284,8 @@ make kind-load-runtime  # rebuild + load only the runtime image
 make push IMAGE=... RUNTIME_IMAGE=... PLATFORM=linux/amd64  # build both images for a platform and push them
 make deploy KUBECONFIG=<file> IMAGE=... RUNTIME_IMAGE=...  # apply to any cluster (no kind, no secret creation); dev-up shares its apply step
 make backup-apply KUBECONFIG=<file> SNAPSHOT_CLASS=<class>  # scheduled data-volume snapshots (snapshot, snapshots, restore, backup-down)
-make registry-purge-apply ACR_NAME=<registry>  # weekly deletion of old commit-tagged images on an Azure registry (README, "Old images"); registry-purge-dry-run first
+make registry-purge-apply ACR_NAME=<registry>  # weekly deletion of every gofer image a cluster does not run (make deploy locks what it deploys; README, "Old images"); registry-purge-dry-run first
+make registry-protect KUBECONFIG=<file> ACR_NAME=<registry>  # lock what the cluster runs, unlock the rest: after any deploy that is not make deploy
 make model-gateway-apply KUBECONFIG=<file>  # optional: agentgateway holds the model key + a shared budget (model-gateway-check, model-gateway-down)
 make model-gateway-test  # the gateway's end-to-end check on this machine (fetches the pinned agentgateway release)
 make install-ingress KUBECONFIG=<file>  # once per cluster: Traefik + cert-manager (pinned charts) for HTTPS
