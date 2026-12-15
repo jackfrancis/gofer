@@ -254,7 +254,9 @@ func checkClass(status, conclusion string) string {
 // are still running, and every failed job's name and link (by name, as the checks
 // are sorted), within worklist.CISummary's bounds. It counts each job by the outcome
 // GitHub reported, not by its sorting class: a skipped, neutral or stale check
-// neither succeeded nor is running, so it is in no count.
+// neither succeeded nor is running, so it is in no count. Prow's tide status is
+// not counted as running either (isTide): it stays pending until the pull
+// request merges, so it would never let the count reach zero.
 func (s CIStatus) Summary() worklist.CISummary {
 	sum := worklist.CISummary{SHA: s.SHA, Partial: len(s.Partial) > 0}
 	if s.Head != "" && s.SHA == s.Head {
@@ -267,12 +269,25 @@ func (s CIStatus) Summary() worklist.CISummary {
 		case CIPassing:
 			sum.Passed++
 		case CIPending:
-			sum.Pending++
+			if !isTide(c) {
+				sum.Pending++
+			}
 		case CIFailing:
 			sum.AddFailed(c.Name, c.URL) // the link GitHub shows for the job on the PR
 		}
 	}
 	return sum
+}
+
+// tideStatus is the commit status context Prow's merge robot, tide, reports on
+// every pull request it tracks.
+const tideStatus = "tide"
+
+// isTide reports whether c is tide's status: a merge gate, not a CI job, that
+// is pending ("Not mergeable", "In merge pool") for as long as the pull request is
+// open, so it never says anything is still running.
+func isTide(c CICheck) bool {
+	return c.Kind == "status" && c.Name == tideStatus
 }
 
 // ciOutcome maps a job's reported state (a commit status state, a check run's
