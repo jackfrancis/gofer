@@ -8,7 +8,8 @@
 #   script (set -e) instead of looking like "absent". Discovery uses
 #   --ignore-not-found, so absent and unreadable stay distinct.
 # - Every write is read back: a ConfigMap patch must leave every key it names at the
-#   value written, and a Secret must hold the key just written.
+#   value written, a gofer-config apply every key the render set (rendered), and a
+#   Secret must hold the key just written.
 # - The model key never appears in a process's arguments: it reaches jq on stdin and
 #   kubectl in a file.
 # - The steps run in an order that never loses the only copy of the key or of the
@@ -457,6 +458,11 @@ deploy_provider() {
     printf '%s' "$provider"
 }
 
+# rendered KEY VALUE records that the render set gofer-config's KEY to VALUE, in this
+# invocation's temporary directory, for apply-base to read back after its apply. The
+# value reaches jq on stdin, never in its arguments.
+rendered() { printf '%s' "$2" | jq -Rs --arg k "$1" '{($k): .}' >>"$tmp/rendered.json"; }
+
 # yaml_set FILE KEY=VALUE... replaces gofer-config's AI_CONNECTIONS line in the
 # rendered manifests FILE with one line per KEY (values as YAML double-quoted
 # scalars, which JSON strings are) and prints the result. It fails unless exactly one
@@ -467,6 +473,7 @@ yaml_set() {
     for kv in "$@"; do
         k=${kv%%=*}
         v=${kv#*=}
+        rendered "$k" "$v"
         lines+="  $k: $(printf '%s' "$v" | jq -Rs .)"$'\n'
     done
     REPLACEMENT=$lines awk '
@@ -501,6 +508,7 @@ yaml_replace() {
     for kv in "$@"; do
         k=${kv%%=*}
         v=${kv#*=}
+        rendered "$k" "$v"
         keys+="$k"$'\n'
         lines+="  $k: $(printf '%s' "$v" | jq -Rs .)"$'\n'
     done
@@ -584,7 +592,8 @@ do_render() {
 # gofer-config's AI_CONNECTIONS (render) and, when given, its BASE_URL and
 # COOKIE_SECURE (DEPLOY_BASE_URL, DEPLOY_COOKIE_SECURE), all in this invocation's own
 # temporary directory, so concurrent deploys never read each other's files. A failed
-# render applies nothing. It then applies gofer-config alone, patches in
+# render applies nothing. It then applies gofer-config alone, reads back every key the
+# render set (an apply that exits 0 may still not have written them), patches in
 # ALLOWED_GITHUB_LOGINS when given (DEPLOY_ALLOWED_GITHUB_LOGINS: a patch, so the key
 # stays out of the applied manifest and persists across deploys that omit it), and
 # only then the rest of the base. A multi-object kubectl apply is not transactional
@@ -613,6 +622,15 @@ do_apply_base() {
     (yaml_split "$tmp/base.rendered.yaml" "$tmp/base.config.yaml") >"$tmp/base.rest.yaml"
     kube apply -f "$tmp/base.config.yaml" ||
         fail "could not apply ConfigMap $ns/gofer-config; nothing else in the base was applied."
+    # A successful exit is not a write: read back every key the render set.
+    if [[ -s $tmp/rendered.json ]]; then
+        local live bad
+        live=$(config_get)
+        bad=$(jq -r --slurpfile w "$tmp/rendered.json" '.data as $l | $w | add | to_entries |
+            map(select($l[.key] != .value) | .key) | join(", ")' <<<"$live")
+        [[ -z $bad ]] ||
+            fail "ConfigMap $ns/gofer-config does not hold what was just applied ($bad); nothing else in the base was applied."
+    fi
     if [[ -n ${DEPLOY_ALLOWED_GITHUB_LOGINS:-} ]]; then
         jq -n --arg v "$DEPLOY_ALLOWED_GITHUB_LOGINS" '{data: {ALLOWED_GITHUB_LOGINS: $v}}' >"$tmp/logins.json"
         patch_config "$tmp/logins.json" "ALLOWED_GITHUB_LOGINS"

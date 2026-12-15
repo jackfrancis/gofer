@@ -810,12 +810,13 @@ func TestDeployAppliesConfigBeforeTheStatefulSet(t *testing.T) {
 	base := bases["configmap.yaml + StatefulSet"]
 	for name, fail := range map[string]string{
 		"the ConfigMap apply is refused":  "MOCK_FAIL=base.config.yaml",
+		"the ConfigMap apply is dropped":  "MOCK_DROP=base.config.yaml",
 		"the allow-list patch is refused": "MOCK_FAIL=patch configmap",
 		"the allow-list patch is dropped": "MOCK_DROP=patch configmap",
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newCluster(t, customConns, webKey)
-			err, out := c.deploy(base, "DEPLOY_ALLOWED_GITHUB_LOGINS=alice", fail)
+			err, out := c.deploy(base, "DEPLOY_BASE_URL=https://gofer.example.test", "DEPLOY_COOKIE_SECURE=true", "DEPLOY_ALLOWED_GITHUB_LOGINS=alice", fail)
 			calls := c.calls()
 			if !injected(calls, fail) {
 				t.Fatalf("the fake never saw %s:\n%s", fail, strings.Join(calls, "\n"))
@@ -828,6 +829,21 @@ func TestDeployAppliesConfigBeforeTheStatefulSet(t *testing.T) {
 			}
 		})
 	}
+	// Behind the gateway the render sets the routed AI_CONNECTIONS: a dropped apply
+	// leaves the provider's, and the StatefulSet is not applied either.
+	t.Run("the ConfigMap apply is dropped behind the gateway", func(t *testing.T) {
+		c, _ := install(t)
+		cfg := c.config()
+		cfg["AI_CONNECTIONS"] = customConns
+		c.writeJSON("configmap.json", cfg)
+		err, out := c.deploy(base, "MOCK_DROP=base.config.yaml")
+		if err == nil || !strings.HasPrefix(out, "apply-base:") || !strings.Contains(out, "AI_CONNECTIONS") {
+			t.Fatalf("deploy = %v, %s; want apply-base to name AI_CONNECTIONS unwritten", err, out)
+		}
+		if has(c.calls(), "base.rest.yaml") {
+			t.Fatal("applied the StatefulSet after a dropped config write")
+		}
+	})
 	// A rendered base without exactly one gofer-config ConfigMap applies nothing.
 	cm := string(shippedBases(t)["configmap.yaml"])
 	for name, b := range map[string]string{
@@ -901,7 +917,7 @@ func TestDeployRefusesBeforeApplying(t *testing.T) {
 			if err == nil || !strings.HasPrefix(out, "apply-base:") {
 				t.Fatalf("deploy = %v, %s; want the render to refuse", err, out)
 			}
-			if has(c.calls(), "base.rendered.yaml") {
+			if has(c.calls(), "apply -f") {
 				t.Fatal("applied after a refused render")
 			}
 		})
@@ -924,16 +940,15 @@ func TestDeployRefusesBeforeApplying(t *testing.T) {
 }
 
 // sync compares the endpoints themselves, not just the gateway URL, before gofer
-// restarts.
+// restarts. (apply-base already refuses a config its apply did not write; this is
+// sync's own check, run alone.)
 func TestSyncChecksTheEndpoints(t *testing.T) {
-	base := shippedBases(t)["configmap.yaml"]
 	c, _ := install(t)
 	cfg := c.config()
 	cfg["AI_CONNECTIONS"] = customConns // AI_GATEWAY_URL is still set
 	c.writeJSON("configmap.json", cfg)
-	err, out := c.deploy(base, "MOCK_DROP=base.config.yaml")
-	if err == nil || !strings.HasPrefix(out, "sync:") {
-		t.Fatalf("deploy = %v, %s; want sync to catch the endpoints still on the provider", err, out)
+	if err, out := c.run("sync"); err == nil || !strings.Contains(out, "does not route every connection") {
+		t.Fatalf("sync = %v, %s; want it to catch the endpoints still on the provider", err, out)
 	}
 }
 

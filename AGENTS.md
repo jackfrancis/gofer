@@ -2246,7 +2246,8 @@ Wired on the web-tier side; they define what a runtime must respect:
   `BASE_URL` and `TLS_HOST`) are set in that rendered base too, never patched after
   it: a new image starts a rollout at the apply, and its pod would otherwise run
   with the base's localhost URL and insecure cookie. `apply-base` applies gofer-config
-  alone, then patches `ALLOWED_GITHUB_LOGINS` into it (a patch, so it persists across
+  alone, reads back every key its render set (an apply that exits 0 is not proof of a
+  write), then patches `ALLOWED_GITHUB_LOGINS` into it (a patch, so it persists across
   deploys that omit it), and only then the rest of the base: a multi-object apply is
   not transactional, so a StatefulSet applied beside a refused ConfigMap would start
   the new image on the old configuration; a failed config write applies nothing after
