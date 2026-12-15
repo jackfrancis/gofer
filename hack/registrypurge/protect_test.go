@@ -6,7 +6,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -16,6 +18,8 @@ const (
 )
 
 var protectEnv = []string{"KUBE_NS=gofer", "PURGE_REPOS=gofer gofer-runtime"}
+
+var deploys atomic.Int64
 
 // cluster sets what the fake cluster runs: the StatefulSet and the snapshot CronJob
 // (web; snapshot empty means no CronJob) and the AgentApp.
@@ -32,12 +36,23 @@ func (w world) locked(t *testing.T) []string {
 	return lines(w.get(t, "registry-locks"))
 }
 
-// record is the ConfigMap's recorded locks, "<host> <image> <until>", and holder.
-func (w world) record(t *testing.T) (locks []string, holder string) {
+func (w world) isLocked(t *testing.T, hostImage string) bool {
+	t.Helper()
+	for _, l := range w.locked(t) {
+		if l == hostImage {
+			return true
+		}
+	}
+	return false
+}
+
+// record is the ConfigMap's recorded locks ("<host> <image>"), claims ("<host>
+// <image> <deploy> <until>") and holder.
+func (w world) record(t *testing.T) (locks, claims []string, holder string) {
 	t.Helper()
 	raw := w.get(t, "cm.json")
 	if raw == "" {
-		return nil, ""
+		return nil, nil, ""
 	}
 	var cm struct {
 		Data map[string]string `json:"data"`
@@ -45,7 +60,22 @@ func (w world) record(t *testing.T) (locks []string, holder string) {
 	if err := json.Unmarshal([]byte(raw), &cm); err != nil {
 		t.Fatal(err)
 	}
-	return lines(cm.Data["locks"]), cm.Data["holder"]
+	return lines(cm.Data["locks"]), lines(cm.Data["claims"]), cm.Data["holder"]
+}
+
+// consistent: every lock the record holds is set on the registry, and the record is
+// free.
+func (w world) consistent(t *testing.T) {
+	t.Helper()
+	locks, _, holder := w.record(t)
+	for _, l := range locks {
+		if !w.isLocked(t, l) {
+			t.Errorf("the record holds %q, which the registry does not", l)
+		}
+	}
+	if holder != "" {
+		t.Errorf("the record is still held: %q", holder)
+	}
 }
 
 func lines(s string) []string {
@@ -78,10 +108,15 @@ func (w world) protect(t *testing.T, env ...string) result {
 	return w.run(t, env, "make", "--no-print-directory", "SHELL=/bin/sh", "registry-protect", "KUBE_CONTEXT=review-fake")
 }
 
+// deployEnv is what make deploy gives the script for one deploy.
+func deployEnv(web, runtime string) []string {
+	return []string{"PROTECT_DEPLOY=1", fmt.Sprintf("PROTECT_DEPLOY_ID=d%d", deploys.Add(1)), "IMAGE=" + web, "RUNTIME_IMAGE=" + runtime}
+}
+
 // deploy does what make deploy does around its apply: lock, apply, sync.
 func (w world) deploy(t *testing.T, web, runtime string) {
 	t.Helper()
-	env := []string{"PROTECT_DEPLOY=1", "IMAGE=" + web, "RUNTIME_IMAGE=" + runtime}
+	env := deployEnv(web, runtime)
 	if r := w.script(t, "lock", env...); r.err != nil {
 		t.Fatalf("lock: %s", r.output)
 	}
@@ -107,11 +142,10 @@ func TestProtectLocksWhatRuns(t *testing.T) {
 		t.Fatal(r.output)
 	}
 	equal(t, "locked", w.locked(t), entries(host+" gofer:b6a58de", host+" gofer-runtime:33e2141"))
-	locks, holder := w.record(t)
-	equal(t, "recorded", locks, entries(host+" gofer:b6a58de 0", host+" gofer-runtime:33e2141 0"))
-	if holder != "" {
-		t.Errorf("the record is still held: %q", holder)
-	}
+	locks, claims, _ := w.record(t)
+	equal(t, "recorded", locks, entries(host+" gofer:b6a58de", host+" gofer-runtime:33e2141"))
+	equal(t, "claims", claims, nil)
+	w.consistent(t)
 }
 
 // A deploy releases only what it replaced; a lock set by hand, even on an image the
@@ -125,79 +159,144 @@ func TestDeployReleasesOnlyItsOwnLocks(t *testing.T) {
 	w.deploy(t, acr+"gofer:ccc3333", acr+"gofer-runtime:ccc3333")
 	equal(t, "locked after the handheld image was replaced", w.locked(t),
 		entries(host+" gofer:manual", host+" gofer-runtime:handheld", host+" gofer:ccc3333", host+" gofer-runtime:ccc3333"))
-	locks, _ := w.record(t)
-	equal(t, "recorded", locks, entries(host+" gofer:ccc3333 0", host+" gofer-runtime:ccc3333 0"))
+	locks, claims, _ := w.record(t)
+	equal(t, "recorded", locks, entries(host+" gofer:ccc3333", host+" gofer-runtime:ccc3333"))
+	equal(t, "claims after every deploy synced", claims, nil)
+	w.consistent(t)
 }
 
-// The review's interleaving: deploy A locks and applies, deploy B locks, applies and
-// syncs, then A's sync runs late. The cluster runs B, so B stays locked.
+// The first review's interleaving: deploys A and B lock, B applies, then both sync,
+// in either order. The cluster runs B, so B stays locked.
 func TestLateSyncKeepsTheNewerDeploy(t *testing.T) {
-	a := []string{"PROTECT_DEPLOY=1", "IMAGE=" + acr + "gofer:aaa1111", "RUNTIME_IMAGE=" + acr + "gofer-runtime:aaa1111"}
-	b := []string{"PROTECT_DEPLOY=1", "IMAGE=" + acr + "gofer:bbb2222", "RUNTIME_IMAGE=" + acr + "gofer-runtime:bbb2222"}
-	for _, order := range [][2][]string{{a, b}, {b, a}} {
+	for _, bFirst := range []bool{true, false} {
 		w := newWorld(t)
 		w.deploy(t, acr+"gofer:old0000", acr+"gofer-runtime:old0000")
+		a := deployEnv(acr+"gofer:aaa1111", acr+"gofer-runtime:aaa1111")
+		b := deployEnv(acr+"gofer:bbb2222", acr+"gofer-runtime:bbb2222")
 		for _, env := range [][]string{a, b} {
 			if r := w.script(t, "lock", env...); r.err != nil {
 				t.Fatal(r.output)
 			}
 		}
 		w.cluster(t, acr+"gofer:bbb2222", acr+"gofer:bbb2222", acr+"gofer-runtime:bbb2222")
+		order := [][]string{a, b}
+		if bFirst {
+			order = [][]string{b, a}
+		}
 		for _, env := range order {
 			if r := w.script(t, "sync", env...); r.err != nil {
 				t.Fatal(r.output)
 			}
 		}
 		equal(t, "locked", w.locked(t), entries(host+" gofer:bbb2222", host+" gofer-runtime:bbb2222"))
+		w.consistent(t)
 	}
 }
 
-// Another deploy's pending lock survives a sync until its grace ends.
-func TestPendingLocksSurviveUntilTheirGraceEnds(t *testing.T) {
+// Claims belong to deploys, not images (the second review's three cases).
+func TestClaimsBelongToDeploys(t *testing.T) {
+	// A deploy that reuses the running runtime tag keeps it claimed, though another
+	// deploy replaces what runs before the first one applies.
+	w := newWorld(t)
+	w.deploy(t, acr+"gofer:old0000", acr+"gofer-runtime:old0000")
+	d1 := deployEnv(acr+"gofer:aaa1111", acr+"gofer-runtime:old0000")
+	if r := w.script(t, "lock", d1...); r.err != nil {
+		t.Fatal(r.output)
+	}
+	w.deploy(t, acr+"gofer:bbb2222", acr+"gofer-runtime:bbb2222")
+	if !w.isLocked(t, host+" gofer-runtime:old0000") || !w.isLocked(t, host+" gofer:aaa1111") {
+		t.Errorf("a deploy in progress lost its images: %v", w.locked(t))
+	}
+	w.cluster(t, acr+"gofer:aaa1111", acr+"gofer:aaa1111", acr+"gofer-runtime:old0000")
+	if r := w.script(t, "sync", d1...); r.err != nil {
+		t.Fatal(r.output)
+	}
+	equal(t, "locked once the first deploy is done", w.locked(t), entries(host+" gofer:aaa1111", host+" gofer-runtime:old0000"))
+	w.consistent(t)
+
+	// Two deploys share a runtime tag: one's sync never ends the other's claim.
+	w = newWorld(t)
+	w.deploy(t, acr+"gofer:old0000", acr+"gofer-runtime:old0000")
+	d1 = deployEnv(acr+"gofer:aaa1111", acr+"gofer-runtime:shared1")
+	d2 := deployEnv(acr+"gofer:bbb2222", acr+"gofer-runtime:shared1")
+	for _, env := range [][]string{d1, d2} {
+		if r := w.script(t, "lock", env...); r.err != nil {
+			t.Fatal(r.output)
+		}
+	}
+	if r := w.script(t, "sync", d1...); r.err != nil { // d1 gave up: the cluster still runs old
+		t.Fatal(r.output)
+	}
+	if !w.isLocked(t, host+" gofer-runtime:shared1") || !w.isLocked(t, host+" gofer:bbb2222") {
+		t.Errorf("one deploy's sync ended the other's claim: %v", w.locked(t))
+	}
+	if w.isLocked(t, host+" gofer:aaa1111") {
+		t.Errorf("the deploy that gave up kept its image: %v", w.locked(t))
+	}
+
+	// make registry-protect settles no deploy's claims, whatever its environment
+	// holds.
+	w = newWorld(t)
+	w.deploy(t, acr+"gofer:old0000", acr+"gofer-runtime:old0000")
+	d1 = deployEnv(acr+"gofer:aaa1111", acr+"gofer-runtime:aaa1111")
+	if r := w.script(t, "lock", d1...); r.err != nil {
+		t.Fatal(r.output)
+	}
+	if r := w.protect(t, d1...); r.err != nil {
+		t.Fatal(r.output)
+	}
+	if !w.isLocked(t, host+" gofer:aaa1111") || !w.isLocked(t, host+" gofer-runtime:aaa1111") {
+		t.Errorf("registry-protect settled a deploy's claims from its environment: %v", w.locked(t))
+	}
+}
+
+// Another deploy's claim survives a sync until its grace ends.
+func TestClaimsSurviveUntilTheirGraceEnds(t *testing.T) {
 	w := newWorld(t)
 	w.deploy(t, acr+"gofer:aaa1111", acr+"gofer-runtime:aaa1111")
-	if r := w.script(t, "lock", "PROTECT_DEPLOY=1", "IMAGE="+acr+"gofer:bbb2222", "RUNTIME_IMAGE="+acr+"gofer-runtime:aaa1111"); r.err != nil {
+	if r := w.script(t, "lock", deployEnv(acr+"gofer:bbb2222", acr+"gofer-runtime:aaa1111")...); r.err != nil {
 		t.Fatal(r.output)
 	}
 	if r := w.protect(t); r.err != nil {
 		t.Fatal(r.output)
 	}
-	equal(t, "locked while B is pending", w.locked(t),
+	equal(t, "locked while B is in progress", w.locked(t),
 		entries(host+" gofer:aaa1111", host+" gofer-runtime:aaa1111", host+" gofer:bbb2222"))
-	locks, _ := w.record(t)
-	for _, l := range locks {
-		if strings.HasPrefix(l, host+" gofer-runtime:aaa1111 ") && !strings.HasSuffix(l, " 0") {
-			t.Errorf("a running image was turned into a pending one: %q", l)
-		}
-	}
-	// B's deploy died: its grace ends, and the next sync releases it.
-	w.expire(t, host+" gofer:bbb2222")
+	// B's deploy died: its grace ends, and the next sync releases its image.
+	w.expireClaims(t)
 	if r := w.protect(t); r.err != nil {
 		t.Fatal(r.output)
 	}
 	equal(t, "locked after B's grace", w.locked(t), entries(host+" gofer:aaa1111", host+" gofer-runtime:aaa1111"))
+	if _, claims, _ := w.record(t); len(claims) > 0 {
+		t.Errorf("ended claims are kept: %v", claims)
+	}
+	w.consistent(t)
 }
 
-// expire ends the grace of a recorded pending lock ("<host> <image>").
-func (w world) expire(t *testing.T, hostImage string) {
+// expireClaims ends the grace of every recorded claim.
+func (w world) expireClaims(t *testing.T) {
+	t.Helper()
+	w.editRecord(t, "claims", func(ls []string) []string {
+		var out []string
+		for _, l := range ls {
+			f := strings.Fields(l)
+			out = append(out, strings.Join(append(f[:3], "1"), " "))
+		}
+		return out
+	})
+}
+
+// editRecord rewrites one of the record's line lists, as if another run had.
+func (w world) editRecord(t *testing.T, key string, edit func([]string) []string) {
 	t.Helper()
 	var cm map[string]any
 	if err := json.Unmarshal([]byte(w.get(t, "cm.json")), &cm); err != nil {
 		t.Fatal(err)
 	}
 	data := cm["data"].(map[string]any)
-	var out []string
-	found := false
-	for _, l := range lines(data["locks"].(string)) {
-		if strings.HasPrefix(l, hostImage+" ") {
-			l, found = hostImage+" 1", true
-		}
-		out = append(out, l)
-	}
-	if !found {
-		t.Fatalf("%s is not recorded", hostImage)
-	}
-	data["locks"] = strings.Join(out, "\n")
+	s, _ := data[key].(string)
+	data[key] = strings.Join(edit(lines(s)), "\n")
 	b, err := json.Marshal(cm)
 	if err != nil {
 		t.Fatal(err)
@@ -205,13 +304,53 @@ func (w world) expire(t *testing.T, hostImage string) {
 	w.set(t, "cm.json", string(b))
 }
 
+// The second review's stale holder: run A's hold lapses during a slow registry call,
+// B takes over and protects what now runs, and A, resuming, changes nothing more.
+func TestReplacedHolderChangesNothingMore(t *testing.T) {
+	w := newWorld(t)
+	w.deploy(t, acr+"gofer:zzz9999", acr+"gofer-runtime:zzz9999")
+	w.deploy(t, acr+"gofer:xxx1111", acr+"gofer-runtime:xxx1111")
+	w.set(t, "registry-locks", w.get(t, "registry-locks")+host+" gofer:zzz9999\n"+host+" gofer-runtime:zzz9999\n")
+	w.editRecord(t, "locks", func(ls []string) []string {
+		return append(ls, host+" gofer:zzz9999", host+" gofer-runtime:zzz9999")
+	})
+	var a result
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a = w.script(t, "sync", "HOLD_TTL=1", "MOCK_SLOW=3")
+	}()
+	time.Sleep(500 * time.Millisecond)
+	// A rollback by hand while A works: the cluster now runs Z, which A read as
+	// replaced.
+	w.cluster(t, acr+"gofer:zzz9999", acr+"gofer:zzz9999", acr+"gofer-runtime:zzz9999")
+	if r := w.script(t, "sync", "PROTECT_WAIT=20"); r.err != nil {
+		t.Fatalf("B: %s", r.output)
+	}
+	<-done
+	if a.err == nil || !strings.Contains(a.output, "took over") && !strings.Contains(a.output, "taken over") {
+		t.Errorf("A went on after it was replaced: %v %s", a.err, a.output)
+	}
+	if !w.isLocked(t, host+" gofer:zzz9999") || !w.isLocked(t, host+" gofer-runtime:zzz9999") {
+		t.Errorf("a running image was released: %v", w.locked(t))
+	}
+	w.consistent(t)
+}
+
 // Two syncs at once, interleaved by a slow registry: the record serializes them, so
 // what runs ends locked and the replaced images released.
 func TestParallelSyncsKeepWhatRuns(t *testing.T) {
 	for round := 0; round < 3; round++ {
 		w := newWorld(t)
-		w.deploy(t, acr+"gofer:aaa1111", acr+"gofer-runtime:aaa1111")
-		b := []string{"PROTECT_DEPLOY=1", "IMAGE=" + acr + "gofer:bbb2222", "RUNTIME_IMAGE=" + acr + "gofer-runtime:bbb2222"}
+		a := deployEnv(acr+"gofer:aaa1111", acr+"gofer-runtime:aaa1111")
+		if r := w.script(t, "lock", a...); r.err != nil {
+			t.Fatal(r.output)
+		}
+		w.cluster(t, acr+"gofer:aaa1111", acr+"gofer:aaa1111", acr+"gofer-runtime:aaa1111")
+		if r := w.script(t, "sync", a...); r.err != nil {
+			t.Fatal(r.output)
+		}
+		b := deployEnv(acr+"gofer:bbb2222", acr+"gofer-runtime:bbb2222")
 		if r := w.script(t, "lock", b...); r.err != nil {
 			t.Fatal(r.output)
 		}
@@ -220,7 +359,7 @@ func TestParallelSyncsKeepWhatRuns(t *testing.T) {
 		results := make([]result, 3)
 		for i, env := range [][]string{
 			append([]string{"MOCK_SLOW=0.05"}, b...),
-			{"MOCK_SLOW=0.05", "PROTECT_DEPLOY=1", "IMAGE=" + acr + "gofer:aaa1111", "RUNTIME_IMAGE=" + acr + "gofer-runtime:aaa1111"},
+			append([]string{"MOCK_SLOW=0.05"}, a...),
 			{"MOCK_SLOW=0.05"},
 		} {
 			wg.Add(1)
@@ -236,10 +375,31 @@ func TestParallelSyncsKeepWhatRuns(t *testing.T) {
 			}
 		}
 		equal(t, fmt.Sprintf("round %d: locked", round), w.locked(t), entries(host+" gofer:bbb2222", host+" gofer-runtime:bbb2222"))
-		if _, holder := w.record(t); holder != "" {
-			t.Errorf("round %d: the record is still held: %q", round, holder)
-		}
+		w.consistent(t)
 	}
+}
+
+// A lock set just before another is refused is recorded, so a retry knows it as its
+// own and a later deploy releases it (the second review's partial failure).
+func TestPartialFailureRecordsWhatWasLocked(t *testing.T) {
+	w := newWorld(t)
+	w.cluster(t, acr+"gofer:xxx1111", "", acr+"gofer-runtime:xxx1111")
+	// The runtime image is locked first (images go in sorted order), the web one refused.
+	r := w.protect(t, "MOCK_FAIL_IMAGE=gofer:xxx1111")
+	if r.err == nil {
+		t.Fatalf("passed: %s", r.output)
+	}
+	locks, _, _ := w.record(t)
+	equal(t, "recorded after the refusal", locks, entries(host+" gofer-runtime:xxx1111"))
+	if r = w.protect(t); r.err != nil {
+		t.Fatal(r.output)
+	}
+	if strings.Contains(r.output, "someone else") {
+		t.Errorf("the retry took its own lock for someone else's: %s", r.output)
+	}
+	w.deploy(t, acr+"gofer:yyy2222", acr+"gofer-runtime:yyy2222")
+	equal(t, "locked", w.locked(t), entries(host+" gofer:yyy2222", host+" gofer-runtime:yyy2222"))
+	w.consistent(t)
 }
 
 // A run waits for the record's holder, and gives up without changing anything; a
@@ -248,7 +408,7 @@ func TestHeldRecordIsWaitedFor(t *testing.T) {
 	w := newWorld(t)
 	w.cluster(t, acr+"gofer:bbb2222", "", acr+"gofer-runtime:bbb2222")
 	w.set(t, "cm.json", `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"gofer-image-locks","resourceVersion":"7"},`+
-		`"data":{"holder":"other-1 99999999999","locks":"`+host+` gofer:aaa1111 0"}}`)
+		`"data":{"holder":"other-1 99999999999","locks":"`+host+` gofer:aaa1111","claims":""}}`)
 	w.set(t, "registry-locks", host+" gofer:aaa1111\n")
 	r := w.protect(t, "PROTECT_WAIT=1")
 	if r.err == nil || !strings.Contains(r.output, "holds gofer-image-locks") {
@@ -257,7 +417,7 @@ func TestHeldRecordIsWaitedFor(t *testing.T) {
 	if r.has("acr repository update") {
 		t.Errorf("changed the registry: %v", r.calls)
 	}
-	if _, holder := w.record(t); holder != "other-1 99999999999" {
+	if _, _, holder := w.record(t); holder != "other-1 99999999999" {
 		t.Errorf("the other holder was replaced: %q", holder)
 	}
 
@@ -266,6 +426,7 @@ func TestHeldRecordIsWaitedFor(t *testing.T) {
 		t.Fatal(r.output)
 	}
 	equal(t, "locked", w.locked(t), entries(host+" gofer:bbb2222", host+" gofer-runtime:bbb2222"))
+	w.consistent(t)
 }
 
 // A deploy into other repositories (a staging copy) never releases what gofer's
@@ -290,10 +451,10 @@ func TestOtherRepositoriesReleaseNothingElse(t *testing.T) {
 func TestAzureAddresses(t *testing.T) {
 	w := newWorld(t)
 	w.deploy(t, "abcde-h4sh.azurecr.io/gofer:1", "ABCDE-H4SH.AZURECR.IO:443/gofer-runtime:1")
-	if !strings.Contains(strings.Join(w.locked(t), "|"), "abcde-h4sh.azurecr.io gofer-runtime:1") {
+	if !w.isLocked(t, "abcde-h4sh.azurecr.io gofer-runtime:1") {
 		t.Errorf("locked: %v", w.locked(t))
 	}
-	r := w.script(t, "lock", "IMAGE=abcde-h4sh.azurecr.io/gofer:2")
+	r := w.script(t, "lock", deployEnv("abcde-h4sh.azurecr.io/gofer:2", "abcde-h4sh.azurecr.io/gofer-runtime:1")...)
 	if !r.has("--name abcde --suffix h4sh --image gofer:2") {
 		t.Errorf("az was not given the hashed address: %v", r.calls)
 	}
@@ -313,7 +474,7 @@ func TestAzureAddresses(t *testing.T) {
 		"a.b.azurecr.io/gofer:1",
 	} {
 		w := newWorld(t)
-		r := w.script(t, "lock", "PROTECT_DEPLOY=1", "IMAGE="+ref, "RUNTIME_IMAGE="+acr+"gofer-runtime:1")
+		r := w.script(t, "lock", deployEnv(ref, acr+"gofer-runtime:1")...)
 		if r.err == nil || !strings.Contains(r.output, "unsupported Azure registry address") {
 			t.Errorf("%s: want a refusal: %v %s", ref, r.err, r.output)
 		}
@@ -367,35 +528,38 @@ func TestNothingReleasedOnFailure(t *testing.T) {
 				t.Errorf("released something: %v", r.calls)
 			}
 			for _, l := range before {
-				if !strings.Contains(strings.Join(w.locked(t), "|"), l) {
+				if !w.isLocked(t, l) {
 					t.Errorf("%s is no longer locked", l)
 				}
 			}
-			if _, holder := w.record(t); holder != "" {
-				t.Errorf("the record is still held: %q", holder)
-			}
+			w.consistent(t)
 		})
 	}
 }
 
 // lock, as make deploy runs it before applying anything: a refused lock stops the
-// deploy; images on any other registry call nothing at all.
+// deploy; images on any other registry call nothing at all; it is make deploy's only.
 func TestLockBeforeDeploy(t *testing.T) {
 	w := newWorld(t)
-	r := w.script(t, "lock", "PROTECT_DEPLOY=1", "MOCK_FAIL=lock", "IMAGE="+acr+"gofer:abc1234", "RUNTIME_IMAGE="+acr+"gofer-runtime:abc1234")
+	r := w.script(t, "lock", append([]string{"MOCK_FAIL=lock"}, deployEnv(acr+"gofer:abc1234", acr+"gofer-runtime:abc1234")...)...)
 	if r.err == nil || !strings.Contains(r.output, "could not lock") {
 		t.Errorf("a refused lock must stop the deploy: %v %s", r.err, r.output)
 	}
 	for _, mode := range []string{"lock", "sync"} {
-		r = newWorld(t).script(t, mode, "PROTECT_DEPLOY=1", "IMAGE=localhost/gofer:dev", "RUNTIME_IMAGE=ghcr.io/you/gofer-runtime:v1")
+		r = newWorld(t).script(t, mode, deployEnv("localhost/gofer:dev", "ghcr.io/you/gofer-runtime:v1")...)
 		if r.err != nil || len(r.calls) > 0 {
 			t.Errorf("%s: want no calls for other registries: %v %v %s", mode, r.err, r.calls, r.output)
 		}
 	}
+	r = newWorld(t).script(t, "lock", "IMAGE="+acr+"gofer:1", "RUNTIME_IMAGE="+acr+"gofer-runtime:1")
+	if r.err == nil || len(r.calls) > 0 {
+		t.Errorf("lock without a deploy: %v %v", r.err, r.calls)
+	}
 }
 
 // make deploy locks the new images before it applies anything and releases the old
-// ones only after it applied everything; REGISTRY_PROTECT=false does neither.
+// ones only after it applied everything, both under one deploy ID;
+// REGISTRY_PROTECT=false does neither.
 func TestDeployLocksFirstAndReleasesLast(t *testing.T) {
 	images := []string{"IMAGE=" + acr + "gofer:abc1234", "RUNTIME_IMAGE=" + acr + "gofer-runtime:abc1234"}
 	r := runTool(t, nil, "make", append([]string{"-n", "--no-print-directory", "KUBE_CONTEXT=review-fake", "deploy-apply"}, images...)...)
@@ -422,7 +586,18 @@ func TestDeployLocksFirstAndReleasesLast(t *testing.T) {
 	if syncAt < cronjob {
 		t.Errorf("the old images are released before the deploy is done: %s", r.output)
 	}
-	if !strings.Contains(ls[syncAt], "PROTECT_DEPLOY=1") || !strings.Contains(ls[syncAt], `IMAGE="`+acr+`gofer:abc1234"`) {
+	id := func(l string) string {
+		i := strings.Index(l, `PROTECT_DEPLOY_ID="`)
+		if i < 0 {
+			return ""
+		}
+		rest := l[i+len(`PROTECT_DEPLOY_ID="`):]
+		return rest[:strings.Index(rest, `"`)]
+	}
+	if id(ls[lock]) == "" || id(ls[lock]) != id(ls[syncAt]) {
+		t.Errorf("lock and sync name different deploys: %q %q", id(ls[lock]), id(ls[syncAt]))
+	}
+	if !strings.Contains(ls[syncAt], `IMAGE="`+acr+`gofer:abc1234"`) {
 		t.Errorf("the sync does not name the deploy's images: %s", ls[syncAt])
 	}
 

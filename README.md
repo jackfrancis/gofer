@@ -581,9 +581,16 @@ How the locks are kept (`hack/registrypurge/protect.sh`):
 - **One run at a time.** A run holds the record (its `holder` field) while it reads
   the cluster and changes locks, so two deploys, or a deploy and
   `make registry-protect`, never act on a stale view of each other; the second waits
-  up to two minutes, then stops with nothing changed. A holder that died is replaced
-  after ten minutes. A deploy's own locks are recorded as pending until it finishes,
-  for up to an hour, so another run never releases them in between.
+  up to two minutes, then stops with nothing changed. Before every change to the
+  registry a run checks that it still holds the record and extends its hold, and
+  records each lock as soon as it is set. A holder that died is replaced once its
+  hold (ten minutes) has passed, and a run that finds it was replaced stops before
+  changing anything more.
+- **Claims.** Before it applies anything, a deploy claims the images it deploys, under
+  an ID of its own, for up to an hour. A lock is released only when the cluster no
+  longer runs the image and no deploy's claim on it is still open, so a deploy that
+  reuses the running tag, or two that share one, keep it until each is done. A
+  deploy's sync ends its own claims only; `make registry-protect` ends none.
 - **Azure addresses.** `<name>.azurecr.io` and the hashed form
   `<name>-<hash>.azurecr.io`, with `:443` or no port, are one registry each; any
   other Azure address stops the run rather than going unprotected. A tag reference

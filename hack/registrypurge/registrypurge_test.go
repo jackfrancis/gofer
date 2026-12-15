@@ -15,7 +15,8 @@ import (
 // adds gofer-purge. Image locks are state, kept in $MOCK_DIR/registry-locks as
 // "<host> <image>" lines, so several runs share one registry. MOCK_FAIL names one
 // call that fails (create, update, timer, registry, list: throttled; lock, unlock,
-// show). MOCK_SLOW sleeps before each image call, to interleave parallel runs.
+// show); MOCK_FAIL_IMAGE one image whose lock is refused. MOCK_SLOW sleeps before
+// each image call, to interleave parallel runs.
 const fakeAz = `#!/bin/sh
 printf 'az %s\n' "$*" >> "$MOCK_DIR/calls"
 # host: --name, with --suffix after a dash, as az builds the login server.
@@ -51,6 +52,7 @@ case "$*" in
 	if grep -qxF "$(host "$@") $(image "$@")" "$locks"; then echo false; else echo true; fi ;;
 "acr repository update "*"--delete-enabled false"*)
 	[ "$MOCK_FAIL" != lock ] || { echo "ERROR: (DENIED) not allowed" >&2; exit 1; }
+	[ "$(image "$@")" != "$MOCK_FAIL_IMAGE" ] || { echo "ERROR: (DENIED) not allowed" >&2; exit 1; }
 	grep -qxF "$(host "$@") $(image "$@")" "$locks" || echo "$(host "$@") $(image "$@")" >> "$locks" ;;
 "acr repository update "*"--delete-enabled true"*)
 	[ "$MOCK_FAIL" != unlock ] || { echo "ERROR: (DENIED) not allowed" >&2; exit 1; }

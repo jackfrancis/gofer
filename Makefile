@@ -554,7 +554,7 @@ deploy-apply:
 	@# script decides what is on Azure: any other registry, kind's included, calls
 	@# nothing, and an Azure address it cannot read stops the deploy here.
 	@# REGISTRY_PROTECT=false skips it.
-	@$(if $(PROTECT_ON),IMAGE="$(IMAGE)" RUNTIME_IMAGE="$(RUNTIME_IMAGE)" $(PROTECT_SH) lock $(KUBECTL),:)
+	@$(if $(PROTECT_ON),$(PROTECT_DEPLOY_SH) lock $(KUBECTL),:)
 	@$(APPLY_NAMESPACE)
 	@# The web tier was a Deployment before it had a volume. Remove a leftover one so it
 	@# does not keep serving, in memory, beside the StatefulSet behind the same Service.
@@ -599,7 +599,7 @@ deploy-apply:
 	@# Release the images this deploy replaced: the purge may delete them now. The
 	@# deploy is done either way; a failure here leaves them locked (kept), never the
 	@# new ones unlocked.
-	@$(if $(PROTECT_ON),PROTECT_DEPLOY=1 IMAGE="$(IMAGE)" RUNTIME_IMAGE="$(RUNTIME_IMAGE)" $(PROTECT_SH) sync $(KUBECTL) || \
+	@$(if $(PROTECT_ON),$(PROTECT_DEPLOY_SH) sync $(KUBECTL) || \
 		echo "WARNING: the images this deploy replaced are still locked$(COMMA) so the registry purge keeps them. Run 'make registry-protect' (README$(COMMA) \"Old images\") to release them.",:)
 
 # The public Service, rendered with its annotations and source ranges, then applied.
@@ -909,6 +909,11 @@ PURGE_TIMER := t1
 REGISTRY_PROTECT ?= true
 PROTECT_ON = $(filter-out false,$(REGISTRY_PROTECT))
 PROTECT_SH = KUBE_NS="$(KUBE_NS)" PURGE_REPOS="$(PURGE_REPOS)" ACR_SUBSCRIPTION="$(ACR_SUBSCRIPTION)" bash hack/registrypurge/protect.sh
+# One deploy's lock and sync share an ID, made once per make run, which names its
+# claims on the images it deploys. registry-protect names no deploy, whatever the
+# environment holds.
+PROTECT_ID = $(eval PROTECT_ID := $(shell date -u +%Y%m%d%H%M%S)-$(shell od -An -N4 -tx4 /dev/urandom | tr -d ' \n'))$(PROTECT_ID)
+PROTECT_DEPLOY_SH = PROTECT_DEPLOY=1 PROTECT_DEPLOY_ID="$(PROTECT_ID)" IMAGE="$(IMAGE)" RUNTIME_IMAGE="$(RUNTIME_IMAGE)" $(PROTECT_SH)
 
 # Every value is checked here, in make, before any of it reaches a shell: each is
 # made only of the characters listed (SELECTOR_STRIP removes them; anything left is
@@ -1003,7 +1008,7 @@ registry-purge-down: registry-check
 # when it cannot read what the cluster runs or lock it.
 registry-protect: deploy-target
 	@command -v az >/dev/null 2>&1 || { echo "ERROR: the Azure CLI (az) is required."; exit 1; }
-	@$(PROTECT_SH) sync $(KUBECTL)
+	@PROTECT_DEPLOY= PROTECT_DEPLOY_ID= IMAGE= RUNTIME_IMAGE= $(PROTECT_SH) sync $(KUBECTL)
 
 # ---- optional model gateway (docs/adr/0008-model-gateway.md) -------------------
 # By default gofer brokers the chat-model token to each run (AI_TOKEN in

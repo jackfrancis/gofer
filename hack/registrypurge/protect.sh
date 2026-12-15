@@ -3,24 +3,28 @@
 #
 # The purge task deletes every tag of PURGE_REPOS that is not locked, so a lock is
 # what keeps an image. This script sets those locks, and releases only the ones it
-# set: it records each in the ConfigMap gofer-image-locks in KUBE_NS, so a lock
-# someone else set (by hand, or another cluster's) is never released here.
+# set: it records each in the ConfigMap gofer-image-locks in KUBE_NS the moment it is
+# set, so a lock someone else set (by hand, or another cluster's) is never released
+# here.
 #
-#   protect.sh lock <kubectl...>  before a deploy applies anything: lock IMAGE and
-#                                 RUNTIME_IMAGE, recorded as pending for PENDING_TTL
-#                                 seconds, so no other run releases them meanwhile.
-#                                 Any failure stops the deploy.
+#   protect.sh lock <kubectl...>  make deploy, before it applies anything: lock IMAGE
+#                                 and RUNTIME_IMAGE and claim them for this deploy
+#                                 (PROTECT_DEPLOY_ID) for PENDING_TTL seconds, so no
+#                                 other run releases them meanwhile. Any failure
+#                                 stops the deploy.
 #   protect.sh sync <kubectl...>  lock every image the cluster runs (the StatefulSet,
 #                                 the snapshot CronJob and the AgentApp) and release
-#                                 every recorded lock it no longer runs, except other
-#                                 deploys' pending ones. After a deploy, IMAGE and
-#                                 RUNTIME_IMAGE name that deploy's own pending locks,
-#                                 which it settles now.
+#                                 every recorded lock on an image it no longer runs
+#                                 and no deploy still claims. After make deploy
+#                                 (PROTECT_DEPLOY_ID set) it first drops that
+#                                 deploy's own claims; otherwise it drops none.
 #
 # Every run holds the record (its holder field) while it reads the cluster and acts,
 # so two deploys, or a deploy and make registry-protect, never act on a stale view of
-# each other: a run that cannot take it within PROTECT_WAIT seconds stops. A holder
-# that died is replaced once its HOLD_TTL has passed.
+# each other: a run that cannot take it within PROTECT_WAIT seconds stops. Before each
+# change to the registry, a run checks it still holds the record and extends its hold
+# by HOLD_TTL; a holder that died is replaced once its hold has passed, and a run that
+# finds itself replaced stops before changing anything more.
 #
 # Only images on an Azure Container Registry are locked (<name>.azurecr.io, or its
 # hashed form <name>-<hash>.azurecr.io, with :443 or no port); any other registry,
@@ -29,9 +33,10 @@
 # unlocked tag would be deleted, and its image with it); a digest reference locks the
 # manifest.
 #
-# Environment: KUBE_NS; PURGE_REPOS; ACR_SUBSCRIPTION (optional); IMAGE and
-# RUNTIME_IMAGE; PROTECT_DEPLOY (set by make deploy: with no Azure image to deploy,
-# do nothing); PROTECT_WAIT, HOLD_TTL, PENDING_TTL (seconds).
+# Environment: KUBE_NS; PURGE_REPOS; ACR_SUBSCRIPTION (optional); for make deploy,
+# PROTECT_DEPLOY (set: with no Azure image to deploy, do nothing), PROTECT_DEPLOY_ID
+# (one deploy's lock and sync), IMAGE and RUNTIME_IMAGE (read only then);
+# PROTECT_WAIT, HOLD_TTL, PENDING_TTL (seconds).
 set -euo pipefail
 
 mode=${1:-}
@@ -110,13 +115,25 @@ managed() {
 	return 1
 }
 
+# This deploy, when make deploy runs the script; nothing of a deploy otherwise.
+own_images= deploy_id=
+if [ -n "${PROTECT_DEPLOY:-}" ]; then
+	own_images=$(images_of "${IMAGE:-}" "${RUNTIME_IMAGE:-}")
+	# A deploy from another registry (kind's included) has nothing here to lock.
+	[ -n "$own_images" ] || exit 0
+	deploy_id=${PROTECT_DEPLOY_ID:-}
+	[[ $deploy_id =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$ ]] || die "PROTECT_DEPLOY_ID must name this deploy."
+elif [ "$mode" = lock ]; then
+	die "lock is make deploy's: set PROTECT_DEPLOY, PROTECT_DEPLOY_ID, IMAGE and RUNTIME_IMAGE."
+fi
+
 # ---- the record: ConfigMap gofer-image-locks ----
-# data.holder: "<id> <until>" while a run works, else empty. data.locks: one line per
-# lock this script set, "<host> <image> <until>": until is 0 for an image the cluster
-# runs, and the end of the grace for a deploy's pending one.
+# data.holder: "<id> <until>" while a run works, else empty.
+# data.locks:  "<host> <image>", one per lock this script set and has not released.
+# data.claims: "<host> <image> <deploy> <until>", a deploy's claim on an image it is
+#              deploying, kept until that deploy's sync or the end of its grace.
 
 now() { date +%s; }
-
 holder_of() { jq -r '.data.holder // ""' <<<"$1"; }
 
 # Takes the record, creating it if it is missing; waits while another run holds it.
@@ -140,7 +157,7 @@ take() {
 			if jq -n --arg ns "$KUBE_NS" --arg h "$me $(( $(now) + hold_ttl ))" \
 				'{apiVersion: "v1", kind: "ConfigMap",
 				  metadata: {name: "gofer-image-locks", namespace: $ns, labels: {app: "gofer"}},
-				  data: {holder: $h, locks: ""}}' |
+				  data: {holder: $h, locks: "", claims: ""}}' |
 				"${kubectl[@]}" -n "$KUBE_NS" create -f - -o name >/dev/null 2>"$errf"; then
 				held=1
 				return 0
@@ -153,23 +170,34 @@ take() {
 	done
 }
 
-# The record as stored, read while holding it.
+# The record as stored; fails unless this run still holds it.
 held_json() {
 	local json
-	json=$("${kubectl[@]}" -n "$KUBE_NS" get configmap "$cm" -o json) || die "could not read $cm in $KUBE_NS."
-	[ "$(holder_of "$json" | cut -d' ' -f1)" = "$me" ] || die "lost hold of $cm in $KUBE_NS; nothing more was changed."
+	json=$("${kubectl[@]}" -n "$KUBE_NS" get configmap "$cm" -o json) || die "could not read $cm in $KUBE_NS; nothing more was changed."
+	[ "$(holder_of "$json" | cut -d' ' -f1)" = "$me" ] ||
+		die "another run took over $cm in $KUBE_NS; this one changed nothing more."
 	printf '%s\n' "$json"
 }
 
-read_locks() { held_json | jq -r '.data.locks // ""' | awk 'NF == 3'; }
-
-# write_locks <lines>: stores the recorded locks, still holding the record.
-write_locks() {
-	held_json | jq --arg l "$1" '.data.locks = $l' |
-		"${kubectl[@]}" -n "$KUBE_NS" replace -f - -o name >/dev/null || die "could not update $cm in $KUBE_NS."
+load() {
+	local json
+	json=$(held_json)
+	locks=$(jq -r '.data.locks // ""' <<<"$json" | awk 'NF == 2')
+	claims=$(jq -r '.data.claims // ""' <<<"$json" | awk 'NF == 4')
 }
 
-release() {
+# store: writes locks and claims and extends the hold, in one resourceVersion-checked
+# replace; fails, changing nothing, unless this run still holds the record. Called
+# before every change to the registry, so a run that was replaced never makes one,
+# and right after each, so the record never misses a lock that was set.
+store() {
+	held_json | jq --arg l "$locks" --arg c "$claims" --arg h "$me $(( $(now) + hold_ttl ))" \
+		'.data.locks = $l | .data.claims = $c | .data.holder = $h' |
+		"${kubectl[@]}" -n "$KUBE_NS" replace -f - -o name >/dev/null ||
+		die "could not update $cm in $KUBE_NS (another run may have taken over); this one changed nothing more."
+}
+
+release_hold() {
 	rm -f "$errf"
 	[ -n "$held" ] || return 0
 	local json
@@ -177,57 +205,54 @@ release() {
 	[ "$(holder_of "$json" | cut -d' ' -f1)" = "$me" ] || return 0
 	jq '.data.holder = ""' <<<"$json" | "${kubectl[@]}" -n "$KUBE_NS" replace -f - -o name >/dev/null 2>&1 || true
 }
-trap release EXIT
+trap release_hold EXIT
 
-# recorded <locks> <host> <image>: that lock's until, or nothing.
-recorded() { printf '%s\n' "$1" | awk -v h="$2" -v i="$3" '$1 == h && $2 == i {print $3; exit}'; }
-# without <locks> <host> <image>: the locks but that one.
-without() { printf '%s\n' "$1" | awk -v h="$2" -v i="$3" 'NF == 3 && !($1 == h && $2 == i)'; }
+owned() { printf '%s\n' "$locks" | grep -qxF "$1 $2"; }
+claimed() { # claimed <host> <image> <time>: a claim on it that has not ended
+	printf '%s\n' "$claims" | awk -v h="$1" -v i="$2" -v t="$3" '$1 == h && $2 == i && $4 >= t {f = 1} END {exit !f}'
+}
 
-# own <locks> <host> <image> <until>: locks the image and prints the locks with it
-# recorded, unless someone else had locked it already: then it stays theirs.
-own() {
-	local locks=$1 h=$2 i=$3 until=$4 prev state
-	prev=$(recorded "$locks" "$h" "$i")
-	if [ -z "$prev" ]; then
+# protect <host> <image>: locks the image and records the lock as this script's,
+# unless someone else had locked it: then it stays theirs, and is never released
+# here. Returns 1 for theirs.
+protect() {
+	local h=$1 i=$2 state
+	if ! owned "$h" "$i"; then
+		store
 		state=$(az_image "$h" "$i" show --query changeableAttributes.deleteEnabled -o tsv) ||
 			die "could not read $h/$i; it is not protected."
 		state=$(printf '%s' "$state" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
 		if [ "$state" = false ]; then
 			note "kept $h/$i (locked by someone else; left as theirs)"
-			printf '%s\n' "$locks"
-			return 0
+			return 1
 		fi
 	fi
+	store
 	az_image "$h" "$i" update --delete-enabled false -o none ||
 		die "could not lock $h/$i; the registry purge could delete it."
+	owned "$h" "$i" || locks=$(printf '%s\n%s\n' "$locks" "$h $i" | awk 'NF == 2')
+	store
 	note "locked $h/$i"
-	# An image the cluster runs (0) is never turned back into a pending one.
-	if [ "$prev" = 0 ]; then until=0; fi
-	{ without "$locks" "$h" "$i"; echo "$h $i $until"; } | awk 'NF == 3'
 }
 
-own_images=$(images_of "${IMAGE:-}" "${RUNTIME_IMAGE:-}")
-# A deploy from another registry (kind's included) has nothing here to lock or settle.
-if [ -n "${PROTECT_DEPLOY:-}" ] && [ -z "$own_images" ]; then exit 0; fi
+take
+load
 
 if [ "$mode" = lock ]; then
-	[ -n "$own_images" ] || exit 0
-	take
-	locks=$(read_locks)
 	until=$(( $(now) + pending_ttl ))
 	while read -r h i; do
-		locks=$(own "$locks" "$h" "$i" "$until")
-		write_locks "$locks"
+		# Claim first: a claim alone never keeps a lock that is not this script's.
+		claims=$(printf '%s\n%s\n' "$(printf '%s\n' "$claims" | awk -v h="$h" -v i="$i" -v d="$deploy_id" 'NF == 4 && !($1 == h && $2 == i && $3 == d)')" \
+			"$h $i $deploy_id $until" | awk 'NF == 4')
+		protect "$h" "$i" || true
 	done <<<"$own_images"
+	store
 	exit 0
 fi
 
-# sync. Hold the record before reading the cluster, so the view acted on is never
-# older than another run's.
-take
-# What the cluster runs. A failed read is never "nothing": releasing everything would
-# let the purge delete the running images.
+# sync. The record is held, so the view of the cluster read now is never older than
+# another run's. A failed read is never "nothing": releasing everything would let the
+# purge delete the running images.
 web=$("${kubectl[@]}" -n "$KUBE_NS" get statefulset gofer \
 	-o jsonpath='{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{range .spec.template.spec.initContainers[*]}{.image}{"\n"}{end}') ||
 	die "could not read the gofer StatefulSet in $KUBE_NS; nothing was released."
@@ -241,30 +266,34 @@ runtime=$("${kubectl[@]}" -n "$KUBE_NS" get agentapp gofer -o jsonpath='{.spec.i
 # shellcheck disable=SC2086 # one reference per word
 running=$(images_of $web $snapshot $runtime | sort -u)
 
-locks=$(read_locks)
-# Lock what runs first, and record it, before anything is released.
+# Lock what runs first, each recorded as it is set, before anything is released.
 if [ -n "$running" ]; then
 	while read -r h i; do
 		managed "$i" || note "WARNING: the cluster runs $h/$i, outside PURGE_REPOS ($PURGE_REPOS): the purge does not manage it."
-		locks=$(own "$locks" "$h" "$i" 0)
+		protect "$h" "$i" || true
 	done <<<"$running"
-	write_locks "$locks"
 else
 	note "no image the cluster runs is on an Azure registry; nothing to lock."
 fi
 
-# Release each lock this script set that nothing needs any more: not running, and not
-# another deploy's pending lock still in its grace (this deploy's own are settled).
+# This deploy is done: its claims go. Every other deploy's stay until they end.
 t=$(now)
-while read -r h i until; do
-	[ -n "$h" ] || continue
+claims=$(printf '%s\n' "$claims" | awk -v d="$deploy_id" -v t="$t" 'NF == 4 && $3 != d && $4 >= t')
+store
+
+# Release each lock this script set on an image nothing runs or claims.
+for h_i in $(printf '%s\n' "$locks" | tr ' ' '|'); do
+	h=${h_i%%|*} i=${h_i#*|}
 	if printf '%s\n' "$running" | grep -qxF "$h $i"; then continue; fi
-	if [ "$until" != 0 ] && [ "$until" -ge "$t" ] && ! printf '%s\n' "$own_images" | grep -qxF "$h $i"; then
-		note "kept $h/$i (pending: a deploy in progress locked it)"
+	if claimed "$h" "$i" "$t"; then
+		note "kept $h/$i (claimed by a deploy in progress)"
 		continue
 	fi
-	az_image "$h" "$i" update --delete-enabled true -o none || die "could not release $h/$i; it stays locked (kept)."
+	# Recorded as released first: if the release then fails, the lock stays (kept)
+	# and the record forgets it, which never lets the purge delete a running image.
+	locks=$(printf '%s\n' "$locks" | awk -v h="$h" -v i="$i" 'NF == 2 && !($1 == h && $2 == i)')
+	store
+	az_image "$h" "$i" update --delete-enabled true -o none ||
+		die "could not release $h/$i; it stays locked (kept), and is no longer recorded: unlock it by hand once nothing runs it."
 	note "released $h/$i"
-	locks=$(without "$locks" "$h" "$i")
-	write_locks "$locks"
-done <<<"$locks"
+done
