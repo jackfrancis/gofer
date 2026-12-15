@@ -818,6 +818,7 @@ func TestDeployAppliesConfigBeforeTheStatefulSet(t *testing.T) {
 		"the ConfigMap apply is refused":     {"MOCK_FAIL=base.config.yaml", "could not apply ConfigMap gofer/gofer-config"},
 		"the ConfigMap apply is dropped":     {"MOCK_DROP=base.config.yaml", "does not hold what was just applied (BASE_URL, COOKIE_SECURE"},
 		"the rendered config cannot be read": {"MOCK_FAIL=create --dry-run", "could not read the rendered gofer-config"},
+		"the read-back is empty":             {"MOCK_DROP=get configmap", "could not read ConfigMap gofer/gofer-config back"},
 		"the allow-list patch is refused":    {"MOCK_FAIL=patch configmap", "could not update ConfigMap gofer/gofer-config (ALLOWED_GITHUB_LOGINS)"},
 		"the allow-list patch is dropped":    {"MOCK_DROP=patch configmap", "does not hold what was just written (ALLOWED_GITHUB_LOGINS)"},
 	} {

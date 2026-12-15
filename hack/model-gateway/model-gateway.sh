@@ -628,8 +628,11 @@ do_apply_base() {
     # A successful exit is not a write: every rendered key must read back as rendered.
     local live bad
     live=$(config_get)
-    bad=$(jq -r --slurpfile w "$tmp/base.config.json" '.data as $l | $w[0].data | to_entries |
-        map(select($l[.key] != .value) | .key) | join(", ")' <<<"$live")
+    # -e: an empty or unreadable read produces no result, which is a failure, never
+    # an empty list of mismatches.
+    bad=$(jq -er --slurpfile w "$tmp/base.config.json" '.data as $l | $w[0].data | to_entries |
+        map(select($l[.key] != .value) | .key) | join(", ")' <<<"$live") ||
+        fail "could not read ConfigMap $ns/gofer-config back after applying it; nothing else in the base was applied."
     [[ -z $bad ]] ||
         fail "ConfigMap $ns/gofer-config does not hold what was just applied ($bad); nothing else in the base was applied."
     if [[ -n ${DEPLOY_ALLOWED_GITHUB_LOGINS:-} ]]; then
