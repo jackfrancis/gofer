@@ -26,6 +26,18 @@
 # by HOLD_TTL; a holder that died is replaced once its hold has passed, and a run that
 # finds itself replaced stops before changing anything more.
 #
+# Renewing cannot recall a registry call already sent, so a release is recorded as
+# in flight before it is made, with a deadline: the call is stopped after
+# RELEASE_TIMEOUT seconds, and the deadline is RELEASE_MARGIN seconds past that. No
+# run takes the record over while a release's deadline is ahead, however its holder's
+# hold stands, so a late release can never land after another run locked the image
+# again. A release left in flight (its run died, or its call was stopped) is the
+# script's lock again for the next run: locked again if the image runs or is claimed,
+# released again otherwise.
+#
+# A lock is recorded before it is set, and the record undone if the registry refuses
+# it, so no lock this script set is ever missing from the record.
+#
 # Only images on an Azure Container Registry are locked (<name>.azurecr.io, or its
 # hashed form <name>-<hash>.azurecr.io, with :443 or no port); any other registry,
 # kind's localhost included, is left alone, and an Azure address in another form
@@ -36,7 +48,7 @@
 # Environment: KUBE_NS; PURGE_REPOS; ACR_SUBSCRIPTION (optional); for make deploy,
 # PROTECT_DEPLOY (set: with no Azure image to deploy, do nothing), PROTECT_DEPLOY_ID
 # (one deploy's lock and sync), IMAGE and RUNTIME_IMAGE (read only then);
-# PROTECT_WAIT, HOLD_TTL, PENDING_TTL (seconds).
+# PROTECT_WAIT, HOLD_TTL, PENDING_TTL, RELEASE_TIMEOUT, RELEASE_MARGIN (seconds).
 set -euo pipefail
 
 mode=${1:-}
@@ -53,8 +65,9 @@ for r in ${PURGE_REPOS:-}; do
 	[[ $r =~ ^[a-z0-9_]+([-/][a-z0-9_]+)*$ ]] || die "PURGE_REPOS must be repository names."
 done
 wait_secs=${PROTECT_WAIT:-120} hold_ttl=${HOLD_TTL:-600} pending_ttl=${PENDING_TTL:-3600}
-for n in "$wait_secs" "$hold_ttl" "$pending_ttl"; do
-	[[ $n =~ ^[0-9]+$ ]] || die "PROTECT_WAIT, HOLD_TTL and PENDING_TTL are seconds."
+release_timeout=${RELEASE_TIMEOUT:-120} release_margin=${RELEASE_MARGIN:-60}
+for n in "$wait_secs" "$hold_ttl" "$pending_ttl" "$release_timeout" "$release_margin"; do
+	[[ $n =~ ^[0-9]+$ ]] || die "PROTECT_WAIT, HOLD_TTL, PENDING_TTL, RELEASE_TIMEOUT and RELEASE_MARGIN are seconds."
 done
 
 kubectl=("$@")
@@ -96,15 +109,46 @@ images_of() {
 	done
 }
 
-# az_image <host> <image> <args...>: az acr repository <args> for one image. A
-# hashed address is <name>-<hash>, which az takes as the name and its suffix.
-az_image() {
+# az_target <host> <image>: the arguments that name one image to az. A hashed
+# address is <name>-<hash>, which az takes as the name and its suffix. Every part
+# was checked by parse, so the words split safely.
+az_target() {
 	local h=$1 i=$2 n s=
-	shift 2
 	n=${h%%.*}
 	case "$n" in *-*) s=${n#*-} n=${n%%-*} ;; esac
-	az acr repository "$@" --name "$n" ${s:+--suffix "$s"} --image "$i" \
-		${ACR_SUBSCRIPTION:+--subscription "$ACR_SUBSCRIPTION"}
+	echo "--name $n${s:+ --suffix $s} --image $i${ACR_SUBSCRIPTION:+ --subscription $ACR_SUBSCRIPTION}"
+}
+
+# az_image <host> <image> <args...>: az acr repository <args> for one image.
+az_image() {
+	local h=$1 i=$2
+	shift 2
+	# shellcheck disable=SC2046 # az_target's words
+	az acr repository "$@" $(az_target "$h" "$i")
+}
+
+# with_timeout <seconds> <command...>: runs it, stopping it after that long; 124
+# when stopped, else its own status.
+with_timeout() {
+	local secs=$1 pid watch rc=0
+	shift
+	"$@" &
+	pid=$!
+	# The watchdog holds no output open and takes its sleep with it when stopped, so
+	# nothing outlives this call.
+	(
+		sleep "$secs" &
+		nap=$!
+		trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+		wait "$nap"
+		kill -TERM "$pid" 2>/dev/null && echo stopped >"$errf.timeout"
+	) </dev/null >/dev/null 2>&1 &
+	watch=$!
+	wait "$pid" || rc=$?
+	kill -TERM "$watch" 2>/dev/null || true
+	wait "$watch" 2>/dev/null || true
+	if [ -f "$errf.timeout" ]; then rm -f "$errf.timeout"; return 124; fi
+	return "$rc"
 }
 
 managed() {
@@ -132,19 +176,25 @@ fi
 # data.locks:  "<host> <image>", one per lock this script set and has not released.
 # data.claims: "<host> <image> <deploy> <until>", a deploy's claim on an image it is
 #              deploying, kept until that deploy's sync or the end of its grace.
+# data.releasing: "<host> <image> <deadline>", a release in flight: its call may
+#              still land until the deadline, so no run takes the record over first.
 
 now() { date +%s; }
 holder_of() { jq -r '.data.holder // ""' <<<"$1"; }
 
 # Takes the record, creating it if it is missing; waits while another run holds it.
 take() {
-	local deadline json holder= until
+	local deadline json holder= until inflight
 	deadline=$(( $(now) + wait_secs ))
 	while :; do
 		if json=$("${kubectl[@]}" -n "$KUBE_NS" get configmap "$cm" -o json 2>"$errf"); then
 			holder=$(holder_of "$json")
 			until=${holder##* }
-			if [ -z "$holder" ] || { [[ $until =~ ^[0-9]+$ ]] && [ "$until" -lt "$(now)" ]; }; then
+			# The latest deadline of a release in flight: until then, its call may land.
+			inflight=$(jq -r '.data.releasing // ""' <<<"$json" | awk 'NF == 3 && $3 > m {m = $3} END {print m + 0}')
+			if [ "$inflight" -ge "$(now)" ]; then
+				holder="${holder:-none}; a release in flight until $inflight"
+			elif [ -z "$holder" ] || { [[ $until =~ ^[0-9]+$ ]] && [ "$until" -lt "$(now)" ]; }; then
 				if jq --arg h "$me $(( $(now) + hold_ttl ))" '.data.holder = $h' <<<"$json" |
 					"${kubectl[@]}" -n "$KUBE_NS" replace -f - -o name >/dev/null 2>"$errf"; then
 					held=1
@@ -157,7 +207,7 @@ take() {
 			if jq -n --arg ns "$KUBE_NS" --arg h "$me $(( $(now) + hold_ttl ))" \
 				'{apiVersion: "v1", kind: "ConfigMap",
 				  metadata: {name: "gofer-image-locks", namespace: $ns, labels: {app: "gofer"}},
-				  data: {holder: $h, locks: "", claims: ""}}' |
+				  data: {holder: $h, locks: "", claims: "", releasing: ""}}' |
 				"${kubectl[@]}" -n "$KUBE_NS" create -f - -o name >/dev/null 2>"$errf"; then
 				held=1
 				return 0
@@ -180,10 +230,19 @@ held_json() {
 }
 
 load() {
-	local json
+	local json left
 	json=$(held_json)
 	locks=$(jq -r '.data.locks // ""' <<<"$json" | awk 'NF == 2')
 	claims=$(jq -r '.data.claims // ""' <<<"$json" | awk 'NF == 4')
+	releasing=
+	# Taken only once every release in flight passed its deadline: what is left was
+	# never confirmed, so it is this script's lock again, decided afresh below.
+	left=$(jq -r '.data.releasing // ""' <<<"$json" | awk 'NF == 3 {print $1, $2}')
+	if [ -n "$left" ]; then
+		note "a release was not confirmed; deciding again: $(printf '%s ' $left)"
+		locks=$(printf '%s\n%s\n' "$locks" "$left" | awk 'NF == 2 && !seen[$0]++')
+		store
+	fi
 }
 
 # store: writes locks and claims and extends the hold, in one resourceVersion-checked
@@ -191,8 +250,8 @@ load() {
 # before every change to the registry, so a run that was replaced never makes one,
 # and right after each, so the record never misses a lock that was set.
 store() {
-	held_json | jq --arg l "$locks" --arg c "$claims" --arg h "$me $(( $(now) + hold_ttl ))" \
-		'.data.locks = $l | .data.claims = $c | .data.holder = $h' |
+	held_json | jq --arg l "$locks" --arg c "$claims" --arg r "$releasing" --arg h "$me $(( $(now) + hold_ttl ))" \
+		'.data.locks = $l | .data.claims = $c | .data.releasing = $r | .data.holder = $h' |
 		"${kubectl[@]}" -n "$KUBE_NS" replace -f - -o name >/dev/null ||
 		die "could not update $cm in $KUBE_NS (another run may have taken over); this one changed nothing more."
 }
@@ -227,11 +286,17 @@ protect() {
 			return 1
 		fi
 	fi
+	# Recorded first, so a lock set is never missing from the record.
+	local was_owned=1
+	owned "$h" "$i" || { was_owned=; locks=$(printf '%s\n%s\n' "$locks" "$h $i" | awk 'NF == 2'); }
 	store
-	az_image "$h" "$i" update --delete-enabled false -o none ||
+	if ! az_image "$h" "$i" update --delete-enabled false -o none; then
+		if [ -z "$was_owned" ]; then
+			locks=$(printf '%s\n' "$locks" | awk -v h="$h" -v i="$i" 'NF == 2 && !($1 == h && $2 == i)')
+			store
+		fi
 		die "could not lock $h/$i; the registry purge could delete it."
-	owned "$h" "$i" || locks=$(printf '%s\n%s\n' "$locks" "$h $i" | awk 'NF == 2')
-	store
+	fi
 	note "locked $h/$i"
 }
 
@@ -289,11 +354,27 @@ for h_i in $(printf '%s\n' "$locks" | tr ' ' '|'); do
 		note "kept $h/$i (claimed by a deploy in progress)"
 		continue
 	fi
-	# Recorded as released first: if the release then fails, the lock stays (kept)
-	# and the record forgets it, which never lets the purge delete a running image.
+	# Recorded in flight first, with a deadline no run takes the record over before.
 	locks=$(printf '%s\n' "$locks" | awk -v h="$h" -v i="$i" 'NF == 2 && !($1 == h && $2 == i)')
+	releasing="$h $i $(( $(now) + release_timeout + release_margin ))"
 	store
-	az_image "$h" "$i" update --delete-enabled true -o none ||
-		die "could not release $h/$i; it stays locked (kept), and is no longer recorded: unlock it by hand once nothing runs it."
+	rc=0
+	# az itself runs in the background, so stopping it stops the call.
+	# shellcheck disable=SC2046 # az_target's words
+	with_timeout "$release_timeout" az acr repository update --delete-enabled true -o none $(az_target "$h" "$i") || rc=$?
+	if [ "$rc" = 124 ]; then
+		# The call may still land: left in flight, so no run acts on the image before
+		# its deadline, and the next run decides it afresh.
+		die "releasing $h/$i took over ${release_timeout}s and was stopped; it is left in flight, and the next sync (make registry-protect) decides it again."
+	fi
+	if [ "$rc" != 0 ]; then
+		# Refused: the call is over, and the image is still locked, so it is a lock again.
+		locks=$(printf '%s\n%s\n' "$locks" "$h $i" | awk 'NF == 2')
+		releasing=
+		store
+		die "could not release $h/$i; it stays locked (kept), and make registry-protect tries again."
+	fi
+	releasing=
+	store
 	note "released $h/$i"
 done

@@ -597,10 +597,11 @@ deploy-apply:
 	@if $(KUBECTL) -n $(KUBE_NS) get cronjob gofer-snapshot >/dev/null 2>&1; then \
 		$(KUBECTL) -n $(KUBE_NS) set image cronjob/gofer-snapshot snapshot=$(IMAGE) >/dev/null; fi
 	@# Release the images this deploy replaced: the purge may delete them now. The
-	@# deploy is done either way; a failure here leaves them locked (kept), never the
-	@# new ones unlocked.
+	@# deploy is done either way. A failure here leaves the replaced images locked
+	@# (kept) and still recorded, never the new ones unlocked, so registry-protect
+	@# finishes the job.
 	@$(if $(PROTECT_ON),$(PROTECT_DEPLOY_SH) sync $(KUBECTL) || \
-		echo "WARNING: the images this deploy replaced are still locked$(COMMA) so the registry purge keeps them. Run 'make registry-protect' (README$(COMMA) \"Old images\") to release them.",:)
+		echo "WARNING: releasing the replaced images did not finish (the error above says why); they stay locked$(COMMA) so the registry purge keeps them. 'make registry-protect' finishes it (README$(COMMA) \"Old images\").",:)
 
 # The public Service, rendered with its annotations and source ranges, then applied.
 # Re-applying with a different PUBLIC_SERVICE_ANNOTATIONS replaces the set.

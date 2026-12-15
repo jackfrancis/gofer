@@ -29,7 +29,8 @@ image() { printf '%s\n' "$*" | sed -n 's/.*--image \([^ ]*\).*/\1/p'; }
 locks="$MOCK_DIR/registry-locks"
 touch "$locks"
 case "$*" in
-"acr repository "*) [ -z "$MOCK_SLOW" ] || sleep "$MOCK_SLOW" ;;
+# The sleep holds no output, so a call stopped mid-sleep leaves nothing open.
+"acr repository "*) [ -z "$MOCK_SLOW" ] || sleep "$MOCK_SLOW" </dev/null >/dev/null 2>&1 ;;
 esac
 case "$*" in
 "acr show "*)
@@ -65,7 +66,7 @@ exit 0
 // fakeKubectl records every call. It answers what protect.sh reads of the cluster:
 // the images of the StatefulSet, the snapshot CronJob (none when empty) and the
 // AgentApp, from $MOCK_DIR/web, snapshot and runtime (a test changes them between
-// runs, as a deploy would). MOCK_KFAIL names a read that fails. It keeps the
+// runs, as a deploy would). MOCK_KFAIL names a call that fails. It keeps the
 // ConfigMap gofer-image-locks in $MOCK_DIR/cm.json as the API server would: create
 // refuses an existing one, and replace one whose resourceVersion is not the stored
 // one (a mkdir lock keeps parallel calls atomic). The purge targets need no cluster,
@@ -101,6 +102,8 @@ case "$*" in
 	echo configmap/gofer-image-locks ;;
 *" replace -f -"*)
 	[ "$MOCK_KFAIL" != replace ] || fail
+	# replace-once-locked: fail every write once the registry holds a lock.
+	[ "$MOCK_KFAIL" != replace-once-locked ] || [ ! -s "$MOCK_DIR/registry-locks" ] || fail
 	atomic
 	in=$(cat)
 	want=$(jq -r '.metadata.resourceVersion' "$cm")

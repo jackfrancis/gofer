@@ -606,3 +606,71 @@ func TestDeployLocksFirstAndReleasesLast(t *testing.T) {
 		t.Errorf("want no locking: %v %s", r.err, r.output)
 	}
 }
+
+// A release whose call runs past RELEASE_TIMEOUT is stopped and left in flight: no
+// run takes the record over before its deadline, and the next run decides the image
+// again, locking it if it runs (a rollback) and releasing it otherwise.
+func TestStoppedReleaseIsDecidedAgain(t *testing.T) {
+	for _, rollback := range []bool{true, false} {
+		w := newWorld(t)
+		w.deploy(t, acr+"gofer:aaa1111", acr+"gofer-runtime:aaa1111")
+		b := deployEnv(acr+"gofer:bbb2222", acr+"gofer-runtime:aaa1111")
+		if r := w.script(t, "lock", b...); r.err != nil {
+			t.Fatal(r.output)
+		}
+		w.cluster(t, acr+"gofer:bbb2222", acr+"gofer:bbb2222", acr+"gofer-runtime:aaa1111")
+		r := w.script(t, "sync", append(b, "RELEASE_TIMEOUT=1", "RELEASE_MARGIN=3", "MOCK_SLOW=5")...)
+		if r.err == nil || !strings.Contains(r.output, "left in flight") {
+			t.Fatalf("want the release stopped: %v %s", r.err, r.output)
+		}
+		if !w.isLocked(t, host+" gofer:aaa1111") {
+			t.Fatalf("the stopped release landed: %v", w.locked(t))
+		}
+		if rollback {
+			w.cluster(t, acr+"gofer:aaa1111", acr+"gofer:aaa1111", acr+"gofer-runtime:aaa1111")
+		}
+		start := time.Now()
+		r = w.protect(t, "PROTECT_WAIT=20")
+		if r.err != nil {
+			t.Fatal(r.output)
+		}
+		if time.Since(start) < 2*time.Second {
+			t.Errorf("the next run did not wait for the release's deadline: %s", r.output)
+		}
+		if got := w.isLocked(t, host+" gofer:aaa1111"); got != rollback {
+			t.Errorf("rollback %v: gofer:aaa1111 locked %v; %s", rollback, got, r.output)
+		}
+		w.consistent(t)
+		if _, _, holder := w.record(t); holder != "" {
+			t.Errorf("held: %q", holder)
+		}
+	}
+}
+
+// A lock is recorded before it is set, so a record write that fails right after the
+// registry locked an image leaves it recorded as this script's (the third review's
+// P2): the retry knows it, and a later deploy releases it.
+func TestFailedWriteAfterALockKeepsItRecorded(t *testing.T) {
+	w := newWorld(t)
+	w.cluster(t, acr+"gofer:xxx1111", "", acr+"gofer-runtime:xxx1111")
+	r := w.protect(t, "MOCK_KFAIL=replace-once-locked", "HOLD_TTL=1")
+	if r.err == nil {
+		t.Fatalf("passed: %s", r.output)
+	}
+	locks, _, _ := w.record(t)
+	for _, l := range w.locked(t) {
+		if !strings.Contains(strings.Join(locks, "|"), l) {
+			t.Errorf("%s is locked but not recorded: %v", l, locks)
+		}
+	}
+	time.Sleep(1100 * time.Millisecond) // the failed run's hold passes
+	if r = w.protect(t, "PROTECT_WAIT=10"); r.err != nil {
+		t.Fatal(r.output)
+	}
+	if strings.Contains(r.output, "someone else") {
+		t.Errorf("the retry took its own lock for someone else's: %s", r.output)
+	}
+	w.deploy(t, acr+"gofer:yyy2222", acr+"gofer-runtime:yyy2222")
+	equal(t, "locked", w.locked(t), entries(host+" gofer:yyy2222", host+" gofer-runtime:yyy2222"))
+	w.consistent(t)
+}
