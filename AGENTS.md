@@ -628,7 +628,9 @@ Wired on the web-tier side; they define what a runtime must respect:
   anyone's comment that only instructs CI (`github.ciCommand`: every non-blank line
   is `/test …`, `/retest`, `/release-note-none`, `/triage accepted` or `/label …`, in
   any case); such a comment is no engagement with a review request either, though
-  the user's still proves participation (`Activity.Commented`). A review request still
+  the user's still proves participation (`Activity.Commented`). A command an older
+  runtime stored as the last word hands its push evidence (`Head`, `Answered`) to the
+  word beneath it, unless that word was edited since (`github.commandPrior`). A review request still
   awaiting the user outranks any later word: their personal request with no comment
   or review by them since, or a team request attributed to them. A team request is
   the user's only on evidence: THIS refresh's `review-requested:@me` search returned

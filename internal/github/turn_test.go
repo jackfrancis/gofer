@@ -391,3 +391,45 @@ func TestItemActivityAnsweredLastWord(t *testing.T) {
 		t.Fatalf("a pending request dropped the last word: awaiting me %v, last word %+v", a.AwaitingMeSince, a.LastWord)
 	}
 }
+
+// A runtime from before CI commands were skipped stored the user's /retest as the last
+// word. Its push evidence belongs to the question beneath it: a push since the command
+// answers the question, and one already recorded stands; with no push it still waits
+// at the command's head. A question edited after the command is new, anchored afresh.
+func TestItemActivityStoredCommandKeepsPushEvidence(t *testing.T) {
+	const q = `{"event":"commented","id":1,"actor":{"login":"me"},"body":"@owner can you add the test?","created_at":"2026-01-03T00:00:00Z"}`
+	const retest = `{"event":"commented","id":2,"actor":{"login":"me"},"body":"/retest","created_at":"2026-01-04T00:00:00Z"}`
+	stored := func(answered bool) ActivityOptions {
+		p := worklist.NewLastWord("comment:2", time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC), false, nil, "/retest")
+		p.Head, p.Answered = "aaaaaaa", answered
+		return ActivityOptions{Author: "owner", PullRequest: true, Prior: p}
+	}
+	head := func(sha string) map[string]string {
+		return map[string]string{"/repos/o/r/pulls/1": `{"head":{"sha":"` + sha + `"}}`}
+	}
+	timeline := "[" + q + "," + retest + "]"
+
+	a := activityRoutes(t, timeline, head("bbbbbbb"), stored(false))
+	if !a.AwaitingOthersSince.IsZero() || a.LastWord == nil || a.LastWord.ID != "comment:1" || !a.LastWord.Answered || a.LastWord.Head != "aaaaaaa" {
+		t.Fatalf("a push since the stored command should answer the question: waiting %v, %+v", a.AwaitingOthersSince, a.LastWord)
+	}
+	// The next read keys on the question itself and keeps it answered.
+	if a := activityRoutes(t, timeline, nil, ActivityOptions{Author: "owner", PullRequest: true, Prior: a.LastWord}); !a.AwaitingOthersSince.IsZero() || !a.LastWord.Answered {
+		t.Fatalf("the answered question came back: %+v", a.LastWord)
+	}
+
+	if a := activityRoutes(t, timeline, nil, stored(true)); !a.AwaitingOthersSince.IsZero() || a.LastWord == nil || !a.LastWord.Answered {
+		t.Fatalf("an answer recorded on the stored command was lost: waiting %v, %+v", a.AwaitingOthersSince, a.LastWord)
+	}
+
+	a = activityRoutes(t, timeline, head("aaaaaaa"), stored(false))
+	if a.AwaitingOthersSince.IsZero() || a.LastWord == nil || a.LastWord.Answered || a.LastWord.Head != "aaaaaaa" {
+		t.Fatalf("with no push the question should still wait at the command's head: waiting %v, %+v", a.AwaitingOthersSince, a.LastWord)
+	}
+
+	edited := `{"event":"commented","id":1,"actor":{"login":"me"},"body":"@owner and a release note?","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-05T00:00:00Z"}`
+	a = activityRoutes(t, "["+edited+","+retest+"]", head("bbbbbbb"), stored(true))
+	if a.AwaitingOthersSince.IsZero() || a.LastWord == nil || a.LastWord.Answered || a.LastWord.Head != "bbbbbbb" {
+		t.Fatalf("a question edited after the command should wait, anchored to the head now: waiting %v, %+v", a.AwaitingOthersSince, a.LastWord)
+	}
+}

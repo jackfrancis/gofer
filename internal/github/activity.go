@@ -219,6 +219,9 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	// commented records that login commented at all, a CI command included: it
 	// proves participation even where it is no word in the conversation.
 	var commented bool
+	// myCommands are login's CI command comments, which a runtime from before
+	// ciCommand may have stored as the last word (see commandPrior).
+	var myCommands []timelineEvent
 	answered := func(at time.Time) {
 		if !isAuthor && at.After(answeredAt) {
 			answeredAt = at
@@ -239,6 +242,9 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 			if ciCommand(e.Body) {
 				// An instruction to CI is no word in the conversation: it neither
 				// takes the last word nor answers a review request.
+				if l == login {
+					myCommands = append(myCommands, e)
+				}
 				break
 			}
 			if !isBot(eventUser(e)) && e.CreatedAt.After(lastActivityAt) {
@@ -404,7 +410,8 @@ func (c *Client) ItemActivityFor(ctx context.Context, token, repo string, number
 	// What the stored last word recorded stands only for the same version of it: an
 	// edit is a new question, anchored afresh.
 	var prior *worklist.LastWord
-	if p := opts.Prior; p != nil && lastWord != nil && p.Key() == lastWord.Key() {
+	if p := opts.Prior; p != nil && lastWord != nil &&
+		(p.Key() == lastWord.Key() || commandPrior(p, myCommands, lastActivityAt, login, bots)) {
 		prior = p
 	}
 	if !othersSince.IsZero() && opts.PullRequest && !isAuthor {
@@ -511,6 +518,28 @@ func (c *Client) reviewCommentText(ctx context.Context, token, repo string, numb
 		}
 	}
 	return "" // more pages than read: the review cannot be read whole
+}
+
+// commandPrior reports whether prior, the stored last word, is one of login's CI
+// command comments (commands) that a runtime from before ciCommand recorded as the
+// last word, made after the current version of the word now found to be the last
+// (made at). That word was the last word beneath the command all along, so the push
+// evidence recorded with the command stands for it: the head first seen with the
+// command, and whether a push since answered it. Otherwise the word would be anchored
+// afresh to the current head, and a push that answered it would be forgotten. A word
+// edited since the command was made is a new question, anchored afresh.
+func commandPrior(prior *worklist.LastWord, commands []timelineEvent, at time.Time, login string, bots map[string]bool) bool {
+	key := prior.Key()
+	for _, e := range commands {
+		cmdAt := e.CreatedAt // as the earlier runtime dated it: from its last edit
+		if e.UpdatedAt.After(cmdAt) {
+			cmdAt = e.UpdatedAt
+		}
+		if newLastWord(e, cmdAt, login, bots).Key() == key {
+			return at.Before(e.CreatedAt)
+		}
+	}
+	return false
 }
 
 // ciCommand reports whether a comment's body only instructs CI or the repository's
