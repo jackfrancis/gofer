@@ -92,6 +92,8 @@ func TestCIStatusErrors(t *testing.T) {
 
 // Summary counts passing and pending jobs and names every failing one, failing jobs
 // in the order the checks are sorted; a status read with part missing says so.
+// Tide's pending status is no job in progress: a merge gate can stay pending after
+// CI has finished.
 func TestCIStatusSummary(t *testing.T) {
 	srv := ciServer(t, http.StatusOK)
 	st, err := NewClient(srv.Client(), srv.URL).CIStatusForPR(context.Background(), "tok", "o/r", 42)
@@ -105,7 +107,7 @@ func TestCIStatusSummary(t *testing.T) {
 	if other := (CIStatus{SHA: "def456", Head: "abc123", Base: "main"}).Summary(); other.Base != "" {
 		t.Errorf("checks on another commit than the head kept the base %q", other.Base)
 	}
-	if sum.SHA != "abc123" || sum.Passed != 2 || sum.Pending != 2 || sum.Partial ||
+	if sum.SHA != "abc123" || sum.Passed != 2 || sum.Pending != 1 || sum.Partial ||
 		strings.Join(sum.Failed, ",") != "build,pull-o-r-e2e" || sum.FailedOmitted != 0 {
 		t.Errorf("summary = %+v", sum)
 	}
@@ -121,7 +123,7 @@ func TestCIStatusSummary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum := st.Summary(); !sum.Partial || sum.Passed != 1 || sum.Pending != 1 || strings.Join(sum.Failed, ",") != "pull-o-r-e2e" {
+	if sum := st.Summary(); !sum.Partial || sum.Passed != 1 || sum.Pending != 0 || strings.Join(sum.Failed, ",") != "pull-o-r-e2e" {
 		t.Errorf("partial summary = %+v", sum)
 	}
 }
@@ -289,5 +291,21 @@ func TestCIStatusUnresolvedRefHasNoSHA(t *testing.T) {
 	}
 	if st.SHA != "abc123" {
 		t.Errorf("PR lookup SHA = %q, want its head commit", st.SHA)
+	}
+}
+
+// Only a commit status named tide is left out of the running count: a check run
+// of that name, or a status merely containing it, is a job like any other, and
+// tide's failure is still reported.
+func TestCIStatusSummaryTide(t *testing.T) {
+	st := CIStatus{Checks: []CICheck{
+		{Name: "tide", Kind: "status", State: "pending"},
+		{Name: "tide", Kind: "check", State: "in_progress"},
+		{Name: "pull-tide-unit", Kind: "status", State: "pending"},
+		{Name: "tide", Kind: "status", State: "error"},
+	}}
+	sum := st.Summary()
+	if sum.Pending != 2 || strings.Join(sum.Failed, ",") != "tide" {
+		t.Errorf("summary = %+v, want 2 pending and tide failed", sum)
 	}
 }
