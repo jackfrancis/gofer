@@ -38,10 +38,9 @@
 # Only a confirmed outcome settles a call: success, or the image confirmed gone (a
 # tag or manifest the registry says does not exist, which completes a release). Any
 # other failure, a lost reply included, may have been applied, so it fails closed: a
-# release stays in flight until its deadline, and a lock stays recorded as this
-# script's. A release left in flight is the script's lock again for the next run
-# after its deadline: locked again (with a warning to check it) if the image runs or
-# is claimed, released again otherwise.
+# release stays in flight until its deadline. After that, a lock at the same name
+# may be a new lock somebody else set. Treat ownership as uncertain, just as for
+# a lost acquisition reply. Reacquire only if needed and confirmed unlocked.
 #
 # A lock is this script's only once a call that set it succeeded. Before the call the
 # attempt is recorded as an acquisition (data.acquiring); a confirmed lock moves it
@@ -204,8 +203,8 @@ fi
 # ---- the record: ConfigMap gofer-image-locks ----
 # data.holder: "<id> <until>" while a run works, else empty.
 # data.locks:  "<host> <image>", one per lock this script set and has not released.
-# data.acquiring: "<host> <image>", a lock this script tried to set without a
-#              confirmed answer: possibly set, never released here (above).
+# data.acquiring: "<host> <image>", ownership unknown after an unconfirmed
+#              acquisition or release; never released here (above).
 # data.claims: "<host> <image> <deploy> <until>", a deploy's claim on an image it is
 #              deploying, kept until that deploy's sync or the end of its grace.
 # data.releasing: "<host> <image> <deadline>", a release in flight: its call may
@@ -268,12 +267,12 @@ load() {
 	claims=$(jq -r '.data.claims // ""' <<<"$json" | awk 'NF == 4')
 	acquiring=$(jq -r '.data.acquiring // ""' <<<"$json" | awk 'NF == 2')
 	releasing= unconfirmed=
-	# Taken only once every release in flight passed its deadline: what is left was
-	# never confirmed, so it is this script's lock again, decided afresh below.
+	# An expired deadline settles timing, not ownership. A release that succeeded
+	# followed by a manual lock looks just like a release that never happened.
 	left=$(jq -r '.data.releasing // ""' <<<"$json" | awk 'NF == 3 {print $1, $2}')
 	if [ -n "$left" ]; then
-		note "WARNING: a release was never confirmed, so it is decided again: $(printf '%s ' $left)"
-		locks=$(printf '%s\n%s\n' "$locks" "$left" | awk 'NF == 2 && !seen[$0]++')
+		note "WARNING: a release was never confirmed; checking the image without assuming ownership: $(printf '%s ' $left)"
+		acquiring=$(printf '%s\n%s\n' "$acquiring" "$left" | awk 'NF == 2 && !seen[$0]++')
 		unconfirmed=$left
 		store
 	fi
@@ -436,9 +435,8 @@ for h_i in $(printf '%s\n' "$locks" | tr ' ' '|'); do
 	if [ "$rc" = 0 ]; then note "released $h/$i"; else note "released $h/$i (it no longer exists)"; fi
 done
 
-# Acquisitions never confirmed: never released here, since the lock there may be
-# anyone's. Each is dropped once the image is confirmed unlocked (nothing of gofer's
-# is set) or gone; otherwise it is named, with what to do.
+# Never release a lock of uncertain ownership. Drop the record when the image is
+# confirmed unlocked or gone; otherwise name it, with what to do.
 for h_i in $(printf '%s\n' "$acquiring" | tr ' ' '|'); do
 	h=${h_i%%|*} i=${h_i#*|}
 	store
@@ -448,8 +446,8 @@ for h_i in $(printf '%s\n' "$acquiring" | tr ' ' '|'); do
 	if { [ "$rc" != 0 ] && gone; } || { [ "$rc" = 0 ] && [ "$state" = true ]; }; then
 		acquiring=$(printf '%s\n' "$acquiring" | awk -v h="$h" -v i="$i" 'NF == 2 && !($1 == h && $2 == i)')
 		store
-		note "dropped the unconfirmed lock attempt on $h/$i (the image is $([ "$rc" = 0 ] && echo unlocked || echo gone))"
+		note "cleared the uncertain lock record for $h/$i (the image is $([ "$rc" = 0 ] && echo unlocked || echo gone))"
 		continue
 	fi
-	note "WARNING: $h/$i is locked (or could not be read), and gofer's attempt to lock it was never confirmed, so gofer will never release it. If gofer set it and nothing needs the image, unlock it by hand (az acr repository update --image $i --delete-enabled true, with the registry); the next run then forgets the attempt."
+	note "WARNING: $h/$i is locked (or could not be read), and ownership is uncertain, so gofer will not release it. If gofer set it and nothing needs the image, unlock it by hand (az acr repository update --image $i --delete-enabled true, with the registry); the next run then forgets the attempt."
 done

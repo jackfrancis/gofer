@@ -597,9 +597,10 @@ How the locks are kept (`hack/registrypurge/protect.sh`):
   release is then done). Any other failure, a lost reply included, may have been
   applied, so a release stays in flight until its deadline (the next deploy or
   `make registry-protect` waits for it, or stops if its wait runs out), and a lock
-  stays recorded. Once the deadline has passed, the next run decides the image
-  again: it locks it if the cluster runs it or a deploy claims it, warning you to
-  check the lock held, and releases it otherwise.
+  stays recorded. After the deadline, any lock still present may be a new one
+  someone set after the release succeeded. The next sync treats it as unconfirmed
+  rather than repeating the release. If the image is needed and unlocked, gofer
+  locks it again.
 - **A lock is gofer's only once confirmed.** Before a lock call, the attempt is
   recorded as an acquisition; a successful answer makes the lock gofer's, and a
   definite refusal drops the attempt. An attempt whose answer was lost is never

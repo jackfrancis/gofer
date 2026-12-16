@@ -647,8 +647,8 @@ func TestDeployLocksFirstAndReleasesLast(t *testing.T) {
 }
 
 // A release whose call runs past RELEASE_TIMEOUT is stopped and left in flight: no
-// run takes the record over before its deadline, and the next run decides the image
-// again, locking it if it runs (a rollback) and releasing it otherwise.
+// run takes the record over before its deadline. If a lock is present afterwards,
+// preserve it with or without a rollback: the script cannot tell who set it.
 func TestStoppedReleaseIsDecidedAgain(t *testing.T) {
 	for _, rollback := range []bool{true, false} {
 		w := newWorld(t)
@@ -676,9 +676,11 @@ func TestStoppedReleaseIsDecidedAgain(t *testing.T) {
 		if time.Since(start) < 2*time.Second {
 			t.Errorf("the next run did not wait for the release's deadline: %s", r.output)
 		}
-		if got := w.isLocked(t, host+" gofer:aaa1111"); got != rollback {
-			t.Errorf("rollback %v: gofer:aaa1111 locked %v; %s", rollback, got, r.output)
+		unknown := host + " gofer:aaa1111"
+		if !w.isLocked(t, unknown) {
+			t.Errorf("rollback %v: released a lock of uncertain ownership; %s", rollback, r.output)
 		}
+		equal(t, "still unconfirmed", w.acquiring(t), entries(unknown))
 		w.consistent(t)
 		if _, _, holder := w.record(t); holder != "" {
 			t.Errorf("held: %q", holder)
