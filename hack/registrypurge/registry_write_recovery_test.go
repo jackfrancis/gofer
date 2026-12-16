@@ -93,8 +93,17 @@ esac
 	if r := w.protect(t); r.err != nil {
 		t.Fatal(r.output)
 	}
+	// An operator setting the lock after a failed request would look the same.
+	unknown := host + " gofer-runtime:aaa1111"
+	equal(t, "still unconfirmed", w.acquiring(t), entries(unknown))
 	w.deploy(t, acr+"gofer:bbb2222", acr+"gofer-runtime:bbb2222")
-	equal(t, "locks after switching to B", w.locked(t), entries(host+" gofer:bbb2222", host+" gofer-runtime:bbb2222"))
+	equal(t, "locks after switching to B", w.locked(t), entries(unknown, host+" gofer:bbb2222", host+" gofer-runtime:bbb2222"))
+	// Once the operator clears it, the next sync should drop the attempt.
+	w.set(t, "registry-locks", strings.Replace(w.get(t, "registry-locks"), unknown+"\n", "", 1))
+	if r := w.protect(t); r.err != nil {
+		t.Fatal(r.output)
+	}
+	equal(t, "attempts after manual cleanup", w.acquiring(t), nil)
 }
 
 // The registry has accepted a release but the client loses the connection

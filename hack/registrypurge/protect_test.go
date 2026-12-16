@@ -686,9 +686,8 @@ func TestStoppedReleaseIsDecidedAgain(t *testing.T) {
 	}
 }
 
-// A lock is recorded before it is set, so a record write that fails right after the
-// registry locked an image leaves it recorded as this script's (the third review's
-// P2): the retry knows it, and a later deploy releases it.
+// A failed record write after a registry update leaves the acquisition visible
+// but ownership uncertain. A later deploy must not release the ambiguous lock.
 func TestFailedWriteAfterALockKeepsItRecorded(t *testing.T) {
 	w := newWorld(t)
 	w.cluster(t, acr+"gofer:xxx1111", "", acr+"gofer-runtime:xxx1111")
@@ -707,10 +706,9 @@ func TestFailedWriteAfterALockKeepsItRecorded(t *testing.T) {
 	if r = w.protect(t, "PROTECT_WAIT=10"); r.err != nil {
 		t.Fatal(r.output)
 	}
-	if strings.Contains(r.output, "someone else") {
-		t.Errorf("the retry took its own lock for someone else's: %s", r.output)
-	}
+	unknown := host + " gofer-runtime:xxx1111"
+	equal(t, "still unconfirmed", w.acquiring(t), entries(unknown))
 	w.deploy(t, acr+"gofer:yyy2222", acr+"gofer-runtime:yyy2222")
-	equal(t, "locked", w.locked(t), entries(host+" gofer:yyy2222", host+" gofer-runtime:yyy2222"))
+	equal(t, "locked", w.locked(t), entries(unknown, host+" gofer:yyy2222", host+" gofer-runtime:yyy2222"))
 	w.consistent(t)
 }

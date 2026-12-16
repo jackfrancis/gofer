@@ -542,8 +542,8 @@ Azure Container Registry, gofer keeps only the images a cluster runs:
 - `make deploy` locks the images it deploys on their registry
   (`az acr repository update --delete-enabled false`) before it applies anything,
   and once it has applied everything releases the locks it had set on the images it
-  replaced. A refused lock stops the deploy before anything changes; a failed
-  release leaves the old images locked (kept) and says so. It needs `az`, signed in
+  replaced. A refused lock stops the deploy before applying the workloads; a failed
+  release warns that the outcome is unconfirmed. It needs `az`, signed in
   with access to change the registry's image attributes, and the deployer's rights
   in the gofer namespace (it keeps a ConfigMap there, below). Images on any other
   registry (kind's `localhost/...` included) are left alone, and
@@ -604,10 +604,10 @@ How the locks are kept (`hack/registrypurge/protect.sh`):
   recorded as an acquisition; a successful answer makes the lock gofer's, and a
   definite refusal drops the attempt. An attempt whose answer was lost is never
   released, since the lock found there later may be anyone's (a refused deploy's
-  image someone then locked by hand stays locked). If the cluster runs the image, or
-  a deploy claims it, the next run locks it again, and that confirmed answer makes it
-  gofer's. Otherwise every run names it in a warning until the image is unlocked
-  (by hand, if gofer set it) or gone, which drops the attempt.
+  image someone then locked by hand stays locked). Repeating the same write cannot
+  tell who set the lock. Each sync warns until the image is gone or unlocked. If you
+  know gofer set the lock and nothing needs the image, unlock it by hand. If gofer
+  finds the image unlocked and still needs it, it acquires the lock normally.
 - **Claims.** Before it applies anything, a deploy claims the images it deploys, under
   an ID of its own, for up to an hour. A lock is released only when the cluster no
   longer runs the image and no deploy's claim on it is still open, so a deploy that

@@ -47,10 +47,9 @@
 # attempt is recorded as an acquisition (data.acquiring); a confirmed lock moves it
 # to data.locks, and a definite refusal from the registry drops it (nothing was set).
 # An acquisition that was never confirmed (its reply was lost) is never released by
-# this script, since the lock found there later may be anyone's. While the image
-# runs or is claimed, the next run locks it again, and that confirmed answer makes it
-# this script's. Otherwise each run warns about it, and drops it once the image is
-# confirmed unlocked (unlock it by hand if gofer set it) or gone.
+# this script, since the lock found there later may be anyone's. A locked image
+# needs no further write. Each sync warns until the lock is cleared or the image
+# is gone. If the image is found unlocked and needed again, acquire it normally.
 #
 # Only images on an Azure Container Registry are locked (<name>.azurecr.io, or its
 # hashed form <name>-<hash>.azurecr.io, with :443 or no port); any other registry,
@@ -309,8 +308,7 @@ claimed() { # claimed <host> <image> <time>: a claim on it that has not ended
 }
 
 # protect <host> <image>: locks the image and records the lock as this script's,
-# unless someone else had locked it: then it stays theirs, and is never released
-# here. Returns 1 for theirs.
+# unless already locked without confirmed ownership. Returns 1 in that case.
 protect() {
 	local h=$1 i=$2 state
 	if ! owned "$h" "$i"; then
@@ -319,14 +317,15 @@ protect() {
 			die "could not read $h/$i; it is not protected."
 		state=$(printf '%s' "$state" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
 		if [ "$state" = false ]; then
-			if ! acquired "$h" "$i"; then
+			# Repeating an idempotent write cannot tell us who set this lock.
+			if acquired "$h" "$i"; then
+				note "kept $h/$i (already locked; ownership unconfirmed)"
+			else
 				note "kept $h/$i (locked by someone else; left as theirs)"
-				return 1
 			fi
-			# An earlier attempt of gofer's was never confirmed. The image runs (or is
-			# claimed) now, so lock it again: a confirmed answer makes it this script's.
-			note "confirming the earlier, unconfirmed lock on $h/$i by locking it again"
+			return 1
 		fi
+		[ "$state" = true ] || die "could not determine whether $h/$i is locked."
 	fi
 	# Recorded as an acquisition first: a call that fails may still have set it (a
 	# lost reply), so the attempt is never missing from the record, but only a
@@ -335,8 +334,9 @@ protect() {
 	if ! owned "$h" "$i" && ! acquired "$h" "$i"; then
 		fresh=1
 		acquiring=$(printf '%s\n%s\n' "$acquiring" "$h $i" | awk 'NF == 2')
-		store
 	fi
+	# Revalidate the holder even on a retry or a refresh of an existing lock.
+	store
 	if ! az_image "$h" "$i" update --delete-enabled false -o none; then
 		if [ -n "$fresh" ] && refused; then
 			# The registry refused this attempt, so it set nothing: forget it.
