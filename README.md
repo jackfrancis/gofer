@@ -599,8 +599,15 @@ How the locks are kept (`hack/registrypurge/protect.sh`):
   `make registry-protect` waits for it, or stops if its wait runs out), and a lock
   stays recorded. Once the deadline has passed, the next run decides the image
   again: it locks it if the cluster runs it or a deploy claims it, warning you to
-  check the lock held, and releases it otherwise. A lock is recorded before it is
-  set, so no lock gofer set is ever missing from the record.
+  check the lock held, and releases it otherwise.
+- **A lock is gofer's only once confirmed.** Before a lock call, the attempt is
+  recorded as an acquisition; a successful answer makes the lock gofer's, and a
+  definite refusal drops the attempt. An attempt whose answer was lost is never
+  released, since the lock found there later may be anyone's (a refused deploy's
+  image someone then locked by hand stays locked). If the cluster runs the image, or
+  a deploy claims it, the next run locks it again, and that confirmed answer makes it
+  gofer's. Otherwise every run names it in a warning until the image is unlocked
+  (by hand, if gofer set it) or gone, which drops the attempt.
 - **Claims.** Before it applies anything, a deploy claims the images it deploys, under
   an ID of its own, for up to an hour. A lock is released only when the cluster no
   longer runs the image and no deploy's claim on it is still open, so a deploy that

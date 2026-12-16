@@ -84,7 +84,7 @@ func (w world) consistent(t *testing.T) {
 func (w world) recordedAll(t *testing.T, manual ...string) {
 	t.Helper()
 	locks, _, holder := w.record(t)
-	have := strings.Join(locks, "|")
+	have := strings.Join(append(locks, w.acquiring(t)...), "|")
 outer:
 	for _, l := range w.locked(t) {
 		for _, m := range manual {
@@ -99,6 +99,20 @@ outer:
 	if holder != "" {
 		t.Errorf("the record is still held: %q", holder)
 	}
+}
+
+// acquiring is the record's unconfirmed lock attempts.
+func (w world) acquiring(t *testing.T) []string {
+	t.Helper()
+	var cm struct {
+		Data map[string]string `json:"data"`
+	}
+	if raw := w.get(t, "cm.json"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &cm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return lines(cm.Data["acquiring"])
 }
 
 func lines(s string) []string {
@@ -529,7 +543,7 @@ func TestNothingReleasedOnFailure(t *testing.T) {
 		{"record read", "could not read gofer-image-locks", []string{"MOCK_KFAIL=configmap"}, [3]string{}},
 		{"no web image", "names no image", nil, [3]string{"", "", acr + "gofer-runtime:bbb2222"}},
 		{"no runtime image", "names no image", nil, [3]string{acr + "gofer:bbb2222", "", ""}},
-		{"lock refused", "could not confirm the lock", []string{"MOCK_FAIL=lock"}, [3]string{}},
+		{"lock refused", "refused to lock", []string{"MOCK_FAIL=lock"}, [3]string{}},
 		{"lock state unreadable", "could not read " + host, []string{"MOCK_FAIL=show"}, [3]string{}},
 		{"unreadable reference", "cannot read the image reference", nil, [3]string{acr + "Gofer:1", "", acr + "gofer-runtime:bbb2222"}},
 	} {
@@ -567,7 +581,7 @@ func TestNothingReleasedOnFailure(t *testing.T) {
 func TestLockBeforeDeploy(t *testing.T) {
 	w := newWorld(t)
 	r := w.script(t, "lock", append([]string{"MOCK_FAIL=lock"}, deployEnv(acr+"gofer:abc1234", acr+"gofer-runtime:abc1234")...)...)
-	if r.err == nil || !strings.Contains(r.output, "could not confirm the lock") {
+	if r.err == nil || !strings.Contains(r.output, "refused to lock") {
 		t.Errorf("a refused lock must stop the deploy: %v %s", r.err, r.output)
 	}
 	for _, mode := range []string{"lock", "sync"} {
@@ -683,9 +697,10 @@ func TestFailedWriteAfterALockKeepsItRecorded(t *testing.T) {
 		t.Fatalf("passed: %s", r.output)
 	}
 	locks, _, _ := w.record(t)
+	recorded := append(locks, w.acquiring(t)...)
 	for _, l := range w.locked(t) {
-		if !strings.Contains(strings.Join(locks, "|"), l) {
-			t.Errorf("%s is locked but not recorded: %v", l, locks)
+		if !strings.Contains(strings.Join(recorded, "|"), l) {
+			t.Errorf("%s is locked but not recorded: %v", l, recorded)
 		}
 	}
 	time.Sleep(1100 * time.Millisecond) // the failed run's hold passes

@@ -43,8 +43,14 @@
 # after its deadline: locked again (with a warning to check it) if the image runs or
 # is claimed, released again otherwise.
 #
-# A lock is recorded before it is set, so no lock this script set is ever missing
-# from the record.
+# A lock is this script's only once a call that set it succeeded. Before the call the
+# attempt is recorded as an acquisition (data.acquiring); a confirmed lock moves it
+# to data.locks, and a definite refusal from the registry drops it (nothing was set).
+# An acquisition that was never confirmed (its reply was lost) is never released by
+# this script, since the lock found there later may be anyone's. While the image
+# runs or is claimed, the next run locks it again, and that confirmed answer makes it
+# this script's. Otherwise each run warns about it, and drops it once the image is
+# confirmed unlocked (unlock it by hand if gofer set it) or gone.
 #
 # Only images on an Azure Container Registry are locked (<name>.azurecr.io, or its
 # hashed form <name>-<hash>.azurecr.io, with :443 or no port); any other registry,
@@ -127,12 +133,15 @@ az_target() {
 	echo "--name $n${s:+ --suffix $s} --image $i${ACR_SUBSCRIPTION:+ --subscription $ACR_SUBSCRIPTION}"
 }
 
-# az_image <host> <image> <args...>: az acr repository <args> for one image.
+# az_image <host> <image> <args...>: az acr repository <args> for one image; its
+# errors are also kept in $errf.out, for gone().
 az_image() {
-	local h=$1 i=$2
+	local h=$1 i=$2 rc=0
 	shift 2
 	# shellcheck disable=SC2046 # az_target's words
-	az acr repository "$@" $(az_target "$h" "$i")
+	az acr repository "$@" $(az_target "$h" "$i") 2>"$errf.out" || rc=$?
+	cat "$errf.out" >&2
+	return "$rc"
 }
 
 # with_timeout <seconds> <command...>: runs it, its errors also kept in
@@ -160,9 +169,18 @@ with_timeout() {
 	return "$rc"
 }
 
-# gone: the last registry call's errors say the image does not exist (az exits 3
-# with these; the registry's own codes too). Nothing else counts as a refusal.
-gone() { grep -qiE 'tag does not exist|manifest unknown|TAG_UNKNOWN|MANIFEST_UNKNOWN' "$errf.out" 2>/dev/null; }
+# gone: the last registry call's errors are the registry's own answer that the
+# image does not exist: az's "Error: the specified tag does not exist." or "Error:
+# manifest unknown." (it exits 3), or the registry's code in parentheses. Matched as
+# whole answers, never a fragment: an image name holds no space or parenthesis, so a
+# tag or path quoted in some other error cannot pass for one.
+# refused: the last registry call's errors are a definite refusal (the registry's
+# code in parentheses), so it set nothing. Anything else may have been applied.
+refused() { grep -qE '\((DENIED|UNAUTHORIZED)\)' "$errf.out" 2>/dev/null; }
+
+gone() {
+	grep -qE 'Error: the specified tag does not exist\.|Error: manifest unknown\.|\((TAG_UNKNOWN|MANIFEST_UNKNOWN)\)' "$errf.out" 2>/dev/null
+}
 
 managed() {
 	local r
@@ -187,6 +205,8 @@ fi
 # ---- the record: ConfigMap gofer-image-locks ----
 # data.holder: "<id> <until>" while a run works, else empty.
 # data.locks:  "<host> <image>", one per lock this script set and has not released.
+# data.acquiring: "<host> <image>", a lock this script tried to set without a
+#              confirmed answer: possibly set, never released here (above).
 # data.claims: "<host> <image> <deploy> <until>", a deploy's claim on an image it is
 #              deploying, kept until that deploy's sync or the end of its grace.
 # data.releasing: "<host> <image> <deadline>", a release in flight: its call may
@@ -220,7 +240,7 @@ take() {
 			if jq -n --arg ns "$KUBE_NS" --arg h "$me $(( $(now) + hold_ttl ))" \
 				'{apiVersion: "v1", kind: "ConfigMap",
 				  metadata: {name: "gofer-image-locks", namespace: $ns, labels: {app: "gofer"}},
-				  data: {holder: $h, locks: "", claims: "", releasing: ""}}' |
+				  data: {holder: $h, locks: "", claims: "", releasing: "", acquiring: ""}}' |
 				"${kubectl[@]}" -n "$KUBE_NS" create -f - -o name >/dev/null 2>"$errf"; then
 				held=1
 				return 0
@@ -247,6 +267,7 @@ load() {
 	json=$(held_json)
 	locks=$(jq -r '.data.locks // ""' <<<"$json" | awk 'NF == 2')
 	claims=$(jq -r '.data.claims // ""' <<<"$json" | awk 'NF == 4')
+	acquiring=$(jq -r '.data.acquiring // ""' <<<"$json" | awk 'NF == 2')
 	releasing= unconfirmed=
 	# Taken only once every release in flight passed its deadline: what is left was
 	# never confirmed, so it is this script's lock again, decided afresh below.
@@ -264,8 +285,9 @@ load() {
 # before every change to the registry, so a run that was replaced never makes one,
 # and right after each, so the record never misses a lock that was set.
 store() {
-	held_json | jq --arg l "$locks" --arg c "$claims" --arg r "$releasing" --arg h "$me $(( $(now) + hold_ttl ))" \
-		'.data.locks = $l | .data.claims = $c | .data.releasing = $r | .data.holder = $h' |
+	held_json | jq --arg l "$locks" --arg c "$claims" --arg r "$releasing" --arg a "$acquiring" \
+		--arg h "$me $(( $(now) + hold_ttl ))" \
+		'.data.locks = $l | .data.claims = $c | .data.releasing = $r | .data.acquiring = $a | .data.holder = $h' |
 		"${kubectl[@]}" -n "$KUBE_NS" replace -f - -o name >/dev/null ||
 		die "could not update $cm in $KUBE_NS (another run may have taken over); this one changed nothing more."
 }
@@ -281,6 +303,7 @@ release_hold() {
 trap release_hold EXIT
 
 owned() { printf '%s\n' "$locks" | grep -qxF "$1 $2"; }
+acquired() { printf '%s\n' "$acquiring" | grep -qxF "$1 $2"; }
 claimed() { # claimed <host> <image> <time>: a claim on it that has not ended
 	printf '%s\n' "$claims" | awk -v h="$1" -v i="$2" -v t="$3" '$1 == h && $2 == i && $4 >= t {f = 1} END {exit !f}'
 }
@@ -296,16 +319,38 @@ protect() {
 			die "could not read $h/$i; it is not protected."
 		state=$(printf '%s' "$state" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
 		if [ "$state" = false ]; then
-			note "kept $h/$i (locked by someone else; left as theirs)"
-			return 1
+			if ! acquired "$h" "$i"; then
+				note "kept $h/$i (locked by someone else; left as theirs)"
+				return 1
+			fi
+			# An earlier attempt of gofer's was never confirmed. The image runs (or is
+			# claimed) now, so lock it again: a confirmed answer makes it this script's.
+			note "confirming the earlier, unconfirmed lock on $h/$i by locking it again"
 		fi
 	fi
-	# Recorded first, so a lock set is never missing from the record. A failed call
-	# may still have locked it (a lost reply), so the record stays either way.
-	owned "$h" "$i" || locks=$(printf '%s\n%s\n' "$locks" "$h $i" | awk 'NF == 2')
+	# Recorded as an acquisition first: a call that fails may still have set it (a
+	# lost reply), so the attempt is never missing from the record, but only a
+	# confirmed lock is this script's to release.
+	local fresh=
+	if ! owned "$h" "$i" && ! acquired "$h" "$i"; then
+		fresh=1
+		acquiring=$(printf '%s\n%s\n' "$acquiring" "$h $i" | awk 'NF == 2')
+		store
+	fi
+	if ! az_image "$h" "$i" update --delete-enabled false -o none; then
+		if [ -n "$fresh" ] && refused; then
+			# The registry refused this attempt, so it set nothing: forget it.
+			acquiring=$(printf '%s\n' "$acquiring" | awk -v h="$h" -v i="$i" 'NF == 2 && !($1 == h && $2 == i)')
+			store
+			die "the registry refused to lock $h/$i; the registry purge could delete it."
+		fi
+		die "could not confirm the lock on $h/$i; the registry purge could delete it. The attempt stays recorded, never released by gofer; rerun once the registry answers."
+	fi
+	if ! owned "$h" "$i"; then
+		locks=$(printf '%s\n%s\n' "$locks" "$h $i" | awk 'NF == 2')
+	fi
+	acquiring=$(printf '%s\n' "$acquiring" | awk -v h="$h" -v i="$i" 'NF == 2 && !($1 == h && $2 == i)')
 	store
-	az_image "$h" "$i" update --delete-enabled false -o none ||
-		die "could not confirm the lock on $h/$i; the registry purge could delete it. It stays recorded as this script's; rerun once the registry answers."
 	note "locked $h/$i"
 	if printf '%s\n' "$unconfirmed" | grep -qxF "$h $i"; then
 		note "WARNING: $h/$i had a release that was never confirmed. It is locked again now; check it stays so (az acr repository show --image $i ... --query changeableAttributes.deleteEnabled says false)."
@@ -389,4 +434,22 @@ for h_i in $(printf '%s\n' "$locks" | tr ' ' '|'); do
 	releasing=
 	store
 	if [ "$rc" = 0 ]; then note "released $h/$i"; else note "released $h/$i (it no longer exists)"; fi
+done
+
+# Acquisitions never confirmed: never released here, since the lock there may be
+# anyone's. Each is dropped once the image is confirmed unlocked (nothing of gofer's
+# is set) or gone; otherwise it is named, with what to do.
+for h_i in $(printf '%s\n' "$acquiring" | tr ' ' '|'); do
+	h=${h_i%%|*} i=${h_i#*|}
+	store
+	rc=0
+	state=$(az_image "$h" "$i" show --query changeableAttributes.deleteEnabled -o tsv) || rc=$?
+	state=$(printf '%s' "$state" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+	if { [ "$rc" != 0 ] && gone; } || { [ "$rc" = 0 ] && [ "$state" = true ]; }; then
+		acquiring=$(printf '%s\n' "$acquiring" | awk -v h="$h" -v i="$i" 'NF == 2 && !($1 == h && $2 == i)')
+		store
+		note "dropped the unconfirmed lock attempt on $h/$i (the image is $([ "$rc" = 0 ] && echo unlocked || echo gone))"
+		continue
+	fi
+	note "WARNING: $h/$i is locked (or could not be read), and gofer's attempt to lock it was never confirmed, so gofer will never release it. If gofer set it and nothing needs the image, unlock it by hand (az acr repository update --image $i --delete-enabled true, with the registry); the next run then forgets the attempt."
 done
