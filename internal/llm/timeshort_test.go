@@ -3,11 +3,14 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackfrancis/gofer/internal/worklist"
@@ -116,68 +119,74 @@ func TestTimeRunsShort(t *testing.T) {
 	}
 }
 
+// roundTripFunc is an http.RoundTripper from a function.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 // Another tool round is itself a model call: the loop starts one only when the answer
 // still fits whole after it. Reserving only the answer let the round eat half of its
 // margin, and when calls grew slower (as a long transcript at a high effort makes
-// them) the forced answer ran into the deadline and the turn posted nothing.
+// them) the forced answer ran into the deadline and the turn posted nothing. This
+// replays the kubernetes/autoscaler#10905 review at the production reserves, in
+// synctest's fake time so it is exact: after round 5 the run has 7m47s left, which
+// covers a 3m48s round 6 and a 5m answer only if just the answer is reserved.
 func TestAnotherRoundLeavesTheWholeAnswerNeed(t *testing.T) {
-	shrinkReserves(t, 20*time.Millisecond, 100*time.Millisecond)
-	var (
-		mu     sync.Mutex
-		rounds []string
-	)
-	// Two tool rounds at 200ms, a third at 300ms, and an answer at 400ms: each call
-	// slower than the last. Within a 1s run, a third round (started at 400ms, when
-	// only the answer's 500ms is reserved) leaves 300ms for a 400ms answer; answering
-	// instead of it finishes at 800ms.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			ToolChoice string `json:"tool_choice"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		mu.Lock()
-		rounds = append(rounds, req.ToolChoice)
-		n := len(rounds)
-		mu.Unlock()
-		delay := 200 * time.Millisecond
-		switch {
-		case req.ToolChoice == "none":
-			delay = 400 * time.Millisecond
-		case n >= 3:
-			delay = 300 * time.Millisecond
-		}
-		select {
-		case <-time.After(delay):
-		case <-r.Context().Done():
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if req.ToolChoice == "none" {
-			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"what I found"}}]}`))
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{
-			"tool_calls": []any{map[string]any{"id": "c" + string(rune('0'+n)), "type": "function",
-				"function": map[string]any{"name": "github_read_file", "arguments": `{"path":"a"}`}}},
-		}}}})
-	}))
-	defer srv.Close()
+	synctest.Test(t, func(t *testing.T) {
+		shrinkReserves(t, 90*time.Second, 30*time.Second)
+		// The slowest call is 2m27s by round 5, and each later call is slower still.
+		delays := []time.Duration{10 * time.Second, 10 * time.Second, 10 * time.Second, 10 * time.Second,
+			147 * time.Second, 146 * time.Second, 228 * time.Second}
+		const answerTakes = 5 * time.Minute
+		var rounds []string
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req struct {
+				ToolChoice string `json:"tool_choice"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				return nil, err
+			}
+			rounds = append(rounds, req.ToolChoice)
+			n := len(rounds)
+			delay, body := answerTakes, `{"choices":[{"message":{"content":"what I found"}}]}`
+			if req.ToolChoice != "none" {
+				if n > len(delays) {
+					t.Errorf("round %d asked for tools; the test models only %d tool rounds", n, len(delays))
+					n = len(delays)
+				}
+				delay = delays[n-1]
+				b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]any{
+					"tool_calls": []any{map[string]any{"id": fmt.Sprintf("c%d", n), "type": "function",
+						"function": map[string]any{"name": "github_read_file", "arguments": `{"path":"a"}`}}},
+				}}}})
+				body = string(b)
+			}
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		})
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	c := NewConverser(Config{Endpoint: srv.URL + "/chat/completions", Model: "m", Token: "t"})
-	reply, err := c.Reply(ctx, worklist.WorkItem{ID: "i"}, "", "", nil, "review this", &fakeToolBox{result: "file body"})
-	if err != nil {
-		t.Fatalf("Reply: %v (another round left too little time to answer)", err)
-	}
-	if !strings.HasPrefix(reply, "what I found") || !strings.HasSuffix(reply, timeShortNote) {
-		t.Fatalf("reply = %q, want the gathered answer marked as cut short", reply)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if want := []string{"auto", "auto", "none"}; strings.Join(rounds, ",") != strings.Join(want, ",") {
-		t.Fatalf("rounds = %v, want %v: two tool rounds, then the answer", rounds, want)
-	}
+		// Rounds 0-5 take 333s, so a 800s run has 7m47s left after round 5.
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Second)
+		defer cancel()
+		c := NewConverser(Config{Endpoint: "http://model.test/chat/completions", Model: "m", Token: "t",
+			Client: &http.Client{Transport: rt}})
+		reply, err := c.Reply(ctx, worklist.WorkItem{ID: "i"}, "", "", nil, "review this", &fakeToolBox{result: "file body"})
+		if err != nil {
+			t.Fatalf("Reply: %v (another round left too little time to answer); rounds = %v", err, rounds)
+		}
+		if !strings.HasPrefix(reply, "what I found") || !strings.HasSuffix(reply, timeShortNote) {
+			t.Fatalf("reply = %q, want the gathered answer marked as cut short", reply)
+		}
+		want := []string{"auto", "auto", "auto", "auto", "auto", "auto", "none"}
+		if strings.Join(rounds, ",") != strings.Join(want, ",") {
+			t.Fatalf("rounds = %v, want %v: six tool rounds, then the answer instead of round 6", rounds, want)
+		}
+	})
 }
 
 // slowToolBox's tool runs until its context ends, as a CI search can, and records
