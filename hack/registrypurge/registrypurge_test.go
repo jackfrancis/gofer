@@ -12,7 +12,7 @@ import (
 
 // fakeAz records every call and answers the few the purge targets read. The task list
 // always holds other tasks, one of them a name gofer-purge is a prefix of; MOCK_TASK=1
-// adds gofer-purge. Image locks are state, kept in $MOCK_DIR/registry-locks as
+// adds gofer-purge, whose timer runs on MOCK_SCHEDULE (default "0 4 * * 0"). Image locks are state, kept in $MOCK_DIR/registry-locks as
 // "<host> <image>" lines, so several runs share one registry. MOCK_FAIL names one
 // call that fails (create, update, timer, registry, list: throttled; lock, unlock,
 // show); MOCK_FAIL_IMAGE one image whose lock is refused. MOCK_SLOW sleeps before
@@ -46,8 +46,15 @@ case "$*" in
 	[ "$MOCK_FAIL" != create ] || { echo "ERROR: (BadRequest) invalid schedule" >&2; exit 1; } ;;
 "acr task update "*)
 	[ "$MOCK_FAIL" != update ] || { echo "ERROR: (BadRequest) refused" >&2; exit 1; } ;;
+"acr task timer list "*)
+	[ "$MOCK_FAIL" != timer-list ] || { echo "ERROR: (TooManyRequests) Too many requests" >&2; exit 1; }
+	echo "${MOCK_SCHEDULE:-0 4 * * 0}" ;;
 "acr task timer update "*)
-	[ "$MOCK_FAIL" != timer ] || { echo "ERROR: (BadRequest) invalid schedule" >&2; exit 1; } ;;
+	[ "$MOCK_FAIL" != timer ] || { echo "ERROR: (BadRequest) invalid schedule" >&2; exit 1; }
+	# As the registry does: a timer cannot be set to the schedule it already has.
+	case "$*" in *"--schedule ${MOCK_SCHEDULE:-0 4 * * 0} "*)
+		echo "(DuplicateTimerTriggersNotSupported) Cannot create multiple timer triggers with the same schedule" >&2; exit 1 ;;
+	esac ;;
 "acr repository show "*)
 	[ "$MOCK_FAIL" != show ] || { echo "ERROR: (TooManyRequests) Too many requests" >&2; exit 1; }
 	if grep -qxF "$(host "$@") $(image "$@")" "$locks"; then echo false; else echo true; fi ;;
@@ -354,7 +361,7 @@ func TestApplyCreatesAMissingTask(t *testing.T) {
 		t.Fatal(r.output)
 	}
 	want := "az acr task create --name gofer-purge --registry " + registry + " --subscription " + subscription +
-		" --context /dev/null --cmd " + defaultCmd + " --schedule 0 4 * * 0 -o none"
+		" --context /dev/null --cmd " + defaultCmd + " --schedule 0 4 * * 0 --timeout 3600 -o none"
 	if !r.has(want) {
 		t.Errorf("want %q in %v", want, r.calls)
 	}
@@ -388,7 +395,7 @@ func TestApplyUpdatesTheTaskInPlace(t *testing.T) {
 		t.Fatal(r.output)
 	}
 	update := r.index("az acr task update --name gofer-purge --registry " + registry + " --subscription " + subscription +
-		" --context /dev/null --cmd " + defaultCmd + " -o none")
+		" --context /dev/null --cmd " + defaultCmd + " --timeout 3600 -o none")
 	timer := r.index("az acr task timer update --name gofer-purge --registry " + registry + " --subscription " + subscription +
 		" --timer-name t1 --schedule 30 2 * * 6 -o none")
 	if update < 0 || timer < update {
@@ -396,6 +403,27 @@ func TestApplyUpdatesTheTaskInPlace(t *testing.T) {
 	}
 	if r.has("task delete") || r.has("task create") {
 		t.Errorf("calls: %v", r.calls)
+	}
+}
+
+// Re-applying with the schedule the timer already has updates the command and
+// leaves the timer alone: the registry refuses to set a timer to its own schedule.
+// When the timer cannot be read, apply sets the schedule as before.
+func TestApplyLeavesAnUnchangedScheduleAlone(t *testing.T) {
+	r := run(t, []string{"MOCK_TASK=1"}, target("registry-purge-apply")...)
+	if r.err != nil {
+		t.Fatal(r.output)
+	}
+	if !r.has("az acr task update ") || r.has("timer update") || !strings.Contains(r.output, "schedule unchanged") {
+		t.Errorf("want the command updated and the timer left alone: %v %s", r.calls, r.output)
+	}
+	r = run(t, []string{"MOCK_TASK=1", "MOCK_SCHEDULE=0 3 * * 0"}, target("registry-purge-apply")...)
+	if r.err != nil || !r.has("--timer-name t1 --schedule 0 4 * * 0") {
+		t.Errorf("a changed schedule was not set: %v %v %s", r.err, r.calls, r.output)
+	}
+	r = run(t, []string{"MOCK_TASK=1", "MOCK_FAIL=timer-list", "MOCK_SCHEDULE=0 3 * * 0"}, target("registry-purge-apply")...)
+	if r.err != nil || !r.has("--timer-name t1 --schedule 0 4 * * 0") {
+		t.Errorf("an unreadable timer did not fall back to setting the schedule: %v %v %s", r.err, r.calls, r.output)
 	}
 }
 
@@ -408,7 +436,7 @@ func TestApplyFailureKeepsTheTask(t *testing.T) {
 		{"timer", "1", "old schedule"},
 		{"create", "", ""},
 	} {
-		r := run(t, []string{"MOCK_FAIL=" + tc.fail, "MOCK_TASK=" + tc.task}, target("registry-purge-apply")...)
+		r := run(t, []string{"MOCK_FAIL=" + tc.fail, "MOCK_TASK=" + tc.task}, target("registry-purge-apply", "PURGE_SCHEDULE=30 2 * * 6")...)
 		if r.err == nil {
 			t.Errorf("%s: apply passed: %s", tc.fail, r.output)
 		}

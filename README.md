@@ -649,9 +649,10 @@ default), `PURGE_SCHEDULE` (cron, UTC; Sundays 04:00 by default), `PURGE_UNTAGGE
 and when. `PURGE_KEEP` (0 by default) keeps the newest that many tags of each
 repository, locked ones included (acr purge counts them toward it): with the running
 tag the newest, `PURGE_KEEP=2` keeps one image to roll back to. Running apply again
-updates the task in place, its command and then its schedule, so a change the
-registry refuses never removes the task. `hack/registrypurge` tests the targets and
-the locking against a fake `az` and `kubectl`.
+updates the task in place, its command and then its schedule when that changed (the
+registry refuses to set a timer to the schedule it has), so a change the registry
+refuses never removes the task. `hack/registrypurge` tests the targets and the
+locking against a fake `az` and `kubectl`.
 
 ### Example: AKS, end to end
 
