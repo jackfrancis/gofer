@@ -3,11 +3,14 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackfrancis/gofer/internal/worklist"
@@ -109,11 +112,81 @@ func TestTimeRunsShort(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if timeRunsShort(ctx, 10*time.Second) {
-		t.Fatal("2m left, a 10s slowest call: 70s needed, not short")
+		t.Fatal("2m left, a 10s slowest call: a 10s round then 70s answering, 80s needed, not short")
 	}
-	if !timeRunsShort(ctx, time.Minute) {
-		t.Fatal("2m left, a 1m slowest call: 2m10s needed, short")
+	if !timeRunsShort(ctx, 40*time.Second) {
+		t.Fatal("2m left, a 40s slowest call: a 40s round then 90s answering, 2m10s needed, short")
 	}
+}
+
+// roundTripFunc is an http.RoundTripper from a function.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Another tool round is itself a model call: the loop starts one only when the answer
+// still fits whole after it. Reserving only the answer let the round eat half of its
+// margin, and when calls grew slower (as a long transcript at a high effort makes
+// them) the forced answer ran into the deadline and the turn posted nothing. This
+// replays the kubernetes/autoscaler#10905 review at the production reserves, in
+// synctest's fake time so it is exact: after round 5 the run has 7m47s left, which
+// covers a 3m48s round 6 and a 5m answer only if just the answer is reserved.
+func TestAnotherRoundLeavesTheWholeAnswerNeed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		shrinkReserves(t, 90*time.Second, 30*time.Second)
+		// The slowest call is 2m27s by round 5, and each later call is slower still.
+		delays := []time.Duration{10 * time.Second, 10 * time.Second, 10 * time.Second, 10 * time.Second,
+			147 * time.Second, 146 * time.Second, 228 * time.Second}
+		const answerTakes = 5 * time.Minute
+		var rounds []string
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req struct {
+				ToolChoice string `json:"tool_choice"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				return nil, err
+			}
+			rounds = append(rounds, req.ToolChoice)
+			n := len(rounds)
+			delay, body := answerTakes, `{"choices":[{"message":{"content":"what I found"}}]}`
+			if req.ToolChoice != "none" {
+				if n > len(delays) {
+					t.Errorf("round %d asked for tools; the test models only %d tool rounds", n, len(delays))
+					n = len(delays)
+				}
+				delay = delays[n-1]
+				b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]any{
+					"tool_calls": []any{map[string]any{"id": fmt.Sprintf("c%d", n), "type": "function",
+						"function": map[string]any{"name": "github_read_file", "arguments": `{"path":"a"}`}}},
+				}}}})
+				body = string(b)
+			}
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		})
+
+		// Rounds 0-5 take 333s, so a 800s run has 7m47s left after round 5.
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Second)
+		defer cancel()
+		c := NewConverser(Config{Endpoint: "http://model.test/chat/completions", Model: "m", Token: "t",
+			Client: &http.Client{Transport: rt}})
+		reply, err := c.Reply(ctx, worklist.WorkItem{ID: "i"}, "", "", nil, "review this", &fakeToolBox{result: "file body"})
+		if err != nil {
+			t.Fatalf("Reply: %v (another round left too little time to answer); rounds = %v", err, rounds)
+		}
+		if !strings.HasPrefix(reply, "what I found") || !strings.HasSuffix(reply, timeShortNote) {
+			t.Fatalf("reply = %q, want the gathered answer marked as cut short", reply)
+		}
+		want := []string{"auto", "auto", "auto", "auto", "auto", "auto", "none"}
+		if strings.Join(rounds, ",") != strings.Join(want, ",") {
+			t.Fatalf("rounds = %v, want %v: six tool rounds, then the answer instead of round 6", rounds, want)
+		}
+	})
 }
 
 // slowToolBox's tool runs until its context ends, as a CI search can, and records
