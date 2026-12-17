@@ -906,6 +906,9 @@ PURGE_UNTAGGED ?= true
 PURGE_TASK := gofer-purge
 # The timer `az acr task create --schedule` names, which apply updates in place.
 PURGE_TIMER := t1
+# Each run's step timeout, in seconds (az acr task create's default; an update that
+# names none would fall back to the registry's 600).
+PURGE_TIMEOUT := 3600
 # make deploy locks the images it deploys and releases the ones it replaced; false skips both.
 REGISTRY_PROTECT ?= true
 PROTECT_ON = $(filter-out false,$(REGISTRY_PROTECT))
@@ -973,7 +976,8 @@ registry-purge-dry-run: registry-check
 	az acr run $(AZ_ACR) --cmd "$(PURGE_CMD) --dry-run" /dev/null
 
 # Install the scheduled task, or update it in place with the current settings: its
-# command, then its timer's schedule. Whether it exists is read from the registry's
+# command, then its timer's schedule when that differs (the registry refuses to set a
+# timer to the schedule it already has). Whether it exists is read from the registry's
 # task list: only a list that succeeds without the task means create (a create
 # replaces a task of that name), and a failed read changes nothing. An existing task
 # is never deleted first, so a refused update leaves it as it was (or, if the
@@ -984,14 +988,19 @@ registry-purge-apply: registry-check
 		echo "ERROR: could not list the tasks on $(ACR_NAME), so whether $(PURGE_TASK) exists is unknown; nothing was changed. Retry."; exit 1; }; \
 	if printf '%s\n' "$$tasks" | grep -qx '$(PURGE_TASK)'; then \
 		echo "updating task $(PURGE_TASK) on $(ACR_NAME)"; \
-		az acr task update --name $(PURGE_TASK) $(AZ_ACR) --context /dev/null --cmd "$(PURGE_CMD)" -o none || { \
+		az acr task update --name $(PURGE_TASK) $(AZ_ACR) --context /dev/null --cmd "$(PURGE_CMD)" --timeout $(PURGE_TIMEOUT) -o none || { \
 			echo "ERROR: the task's command was not updated; the task is unchanged."; exit 1; }; \
-		az acr task timer update --name $(PURGE_TASK) $(AZ_ACR) --timer-name $(PURGE_TIMER) --schedule "$(strip $(PURGE_SCHEDULE))" -o none || { \
-			echo "ERROR: the task's command was updated, but not its schedule (timer $(PURGE_TIMER)); it runs the new command on the old schedule. Check it with 'az acr task timer list --name $(PURGE_TASK) --registry $(ACR_NAME)'."; exit 1; }; \
+		current=$$(az acr task timer list --name $(PURGE_TASK) $(AZ_ACR) --query "[?name=='$(PURGE_TIMER)'].schedule | [0]" -o tsv 2>/dev/null) || current=; \
+		if [ "$$current" = "$(strip $(PURGE_SCHEDULE))" ]; then \
+			echo "schedule unchanged ('$(strip $(PURGE_SCHEDULE))')"; \
+		else \
+			az acr task timer update --name $(PURGE_TASK) $(AZ_ACR) --timer-name $(PURGE_TIMER) --schedule "$(strip $(PURGE_SCHEDULE))" -o none || { \
+				echo "ERROR: the task's command was updated, but not its schedule (timer $(PURGE_TIMER)); it runs the new command on the old schedule. Check it with 'az acr task timer list --name $(PURGE_TASK) --registry $(ACR_NAME)'."; exit 1; }; \
+		fi; \
 	else \
 		echo "creating task $(PURGE_TASK) on $(ACR_NAME)"; \
 		az acr task create --name $(PURGE_TASK) $(AZ_ACR) --context /dev/null \
-			--cmd "$(PURGE_CMD)" --schedule "$(strip $(PURGE_SCHEDULE))" -o none || exit 1; \
+			--cmd "$(PURGE_CMD)" --schedule "$(strip $(PURGE_SCHEDULE))" --timeout $(PURGE_TIMEOUT) -o none || exit 1; \
 	fi
 	@echo "task $(PURGE_TASK) on $(ACR_NAME): '$(strip $(PURGE_SCHEDULE))' (UTC), deleting every tag of $(PURGE_REPOS) that is not locked and is older than $(PURGE_AGO)$(if $(filter-out 0,$(PURGE_KEEP)), beyond the newest $(PURGE_KEEP))$(if $(PURGE_UNTAGGED_ON),; untagged manifests older than $(PURGE_AGO) go too,; deleting tags only (PURGE_UNTAGGED=false))."
 
