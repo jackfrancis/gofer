@@ -13,7 +13,7 @@
         install-ingress deploy-tls tls-status \
         aei-check secrets-check dev-secrets \
         backup-apply backup-down snapshot snapshots restore \
-        registry-check registry-purge-dry-run registry-purge-apply registry-purge-runs registry-purge-down \
+        registry-check registry-purge-dry-run registry-purge-apply registry-purge-runs registry-purge-down registry-protect \
         model-gateway-apply model-gateway-check model-gateway-down model-gateway-test ingress-pod-security \
         monitoring-load dev-monitoring dev-monitoring-down dev-forward-grafana dev-forward-prometheus
 
@@ -549,6 +549,12 @@ deploy-apply:
 	@# get AI_TOKEN beside it, or if the gateway's pod template would be refused once the
 	@# namespace enforces Pod Security "restricted" (make model-gateway-apply updates it).
 	@$(MODEL_GATEWAY_SH) preflight $(KUBECTL)
+	@# Lock the images being deployed on their Azure registry before anything is
+	@# applied, so the registry purge never deletes them (README, "Old images"). The
+	@# script decides what is on Azure: any other registry, kind's included, calls
+	@# nothing, and an Azure address it cannot read stops the deploy here.
+	@# REGISTRY_PROTECT=false skips it.
+	@$(if $(PROTECT_ON),$(PROTECT_DEPLOY_SH) lock $(KUBECTL),:)
 	@$(APPLY_NAMESPACE)
 	@# The web tier was a Deployment before it had a volume. Remove a leftover one so it
 	@# does not keep serving, in memory, beside the StatefulSet behind the same Service.
@@ -590,6 +596,12 @@ deploy-apply:
 	@# Keep the backup job, if set up, on the image just deployed.
 	@if $(KUBECTL) -n $(KUBE_NS) get cronjob gofer-snapshot >/dev/null 2>&1; then \
 		$(KUBECTL) -n $(KUBE_NS) set image cronjob/gofer-snapshot snapshot=$(IMAGE) >/dev/null; fi
+	@# Release the images this deploy replaced: the purge may delete them now. The
+	@# deploy is done either way. A failure here leaves the replaced images recorded
+	@# (locked, or a release in flight whose outcome is unconfirmed), never the new
+	@# ones unlocked, so registry-protect finishes the job.
+	@$(if $(PROTECT_ON),$(PROTECT_DEPLOY_SH) sync $(KUBECTL) || \
+		echo "WARNING: releasing the replaced images did not finish (the error above says why); their release is unconfirmed. 'make registry-protect' finishes it once any release in flight has passed its deadline (README$(COMMA) \"Old images\").",:)
 
 # The public Service, rendered with its annotations and source ranges, then applied.
 # Re-applying with a different PUBLIC_SERVICE_ANNOTATIONS replaces the set.
@@ -861,34 +873,48 @@ restore: deploy-target
 
 # ---- old images (README, "Old images") -----------------------------------------
 #
-# A scheduled task of the Azure Container Registry's own deletes gofer's old images:
-# weekly, each repository's commit tags beyond the newest PURGE_KEEP that are older
-# than PURGE_AGO, then every manifest in those repositories that no tag names and is
-# older than PURGE_AGO. It keeps tags by count and age, not by what a cluster runs:
-# lock a deployed tag to keep it (README). It needs no cluster.
+# Only the images a cluster runs are kept. make deploy locks the images it deploys on
+# their Azure registry and releases the locks it set on the images it replaced
+# (hack/registrypurge/protect.sh, which records its locks in the ConfigMap
+# gofer-image-locks); a scheduled task of the registry's own then deletes, weekly,
+# every tag of PURGE_REPOS that is not locked and is older than PURGE_AGO, then every
+# manifest there that no tag names and is older than PURGE_AGO. A deploy that is not
+# make deploy (kubectl set image, an AgentApp patch) locks nothing: run
+# make registry-protect after it.
 #
 #   make registry-purge-dry-run ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]  what it would delete now
 #   make registry-purge-apply   ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]  install or update the task
 #   make registry-purge-runs    ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]  its recent runs
 #   make registry-purge-down    ACR_NAME=<registry> [ACR_SUBSCRIPTION=<id>]  remove it (deletes no image)
+#   make registry-protect KUBECONFIG=<file>  lock what the cluster runs, release what it no longer runs
 #
 # ACR_NAME is the registry's name (without .azurecr.io) and ACR_SUBSCRIPTION the
 # subscription that holds it, when that is not az's default: parameters, never written
-# into this repository. The registry may be shared: the task touches only
-# PURGE_REPOS (with the registry namespace, if IMAGE has one), and in them deletes
-# only plain commit tags (7 to 12 hex digits). A suffixed tag (a branch build such as
-# <sha>-<feature>) is never deleted, and does not count toward PURGE_KEEP.
+# into this repository. The registry may be shared: the task and the locks touch only
+# PURGE_REPOS (with the registry namespace, if IMAGE has one). Locks are released
+# only by the cluster that set them, and never one set by hand. PURGE_KEEP keeps the
+# newest that many tags whether locked or not (acr purge counts locked tags toward
+# it), so with the running tag newest, PURGE_KEEP=N keeps N-1 others.
 # PURGE_UNTAGGED=false deletes tags only, which frees no storage.
 ACR_NAME ?=
 ACR_SUBSCRIPTION ?=
 PURGE_REPOS ?= gofer gofer-runtime
-PURGE_KEEP ?= 10
-PURGE_AGO ?= 14d
+PURGE_KEEP ?= 0
+PURGE_AGO ?= 1d
 PURGE_SCHEDULE ?= 0 4 * * 0
 PURGE_UNTAGGED ?= true
 PURGE_TASK := gofer-purge
 # The timer `az acr task create --schedule` names, which apply updates in place.
 PURGE_TIMER := t1
+# make deploy locks the images it deploys and releases the ones it replaced; false skips both.
+REGISTRY_PROTECT ?= true
+PROTECT_ON = $(filter-out false,$(REGISTRY_PROTECT))
+PROTECT_SH = KUBE_NS="$(KUBE_NS)" PURGE_REPOS="$(PURGE_REPOS)" ACR_SUBSCRIPTION="$(ACR_SUBSCRIPTION)" bash hack/registrypurge/protect.sh
+# One deploy's lock and sync share an ID, made once per make run, which names its
+# claims on the images it deploys. registry-protect names no deploy, whatever the
+# environment holds.
+PROTECT_ID = $(eval PROTECT_ID := $(shell date -u +%Y%m%d%H%M%S)-$(shell od -An -N4 -tx4 /dev/urandom | tr -d ' \n'))$(PROTECT_ID)
+PROTECT_DEPLOY_SH = PROTECT_DEPLOY=1 PROTECT_DEPLOY_ID="$(PROTECT_ID)" IMAGE="$(IMAGE)" RUNTIME_IMAGE="$(RUNTIME_IMAGE)" $(PROTECT_SH)
 
 # Every value is checked here, in make, before any of it reaches a shell: each is
 # made only of the characters listed (SELECTOR_STRIP removes them; anything left is
@@ -903,7 +929,7 @@ purge_only = $(if $(filter 1,$(words $(1))),$(if $(call SELECTOR_STRIP,$(1),$(2)
 # $(call purge_number,<value>): yes when the value is a whole number without a leading zero.
 purge_number = $(if $(call purge_only,$(1),$(PURGE_DIGITS)),$(if $(filter-out 0,$(1)),$(if $(filter 0%,$(1)),,yes),yes))
 PURGE_REPOS_OK = $(if $(strip $(PURGE_REPOS)),$(if $(strip $(foreach r,$(PURGE_REPOS),$(if $(call purge_only,$(r),$(PURGE_LOWER) $(PURGE_DIGITS) _ - /),$(if $(filter -% /% %/,$(r)),x),x))),,yes))
-PURGE_KEEP_OK = $(if $(call purge_number,$(PURGE_KEEP)),$(filter-out 0,$(PURGE_KEEP)))
+PURGE_KEEP_OK = $(call purge_number,$(PURGE_KEEP))
 PURGE_AGO_OK = $(if $(filter %d,$(PURGE_AGO)),$(call purge_number,$(PURGE_AGO:%d=%)))
 # One word, true or false: $(filter) alone would admit "false true".
 PURGE_UNTAGGED_OK = $(if $(filter 1,$(words $(PURGE_UNTAGGED))),$(filter true false,$(PURGE_UNTAGGED)))
@@ -914,22 +940,24 @@ COMMA := ,
 purge_require = $(if $(1),:,echo "ERROR: $(2)"; exit 1)
 
 AZ_ACR = --registry $(ACR_NAME) $(if $(ACR_SUBSCRIPTION),--subscription $(ACR_SUBSCRIPTION))
-# Deletes each repository's commit tags beyond the newest PURGE_KEEP that are older
-# than PURGE_AGO. With --untagged it then deletes every manifest in those
-# repositories that no tag names and that is older than PURGE_AGO: the images those
-# tags named, and any other, such as an image whose tag was moved or removed by hand.
-# It never deletes a locked tag or manifest (no --include-locked), a referrer (an
-# attestation or signature; the registry deletes those of a deleted image with it),
-# or an image inside a tagged index.
-PURGE_CMD = acr purge $(foreach r,$(PURGE_REPOS),--filter '$(r):^[0-9a-f]{7,12}\$$') --ago $(PURGE_AGO) --min-tags $(PURGE_KEEP)$(if $(PURGE_UNTAGGED_ON), --untagged)
+# Deletes every tag of each repository (beyond the newest PURGE_KEEP) that is older
+# than PURGE_AGO and not locked. With --untagged it then deletes every manifest in
+# those repositories that no tag names and that is older than PURGE_AGO: the images
+# those tags named, and any other, such as an image pushed by digest alone. It never
+# deletes a locked tag or manifest (no --include-locked), a referrer (an attestation
+# or signature; the registry deletes those of a deleted image with it), or an image
+# inside a tagged index. --min-untagged-manifests 0 keeps no extra untagged manifest
+# but makes purge weigh locked ones: without it, purge skips a locked manifest before
+# reading it, so a locked index pinned by digest alone would lose its platform images.
+PURGE_CMD = acr purge $(foreach r,$(PURGE_REPOS),--filter '$(r):.*') --ago $(PURGE_AGO) --min-tags $(PURGE_KEEP)$(if $(PURGE_UNTAGGED_ON), --untagged --min-untagged-manifests 0)
 
 registry-check:
 	@$(call purge_require,$(ACR_NAME),set ACR_NAME=<the registry's name> (README$(COMMA) \"Old images\").)
 	@$(call purge_require,$(call purge_only,$(ACR_NAME),$(PURGE_LOWER) $(PURGE_DIGITS)),ACR_NAME must be a registry name: lowercase letters and digits$(COMMA) without .azurecr.io.)
 	@$(call purge_require,$(if $(ACR_SUBSCRIPTION),$(call purge_only,$(ACR_SUBSCRIPTION),$(PURGE_DIGITS) a b c d e f A B C D E F -),yes),ACR_SUBSCRIPTION must be a subscription ID.)
 	@$(call purge_require,$(PURGE_REPOS_OK),PURGE_REPOS must be one or more repository names: lowercase letters$(COMMA) digits$(COMMA) _ - and /.)
-	@$(call purge_require,$(PURGE_KEEP_OK),PURGE_KEEP must be a positive integer without a leading zero.)
-	@$(call purge_require,$(PURGE_AGO_OK),PURGE_AGO must be a number of days without a leading zero$(COMMA) such as 14d.)
+	@$(call purge_require,$(PURGE_KEEP_OK),PURGE_KEEP must be a whole number without a leading zero.)
+	@$(call purge_require,$(PURGE_AGO_OK),PURGE_AGO must be a number of days without a leading zero$(COMMA) such as 1d.)
 	@$(call purge_require,$(PURGE_SCHEDULE_OK),PURGE_SCHEDULE must be a five-field cron expression$(COMMA) e.g. \"0 4 * * 0\".)
 	@$(call purge_require,$(PURGE_UNTAGGED_OK),PURGE_UNTAGGED must be true or false.)
 	@# Only digits, * / - and commas are left, so the schedule is safe in quotes.
@@ -965,7 +993,7 @@ registry-purge-apply: registry-check
 		az acr task create --name $(PURGE_TASK) $(AZ_ACR) --context /dev/null \
 			--cmd "$(PURGE_CMD)" --schedule "$(strip $(PURGE_SCHEDULE))" -o none || exit 1; \
 	fi
-	@echo "task $(PURGE_TASK) on $(ACR_NAME): '$(strip $(PURGE_SCHEDULE))' (UTC), keeping the newest $(PURGE_KEEP) commit tags of $(PURGE_REPOS), any younger than $(PURGE_AGO), and every locked tag$(if $(PURGE_UNTAGGED_ON),; untagged manifests older than $(PURGE_AGO) go too,; deleting tags only (PURGE_UNTAGGED=false))."
+	@echo "task $(PURGE_TASK) on $(ACR_NAME): '$(strip $(PURGE_SCHEDULE))' (UTC), deleting every tag of $(PURGE_REPOS) that is not locked and is older than $(PURGE_AGO)$(if $(filter-out 0,$(PURGE_KEEP)), beyond the newest $(PURGE_KEEP))$(if $(PURGE_UNTAGGED_ON),; untagged manifests older than $(PURGE_AGO) go too,; deleting tags only (PURGE_UNTAGGED=false))."
 
 registry-purge-runs: registry-check
 	az acr task list-runs --name $(PURGE_TASK) $(AZ_ACR) --top 10 -o table
@@ -973,6 +1001,15 @@ registry-purge-runs: registry-check
 # Remove the task. Every image stays.
 registry-purge-down: registry-check
 	az acr task delete --name $(PURGE_TASK) $(AZ_ACR) --yes
+
+# Lock every image the cluster runs (the StatefulSet, the snapshot CronJob and the
+# AgentApp), then release each lock it set earlier on an image the cluster no longer
+# runs, so the purge keeps exactly what runs. make deploy does the same; run this
+# after any other deploy (kubectl set image, an AgentApp patch). It releases nothing
+# when it cannot read what the cluster runs or lock it.
+registry-protect: deploy-target
+	@command -v az >/dev/null 2>&1 || { echo "ERROR: the Azure CLI (az) is required."; exit 1; }
+	@PROTECT_DEPLOY= PROTECT_DEPLOY_ID= IMAGE= RUNTIME_IMAGE= $(PROTECT_SH) sync $(KUBECTL)
 
 # ---- optional model gateway (docs/adr/0008-model-gateway.md) -------------------
 # By default gofer brokers the chat-model token to each run (AI_TOKEN in

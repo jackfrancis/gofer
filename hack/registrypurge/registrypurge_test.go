@@ -12,10 +12,26 @@ import (
 
 // fakeAz records every call and answers the few the purge targets read. The task list
 // always holds other tasks, one of them a name gofer-purge is a prefix of; MOCK_TASK=1
-// adds gofer-purge. MOCK_FAIL names one call that fails (create, update, timer,
-// registry, list: throttled).
+// adds gofer-purge. Image locks are state, kept in $MOCK_DIR/registry-locks as
+// "<host> <image>" lines, so several runs share one registry. MOCK_FAIL names one
+// call that fails (create, update, timer, registry, list: throttled; lock, unlock,
+// show); MOCK_FAIL_IMAGE one image whose lock is refused. MOCK_SLOW sleeps before
+// each image call, to interleave parallel runs.
 const fakeAz = `#!/bin/sh
 printf 'az %s\n' "$*" >> "$MOCK_DIR/calls"
+# host: --name, with --suffix after a dash, as az builds the login server.
+host() {
+	n=$(printf '%s\n' "$*" | sed -n 's/.*--name \([^ ]*\).*/\1/p')
+	s=$(printf '%s\n' "$*" | sed -n 's/.*--suffix \([^ ]*\).*/\1/p')
+	echo "$n${s:+-$s}.azurecr.io"
+}
+image() { printf '%s\n' "$*" | sed -n 's/.*--image \([^ ]*\).*/\1/p'; }
+locks="$MOCK_DIR/registry-locks"
+touch "$locks"
+case "$*" in
+# The sleep holds no output, so a call stopped mid-sleep leaves nothing open.
+"acr repository "*) [ -z "$MOCK_SLOW" ] || sleep "$MOCK_SLOW" </dev/null >/dev/null 2>&1 ;;
+esac
 case "$*" in
 "acr show "*)
 	[ "$MOCK_FAIL" != registry ] || { echo "ERROR: The resource was not found" >&2; exit 1; } ;;
@@ -32,21 +48,78 @@ case "$*" in
 	[ "$MOCK_FAIL" != update ] || { echo "ERROR: (BadRequest) refused" >&2; exit 1; } ;;
 "acr task timer update "*)
 	[ "$MOCK_FAIL" != timer ] || { echo "ERROR: (BadRequest) invalid schedule" >&2; exit 1; } ;;
+"acr repository show "*)
+	[ "$MOCK_FAIL" != show ] || { echo "ERROR: (TooManyRequests) Too many requests" >&2; exit 1; }
+	if grep -qxF "$(host "$@") $(image "$@")" "$locks"; then echo false; else echo true; fi ;;
+"acr repository update "*"--delete-enabled false"*)
+	[ "$MOCK_FAIL" != lock ] || { echo "ERROR: (DENIED) not allowed" >&2; exit 1; }
+	[ "$(image "$@")" != "$MOCK_FAIL_IMAGE" ] || { echo "ERROR: (DENIED) not allowed" >&2; exit 1; }
+	grep -qxF "$(host "$@") $(image "$@")" "$locks" || echo "$(host "$@") $(image "$@")" >> "$locks" ;;
+"acr repository update "*"--delete-enabled true"*)
+	[ "$MOCK_FAIL" != unlock ] || { echo "ERROR: (DENIED) not allowed" >&2; exit 1; }
+	grep -vxF "$(host "$@") $(image "$@")" "$locks" > "$locks.$$" || true
+	mv "$locks.$$" "$locks" ;;
 esac
 exit 0
 `
 
-// fakeKubectl records a call: the purge targets need no cluster, so none may happen.
+// fakeKubectl records every call. It answers what protect.sh reads of the cluster:
+// the images of the StatefulSet, the snapshot CronJob (none when empty) and the
+// AgentApp, from $MOCK_DIR/web, snapshot and runtime (a test changes them between
+// runs, as a deploy would). MOCK_KFAIL names a call that fails. It keeps the
+// ConfigMap gofer-image-locks in $MOCK_DIR/cm.json as the API server would: create
+// refuses an existing one, and replace one whose resourceVersion is not the stored
+// one (a mkdir lock keeps parallel calls atomic). The purge targets need no cluster,
+// so they may call it not at all.
 const fakeKubectl = `#!/bin/sh
 printf 'kubectl %s\n' "$*" >> "$MOCK_DIR/calls"
-exit 1
+fail() { echo "error: the server is currently unable to handle the request" >&2; exit 1; }
+cm="$MOCK_DIR/cm.json"
+atomic() {
+	while ! mkdir "$MOCK_DIR/cm.lock" 2>/dev/null; do sleep 0.01; done
+	trap 'rmdir "$MOCK_DIR/cm.lock"' EXIT
+}
+case "$*" in
+*"config view"*) echo https://fake ;;
+*"get statefulset gofer "*)
+	[ "$MOCK_KFAIL" != statefulset ] || fail
+	cat "$MOCK_DIR/web" 2>/dev/null || true ;;
+*"get cronjob gofer-snapshot "*)
+	[ "$MOCK_KFAIL" != cronjob ] || fail
+	cat "$MOCK_DIR/snapshot" 2>/dev/null || true ;;
+*"get agentapp gofer "*)
+	[ "$MOCK_KFAIL" != agentapp ] || fail
+	cat "$MOCK_DIR/runtime" 2>/dev/null || true ;;
+*"get configmap gofer-image-locks "*)
+	[ "$MOCK_KFAIL" != configmap ] || fail
+	cat "$cm" 2>/dev/null || { echo 'Error from server (NotFound): configmaps "gofer-image-locks" not found' >&2; exit 1; } ;;
+*" create -f -"*)
+	[ "$MOCK_KFAIL" != create ] || fail
+	atomic
+	in=$(cat)
+	[ ! -f "$cm" ] || { echo 'Error from server (AlreadyExists): configmaps "gofer-image-locks" already exists' >&2; exit 1; }
+	printf '%s\n' "$in" | jq '.metadata.resourceVersion = "1"' > "$cm"
+	echo configmap/gofer-image-locks ;;
+*" replace -f -"*)
+	[ "$MOCK_KFAIL" != replace ] || fail
+	# replace-once-locked: fail every write once the registry holds a lock.
+	[ "$MOCK_KFAIL" != replace-once-locked ] || [ ! -s "$MOCK_DIR/registry-locks" ] || fail
+	atomic
+	in=$(cat)
+	want=$(jq -r '.metadata.resourceVersion' "$cm")
+	got=$(printf '%s\n' "$in" | jq -r '.metadata.resourceVersion')
+	[ "$want" = "$got" ] || { echo 'Error from server (Conflict): Operation cannot be fulfilled on configmaps "gofer-image-locks": the object has been modified; please apply your changes to the latest version and try again' >&2; exit 1; }
+	printf '%s\n' "$in" | jq --arg v "$((want + 1))" '.metadata.resourceVersion = $v' > "$cm"
+	echo configmap/gofer-image-locks ;;
+*) exit 1 ;;
+esac
 `
 
 const (
 	registry     = "fakeregistry"
 	subscription = "00000000-0000-0000-0000-000000000000"
 	// The purge command the defaults build, as az receives it.
-	defaultCmd = `acr purge --filter 'gofer:^[0-9a-f]{7,12}$' --filter 'gofer-runtime:^[0-9a-f]{7,12}$' --ago 14d --min-tags 10 --untagged`
+	defaultCmd = `acr purge --filter 'gofer:.*' --filter 'gofer-runtime:.*' --ago 1d --min-tags 0 --untagged --min-untagged-manifests 0`
 )
 
 type result struct {
@@ -69,9 +142,32 @@ func (r result) index(part string) int {
 
 // run drives the real make target with az and kubectl replaced by the fakes, found
 // through PATH. No registry or cluster is touched. Arguments are make's command line.
+// Only registry-protect may call kubectl.
 func run(t *testing.T, env []string, args ...string) result {
 	t.Helper()
-	for _, tool := range []string{"make", "awk"} {
+	r := runTool(t, env, "make", append([]string{"--no-print-directory", "SHELL=/bin/sh"}, args...)...)
+	if len(args) == 0 || args[0] != "registry-protect" {
+		for _, c := range r.calls {
+			if strings.HasPrefix(c, "kubectl ") {
+				t.Errorf("a purge target called kubectl: %s", c)
+			}
+		}
+	}
+	return r
+}
+
+// runTool runs a command from the repository root with fresh fakes first on PATH.
+func runTool(t *testing.T, env []string, name string, args ...string) result {
+	t.Helper()
+	return newWorld(t).run(t, env, name, args...)
+}
+
+// world is one fake registry and cluster that several runs share.
+type world string
+
+func newWorld(t *testing.T) world {
+	t.Helper()
+	for _, tool := range []string{"make", "awk", "bash", "jq"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("registry purge tests need %s: %v", tool, err)
 		}
@@ -82,13 +178,39 @@ func run(t *testing.T, env []string, args ...string) result {
 			t.Fatal(err)
 		}
 	}
+	return world(dir)
+}
+
+// set writes one of the world's state files (web, snapshot, runtime, cm.json,
+// registry-locks).
+func (w world) set(t *testing.T, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(string(w), name), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (w world) get(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(string(w), name))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// run runs a command in the world; its calls are the ones since the last run.
+func (w world) run(t *testing.T, env []string, name string, args ...string) result {
+	t.Helper()
+	dir := string(w)
+	_ = os.Remove(filepath.Join(dir, "calls"))
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "make", append([]string{"--no-print-directory", "SHELL=/bin/sh"}, args...)...)
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = filepath.Clean(filepath.Join(wd, "../.."))
 	cmd.Env = append([]string{
 		"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir, "LC_ALL=C",
@@ -96,16 +218,11 @@ func run(t *testing.T, env []string, args ...string) result {
 	}, env...)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
-		t.Fatalf("make timed out: %s", out)
+		t.Fatalf("%s timed out: %s", name, out)
 	}
 	r := result{output: string(out), err: err}
 	if b, readErr := os.ReadFile(filepath.Join(dir, "calls")); readErr == nil {
 		r.calls = strings.Split(strings.TrimSpace(string(b)), "\n")
-	}
-	for _, c := range r.calls {
-		if strings.HasPrefix(c, "kubectl ") {
-			t.Errorf("a purge target called kubectl: %s", c)
-		}
 	}
 	return r
 }
@@ -128,7 +245,6 @@ func TestRefusesBadValuesBeforeAz(t *testing.T) {
 		{"repository with a quote", "PURGE_REPOS must be", target("registry-check", "PURGE_REPOS=gofer 'x")},
 		{"repository flag", "PURGE_REPOS must be", target("registry-check", "PURGE_REPOS=-x")},
 		{"no repository", "PURGE_REPOS must be", target("registry-check", "PURGE_REPOS=")},
-		{"keep zero", "PURGE_KEEP must be", target("registry-check", "PURGE_KEEP=0")},
 		// acr purge reads --min-tags as a Go integer literal: 00 keeps nothing, 010 is
 		// eight, 08 is an error.
 		{"keep 00", "PURGE_KEEP must be", target("registry-check", "PURGE_KEEP=00")},
@@ -186,6 +302,7 @@ func TestAcceptsValidValues(t *testing.T) {
 	for _, overrides := range [][]string{
 		nil,
 		{"PURGE_AGO=0d"},
+		{"PURGE_KEEP=0"},
 		{"PURGE_KEEP=1", "PURGE_AGO=1d"},
 		{"PURGE_REPOS=team/gofer team/gofer_runtime"},
 		{"PURGE_SCHEDULE=*/15 0-23/2 1,15 1-12 0-6"},
@@ -225,7 +342,7 @@ func TestDryRunRunsTheTaskCommand(t *testing.T) {
 	if r.err != nil {
 		t.Fatal(r.output)
 	}
-	want = "--cmd acr purge --filter 'gofer:^[0-9a-f]{7,12}$' --filter 'gofer-runtime:^[0-9a-f]{7,12}$' --ago 0d --min-tags 3 --dry-run /dev/null"
+	want = "--cmd acr purge --filter 'gofer:.*' --filter 'gofer-runtime:.*' --ago 0d --min-tags 3 --dry-run /dev/null"
 	if !r.has(want) || r.has("--untagged") {
 		t.Errorf("want %q and no --untagged in %v", want, r.calls)
 	}
