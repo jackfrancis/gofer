@@ -61,13 +61,17 @@ var (
 // tool round and then an answer: the next round would risk the run ending mid-call,
 // which loses the whole turn (nothing is posted, and a retry starts over). A
 // reasoning model at a high effort makes each call slower, so the loop answers from
-// what it has instead. A context without a deadline never runs short.
+// what it has instead. Another round is itself a model call, taken to be as slow as
+// the slowest so far, and it must leave the whole answerNeed after it: reserving
+// only the answer lets that round spend half the answer's margin (a Neon review at
+// xhigh effort started a 3m48s round with 7m47s left and then ran out of time
+// answering). A context without a deadline never runs short.
 func timeRunsShort(ctx context.Context, slowest time.Duration) bool {
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		return false
 	}
-	return time.Until(deadline) < answerNeed(slowest)
+	return time.Until(deadline) < slowest+answerNeed(slowest)
 }
 
 // answerNeed is the time a forced answer needs before the run's deadline: the answer

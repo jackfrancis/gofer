@@ -109,10 +109,74 @@ func TestTimeRunsShort(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if timeRunsShort(ctx, 10*time.Second) {
-		t.Fatal("2m left, a 10s slowest call: 70s needed, not short")
+		t.Fatal("2m left, a 10s slowest call: a 10s round then 70s answering, 80s needed, not short")
 	}
-	if !timeRunsShort(ctx, time.Minute) {
-		t.Fatal("2m left, a 1m slowest call: 2m10s needed, short")
+	if !timeRunsShort(ctx, 40*time.Second) {
+		t.Fatal("2m left, a 40s slowest call: a 40s round then 90s answering, 2m10s needed, short")
+	}
+}
+
+// Another tool round is itself a model call: the loop starts one only when the answer
+// still fits whole after it. Reserving only the answer let the round eat half of its
+// margin, and when calls grew slower (as a long transcript at a high effort makes
+// them) the forced answer ran into the deadline and the turn posted nothing.
+func TestAnotherRoundLeavesTheWholeAnswerNeed(t *testing.T) {
+	shrinkReserves(t, 20*time.Millisecond, 100*time.Millisecond)
+	var (
+		mu     sync.Mutex
+		rounds []string
+	)
+	// Two tool rounds at 200ms, a third at 300ms, and an answer at 400ms: each call
+	// slower than the last. Within a 1s run, a third round (started at 400ms, when
+	// only the answer's 500ms is reserved) leaves 300ms for a 400ms answer; answering
+	// instead of it finishes at 800ms.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ToolChoice string `json:"tool_choice"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		rounds = append(rounds, req.ToolChoice)
+		n := len(rounds)
+		mu.Unlock()
+		delay := 200 * time.Millisecond
+		switch {
+		case req.ToolChoice == "none":
+			delay = 400 * time.Millisecond
+		case n >= 3:
+			delay = 300 * time.Millisecond
+		}
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if req.ToolChoice == "none" {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"what I found"}}]}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{
+			"tool_calls": []any{map[string]any{"id": "c" + string(rune('0'+n)), "type": "function",
+				"function": map[string]any{"name": "github_read_file", "arguments": `{"path":"a"}`}}},
+		}}}})
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c := NewConverser(Config{Endpoint: srv.URL + "/chat/completions", Model: "m", Token: "t"})
+	reply, err := c.Reply(ctx, worklist.WorkItem{ID: "i"}, "", "", nil, "review this", &fakeToolBox{result: "file body"})
+	if err != nil {
+		t.Fatalf("Reply: %v (another round left too little time to answer)", err)
+	}
+	if !strings.HasPrefix(reply, "what I found") || !strings.HasSuffix(reply, timeShortNote) {
+		t.Fatalf("reply = %q, want the gathered answer marked as cut short", reply)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"auto", "auto", "none"}; strings.Join(rounds, ",") != strings.Join(want, ",") {
+		t.Fatalf("rounds = %v, want %v: two tool rounds, then the answer", rounds, want)
 	}
 }
 

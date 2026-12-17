@@ -2133,9 +2133,10 @@ Wired on the web-tier side; they define what a runtime must respect:
   (`chatMessage.items`), since a function call sent back without its reasoning item
   is refused.
 - The conversation's tool loop also answers early (`timeRunsShort`, `timeShortNote`)
-  when the run's deadline would not cover another round and the answer (at least
-  `answerReserveMin` or twice its slowest call, plus `replyReserve`): a turn the
-  deadline cuts off posts nothing, and a retry starts over. A round's tool calls run
+  when the run's deadline would not cover another round (as slow as its slowest call)
+  and, after it, the whole answer (at least `answerReserveMin` or twice its slowest
+  call, plus `replyReserve`): a turn the deadline cuts off posts nothing, and a retry
+  starts over. Never reserve the answer alone: the round would spend its margin. A round's tool calls run
   under a deadline that leaves the same reserve (`toolContext`); once it passes the
   rest are skipped (`toolSkippedResult`, each call still answered) and the next round
   answers. That context is marked `worklist.WithAnswerReserved`, so a tool with a
