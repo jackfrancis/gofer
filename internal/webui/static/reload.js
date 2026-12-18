@@ -345,9 +345,10 @@
   var holding = []; // what the user holds, which one swap must not replace
   var islands = []; // data-swap-keep elements, which no swap replaces
   var moving = []; // held elements the new render places elsewhere (moveMarks)
-  // deferred: a swap was put off because the render's bulk selection differs from the
-  // page's while the user holds a bulk form (scopedHeld).
-  var deferred = false;
+  // deferred: the check that put a swap off (scopedHeld or pinHeld), while it holds:
+  // the render's bulk selection, or whether the filters select the pinned added item,
+  // differs from the page's while the user holds what that decides. null for none.
+  var deferred = null;
 
   function update() {
     if (swappable) {
@@ -476,9 +477,32 @@
   // posts or shows it (scopedHeld). Keeping that would leave a bulk form posting, or
   // a filter menu showing, another selection than the rest of the page. The whole
   // swap waits until they let go.
+  //
+  // Likewise for the item Add Work pinned (data-pin-scope): whether the filters
+  // select it decides its comment checkbox and its work session membership, so a
+  // held pinned row kept across a render that changes it would keep a checkbox the
+  // render took away, or a membership the work session no longer counts.
   function mustWait(doc) {
-    deferred = scopeOf(doc) !== scopeOf(document) && scopedHeld();
-    return deferred;
+    deferred = null;
+    if (scopeOf(doc) !== scopeOf(document) && scopedHeld()) {
+      deferred = scopedHeld;
+    } else if (pinScopeOf(doc) !== pinScopeOf(document) && pinHeld()) {
+      deferred = pinHeld;
+    }
+    return !!deferred;
+  }
+  // pinScopeOf is whether the filters select the pinned added item ("in" or "out"),
+  // or "" when nothing is pinned.
+  function pinScopeOf(d) {
+    var p = d.querySelector('[data-key="pinned"]');
+    return p ? p.getAttribute("data-pin-scope") || "" : "";
+  }
+  // pinHeld reports whether the user holds anything in the pinned added item's
+  // section.
+  function pinHeld() {
+    return holds().some(function (h) {
+      return !!(h.closest('[data-key="pinned"]') || h.querySelector('[data-key="pinned"]'));
+    });
   }
   // scopeOf is the selection the page's bulk forms post (body data-scope).
   function scopeOf(d) {
@@ -593,6 +617,11 @@
     });
     var focus = document.activeElement;
     var range = selection(focus);
+    // A data-swap-follow element (the Add Work notice, whose thread link the render
+    // may take away: that item is not at its path any more) is never held, so the
+    // focus may be in something the swap removes: it then stays on that element.
+    var follow = focus && focus.closest ? focus.closest("[data-swap-follow][data-key]") : null;
+    var followKey = follow ? follow.getAttribute("data-key") : "";
     var anchor = viewAnchor(root);
     holding = holds();
     islands = Array.prototype.slice.call(root.querySelectorAll("[data-swap-keep]"));
@@ -634,6 +663,19 @@
         }
       } catch (e) { /* not focusable any more */ }
     }
+    if (followKey && !document.contains(focus)) {
+      var stay = Array.prototype.filter.call(document.querySelectorAll("[data-swap-follow][data-key]"), function (n) {
+        return n.getAttribute("data-key") === followKey;
+      })[0];
+      if (stay) {
+        // The render's copy of what had the focus (the same link, rebuilt), else the
+        // element itself (tabindex -1), which the user was reading.
+        var same = Array.prototype.filter.call(stay.querySelectorAll(focus.tagName), function (n) {
+          return n.getAttribute("href") === focus.getAttribute("href") && n.textContent === focus.textContent;
+        })[0];
+        (same || stay).focus({ preventScroll: true });
+      }
+    }
     restoreAnchor(anchor);
   }
   function selection(c) {
@@ -654,7 +696,8 @@
     return el.closest(".zz-item") || el.closest("form") || el;
   }
   // holds lists what the swap keeps as the user left it: the unit of the focused
-  // element, every open <details>, the unit of every control whose value the user
+  // element (unless it is in a data-swap-follow element, which always takes the
+  // render's version: apply then keeps the focus there), every open <details>, the unit of every control whose value the user
   // changed, and the row of every item checked for a bulk comment. A row's comment
   // checkbox holds it only while checked: one the user unchecked (rendered checked,
   // as a comment offered back is) holds nothing, so its row catches up.
@@ -666,7 +709,7 @@
       }
     };
     var a = document.activeElement;
-    if (a && a !== document.body && a !== document.documentElement) {
+    if (a && a !== document.body && a !== document.documentElement && !a.closest("[data-swap-follow]")) {
       add(heldUnit(a));
     }
     Array.prototype.forEach.call(document.querySelectorAll("details[open]"), add);
@@ -1141,7 +1184,7 @@
     if (leaving || swapping) {
       return;
     }
-    if (heldBack && released() && !(deferred && scopedHeld())) {
+    if (heldBack && released() && !(deferred && deferred())) {
       update();
       return;
     }
@@ -1177,7 +1220,7 @@
         running = Array.isArray(s.items) ? s.items : null;
         showActive();
         var due = s.reload || (swappable && heldBack && released());
-        if (due && !(deferred && scopedHeld())) {
+        if (due && !(deferred && deferred())) {
           update();
           return;
         }

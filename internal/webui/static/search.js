@@ -45,6 +45,9 @@
         // Every checkbox of the row: an item's group holds its references' rows too,
         // and any of them checked keeps the group visible.
         boxes: el.querySelectorAll("[data-comment-item]"),
+        // The item Add Work just pinned: counted when it matches, never hidden, since
+        // it is the add's only confirmation.
+        keep: el.hasAttribute("data-search-keep"),
       };
     });
   }
@@ -69,7 +72,7 @@
       if (hit) {
         shown++;
       }
-      r.el.hidden = !(hit || anyChecked(r.boxes));
+      r.el.hidden = !(hit || r.keep || anyChecked(r.boxes));
     });
     Array.prototype.forEach.call(document.querySelectorAll("[data-search-section]"), function (el) {
       var count = el.querySelector("[data-search-section-count]");

@@ -116,6 +116,9 @@ type swapScenario struct {
 	// sessions turns on work sessions (the box atop the radar), served by each
 	// render's own handler.
 	sessions bool
+	// query is the radar's query string, as a redirect to it names it (Add Work's
+	// outcome, say), which the page starts on and every render reads; none if empty.
+	query string
 }
 
 // swapHarness is the scenario script's prologue. Results go on <html>, which no
@@ -270,6 +273,7 @@ func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario
 		}
 		h := New(fakeSessions{&session.User{ID: user, Provider: "github", Login: "octocat"}}, store,
 			pipe, reconnectProviders{}, true, opts)
+		h.UseWorkFinder(&fakeFinder{}) // Add Work is offered, as on a GitHub deployment
 		if sc.sessions {
 			h.UseWorkSessions(worksession.NewMemoryStore())
 		}
@@ -284,7 +288,7 @@ func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario
 		}
 		h.now = func() time.Time { return fixedAt }
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req := httptest.NewRequest(http.MethodGet, "/"+queryOf(sc.query), nil)
 		if sc.thread != "" {
 			req = httptest.NewRequest(http.MethodGet, threadPath(sc.thread), nil)
 		}
@@ -438,7 +442,7 @@ func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	start := "/"
+	start := "/" + queryOf(sc.query)
 	if sc.thread != "" {
 		start = threadPath(sc.thread)
 	}
@@ -467,6 +471,14 @@ func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario
 		t.Fatalf("result: %v", err)
 	}
 	return results, nil
+}
+
+// queryOf is q as a URL's query, "?" and all, or "" for none.
+func queryOf(q string) string {
+	if q == "" {
+		return ""
+	}
+	return "?" + q
 }
 
 // threadPath is the address of an item's Discuss thread.
@@ -632,7 +644,129 @@ func TestRadarSwapInBrowser(t *testing.T) {
 	newWait := waiting(300, "Waiting new")
 	newWait.Meta = worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.99}
 
+	// justAdded is an item Add Work put on the radar: awaiting its refresh, then
+	// ranked (or waiting) once the refresh writes it back.
+	justAdded := pr("o/x", 50, "Added one", 0)
+	justAdded.Thread, justAdded.AddedAt, justAdded.GitHub.IssueID = nil, now, 5050
+	justAdded.Meta = worklist.Metadata{AwaitingRefresh: true}
+	addedRanked := pr("o/x", 50, "Added one", 0.1)
+	addedRanked.AddedAt, addedRanked.GitHub.IssueID = now, 5050
+	addedWaiting := waiting(50, "Added one")
+	addedWaiting.ID, addedWaiting.GitHub.Repo, addedWaiting.AddedAt, addedWaiting.GitHub.IssueID = "github:o/x#50", "o/x", now, 5050
+	addedWaiting.Meta = worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.4}
+	addedQuery := addQuery("new", "o/x#50", "gh-5050").Encode()
+	// An item already on the radar, which Add Work's notice links, and another GitHub
+	// item put at its path since.
+	noticed := pr("o/r", 1, "Original issue", 0.5)
+	noticed.GitHub.IssueID, noticed.AddedAt = 101, now
+	replacedAt := pr("o/r", 1, "Replacement issue", 0.5)
+	replacedAt.GitHub.IssueID = 202
+	noticeQuery := addQuery("already", "o/r#1", "gh-101").Encode()
+	// The same added item, labeled bug (which the label filter selects), then docs.
+	bugAdded, docsAdded := addedRanked, addedRanked
+	bugAdded.Signals.Labels, docsAdded.Signals.Labels = []string{"bug"}, []string{"docs"}
+
 	scenarios := []swapScenario{{
+		name:   "an added item stays pinned once above the ranked list as its refresh lands",
+		query:  addedQuery,
+		before: browserPage{items: many("gen1", justAdded)},
+		after:  browserPage{items: many("gen2", addedRanked)},
+		js: `
+			var pinned = function () { return T.q('[data-key="pinned"] [data-key="group-github:o/x#50"]'); };
+			var first = function () { return document.querySelector("[data-key^='group-']"); };
+			T.expect("the added item is pinned first", !!pinned() && first() === pinned());
+			T.expect("it waits for its refresh", pinned().textContent.indexOf("Waiting for the next refresh") >= 0);
+			T.expect("no notice beside it", !T.q(".zz-addwork-note"));
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("without reloading", T.same());
+			T.expect("it stays pinned first", !!pinned() && first() === pinned());
+			T.expect("it is shown once", document.querySelectorAll('[data-key="group-github:o/x#50"]').length === 1);
+			T.expect("its ranking fills in", pinned().textContent.indexOf("Waiting for the next refresh") < 0 && !!pinned().querySelector(".zz-bar"));
+			T.expect("the ranked list updates", !!T.q('[data-search-title="PR 1 gen2"]'));
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "a title search counts the pinned added item but never hides it",
+		query:  addedQuery,
+		before: browserPage{items: many("gen1", justAdded)},
+		after:  browserPage{items: many("gen2", addedRanked)},
+		js: `
+			var s = T.q("[data-search-input]");
+			var search = function (q) { s.value = q; s.dispatchEvent(new Event("input")); };
+			var count = function () { return T.q("[data-search-count]").textContent; };
+			var shown = function () { var g = T.q('[data-key="pinned"] .zz-group'); return !!g && g.getClientRects().length > 0; };
+			search("PR 1");
+			T.expect("the search applies to the ranked rows", T.q('[data-search-title="PR 2 gen1"]').hidden);
+			T.expect("the pinned item stays shown when it does not match", shown());
+			T.expect("and is not counted", count().indexOf("Added one") < 0 && count() === T.all('[data-search-title^="PR 1"]').length + " items match your search");
+			search("Added one");
+			T.expect("a match on the pinned item alone counts it", count() === "1 item matches your search");
+			T.expect("and says nothing about no matches", T.q("[data-search-empty]").hidden);
+			search("zzz");
+			T.expect("a search matching nothing still shows it", shown() && count() === "0 items match your search");
+			search("Added one");
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("it stays shown and counted after the refresh", shown() && count() === "1 item matches your search" && T.q("[data-search-empty]").hidden);`,
+	}, {
+		name:     "a held pinned item waits for the swap that takes it out of the filters",
+		query:    addedQuery,
+		sessions: true,
+		before:   browserPage{items: many("gen1", bugAdded), cookie: labelCookie("bug")},
+		after:    browserPage{items: many("gen2", docsAdded), cookie: labelCookie("bug")},
+		js: `
+			T.expect("in the filters before", !!T.q('[data-key="pinned"] [data-member]') && !!T.q('[data-key="pinned"] [data-comment-item]'));
+			var link = T.q('[data-key="pinned"] a.zz-discuss'); link.focus();
+			await T.next();
+			T.expect("no swap while the row is held", !(await T.swapped(3000)));
+			T.expect("its checkbox is the render's still", !!T.q('[data-key="pinned"] [data-comment-item]'));
+			link.blur();
+			T.expect("the swap once it is let go", await T.swapped(8000));
+			T.expect("now out of the filters", T.q('[data-key="pinned"]').getAttribute("data-pin-scope") === "out");
+			T.expect("no checkbox", !T.q('[data-key="pinned"] [data-comment-item]'));
+			T.expect("no work session member", !T.q('[data-key="pinned"] [data-member]'));
+			await T.wait(2000);
+			T.expect("the work session is not behind", !T.q('[data-session-panel][data-state="behind"]'));
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "a focused notice link goes with a swap that finds another item at its path",
+		query:  noticeQuery,
+		before: browserPage{items: []worklist.WorkItem{noticed}},
+		after:  browserPage{items: []worklist.WorkItem{replacedAt}},
+		js: `
+			var link = T.q(".zz-addwork-note a"); link.focus();
+			T.expect("the notice links the thread", !!link && document.activeElement === link);
+			await T.next();
+			T.expect("the swap does not wait for the focus", await T.swapped(8000));
+			T.expect("the replacement is on screen", T.title("o/r", 1) === "Replacement issue");
+			T.expect("the notice no longer links a thread", !T.q(".zz-addwork-note a"));
+			T.expect("the focus stays on the notice", document.activeElement === T.q(".zz-addwork-note"));
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "a focused notice link stays focused across a swap that keeps it",
+		query:  noticeQuery,
+		before: browserPage{items: []worklist.WorkItem{noticed}},
+		after:  browserPage{items: []worklist.WorkItem{noticed}},
+		js: `
+			var link = T.q(".zz-addwork-note a"); link.focus();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			var now = T.q(".zz-addwork-note a");
+			T.expect("the notice still links the thread", !!now && now.getAttribute("href").indexOf("item=gh-101") >= 0);
+			T.expect("and its link keeps the focus", document.activeElement === now);`,
+	}, {
+		name:   "an added item that turns out to be waiting stays pinned, not in Waiting on others",
+		query:  addedQuery,
+		before: browserPage{items: many("gen1", justAdded)},
+		after:  browserPage{items: many("gen2", addedWaiting)},
+		js: `
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("it stays pinned", !!T.q('[data-key="pinned"] [data-key="group-github:o/x#50"]'));
+			T.expect("the Waiting section does not repeat it", !T.q('[data-key="waiting"] [data-key="group-github:o/x#50"]'));
+			T.expect("it is shown once", document.querySelectorAll('[data-key="group-github:o/x#50"]').length === 1);
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
 		name:   "in place",
 		before: browserPage{items: many("gen1")},
 		after:  browserPage{items: many("gen2", pr("o/b", 99, "Brand new", 0.99, "bug"))},

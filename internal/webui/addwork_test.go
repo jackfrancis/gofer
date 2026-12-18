@@ -3,9 +3,12 @@ package webui
 import (
 	"context"
 	"errors"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -208,4 +211,257 @@ func TestAddedItemRecordsIdentity(t *testing.T) {
 	if len(out) != 1 || out[0].GitHub.IssueID != 77 || !out[0].Signals.OpenedAt.Equal(created) {
 		t.Fatalf("stored = %+v, want the identity kept", out)
 	}
+}
+
+// After an add that put an item on the radar, the radar pins it above the ranked
+// list for that page, in place of the notice, and shows it once; an add of an item
+// already stored keeps the notice and links its thread.
+func TestAddWorkPinsTheAddedItem(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ranked := func(repo string, n int, rank float64) worklist.WorkItem {
+		return worklist.WorkItem{ID: worklist.GitHubItemID(repo, n), Source: "github", Type: worklist.TypeIssue,
+			GitHub: worklist.GitHubRef{Repo: repo, Number: n, Title: "item " + strconv.Itoa(n), State: "open"},
+			Meta:   worklist.Metadata{Origin: worklist.OriginUser, Rank: rank, Urgency: rank}}
+	}
+	added := worklist.WorkItem{ID: "github:x/y#3", Source: "github", Type: worklist.TypeIssue,
+		GitHub:  worklist.GitHubRef{IssueID: 303, Repo: "x/y", Number: 3, Title: "just added", State: "open"},
+		Signals: worklist.Signals{Reasons: []worklist.Reason{worklist.ReasonAdded}},
+		Meta:    worklist.Metadata{AwaitingRefresh: true}, AddedAt: now}
+	hidden := ranked("o/r", 4, 0.3)
+	hidden.Meta = worklist.Metadata{HiddenAt: now}
+	store := worklist.NewMemoryStore()
+	store.Seed("u1", ranked("o/r", 1, 0.9), ranked("o/r", 2, 0.5), added, hidden)
+	h := New(fakeSessions{&session.User{ID: "u1", Provider: "github", Login: "me"}}, store, &recordPipeline{}, reconnectProviders{false}, false, nil)
+	h.UseWorkFinder(&fakeFinder{})
+	get := func(query string, cookies ...*http.Cookie) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/?"+query, nil)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.Index(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /?%s: status %d", query, rec.Code)
+		}
+		return rec.Body.String()
+	}
+	pinQuery := addQuery("new", "x/y#3", "gh-303").Encode()
+	group := `data-key="group-github:x/y#3"`
+
+	body := get(pinQuery)
+	pin, first := strings.Index(body, `data-key="pinned"`), strings.Index(body, `data-key="group-github:o/r#1"`)
+	if pin < 0 || first < 0 || pin > first || strings.Count(body, group) != 1 || strings.Index(body, group) < pin {
+		t.Fatalf("the added item is not pinned once above the ranked list:\n%s", body)
+	}
+	if strings.Contains(body, "Added x/y#3 to your radar") {
+		t.Error("the pinned item replaces the notice")
+	}
+	if !strings.Contains(body, "3 items on your radar") {
+		t.Error("the count must still include the pinned ranked item")
+	}
+	if !strings.Contains(body, `data-member-title="just added"`) || !strings.Contains(body, `data-pin-scope="in"`) {
+		t.Error("an item the filters select is still a work session member")
+	}
+	if !strings.Contains(body, `data-search-title="just added" data-search-keep`) {
+		t.Error("the title search must count the pinned item but never hide it: it confirms the add")
+	}
+
+	// The filters leave it out: still pinned, but no bulk action's to take.
+	body = get(pinQuery, filterCookie("o/r"))
+	if strings.Count(body, group) != 1 || !strings.Contains(body, "though your filters leave it out") || !strings.Contains(body, `data-pin-scope="out"`) {
+		t.Fatalf("an added item outside the filters is not pinned:\n%s", body)
+	}
+	if strings.Contains(body, `data-member-title="just added"`) || !strings.Contains(body, "2 of 3 items on your radar") {
+		t.Error("an added item outside the filters must not count as shown or as a work session member")
+	}
+
+	// A plain visit shows it in its place, unpinned; so does a query that does not
+	// say which GitHub item was added.
+	for _, q := range []string{"", url.Values{"add": {"new"}, "ref": {"x/y#3"}}.Encode()} {
+		if body = get(q); strings.Contains(body, `data-key="pinned"`) || strings.Count(body, group) != 1 {
+			t.Errorf("%q pins nothing:\n%s", q, body)
+		}
+	}
+
+	// An item already stored keeps the notice, which links its thread.
+	for _, tc := range []struct{ code, ref, id string }{
+		{"already", "o/r#2", "github:o/r#2"},
+		{"kept", "o/r#1", "github:o/r#1"},
+		{"hidden", "o/r#4", "github:o/r#4"},
+	} {
+		body = get(addQuery(tc.code, tc.ref, "gh-99").Encode())
+		link := `<a href="/items/thread?id=` + url.QueryEscape(tc.id) + `&amp;item=gh-99">Open its gofer thread</a>`
+		if strings.Contains(body, `data-key="pinned"`) || !strings.Contains(body, tc.ref) || !strings.Contains(body, link) {
+			t.Errorf("%s: want the notice with %s, no pin:\n%s", tc.code, link, body)
+		}
+	}
+
+	// An added item the radar no longer lists keeps the notice alone.
+	body = get(addQuery("new", "o/r#9", "gh-9").Encode())
+	if strings.Contains(body, `data-key="pinned"`) || !strings.Contains(body, "Added o/r#9 to your radar") || strings.Contains(body, "Open its gofer thread") {
+		t.Errorf("an item not listed: want the notice alone:\n%s", body)
+	}
+}
+
+// A path names where an item is, not which: once GitHub puts another item at the
+// path (a run's write-back replaced the added one), the add's redirect pins nothing
+// and links nothing, leaving its notice alone.
+func TestAddWorkPinFollowsTheItemNotThePath(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	store := worklist.NewMemoryStore()
+	h := New(fakeSessions{&session.User{ID: "github:1", Provider: "github", Login: "me"}}, store, &recordPipeline{}, reconnectProviders{false}, false, nil)
+	f := &fakeFinder{issue: ghcomment.Issue{ID: 101, Repo: "o/r", Number: 1, Title: "Added issue", State: "open"}}
+	h.UseWorkFinder(f)
+	h.now = func() time.Time { return now }
+	get := func(loc string) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.Index(rec, httptest.NewRequest(http.MethodGet, loc, nil))
+		return rec.Body.String()
+	}
+	loc := postAdd(h, "o/r#1", "Sec-Fetch-Site", "same-origin").Header().Get("Location")
+	if u, _ := url.Parse(loc); u.Query().Get(addedKey) != "gh-101" {
+		t.Fatalf("the redirect does not name the GitHub item added: %q", loc)
+	}
+	if !strings.Contains(get(loc), `data-key="pinned"`) {
+		t.Fatal("the add's redirect pins nothing")
+	}
+	again := postAdd(h, "o/r#1", "Sec-Fetch-Site", "same-origin").Header().Get("Location")
+	notice := get(again)
+	m := regexp.MustCompile(`<a href="([^"]+)">Open its gofer thread</a>`).FindStringSubmatch(notice)
+	if m == nil {
+		t.Fatalf("adding it again links nothing:\n%s", notice)
+	}
+	link := html.UnescapeString(m[1])
+	thread := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.Thread(rec, httptest.NewRequest(http.MethodGet, link, nil))
+		return rec
+	}
+	if rec := thread(); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Added issue") {
+		t.Fatalf("the notice's link %s does not open the added item's thread: %d", link, rec.Code)
+	}
+
+	replacement := worklist.WorkItem{ID: "github:o/r#1", Source: "github", Type: worklist.TypeIssue,
+		GitHub: worklist.GitHubRef{IssueID: 202, Repo: "o/r", Number: 1, Title: "A different issue", State: "open",
+			AtPath: true, UpdatedAt: now.Add(time.Hour)}}
+	if err := store.Update(context.Background(), "github:1", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		return worklist.MergeRunItems(cur, []worklist.WorkItem{replacement}), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The replacement has a reply its owner has not read.
+	if err := store.Update(context.Background(), "github:1", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		for _, it := range cur {
+			if it.ID == "github:o/r#1" {
+				it.Thread = []worklist.Message{
+					{ID: "u1", Role: worklist.RoleUser, Content: "why?", At: now},
+					{ID: "r1", ReplyTo: "u1", Role: worklist.RoleAgent, Content: "Because.", At: now},
+				}
+				return []worklist.WorkItem{it}, nil
+			}
+		}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if it, _, _ := store.Get(context.Background(), "github:1", "github:o/r#1"); it.GitHub.IssueID != 202 || !it.HasUnreadReply() {
+		t.Fatalf("setup: no replacement with an unread reply at the path: %+v", it)
+	}
+	if body := get(loc); strings.Contains(body, `data-key="pinned"`) || !strings.Contains(body, "Added o/r#1 to your radar") {
+		t.Errorf("the add's redirect pins the item now at its path:\n%s", body)
+	}
+	if body := get(again); strings.Contains(body, "Open its gofer thread") {
+		t.Errorf("the notice links the thread of the item now at its path:\n%s", body)
+	}
+	// A page rendered before the replacement still holds the link (a background swap
+	// keeps a focused one): following it opens nothing and marks nothing read.
+	if rec := thread(); rec.Code != http.StatusSeeOther || strings.Contains(rec.Body.String(), "A different issue") {
+		t.Errorf("the notice's old link opens the thread of the item now at its path: %d", rec.Code)
+	}
+	if it, _, _ := store.Get(context.Background(), "github:1", "github:o/r#1"); !it.HasUnreadReply() {
+		t.Errorf("the notice's old link marked the replacement's reply read (%q)", it.ThreadReadThrough)
+	}
+	// A thread link naming no item, as every other link does, still opens it.
+	rec := httptest.NewRecorder()
+	h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?id="+url.QueryEscape("github:o/r#1"), nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "A different issue") {
+		t.Errorf("a plain thread link no longer opens the item at its path: %d", rec.Code)
+	}
+}
+
+// The pinned item is part of what the page shows: a page whose only item in the
+// filters is the pinned waiting one is not empty of them, a filtered-out pin's
+// read-only references keep their label colors, and its refresh returns to it.
+func TestAddWorkPinUnderFilters(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	a, b := refFixture()
+	a.AddedAt, a.GitHub.IssueID, a.Meta = now, 101, worklist.Metadata{AwaitingRefresh: true}
+	b.ID, b.GitHub.Repo, b.GitHub.URL = "github:x/y#2", "x/y", "https://github.com/x/y/pull/2"
+	b.Meta = worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.5}
+	store := worklist.NewMemoryStore()
+	pipe := browserItemPipe{browserPipe{&recordPipeline{}, 1, false}}
+	h := New(fakeSessions{&session.User{ID: "u1", Provider: "github", Login: "me"}}, store, pipe, reconnectProviders{}, true, nil)
+	h.UseWorkFinder(&fakeFinder{})
+	h.UseCommenter(&fakeCommenter{enabled: true, connected: true})
+	pinQuery := addQuery("new", "o/r#1", "gh-101")
+	get := func(loc string, cookie *http.Cookie) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, loc, nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.Index(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d", loc, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	t.Run("the only waiting item in the filters", func(t *testing.T) {
+		wait := waitingPR(a.ID, now.Add(-time.Hour))
+		wait.Source, wait.GitHub.Number, wait.GitHub.IssueID, wait.AddedAt = "github", 1, 101, now
+		store.Seed("u1", wait, b)
+		body := get("/?"+pinQuery.Encode(), filterCookie("o/r"))
+		if !strings.Contains(body, `data-key="pinned"`) || !strings.Contains(body, "Waiting PR") {
+			t.Fatalf("setup: the waiting item is not pinned:\n%s", body)
+		}
+		if strings.Contains(body, "No items in the selected projects") || !strings.Contains(body, "needs you right now") {
+			t.Errorf("the empty state ignores the pinned waiting item:\n%s", body)
+		}
+	})
+
+	store.Seed("u1", a, b)
+	body := get("/?"+pinQuery.Encode(), filterCookie("x/y"))
+	if !strings.Contains(body, `data-pin-scope="out"`) || !strings.Contains(body, "ghl-d73a4a") {
+		t.Fatalf("setup: no filtered-out pin with a colored reference:\n%s", body)
+	}
+	t.Run("its references' label colors", func(t *testing.T) {
+		if !strings.Contains(body, LabelStylesheetPath+"?c=d73a4a") {
+			t.Errorf("a pinned reference's label has no stylesheet:\n%s", body)
+		}
+	})
+	t.Run("its refresh returns to it", func(t *testing.T) {
+		_, sec, _ := strings.Cut(body, `data-key="pinned"`)
+		_, form, ok := strings.Cut(sec, `action="/items/refresh-item">`)
+		if !ok {
+			t.Fatal("the pinned row offers no refresh")
+		}
+		form, _, _ = strings.Cut(form, "</form>")
+		fields := url.Values{}
+		for _, m := range regexp.MustCompile(`name="([^"]+)" value="([^"]*)"`).FindAllStringSubmatch(form, -1) {
+			fields.Add(m[1], html.UnescapeString(m[2]))
+		}
+		if fields.Get("id") != a.ID || fields.Get(addedKey) != "gh-101" {
+			t.Fatalf("the pinned row's refresh form does not name the add: %v", fields)
+		}
+		back := (&itemHarness{h: h, t: t}).refresh(fields)
+		dest, err := url.Parse(back)
+		if err != nil || dest.Fragment != itemAnchor(a.ID) {
+			t.Fatalf("refresh returns to %q", back)
+		}
+		if page := get(dest.RequestURI(), filterCookie("x/y")); !strings.Contains(page, `id="`+itemAnchor(a.ID)+`"`) {
+			t.Errorf("refresh returns to %q, which does not show the row", back)
+		}
+	})
 }
