@@ -310,8 +310,8 @@ names the outcome, the item's path and which GitHub item it is (`add`, `ref`, an
 `added`, its `worklist.Identity`; `addQuery`): an item the add put on the radar (new,
 or retired and back) is pinned above the ranked list for that page in place of the
 notice (`addedPin`, `pinnedRow`), moved out of the ranked list or the Waiting section
-so it shows once, left alone by the title search (no `data-search-title`: it is the
-add's confirmation), and shown even where the filters leave it out (then with no
+so it shows once, counted by the title search when it matches but never hidden by it
+(`data-search-keep`, search.js: it is the add's confirmation), and shown even where the filters leave it out (then with no
 comment checkbox and no work session membership, `itemRow.Unscoped`, and outside the
 count, though its references' label colors are still in the stylesheet). A
 background swap reads the same URL, so it stays pinned while its refresh lands; its
@@ -320,7 +320,10 @@ they return to pins it again; and a swap that would change whether the filters s
 it (`data-pin-scope`) waits while the user holds anything in it (reload.js
 `pinHeld`), as a changed bulk selection waits. A plain visit shows it in its place.
 An item already stored (on the radar or hidden) keeps the notice, which links its
-thread (`AddWorkThread`). Either only while the row at the path is the GitHub item
+thread for that GitHub item (`AddWorkThread`, `addedThreadURL`: the thread page's
+`item` parameter, `threadItem`); the thread page shows, and marks read, nothing when
+the item at the path is not the one a link names (`threadFor`), so a link kept on
+screen across a swap (a focused one) cannot open another item's thread. Either only while the row at the path is the GitHub item
 the add read (`isAddedItem`: positively, for a pin); after GitHub put another item
 there, the notice stands alone. The web tier reads it once with
 the user's READ credential (`comment.Finder` over `ghcomment.Client.Issue`, which

@@ -263,8 +263,8 @@ func TestAddWorkPinsTheAddedItem(t *testing.T) {
 	if !strings.Contains(body, `data-member-title="just added"`) || !strings.Contains(body, `data-pin-scope="in"`) {
 		t.Error("an item the filters select is still a work session member")
 	}
-	if strings.Contains(body, `data-search-title="just added"`) {
-		t.Error("the title search must leave the pinned item be: it confirms the add")
+	if !strings.Contains(body, `data-search-title="just added" data-search-keep`) {
+		t.Error("the title search must count the pinned item but never hide it: it confirms the add")
 	}
 
 	// The filters leave it out: still pinned, but no bulk action's to take.
@@ -291,7 +291,7 @@ func TestAddWorkPinsTheAddedItem(t *testing.T) {
 		{"hidden", "o/r#4", "github:o/r#4"},
 	} {
 		body = get(addQuery(tc.code, tc.ref, "gh-99").Encode())
-		link := `<a href="/items/thread?id=` + url.QueryEscape(tc.id) + `">Open its gofer thread</a>`
+		link := `<a href="/items/thread?id=` + url.QueryEscape(tc.id) + `&amp;item=gh-99">Open its gofer thread</a>`
 		if strings.Contains(body, `data-key="pinned"`) || !strings.Contains(body, tc.ref) || !strings.Contains(body, link) {
 			t.Errorf("%s: want the notice with %s, no pin:\n%s", tc.code, link, body)
 		}
@@ -328,8 +328,19 @@ func TestAddWorkPinFollowsTheItemNotThePath(t *testing.T) {
 		t.Fatal("the add's redirect pins nothing")
 	}
 	again := postAdd(h, "o/r#1", "Sec-Fetch-Site", "same-origin").Header().Get("Location")
-	if !strings.Contains(get(again), "Open its gofer thread") {
-		t.Fatal("adding it again links nothing")
+	notice := get(again)
+	m := regexp.MustCompile(`<a href="([^"]+)">Open its gofer thread</a>`).FindStringSubmatch(notice)
+	if m == nil {
+		t.Fatalf("adding it again links nothing:\n%s", notice)
+	}
+	link := html.UnescapeString(m[1])
+	thread := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.Thread(rec, httptest.NewRequest(http.MethodGet, link, nil))
+		return rec
+	}
+	if rec := thread(); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Added issue") {
+		t.Fatalf("the notice's link %s does not open the added item's thread: %d", link, rec.Code)
 	}
 
 	replacement := worklist.WorkItem{ID: "github:o/r#1", Source: "github", Type: worklist.TypeIssue,
@@ -340,14 +351,43 @@ func TestAddWorkPinFollowsTheItemNotThePath(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if it, _, _ := store.Get(context.Background(), "github:1", "github:o/r#1"); it.GitHub.IssueID != 202 {
-		t.Fatalf("setup: the replacement is not at the path: %+v", it.GitHub)
+	// The replacement has a reply its owner has not read.
+	if err := store.Update(context.Background(), "github:1", func(cur []worklist.WorkItem) ([]worklist.WorkItem, error) {
+		for _, it := range cur {
+			if it.ID == "github:o/r#1" {
+				it.Thread = []worklist.Message{
+					{ID: "u1", Role: worklist.RoleUser, Content: "why?", At: now},
+					{ID: "r1", ReplyTo: "u1", Role: worklist.RoleAgent, Content: "Because.", At: now},
+				}
+				return []worklist.WorkItem{it}, nil
+			}
+		}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if it, _, _ := store.Get(context.Background(), "github:1", "github:o/r#1"); it.GitHub.IssueID != 202 || !it.HasUnreadReply() {
+		t.Fatalf("setup: no replacement with an unread reply at the path: %+v", it)
 	}
 	if body := get(loc); strings.Contains(body, `data-key="pinned"`) || !strings.Contains(body, "Added o/r#1 to your radar") {
 		t.Errorf("the add's redirect pins the item now at its path:\n%s", body)
 	}
 	if body := get(again); strings.Contains(body, "Open its gofer thread") {
 		t.Errorf("the notice links the thread of the item now at its path:\n%s", body)
+	}
+	// A page rendered before the replacement still holds the link (a background swap
+	// keeps a focused one): following it opens nothing and marks nothing read.
+	if rec := thread(); rec.Code != http.StatusSeeOther || strings.Contains(rec.Body.String(), "A different issue") {
+		t.Errorf("the notice's old link opens the thread of the item now at its path: %d", rec.Code)
+	}
+	if it, _, _ := store.Get(context.Background(), "github:1", "github:o/r#1"); !it.HasUnreadReply() {
+		t.Errorf("the notice's old link marked the replacement's reply read (%q)", it.ThreadReadThrough)
+	}
+	// A thread link naming no item, as every other link does, still opens it.
+	rec := httptest.NewRecorder()
+	h.Thread(rec, httptest.NewRequest(http.MethodGet, "/items/thread?id="+url.QueryEscape("github:o/r#1"), nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "A different issue") {
+		t.Errorf("a plain thread link no longer opens the item at its path: %d", rec.Code)
 	}
 }
 

@@ -451,7 +451,8 @@ type pageData struct {
 	// reports the last add, and a failed one refills the box with what was asked.
 	// An item the add put on the radar is instead pinned above the ranked list for
 	// this page (AddedPin, addedPin), moved out of Items and Waiting; one already
-	// stored keeps the notice, which links its thread (AddWorkThread, its ID).
+	// stored keeps the notice, which links its thread (AddWorkThread, addedThreadURL, for
+	// that GitHub item).
 	AddWorkEnabled   bool
 	AddWorkNotice    string
 	AddWorkFailed    bool
@@ -518,6 +519,11 @@ func (h *Handler) Thread(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, it := range items {
 		if it.ID == id {
+			if !threadFor(it, r.URL.Query()) {
+				// The link was made for another GitHub item than the one now at this path:
+				// its thread is not that item's, so the page shows (and marks read) nothing.
+				break
+			}
 			data := pageData{View: "thread", User: user, Item: it, ConvEnabled: h.convEnabled, Assistant: h.convEnabled, ModelOptions: h.options, SecondOpinionOptions: h.panelChoices(it)}
 			// The header is the item's radar row, scored as the radar scores it at read
 			// time (worklist.Resolve), with its labels in their colors.
@@ -2528,7 +2534,7 @@ type itemRow struct {
 	ReadOnly bool
 	NoHide   bool
 	// Pinned marks the row of the item Add Work just put on the radar (pinnedRow),
-	// which the title search does not hide. Unscoped marks it when the page's filters
+	// which the title search counts when it matches but never hides. Unscoped marks it when the page's filters
 	// leave it out: it names no work session member (data-member).
 	Pinned   bool
 	Unscoped bool
@@ -2569,7 +2575,7 @@ func threadRow(page pageData) itemRow {
 //
 // Its refresh buttons, its own and its attached copies', post back the add that
 // pinned it (refreshControl.Pin), so the radar they return to pins it again. The
-// title search leaves it be (Pinned): it is the add's confirmation.
+// title search never hides it (Pinned): it is the add's confirmation.
 func pinnedRow(page pageData) itemRow {
 	row := newItemRow(*page.AddedPin, page)
 	row.Pinned = true

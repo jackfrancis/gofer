@@ -679,18 +679,28 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("the ranked list updates", !!T.q('[data-search-title="PR 1 gen2"]'));
 			T.expect("no id repeats", T.noDupIds());`,
 	}, {
-		name:   "a title search leaves the pinned added item shown",
+		name:   "a title search counts the pinned added item but never hides it",
 		query:  addedQuery,
 		before: browserPage{items: many("gen1", justAdded)},
 		after:  browserPage{items: many("gen2", addedRanked)},
 		js: `
-			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			var s = T.q("[data-search-input]");
+			var search = function (q) { s.value = q; s.dispatchEvent(new Event("input")); };
+			var count = function () { return T.q("[data-search-count]").textContent; };
 			var shown = function () { var g = T.q('[data-key="pinned"] .zz-group'); return !!g && g.getClientRects().length > 0; };
+			search("PR 1");
 			T.expect("the search applies to the ranked rows", T.q('[data-search-title="PR 2 gen1"]').hidden);
-			T.expect("the pinned item stays shown", shown());
+			T.expect("the pinned item stays shown when it does not match", shown());
+			T.expect("and is not counted", count().indexOf("Added one") < 0 && count() === T.all('[data-search-title^="PR 1"]').length + " items match your search");
+			search("Added one");
+			T.expect("a match on the pinned item alone counts it", count() === "1 item matches your search");
+			T.expect("and says nothing about no matches", T.q("[data-search-empty]").hidden);
+			search("zzz");
+			T.expect("a search matching nothing still shows it", shown() && count() === "0 items match your search");
+			search("Added one");
 			await T.next();
 			T.expect("a refresh swaps the radar", await T.swapped(8000));
-			T.expect("it stays shown after the refresh", shown());`,
+			T.expect("it stays shown and counted after the refresh", shown() && count() === "1 item matches your search" && T.q("[data-search-empty]").hidden);`,
 	}, {
 		name:     "a held pinned item waits for the swap that takes it out of the filters",
 		query:    addedQuery,

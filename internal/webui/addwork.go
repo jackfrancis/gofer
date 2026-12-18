@@ -338,7 +338,7 @@ func addedPin(data *pageData, q url.Values, res worklist.Resolution, inScope fun
 			return
 		}
 		if !pin || !it.OnRadar() || it.IsHidden() {
-			data.AddWorkThread = it.ID
+			data.AddWorkThread = addedThreadURL(it.ID, key)
 			return
 		}
 		data.AddWorkNotice = ""
@@ -352,6 +352,29 @@ func addedPin(data *pageData, q url.Values, res worklist.Resolution, inScope fun
 		data.Waiting = filterItems(data.Waiting, others)
 		return
 	}
+}
+
+// threadItem is the thread page's query parameter naming which GitHub item a link
+// to it is for (worklist.Identity): the page shows the thread at the path only while
+// it is still that item (threadFor), so a link made for one item never opens, or
+// marks read, the thread of another GitHub put at its path since.
+const threadItem = "item"
+
+// addedThreadURL is the address of the thread of the item stored at id, for the GitHub
+// item key names.
+func addedThreadURL(id, key string) string {
+	return "/items/thread?" + url.Values{"id": {id}, threadItem: {key}}.Encode()
+}
+
+// threadFor reports whether it, the item stored at the thread's path, is the one q
+// names (threadItem), as Add Work matched it (isAddedItem); a link naming none is
+// for whatever is stored there.
+func threadFor(it worklist.WorkItem, q url.Values) bool {
+	key, named := q[threadItem]
+	if !named {
+		return true
+	}
+	return len(key) == 1 && key[0] != "" && len(key[0]) <= maxAddedKeyBytes && isAddedItem(it, key[0], false)
 }
 
 // filterItems returns the items keep accepts, in a new slice: items may be the
