@@ -655,6 +655,13 @@ func TestRadarSwapInBrowser(t *testing.T) {
 	addedWaiting.ID, addedWaiting.GitHub.Repo, addedWaiting.AddedAt, addedWaiting.GitHub.IssueID = "github:o/x#50", "o/x", now, 5050
 	addedWaiting.Meta = worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.4}
 	addedQuery := addQuery("new", "o/x#50", "gh-5050").Encode()
+	// An item already on the radar, which Add Work's notice links, and another GitHub
+	// item put at its path since.
+	noticed := pr("o/r", 1, "Original issue", 0.5)
+	noticed.GitHub.IssueID, noticed.AddedAt = 101, now
+	replacedAt := pr("o/r", 1, "Replacement issue", 0.5)
+	replacedAt.GitHub.IssueID = 202
+	noticeQuery := addQuery("already", "o/r#1", "gh-101").Encode()
 	// The same added item, labeled bug (which the label filter selects), then docs.
 	bugAdded, docsAdded := addedRanked, addedRanked
 	bugAdded.Signals.Labels, docsAdded.Signals.Labels = []string{"bug"}, []string{"docs"}
@@ -721,6 +728,32 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			await T.wait(2000);
 			T.expect("the work session is not behind", !T.q('[data-session-panel][data-state="behind"]'));
 			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "a focused notice link goes with a swap that finds another item at its path",
+		query:  noticeQuery,
+		before: browserPage{items: []worklist.WorkItem{noticed}},
+		after:  browserPage{items: []worklist.WorkItem{replacedAt}},
+		js: `
+			var link = T.q(".zz-addwork-note a"); link.focus();
+			T.expect("the notice links the thread", !!link && document.activeElement === link);
+			await T.next();
+			T.expect("the swap does not wait for the focus", await T.swapped(8000));
+			T.expect("the replacement is on screen", T.title("o/r", 1) === "Replacement issue");
+			T.expect("the notice no longer links a thread", !T.q(".zz-addwork-note a"));
+			T.expect("the focus stays on the notice", document.activeElement === T.q(".zz-addwork-note"));
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "a focused notice link stays focused across a swap that keeps it",
+		query:  noticeQuery,
+		before: browserPage{items: []worklist.WorkItem{noticed}},
+		after:  browserPage{items: []worklist.WorkItem{noticed}},
+		js: `
+			var link = T.q(".zz-addwork-note a"); link.focus();
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			var now = T.q(".zz-addwork-note a");
+			T.expect("the notice still links the thread", !!now && now.getAttribute("href").indexOf("item=gh-101") >= 0);
+			T.expect("and its link keeps the focus", document.activeElement === now);`,
 	}, {
 		name:   "an added item that turns out to be waiting stays pinned, not in Waiting on others",
 		query:  addedQuery,

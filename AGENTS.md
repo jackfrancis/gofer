@@ -322,8 +322,11 @@ it (`data-pin-scope`) waits while the user holds anything in it (reload.js
 An item already stored (on the radar or hidden) keeps the notice, which links its
 thread for that GitHub item (`AddWorkThread`, `addedThreadURL`: the thread page's
 `item` parameter, `threadItem`); the thread page shows, and marks read, nothing when
-the item at the path is not the one a link names (`threadFor`), so a link kept on
-screen across a swap (a focused one) cannot open another item's thread. Either only while the row at the path is the GitHub item
+the item at the path is not the one a link names (`threadFor`), so a link a page still
+shows cannot open another item's thread. The background swap never holds the notice
+(`data-swap-follow`, reload.js): it takes the render's, so a link the render dropped
+goes even while it has the focus, which then stays on the notice (or on the
+render's copy of the link, when it kept it). Either only while the row at the path is the GitHub item
 the add read (`isAddedItem`: positively, for a pin); after GitHub put another item
 there, the notice stands alone. The web tier reads it once with
 the user's READ credential (`comment.Finder` over `ghcomment.Client.Issue`, which

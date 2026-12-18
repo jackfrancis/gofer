@@ -617,6 +617,11 @@
     });
     var focus = document.activeElement;
     var range = selection(focus);
+    // A data-swap-follow element (the Add Work notice, whose thread link the render
+    // may take away: that item is not at its path any more) is never held, so the
+    // focus may be in something the swap removes: it then stays on that element.
+    var follow = focus && focus.closest ? focus.closest("[data-swap-follow][data-key]") : null;
+    var followKey = follow ? follow.getAttribute("data-key") : "";
     var anchor = viewAnchor(root);
     holding = holds();
     islands = Array.prototype.slice.call(root.querySelectorAll("[data-swap-keep]"));
@@ -658,6 +663,19 @@
         }
       } catch (e) { /* not focusable any more */ }
     }
+    if (followKey && !document.contains(focus)) {
+      var stay = Array.prototype.filter.call(document.querySelectorAll("[data-swap-follow][data-key]"), function (n) {
+        return n.getAttribute("data-key") === followKey;
+      })[0];
+      if (stay) {
+        // The render's copy of what had the focus (the same link, rebuilt), else the
+        // element itself (tabindex -1), which the user was reading.
+        var same = Array.prototype.filter.call(stay.querySelectorAll(focus.tagName), function (n) {
+          return n.getAttribute("href") === focus.getAttribute("href") && n.textContent === focus.textContent;
+        })[0];
+        (same || stay).focus({ preventScroll: true });
+      }
+    }
     restoreAnchor(anchor);
   }
   function selection(c) {
@@ -678,7 +696,8 @@
     return el.closest(".zz-item") || el.closest("form") || el;
   }
   // holds lists what the swap keeps as the user left it: the unit of the focused
-  // element, every open <details>, the unit of every control whose value the user
+  // element (unless it is in a data-swap-follow element, which always takes the
+  // render's version: apply then keeps the focus there), every open <details>, the unit of every control whose value the user
   // changed, and the row of every item checked for a bulk comment. A row's comment
   // checkbox holds it only while checked: one the user unchecked (rendered checked,
   // as a comment offered back is) holds nothing, so its row catches up.
@@ -690,7 +709,7 @@
       }
     };
     var a = document.activeElement;
-    if (a && a !== document.body && a !== document.documentElement) {
+    if (a && a !== document.body && a !== document.documentElement && !a.closest("[data-swap-follow]")) {
       add(heldUnit(a));
     }
     Array.prototype.forEach.call(document.querySelectorAll("details[open]"), add);
