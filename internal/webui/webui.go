@@ -449,10 +449,26 @@ type pageData struct {
 	WorkSessions             []sessionRow              // sessions: the Work Sessions page
 	// Add Work (addwork.go): offered on the worklist when AddWorkEnabled; the notice
 	// reports the last add, and a failed one refills the box with what was asked.
-	AddWorkEnabled bool
-	AddWorkNotice  string
-	AddWorkFailed  bool
-	AddWorkRef     string
+	// An item the add put on the radar is instead pinned above the ranked list for
+	// this page (AddedPin, addedPin), moved out of Items and Waiting; one already
+	// stored keeps the notice, which links its thread (AddWorkThread, its ID).
+	AddWorkEnabled   bool
+	AddWorkNotice    string
+	AddWorkFailed    bool
+	AddWorkRef       string
+	AddWorkThread    string
+	AddedPin         *worklist.WorkItem
+	AddedPinUnscoped bool // the filters leave the pinned item out: no checkbox, no work session member
+	AddedPinRanked   bool // the pinned item is a ranked row the filters select: the count includes it
+}
+
+// RankedCount is the number of ranked items the page shows: Items, and the pinned
+// added item when it is one of them (AddedPinRanked).
+func (d pageData) RankedCount() int {
+	if d.AddedPinRanked {
+		return len(d.Items) + 1
+	}
+	return len(d.Items)
 }
 
 // Index handles GET /. It renders the sign-in view for anonymous visitors, the
@@ -2069,6 +2085,7 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		}
 		if data.AddWorkEnabled = h.addWorkEnabled(user.Provider); data.AddWorkEnabled {
 			data.AddWorkNotice, data.AddWorkFailed, data.AddWorkRef = addWorkNotice(r.URL.Query())
+			addedPin(&data, r.URL.Query(), res, func(it worklist.WorkItem) bool { return len(narrow([]worklist.WorkItem{it})) == 1 })
 		}
 		// The checklist draws every label on the radar in its color, so the stylesheet
 		// covers every listed item, not only the shown ones.
@@ -2262,6 +2279,7 @@ var funcs = template.FuncMap{
 	"discussBadge":           discussBadge,
 	"discussTitle":           discussTitle,
 	"row":                    newItemRow,
+	"pinnedRow":              pinnedRow,
 	"itemAnchor":             itemAnchor,
 	"copyAnchor":             copyAnchor,
 	"syncIcon":               syncIcon,
@@ -2485,6 +2503,9 @@ type itemRow struct {
 	Attached string
 	ReadOnly bool
 	NoHide   bool
+	// Unscoped marks the pinned added row the page's filters leave out (pinnedRow):
+	// it names no work session member (data-member).
+	Unscoped bool
 	// refs is what the page knows of the owner's references (refView): the radar's
 	// items, scored as the radar shows them, and the latest check of every address;
 	// checked is the selection offered back.
@@ -2514,6 +2535,17 @@ func (r itemRow) Waiting() bool {
 // refresh button.
 func threadRow(page pageData) itemRow {
 	return itemRow{Item: page.Item, Thread: true, Refresh: page.ThreadRefresh(), refs: page.RefIndex, refConv: page.ConvEnabled}
+}
+
+// pinnedRow is the row of the item Add Work just put on the radar, pinned above the
+// ranked list (AddedPin). When the page's filters leave it out it is shown anyway,
+// but no bulk action takes it: no comment checkbox, and no work session counts it.
+func pinnedRow(page pageData) itemRow {
+	row := newItemRow(*page.AddedPin, page)
+	if page.AddedPinUnscoped {
+		row.CommentConnected, row.Checked, row.Unscoped = false, false, true
+	}
+	return row
 }
 
 // hiddenRow is a row of the radar's hidden section.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -235,6 +236,75 @@ func addWorkNotice(q url.Values) (notice string, failed bool, refill string) {
 		return notice, false, ""
 	}
 	return notice, true, ref
+}
+
+// addPinned names the outcomes whose item the radar pins above the ranked list
+// (addedPin) in place of the notice: the add put it on the radar. Every other
+// success leaves the item where it was, and its notice links its thread.
+var addPinned = map[string]bool{"new": true, "returned": true}
+
+// addedItemID is the work item ID of the item a successful Add Work outcome in the
+// query names (its ref, which AddWork writes as GitHub's owner/repo#number, the ID
+// AddItem stored it under), whether the radar pins it, or "" for none.
+func addedItemID(q url.Values) (id string, pin bool) {
+	code := q.Get("add")
+	if !addSucceeded[code] {
+		return "", false
+	}
+	repo, number, ok := parseWorkRef(q.Get("ref"))
+	if !ok {
+		return "", false
+	}
+	return worklist.GitHubItemID(repo, number), addPinned[code]
+}
+
+// addedPin applies the Add Work outcome in q to the radar's data, given res, the
+// radar as read, and inScope, which reports whether the page's filters select an
+// item. An item the add put on the radar is pinned above the ranked list for this
+// page (AddedPin), whatever the filters select, in place of the notice: moved there,
+// not copied, from the ranked list or the Waiting section, so it is shown once. One
+// the filters leave out is no bulk action's to take (AddedPinUnscoped). An item
+// already stored keeps the notice, which links its thread (AddWorkThread). An item
+// the radar no longer lists (a refresh retired it since) keeps the notice alone.
+func addedPin(data *pageData, q url.Values, res worklist.Resolution, inScope func(worklist.WorkItem) bool) {
+	id, pin := addedItemID(q)
+	if id == "" {
+		return
+	}
+	for _, sec := range []struct {
+		items  []worklist.WorkItem
+		ranked bool
+	}{{res.Items, true}, {res.Waiting, false}, {res.Hidden, false}} {
+		i := slices.IndexFunc(sec.items, func(it worklist.WorkItem) bool { return it.ID == id })
+		if i < 0 {
+			continue
+		}
+		it := sec.items[i]
+		if !pin || !it.OnRadar() || it.IsHidden() {
+			data.AddWorkThread = it.ID
+			return
+		}
+		data.AddWorkNotice = ""
+		data.AddedPin = &it
+		data.AddedPinUnscoped = !inScope(it)
+		data.AddedPinRanked = sec.ranked && !data.AddedPinUnscoped
+		others := func(w worklist.WorkItem) bool { return w.ID != id }
+		data.Items = filterItems(data.Items, others)
+		data.Waiting = filterItems(data.Waiting, others)
+		return
+	}
+}
+
+// filterItems returns the items keep accepts, in a new slice: items may be the
+// Resolution's own, which the rest of the render reads.
+func filterItems(items []worklist.WorkItem, keep func(worklist.WorkItem) bool) []worklist.WorkItem {
+	var out []worklist.WorkItem
+	for _, it := range items {
+		if keep(it) {
+			out = append(out, it)
+		}
+	}
+	return out
 }
 
 // AddWork handles POST /items/add (Add Work): it reads the item the form's "ref"

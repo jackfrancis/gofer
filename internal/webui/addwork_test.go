@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -207,5 +208,90 @@ func TestAddedItemRecordsIdentity(t *testing.T) {
 	out, _ := worklist.AddItem(nil, it, time.Now())
 	if len(out) != 1 || out[0].GitHub.IssueID != 77 || !out[0].Signals.OpenedAt.Equal(created) {
 		t.Fatalf("stored = %+v, want the identity kept", out)
+	}
+}
+
+// After an add that put an item on the radar, the radar pins it above the ranked
+// list for that page, in place of the notice, and shows it once; an add of an item
+// already stored keeps the notice and links its thread.
+func TestAddWorkPinsTheAddedItem(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ranked := func(repo string, n int, rank float64) worklist.WorkItem {
+		return worklist.WorkItem{ID: worklist.GitHubItemID(repo, n), Source: "github", Type: worklist.TypeIssue,
+			GitHub: worklist.GitHubRef{Repo: repo, Number: n, Title: "item " + strconv.Itoa(n), State: "open"},
+			Meta:   worklist.Metadata{Origin: worklist.OriginUser, Rank: rank, Urgency: rank}}
+	}
+	added := worklist.WorkItem{ID: "github:x/y#3", Source: "github", Type: worklist.TypeIssue,
+		GitHub:  worklist.GitHubRef{Repo: "x/y", Number: 3, Title: "just added", State: "open"},
+		Signals: worklist.Signals{Reasons: []worklist.Reason{worklist.ReasonAdded}},
+		Meta:    worklist.Metadata{AwaitingRefresh: true}, AddedAt: now}
+	hidden := ranked("o/r", 4, 0.3)
+	hidden.Meta = worklist.Metadata{HiddenAt: now}
+	store := worklist.NewMemoryStore()
+	store.Seed("u1", ranked("o/r", 1, 0.9), ranked("o/r", 2, 0.5), added, hidden)
+	h := New(fakeSessions{&session.User{ID: "u1", Provider: "github", Login: "me"}}, store, &recordPipeline{}, reconnectProviders{false}, false, nil)
+	h.UseWorkFinder(&fakeFinder{})
+	get := func(query string, cookies ...*http.Cookie) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/?"+query, nil)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.Index(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /?%s: status %d", query, rec.Code)
+		}
+		return rec.Body.String()
+	}
+	pinQuery := url.Values{"add": {"new"}, "ref": {"x/y#3"}}.Encode()
+	group := `data-key="group-github:x/y#3"`
+
+	body := get(pinQuery)
+	pin, first := strings.Index(body, `data-key="pinned"`), strings.Index(body, `data-key="group-github:o/r#1"`)
+	if pin < 0 || first < 0 || pin > first || strings.Count(body, group) != 1 || strings.Index(body, group) < pin {
+		t.Fatalf("the added item is not pinned once above the ranked list:\n%s", body)
+	}
+	if strings.Contains(body, "Added x/y#3 to your radar") {
+		t.Error("the pinned item replaces the notice")
+	}
+	if !strings.Contains(body, "3 items on your radar") {
+		t.Error("the count must still include the pinned ranked item")
+	}
+	if !strings.Contains(body, `data-member-title="just added"`) {
+		t.Error("an item the filters select is still a work session member")
+	}
+
+	// The filters leave it out: still pinned, but no bulk action's to take.
+	body = get(pinQuery, filterCookie("o/r"))
+	if strings.Count(body, group) != 1 || !strings.Contains(body, "though your filters leave it out") {
+		t.Fatalf("an added item outside the filters is not pinned:\n%s", body)
+	}
+	if strings.Contains(body, `data-member-title="just added"`) || !strings.Contains(body, "2 of 3 items on your radar") {
+		t.Error("an added item outside the filters must not count as shown or as a work session member")
+	}
+
+	// A plain visit shows it in its place, unpinned.
+	if body = get(""); strings.Contains(body, `data-key="pinned"`) || strings.Count(body, group) != 1 {
+		t.Errorf("a plain visit pins nothing:\n%s", body)
+	}
+
+	// An item already stored keeps the notice, which links its thread.
+	for _, tc := range []struct{ code, ref, id string }{
+		{"already", "o/r#2", "github:o/r#2"},
+		{"kept", "o/r#1", "github:o/r#1"},
+		{"hidden", "o/r#4", "github:o/r#4"},
+	} {
+		body = get(url.Values{"add": {tc.code}, "ref": {tc.ref}}.Encode())
+		link := `<a href="/items/thread?id=` + url.QueryEscape(tc.id) + `">Open its gofer thread</a>`
+		if strings.Contains(body, `data-key="pinned"`) || !strings.Contains(body, tc.ref) || !strings.Contains(body, link) {
+			t.Errorf("%s: want the notice with %s, no pin:\n%s", tc.code, link, body)
+		}
+	}
+
+	// An added item the radar no longer lists keeps the notice alone.
+	body = get(url.Values{"add": {"new"}, "ref": {"o/r#9"}}.Encode())
+	if strings.Contains(body, `data-key="pinned"`) || !strings.Contains(body, "Added o/r#9 to your radar") || strings.Contains(body, "Open its gofer thread") {
+		t.Errorf("an item not listed: want the notice alone:\n%s", body)
 	}
 }

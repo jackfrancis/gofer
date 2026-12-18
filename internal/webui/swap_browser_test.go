@@ -116,6 +116,9 @@ type swapScenario struct {
 	// sessions turns on work sessions (the box atop the radar), served by each
 	// render's own handler.
 	sessions bool
+	// query is the radar's query string, as a redirect to it names it (Add Work's
+	// outcome, say), which the page starts on and every render reads; none if empty.
+	query string
 }
 
 // swapHarness is the scenario script's prologue. Results go on <html>, which no
@@ -270,6 +273,7 @@ func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario
 		}
 		h := New(fakeSessions{&session.User{ID: user, Provider: "github", Login: "octocat"}}, store,
 			pipe, reconnectProviders{}, true, opts)
+		h.UseWorkFinder(&fakeFinder{}) // Add Work is offered, as on a GitHub deployment
 		if sc.sessions {
 			h.UseWorkSessions(worksession.NewMemoryStore())
 		}
@@ -284,7 +288,7 @@ func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario
 		}
 		h.now = func() time.Time { return fixedAt }
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req := httptest.NewRequest(http.MethodGet, "/"+queryOf(sc.query), nil)
 		if sc.thread != "" {
 			req = httptest.NewRequest(http.MethodGet, threadPath(sc.thread), nil)
 		}
@@ -438,7 +442,7 @@ func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	start := "/"
+	start := "/" + queryOf(sc.query)
 	if sc.thread != "" {
 		start = threadPath(sc.thread)
 	}
@@ -467,6 +471,14 @@ func swapAttempt(t *testing.T, chrome string, fixedAt time.Time, sc swapScenario
 		t.Fatalf("result: %v", err)
 	}
 	return results, nil
+}
+
+// queryOf is q as a URL's query, "?" and all, or "" for none.
+func queryOf(q string) string {
+	if q == "" {
+		return ""
+	}
+	return "?" + q
 }
 
 // threadPath is the address of an item's Discuss thread.
@@ -632,7 +644,50 @@ func TestRadarSwapInBrowser(t *testing.T) {
 	newWait := waiting(300, "Waiting new")
 	newWait.Meta = worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.99}
 
+	// justAdded is an item Add Work put on the radar: awaiting its refresh, then
+	// ranked (or waiting) once the refresh writes it back.
+	justAdded := pr("o/x", 50, "Added one", 0)
+	justAdded.Thread, justAdded.AddedAt = nil, now
+	justAdded.Meta = worklist.Metadata{AwaitingRefresh: true}
+	addedRanked := pr("o/x", 50, "Added one", 0.1)
+	addedRanked.AddedAt = now
+	addedWaiting := waiting(50, "Added one")
+	addedWaiting.ID, addedWaiting.GitHub.Repo, addedWaiting.AddedAt = "github:o/x#50", "o/x", now
+	addedWaiting.Meta = worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.4}
+	addedQuery := url.Values{"add": {"new"}, "ref": {"o/x#50"}}.Encode()
+
 	scenarios := []swapScenario{{
+		name:   "an added item stays pinned once above the ranked list as its refresh lands",
+		query:  addedQuery,
+		before: browserPage{items: many("gen1", justAdded)},
+		after:  browserPage{items: many("gen2", addedRanked)},
+		js: `
+			var pinned = function () { return T.q('[data-key="pinned"] [data-search-title="Added one"]'); };
+			var first = function () { return document.querySelector("[data-key^='group-']"); };
+			T.expect("the added item is pinned first", !!pinned() && first() === pinned());
+			T.expect("it waits for its refresh", pinned().textContent.indexOf("Waiting for the next refresh") >= 0);
+			T.expect("no notice beside it", !T.q(".zz-addwork-note"));
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("without reloading", T.same());
+			T.expect("it stays pinned first", !!pinned() && first() === pinned());
+			T.expect("it is shown once", document.querySelectorAll('[data-search-title="Added one"]').length === 1);
+			T.expect("its ranking fills in", pinned().textContent.indexOf("Waiting for the next refresh") < 0 && !!pinned().querySelector(".zz-bar"));
+			T.expect("the ranked list updates", !!T.q('[data-search-title="PR 1 gen2"]'));
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "an added item that turns out to be waiting stays pinned, not in Waiting on others",
+		query:  addedQuery,
+		before: browserPage{items: many("gen1", justAdded)},
+		after:  browserPage{items: many("gen2", addedWaiting)},
+		js: `
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("it stays pinned", !!T.q('[data-key="pinned"] [data-search-title="Added one"]'));
+			T.expect("the Waiting section does not repeat it", !T.q('[data-key="waiting"] [data-search-title="Added one"]'));
+			T.expect("it is shown once", document.querySelectorAll('[data-search-title="Added one"]').length === 1);
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
 		name:   "in place",
 		before: browserPage{items: many("gen1")},
 		after:  browserPage{items: many("gen2", pr("o/b", 99, "Brand new", 0.99, "bug"))},

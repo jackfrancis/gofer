@@ -305,7 +305,15 @@ evidence of nothing.
 
 Add Work (`internal/webui/addwork.go`, `worklist/added.go`, `agent/added.go`): a box
 on the radar, between the filters and the count, takes a github.com issue or pull
-request link or `owner/repo#number` (`parseWorkRef`). The web tier reads it once with
+request link or `owner/repo#number` (`parseWorkRef`). Its redirect back to the radar
+names the outcome and the item (`add`, `ref`): an item the add put on the radar (new,
+or retired and back) is pinned above the ranked list for that page in place of the
+notice (`addedPin`, `pinnedRow`), moved out of the ranked list or the Waiting section
+so it shows once, and shown even where the filters leave it out (then with no comment
+checkbox and no work session membership, `itemRow.Unscoped`, and outside the count);
+a background swap reads the same URL, so it stays pinned while its refresh lands, and
+a plain visit shows it in its place. An item already stored (on the radar or hidden)
+keeps the notice, which links its thread (`AddWorkThread`). The web tier reads it once with
 the user's READ credential (`comment.Finder` over `ghcomment.Client.Issue`, which
 checks the repository is public first), refuses anything closed, private or missing,
 and stores it with `worklist.AddItem` in one store update: a new item (ID from

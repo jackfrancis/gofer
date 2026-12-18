@@ -485,7 +485,7 @@
             </form>
           </details>
           {{end}}
-          {{if or .Items .Waiting .HiddenItems}}
+          {{if or .Items .Waiting .HiddenItems .AddedPin}}
           {{/* Filters the rows already on the page by title as you type (search.js, which reveals it); a view only, so bulk actions keep the project, label and author filters' scope. */}}
           {{/* data-account binds the query kept for the tab to this account, as the filter cookies are bound. */}}<form class="zz-search" role="search" data-search data-reload-free data-swap-keep{{with .User}} data-account="{{.ID}}"{{end}} hidden>
             <input class="zz-search-input" type="search" placeholder="Search titles" aria-label="Search item titles" autocomplete="off" spellcheck="false" data-search-input title="Show only items whose title contains this text (press / to jump here). Bulk actions still cover every item the project, label and author filters select.">
@@ -496,9 +496,9 @@
             <input class="zz-addwork-input" type="text" name="ref" value="{{.AddWorkRef}}" placeholder="GitHub issue or pull request link, or owner/repo#123" aria-label="GitHub issue or pull request to add" autocomplete="off" spellcheck="false" required maxlength="512">
             <button class="btn btn-sm" type="submit" title="Add this open issue or pull request to your radar; gofer keeps it there while it is open">Add Work</button>
           </form>
-          {{with .AddWorkNotice}}<p class="zz-addwork-note{{if $.AddWorkFailed}} zz-addwork-note--failed{{end}}" role="{{if $.AddWorkFailed}}alert{{else}}status{{end}}">{{.}}</p>{{end}}
+          {{with .AddWorkNotice}}<p class="zz-addwork-note{{if $.AddWorkFailed}} zz-addwork-note--failed{{end}}" role="{{if $.AddWorkFailed}}alert{{else}}status{{end}}">{{.}}{{with $.AddWorkThread}} <a href="/items/thread?id={{. | urlquery}}">Open its gofer thread</a>{{end}}</p>{{end}}
           {{end}}
-          <p class="zz-count"><span data-search-total>{{if .Filtered}}{{len .Items}} of {{.TotalItems}} items{{else}}{{len .Items}} item{{if ne (len .Items) 1}}s{{end}}{{end}} on your radar</span><span data-search-count hidden></span>{{if .WatchRefresh}}<span data-refreshing role="status"{{if not .Refreshing}} hidden{{end}}> · refreshing from GitHub…</span>{{end}}</p>
+          <p class="zz-count"><span data-search-total>{{if .Filtered}}{{.RankedCount}} of {{.TotalItems}} items{{else}}{{.RankedCount}} item{{if ne .RankedCount 1}}s{{end}}{{end}} on your radar</span><span data-search-count hidden></span>{{if .WatchRefresh}}<span data-refreshing role="status"{{if not .Refreshing}} hidden{{end}}> · refreshing from GitHub…</span>{{end}}</p>
           {{if .RefreshRefused}}<p class="zz-stalled" role="alert">gofer could not start that refresh: the agent runtime refused it, so nothing is refreshing. Try again. <a href="/">Dismiss</a></p>{{end}}
         </div>
         <div class="zz-toolbar-actions">
@@ -657,11 +657,17 @@
       {{/* The filters the radar shows, outside the box (which a swap keeps), so session.js reads this render's, never the ones the box was built for. data-member on each item's own row (worksession.Token, with the title it shows, data-member-title), never its group: a swap keeps a held row whole while it updates the group around it, so the token is always the item the user sees. */}}
       {{with .SessionPanel}}<div data-session-scope data-key="session-scope" hidden>{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}</div>
       <div class="zz-session-box" id="work-session" data-session-box data-swap-keep>{{template "workSession" .}}</div>{{end}}
+      {{/* The item Add Work just put on the radar (addedPin): pinned here for this page, moved out of the ranked list or the Waiting section, so it is shown once. The redirect's query names it, so a background swap (which reads the same URL) keeps it here as its refresh fills it in. */}}
+      {{with .AddedPin}}<section class="zz-pinned" aria-labelledby="zz-pinned-head" data-search-section data-key="pinned">
+        <h2 id="zz-pinned-head" class="zz-section-head">Just added</h2>
+        <p class="zz-meta">Pinned here while you stay on this page{{if $.AddedPinUnscoped}}, though your filters leave it out{{end}}. Once you leave, it takes its place in the ranking.</p>
+        {{template "group" (pinnedRow $)}}
+      </section>{{end}}
       {{range .Items}}
         {{template "group" (row . $)}}
-      {{else}}
+      {{else}}{{if not .AddedPinRanked}}
         <div class="zz-empty"><p>{{if .Waiting}}Nothing{{template "filterScope" .}} needs you right now.{{else if or .LabelsFiltered .AuthorsFiltered}}No {{if .HiddenItems}}ranked {{end}}items match the selected {{.MatchedFilters}}{{if .HiddenItems}}; only hidden ones do{{end}}.{{else if .ProjectsFiltered}}No {{if .HiddenItems}}ranked {{end}}items in the selected projects{{if .HiddenItems}}; only hidden ones{{end}}.{{else}}Nothing on your radar right now.{{end}}</p></div>
-      {{end}}
+      {{end}}{{end}}
       <p class="zz-meta zz-search-empty" data-search-empty hidden>No items with that title.</p>
       {{with .Waiting}}
       <section class="zz-waiting" aria-labelledby="zz-waiting-head" data-search-section data-key="waiting">
@@ -839,7 +845,7 @@
 {{end}}{{end}}
 {{/* An item's row on the radar, and the same row atop its thread (Thread), where the radar's own controls (the comment checkbox, Discuss) are left out. Only the item's own row on the radar carries its anchor (itemAnchor), which a refresh of it returns to; an attached copy carries its own (copyAnchor), which a refresh from it returns to. An attached copy (Attached) of an item on the radar keeps every control, its checkbox naming the copy (selectionOn) so it is independent of the item's own row; atop a thread (NoHide) it has no checkbox and no Hide. */}}
 {{define "item"}}{{with .Item}}
-        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}{{if $.Attached}} zz-item--attached{{end}}"{{if $.Attached}} id="{{copyAnchor .ID $.Attached}}"{{else if not $.Thread}} id="{{itemAnchor .ID}}" data-member="{{memberToken .}}" data-member-title="{{.GitHub.Title}}"{{end}}>
+        <div class="zz-item{{if $.Waiting}} zz-item--waiting{{end}}{{if $.Attached}} zz-item--attached{{end}}"{{if $.Attached}} id="{{copyAnchor .ID $.Attached}}"{{else if not $.Thread}} id="{{itemAnchor .ID}}"{{if not $.Unscoped}} data-member="{{memberToken .}}" data-member-title="{{.GitHub.Title}}"{{end}}{{end}}>
           <div class="zz-item-head">
             {{if $.CommentConnected}}<input class="zz-select" type="checkbox" name="item" value="{{selectionOn . $.Attached}}" form="zz-bulk-comment" data-comment-item data-item-id="{{.ID}}" data-repo="{{.GitHub.Repo}}"{{if $.Checked}} checked{{end}} aria-label="Select {{.GitHub.Repo}} #{{.GitHub.Number}} for a comment">{{end}}
             <div class="zz-title">{{stateIcon .}}<a href="{{.GitHub.URL}}" target="_blank" rel="noopener noreferrer">{{.GitHub.Title}}</a>{{template "reviewed" .}}</div>

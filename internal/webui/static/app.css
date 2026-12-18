@@ -242,6 +242,8 @@ body {
 .zz-ci-note::before { content: ""; }
 /* Items waiting on someone else: their own section after the radar, quieter than the
    items that need the user. */
+.zz-pinned { margin-bottom: 24px; padding: 12px; border: 1px solid var(--accent); border-radius: 6px; }
+.zz-pinned > .zz-meta { margin: 2px 0 12px; }
 .zz-waiting { margin-top: 32px; padding-top: 16px; border-top: 1px solid var(--border); }
 .zz-section-head { font-size: 16px; margin: 0; display: flex; align-items: center; gap: 8px; }
 .zz-section-count { color: var(--muted); font-weight: 500; font-size: 13px; }
@@ -513,7 +515,7 @@ a.zz-thread-link:hover { text-decoration: underline; }
 /* Radar title search (search.js): hidden until the script reveals it; it hides
    non-matching rows and emptied sections with the hidden attribute, which .zz-item's
    own display rules must not override. */
-.zz-search[hidden], .zz-item[hidden], .zz-group[hidden], .zz-waiting[hidden], .zz-hidden-list[hidden], .zz-search-empty[hidden], .zz-search-scope[hidden] { display: none; }
+.zz-search[hidden], .zz-item[hidden], .zz-group[hidden], .zz-waiting[hidden], .zz-pinned[hidden], .zz-hidden-list[hidden], .zz-search-empty[hidden], .zz-search-scope[hidden] { display: none; }
 .zz-search { margin: 0; flex: 1 1 200px; max-width: 280px; }
 .zz-search-input {
   width: 100%; padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px;
