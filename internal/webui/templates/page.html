@@ -657,8 +657,8 @@
       {{/* The filters the radar shows, outside the box (which a swap keeps), so session.js reads this render's, never the ones the box was built for. data-member on each item's own row (worksession.Token, with the title it shows, data-member-title), never its group: a swap keeps a held row whole while it updates the group around it, so the token is always the item the user sees. */}}
       {{with .SessionPanel}}<div data-session-scope data-key="session-scope" hidden>{{if .ProjectsFiltered}}<input type="hidden" name="scope" value="{{.ProjectScope}}">{{end}}{{if .LabelsFiltered}}<input type="hidden" name="labels" value="{{.LabelScope}}">{{end}}{{if .AuthorsFiltered}}<input type="hidden" name="authors" value="{{.AuthorScope}}">{{end}}</div>
       <div class="zz-session-box" id="work-session" data-session-box data-swap-keep>{{template "workSession" .}}</div>{{end}}
-      {{/* The item Add Work just put on the radar (addedPin): pinned here for this page, moved out of the ranked list or the Waiting section, so it is shown once. The redirect's query names it, so a background swap (which reads the same URL) keeps it here as its refresh fills it in. */}}
-      {{with .AddedPin}}<section class="zz-pinned" aria-labelledby="zz-pinned-head" data-search-section data-key="pinned">
+      {{/* The item Add Work just put on the radar (addedPin): pinned here for this page, moved out of the ranked list or the Waiting section, so it is shown once. The redirect's query names it, so a background swap (which reads the same URL) keeps it here as its refresh fills it in. The title search leaves it be (no data-search-title): it confirms the add. data-pin-scope says whether the filters select it, which decides its checkbox and work session membership: reload.js holds a swap that would change it while the user holds the row. */}}
+      {{with .AddedPin}}<section class="zz-pinned" aria-labelledby="zz-pinned-head" data-key="pinned" data-pin-scope="{{if $.AddedPinUnscoped}}out{{else}}in{{end}}">
         <h2 id="zz-pinned-head" class="zz-section-head">Just added</h2>
         <p class="zz-meta">Pinned here while you stay on this page{{if $.AddedPinUnscoped}}, though your filters leave it out{{end}}. Once you leave, it takes its place in the ranking.</p>
         {{template "group" (pinnedRow $)}}
@@ -666,7 +666,7 @@
       {{range .Items}}
         {{template "group" (row . $)}}
       {{else}}{{if not .AddedPinRanked}}
-        <div class="zz-empty"><p>{{if .Waiting}}Nothing{{template "filterScope" .}} needs you right now.{{else if or .LabelsFiltered .AuthorsFiltered}}No {{if .HiddenItems}}ranked {{end}}items match the selected {{.MatchedFilters}}{{if .HiddenItems}}; only hidden ones do{{end}}.{{else if .ProjectsFiltered}}No {{if .HiddenItems}}ranked {{end}}items in the selected projects{{if .HiddenItems}}; only hidden ones{{end}}.{{else}}Nothing on your radar right now.{{end}}</p></div>
+        <div class="zz-empty"><p>{{if or .Waiting .AddedPinWaiting}}Nothing{{template "filterScope" .}} needs you right now.{{else if or .LabelsFiltered .AuthorsFiltered}}No {{if .HiddenItems}}ranked {{end}}items match the selected {{.MatchedFilters}}{{if .HiddenItems}}; only hidden ones do{{end}}.{{else if .ProjectsFiltered}}No {{if .HiddenItems}}ranked {{end}}items in the selected projects{{if .HiddenItems}}; only hidden ones{{end}}.{{else}}Nothing on your radar right now.{{end}}</p></div>
       {{end}}{{end}}
       <p class="zz-meta zz-search-empty" data-search-empty hidden>No items with that title.</p>
       {{with .Waiting}}
@@ -816,12 +816,13 @@
 {{define "refreshItem"}}<form method="post" action="/items/refresh-item">
                 <input type="hidden" name="id" value="{{.ID}}">{{with .Back}}
                 <input type="hidden" name="back" value="{{.}}">{{end}}{{with .Via}}
-                <input type="hidden" name="via" value="{{.}}">{{end}}
+                <input type="hidden" name="via" value="{{.}}">{{end}}{{range $k, $v := .Pin}}
+                <input type="hidden" name="{{$k}}" value="{{index $v 0}}">{{end}}
                 <button class="btn btn-sm zz-refresh{{if .Running}} zz-refresh--running{{end}}" type="submit" data-refresh-item{{if .Busy}} disabled{{end}} title="{{.Title}}"{{if .History}} data-last-refresh="{{refreshStamp .Last}}"{{end}} aria-label="{{if .Running}}Refreshing this item from GitHub{{else}}Refresh this item from GitHub{{end}}">{{syncIcon}}</button>
               </form>{{end}}
 {{/* An item's row with the rows of the items it references attached below it, no gap between them (itemRow.Attachments): on the radar, and atop its thread (Thread). The title search matches the item's own title and shows or hides the whole group. */}}
 {{define "group"}}{{$refs := .Attachments}}
-        <div class="zz-group{{if $refs}} zz-group--refs{{end}}"{{if not .Thread}} data-search-title="{{.Item.GitHub.Title}}" data-key="group-{{.Item.ID}}"{{end}}>
+        <div class="zz-group{{if $refs}} zz-group--refs{{end}}"{{if not .Thread}}{{if not .Pinned}} data-search-title="{{.Item.GitHub.Title}}"{{end}} data-key="group-{{.Item.ID}}"{{end}}>
           {{template "item" .}}{{if $refs}}
           <div class="zz-refs" role="group" aria-label="Issues and pull requests {{.Item.GitHub.Repo}} #{{.Item.GitHub.Number}} references">
             <div class="zz-refs-head">References</div>

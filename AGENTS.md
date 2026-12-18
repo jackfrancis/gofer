@@ -306,14 +306,23 @@ evidence of nothing.
 Add Work (`internal/webui/addwork.go`, `worklist/added.go`, `agent/added.go`): a box
 on the radar, between the filters and the count, takes a github.com issue or pull
 request link or `owner/repo#number` (`parseWorkRef`). Its redirect back to the radar
-names the outcome and the item (`add`, `ref`): an item the add put on the radar (new,
+names the outcome, the item's path and which GitHub item it is (`add`, `ref`, and
+`added`, its `worklist.Identity`; `addQuery`): an item the add put on the radar (new,
 or retired and back) is pinned above the ranked list for that page in place of the
 notice (`addedPin`, `pinnedRow`), moved out of the ranked list or the Waiting section
-so it shows once, and shown even where the filters leave it out (then with no comment
-checkbox and no work session membership, `itemRow.Unscoped`, and outside the count);
-a background swap reads the same URL, so it stays pinned while its refresh lands, and
-a plain visit shows it in its place. An item already stored (on the radar or hidden)
-keeps the notice, which links its thread (`AddWorkThread`). The web tier reads it once with
+so it shows once, left alone by the title search (no `data-search-title`: it is the
+add's confirmation), and shown even where the filters leave it out (then with no
+comment checkbox and no work session membership, `itemRow.Unscoped`, and outside the
+count, though its references' label colors are still in the stylesheet). A
+background swap reads the same URL, so it stays pinned while its refresh lands; its
+refresh buttons post the add back (`refreshControl.Pin`, `pinReturn`), so the radar
+they return to pins it again; and a swap that would change whether the filters select
+it (`data-pin-scope`) waits while the user holds anything in it (reload.js
+`pinHeld`), as a changed bulk selection waits. A plain visit shows it in its place.
+An item already stored (on the radar or hidden) keeps the notice, which links its
+thread (`AddWorkThread`). Either only while the row at the path is the GitHub item
+the add read (`isAddedItem`: positively, for a pin); after GitHub put another item
+there, the notice stands alone. The web tier reads it once with
 the user's READ credential (`comment.Finder` over `ghcomment.Client.Issue`, which
 checks the repository is public first), refuses anything closed, private or missing,
 and stores it with `worklist.AddItem` in one store update: a new item (ID from

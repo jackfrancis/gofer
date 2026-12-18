@@ -647,14 +647,17 @@ func TestRadarSwapInBrowser(t *testing.T) {
 	// justAdded is an item Add Work put on the radar: awaiting its refresh, then
 	// ranked (or waiting) once the refresh writes it back.
 	justAdded := pr("o/x", 50, "Added one", 0)
-	justAdded.Thread, justAdded.AddedAt = nil, now
+	justAdded.Thread, justAdded.AddedAt, justAdded.GitHub.IssueID = nil, now, 5050
 	justAdded.Meta = worklist.Metadata{AwaitingRefresh: true}
 	addedRanked := pr("o/x", 50, "Added one", 0.1)
-	addedRanked.AddedAt = now
+	addedRanked.AddedAt, addedRanked.GitHub.IssueID = now, 5050
 	addedWaiting := waiting(50, "Added one")
-	addedWaiting.ID, addedWaiting.GitHub.Repo, addedWaiting.AddedAt = "github:o/x#50", "o/x", now
+	addedWaiting.ID, addedWaiting.GitHub.Repo, addedWaiting.AddedAt, addedWaiting.GitHub.IssueID = "github:o/x#50", "o/x", now, 5050
 	addedWaiting.Meta = worklist.Metadata{Origin: worklist.OriginUser, Rank: 0.4}
-	addedQuery := url.Values{"add": {"new"}, "ref": {"o/x#50"}}.Encode()
+	addedQuery := addQuery("new", "o/x#50", "gh-5050").Encode()
+	// The same added item, labeled bug (which the label filter selects), then docs.
+	bugAdded, docsAdded := addedRanked, addedRanked
+	bugAdded.Signals.Labels, docsAdded.Signals.Labels = []string{"bug"}, []string{"docs"}
 
 	scenarios := []swapScenario{{
 		name:   "an added item stays pinned once above the ranked list as its refresh lands",
@@ -662,7 +665,7 @@ func TestRadarSwapInBrowser(t *testing.T) {
 		before: browserPage{items: many("gen1", justAdded)},
 		after:  browserPage{items: many("gen2", addedRanked)},
 		js: `
-			var pinned = function () { return T.q('[data-key="pinned"] [data-search-title="Added one"]'); };
+			var pinned = function () { return T.q('[data-key="pinned"] [data-key="group-github:o/x#50"]'); };
 			var first = function () { return document.querySelector("[data-key^='group-']"); };
 			T.expect("the added item is pinned first", !!pinned() && first() === pinned());
 			T.expect("it waits for its refresh", pinned().textContent.indexOf("Waiting for the next refresh") >= 0);
@@ -671,9 +674,42 @@ func TestRadarSwapInBrowser(t *testing.T) {
 			T.expect("a refresh swaps the radar", await T.swapped(8000));
 			T.expect("without reloading", T.same());
 			T.expect("it stays pinned first", !!pinned() && first() === pinned());
-			T.expect("it is shown once", document.querySelectorAll('[data-search-title="Added one"]').length === 1);
+			T.expect("it is shown once", document.querySelectorAll('[data-key="group-github:o/x#50"]').length === 1);
 			T.expect("its ranking fills in", pinned().textContent.indexOf("Waiting for the next refresh") < 0 && !!pinned().querySelector(".zz-bar"));
 			T.expect("the ranked list updates", !!T.q('[data-search-title="PR 1 gen2"]'));
+			T.expect("no id repeats", T.noDupIds());`,
+	}, {
+		name:   "a title search leaves the pinned added item shown",
+		query:  addedQuery,
+		before: browserPage{items: many("gen1", justAdded)},
+		after:  browserPage{items: many("gen2", addedRanked)},
+		js: `
+			var s = T.q("[data-search-input]"); s.value = "PR 1"; s.dispatchEvent(new Event("input"));
+			var shown = function () { var g = T.q('[data-key="pinned"] .zz-group'); return !!g && g.getClientRects().length > 0; };
+			T.expect("the search applies to the ranked rows", T.q('[data-search-title="PR 2 gen1"]').hidden);
+			T.expect("the pinned item stays shown", shown());
+			await T.next();
+			T.expect("a refresh swaps the radar", await T.swapped(8000));
+			T.expect("it stays shown after the refresh", shown());`,
+	}, {
+		name:     "a held pinned item waits for the swap that takes it out of the filters",
+		query:    addedQuery,
+		sessions: true,
+		before:   browserPage{items: many("gen1", bugAdded), cookie: labelCookie("bug")},
+		after:    browserPage{items: many("gen2", docsAdded), cookie: labelCookie("bug")},
+		js: `
+			T.expect("in the filters before", !!T.q('[data-key="pinned"] [data-member]') && !!T.q('[data-key="pinned"] [data-comment-item]'));
+			var link = T.q('[data-key="pinned"] a.zz-discuss'); link.focus();
+			await T.next();
+			T.expect("no swap while the row is held", !(await T.swapped(3000)));
+			T.expect("its checkbox is the render's still", !!T.q('[data-key="pinned"] [data-comment-item]'));
+			link.blur();
+			T.expect("the swap once it is let go", await T.swapped(8000));
+			T.expect("now out of the filters", T.q('[data-key="pinned"]').getAttribute("data-pin-scope") === "out");
+			T.expect("no checkbox", !T.q('[data-key="pinned"] [data-comment-item]'));
+			T.expect("no work session member", !T.q('[data-key="pinned"] [data-member]'));
+			await T.wait(2000);
+			T.expect("the work session is not behind", !T.q('[data-session-panel][data-state="behind"]'));
 			T.expect("no id repeats", T.noDupIds());`,
 	}, {
 		name:   "an added item that turns out to be waiting stays pinned, not in Waiting on others",
@@ -683,9 +719,9 @@ func TestRadarSwapInBrowser(t *testing.T) {
 		js: `
 			await T.next();
 			T.expect("a refresh swaps the radar", await T.swapped(8000));
-			T.expect("it stays pinned", !!T.q('[data-key="pinned"] [data-search-title="Added one"]'));
-			T.expect("the Waiting section does not repeat it", !T.q('[data-key="waiting"] [data-search-title="Added one"]'));
-			T.expect("it is shown once", document.querySelectorAll('[data-search-title="Added one"]').length === 1);
+			T.expect("it stays pinned", !!T.q('[data-key="pinned"] [data-key="group-github:o/x#50"]'));
+			T.expect("the Waiting section does not repeat it", !T.q('[data-key="waiting"] [data-key="group-github:o/x#50"]'));
+			T.expect("it is shown once", document.querySelectorAll('[data-key="group-github:o/x#50"]').length === 1);
 			T.expect("no id repeats", T.noDupIds());`,
 	}, {
 		name:   "in place",

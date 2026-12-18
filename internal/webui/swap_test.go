@@ -151,7 +151,9 @@ func TestRadarSwapScripts(t *testing.T) {
 		// A label stylesheet that failed to load is dropped; the working one stays.
 		`resolve(false);`, `link.remove();`,
 		// A bulk form held across a change of selection defers the whole swap.
-		`scopeOf(doc) !== scopeOf(document) && scopedHeld()`, `if (due && !(deferred && scopedHeld())) {`,
+		`scopeOf(doc) !== scopeOf(document) && scopedHeld()`, `if (due && !(deferred && deferred())) {`,
+		// So does a held pinned added item across a change of whether the filters select it.
+		`pinScopeOf(doc) !== pinScopeOf(document) && pinHeld()`,
 		// Checked again right before the swap, after the stylesheet loaded.
 		`if (leaving || mustWait(doc) || pressing()) {`,
 		// A comment checkbox holds its row only while checked.

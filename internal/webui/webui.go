@@ -458,8 +458,10 @@ type pageData struct {
 	AddWorkRef       string
 	AddWorkThread    string
 	AddedPin         *worklist.WorkItem
-	AddedPinUnscoped bool // the filters leave the pinned item out: no checkbox, no work session member
-	AddedPinRanked   bool // the pinned item is a ranked row the filters select: the count includes it
+	AddedPinQuery    url.Values // the Add Work outcome that pinned it (pinReturn), which its refresh forms post back
+	AddedPinUnscoped bool       // the filters leave the pinned item out: no checkbox, no work session member
+	AddedPinRanked   bool       // the pinned item is a ranked row the filters select: the count includes it
+	AddedPinWaiting  bool       // the pinned item is a waiting row the filters select: the page is not empty of them
 }
 
 // RankedCount is the number of ranked items the page shows: Items, and the pinned
@@ -1148,9 +1150,16 @@ func (h *Handler) RefreshItem(w http.ResponseWriter, r *http.Request) {
 	if via := r.FormValue("via"); via != "" && len(via) <= maxPinIDBytes {
 		anchor = copyAnchor(id, via)
 	}
+	// A row of the item Add Work just pinned (or one attached to it) names that add
+	// (pinReturn): the radar it returns to pins the item again, so the row is there
+	// even when the filters leave the item out.
+	radar := url.Values{}
+	if pin := pinReturn(r.Form); pin != nil {
+		radar = pin
+	}
 	back := "/"
 	if id != "" {
-		back = "/#" + anchor
+		back = radarURL(radar) + "#" + anchor
 		if r.FormValue("back") == "thread" {
 			back = "/items/thread?id=" + url.QueryEscape(id) + threadEnd
 		}
@@ -1162,7 +1171,8 @@ func (h *Handler) RefreshItem(w http.ResponseWriter, r *http.Request) {
 				// move, so the page says so and offers the button again. Another
 				// refresh already running, or an unknown acceptance, starts nothing to
 				// report: the page's own refresh state shows those.
-				back = "/?" + refreshRefused + "=1#" + anchor
+				radar.Set(refreshRefused, "1")
+				back = radarURL(radar) + "#" + anchor
 				if r.FormValue("back") == "thread" {
 					back = "/items/thread?id=" + url.QueryEscape(id) + "&" + refreshRefused + "=1" + threadEnd
 				}
@@ -1170,6 +1180,14 @@ func (h *Handler) RefreshItem(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// radarURL is the radar's address with query q.
+func radarURL(q url.Values) string {
+	if len(q) == 0 {
+		return "/"
+	}
+	return "/?" + q.Encode()
 }
 
 // refreshable reports whether a one-item refresh can do anything for it: a GitHub
@@ -1199,10 +1217,11 @@ func copyAnchor(id, via string) string {
 // where its form returns, and whether a refresh is in flight, of this item or any.
 type refreshControl struct {
 	ID      string
-	Back    string // "thread" returns to the item's thread; "" to the radar
-	Via     string // the parent of the attached copy clicked, "" for the item's own row
-	Busy    bool   // a refresh of the owner's is in flight: the button is disabled
-	Running bool   // that refresh is this item's own (it spins)
+	Back    string     // "thread" returns to the item's thread; "" to the radar
+	Via     string     // the parent of the attached copy clicked, "" for the item's own row
+	Pin     url.Values // the Add Work outcome that pinned the row (pinReturn), posted back so the radar pins it again
+	Busy    bool       // a refresh of the owner's is in flight: the button is disabled
+	Running bool       // that refresh is this item's own (it spins)
 	// History says when the item was last refreshed is known (RefreshHistory): Last,
 	// when its latest successful refresh started, whole or its own; zero for none.
 	History bool
@@ -2090,7 +2109,12 @@ func (h *Handler) signedInView(r *http.Request, user *session.User) (pageData, i
 		// The checklist draws every label on the radar in its color, so the stylesheet
 		// covers every listed item, not only the shown ones.
 		data.RefIndex = refIndex(res.Items, res.Waiting, res.Hidden, res.OffRadar)
-		data.LabelCSS = labelStylesheet(slices.Concat(listedAll, refContext(data.RefIndex, slices.Concat(shown, shownWaiting))))
+		parents := slices.Concat(shown, shownWaiting)
+		if data.AddedPinUnscoped {
+			// Pinned whatever the filters select, so its read-only references are shown too.
+			parents = append(parents, *data.AddedPin)
+		}
+		data.LabelCSS = labelStylesheet(slices.Concat(listedAll, refContext(data.RefIndex, parents)))
 		data.CommentEnabled, data.CommentConnected = h.commentState(r.Context(), user)
 		if data.CommentEnabled {
 			data.CommentNotice = commentNotices[r.URL.Query().Get("commenting")]
@@ -2503,8 +2527,10 @@ type itemRow struct {
 	Attached string
 	ReadOnly bool
 	NoHide   bool
-	// Unscoped marks the pinned added row the page's filters leave out (pinnedRow):
-	// it names no work session member (data-member).
+	// Pinned marks the row of the item Add Work just put on the radar (pinnedRow),
+	// which the title search does not hide. Unscoped marks it when the page's filters
+	// leave it out: it names no work session member (data-member).
+	Pinned   bool
 	Unscoped bool
 	// refs is what the page knows of the owner's references (refView): the radar's
 	// items, scored as the radar shows them, and the latest check of every address;
@@ -2540,10 +2566,25 @@ func threadRow(page pageData) itemRow {
 // pinnedRow is the row of the item Add Work just put on the radar, pinned above the
 // ranked list (AddedPin). When the page's filters leave it out it is shown anyway,
 // but no bulk action takes it: no comment checkbox, and no work session counts it.
+//
+// Its refresh buttons, its own and its attached copies', post back the add that
+// pinned it (refreshControl.Pin), so the radar they return to pins it again. The
+// title search leaves it be (Pinned): it is the add's confirmation.
 func pinnedRow(page pageData) itemRow {
 	row := newItemRow(*page.AddedPin, page)
+	row.Pinned = true
 	if page.AddedPinUnscoped {
 		row.CommentConnected, row.Checked, row.Unscoped = false, false, true
+	}
+	if refresh := row.refresh; refresh != nil {
+		row.refresh = func(o worklist.WorkItem) *refreshControl {
+			c := refresh(o)
+			if c != nil {
+				c.Pin = page.AddedPinQuery
+			}
+			return c
+		}
+		row.Refresh = row.refresh(row.Item)
 	}
 	return row
 }

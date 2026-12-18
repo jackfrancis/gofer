@@ -345,9 +345,10 @@
   var holding = []; // what the user holds, which one swap must not replace
   var islands = []; // data-swap-keep elements, which no swap replaces
   var moving = []; // held elements the new render places elsewhere (moveMarks)
-  // deferred: a swap was put off because the render's bulk selection differs from the
-  // page's while the user holds a bulk form (scopedHeld).
-  var deferred = false;
+  // deferred: the check that put a swap off (scopedHeld or pinHeld), while it holds:
+  // the render's bulk selection, or whether the filters select the pinned added item,
+  // differs from the page's while the user holds what that decides. null for none.
+  var deferred = null;
 
   function update() {
     if (swappable) {
@@ -476,9 +477,32 @@
   // posts or shows it (scopedHeld). Keeping that would leave a bulk form posting, or
   // a filter menu showing, another selection than the rest of the page. The whole
   // swap waits until they let go.
+  //
+  // Likewise for the item Add Work pinned (data-pin-scope): whether the filters
+  // select it decides its comment checkbox and its work session membership, so a
+  // held pinned row kept across a render that changes it would keep a checkbox the
+  // render took away, or a membership the work session no longer counts.
   function mustWait(doc) {
-    deferred = scopeOf(doc) !== scopeOf(document) && scopedHeld();
-    return deferred;
+    deferred = null;
+    if (scopeOf(doc) !== scopeOf(document) && scopedHeld()) {
+      deferred = scopedHeld;
+    } else if (pinScopeOf(doc) !== pinScopeOf(document) && pinHeld()) {
+      deferred = pinHeld;
+    }
+    return !!deferred;
+  }
+  // pinScopeOf is whether the filters select the pinned added item ("in" or "out"),
+  // or "" when nothing is pinned.
+  function pinScopeOf(d) {
+    var p = d.querySelector('[data-key="pinned"]');
+    return p ? p.getAttribute("data-pin-scope") || "" : "";
+  }
+  // pinHeld reports whether the user holds anything in the pinned added item's
+  // section.
+  function pinHeld() {
+    return holds().some(function (h) {
+      return !!(h.closest('[data-key="pinned"]') || h.querySelector('[data-key="pinned"]'));
+    });
   }
   // scopeOf is the selection the page's bulk forms post (body data-scope).
   function scopeOf(d) {
@@ -1141,7 +1165,7 @@
     if (leaving || swapping) {
       return;
     }
-    if (heldBack && released() && !(deferred && scopedHeld())) {
+    if (heldBack && released() && !(deferred && deferred())) {
       update();
       return;
     }
@@ -1177,7 +1201,7 @@
         running = Array.isArray(s.items) ? s.items : null;
         showActive();
         var due = s.reload || (swappable && heldBack && released());
-        if (due && !(deferred && scopedHeld())) {
+        if (due && !(deferred && deferred())) {
           update();
           return;
         }

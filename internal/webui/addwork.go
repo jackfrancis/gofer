@@ -243,34 +243,88 @@ func addWorkNotice(q url.Values) (notice string, failed bool, refill string) {
 // success leaves the item where it was, and its notice links its thread.
 var addPinned = map[string]bool{"new": true, "returned": true}
 
-// addedItemID is the work item ID of the item a successful Add Work outcome in the
-// query names (its ref, which AddWork writes as GitHub's owner/repo#number, the ID
-// AddItem stored it under), whether the radar pins it, or "" for none.
-func addedItemID(q url.Values) (id string, pin bool) {
-	code := q.Get("add")
-	if !addSucceeded[code] {
-		return "", false
+// addedKey is the query parameter naming the GitHub item an Add Work outcome is
+// about (worklist.Identity of what GitHub answered): a path names where an item is,
+// not which, so the radar pins or links the row at the path only while it is still
+// that item. maxAddedKeyBytes bounds it (an identity is far shorter).
+const (
+	addedKey         = "added"
+	maxAddedKeyBytes = 64
+)
+
+// addedOutcome is the successful Add Work outcome q names: its code, the work item
+// ID of its item (its ref, which AddWork writes as GitHub's owner/repo#number, the
+// ID AddItem stored it under), and that item's identity (addedKey). ok is false for
+// a failure, or a query that does not name all three.
+func addedOutcome(q url.Values) (code, id, key string, ok bool) {
+	code, key = q.Get("add"), q.Get(addedKey)
+	if !addSucceeded[code] || key == "" || len(key) > maxAddedKeyBytes {
+		return "", "", "", false
 	}
-	repo, number, ok := parseWorkRef(q.Get("ref"))
-	if !ok {
-		return "", false
+	repo, number, valid := parseWorkRef(q.Get("ref"))
+	if !valid {
+		return "", "", "", false
 	}
-	return worklist.GitHubItemID(repo, number), addPinned[code]
+	return code, worklist.GitHubItemID(repo, number), key, true
+}
+
+// addQuery is the radar's query for an Add Work outcome: its code, the item as
+// owner/repo#number (ref, or what the user typed), and its identity (key), each
+// only when given.
+func addQuery(code, ref, key string) url.Values {
+	q := url.Values{"add": {code}}
+	if ref != "" {
+		q.Set("ref", ref)
+	}
+	if key != "" {
+		q.Set(addedKey, key)
+	}
+	return q
+}
+
+// pinReturn is the query that keeps an item pinned (addedPin) on the radar a form
+// returns to (a refresh of the pinned row, RefreshItem), from the form's add, ref
+// and added fields, or nil when they do not name a pinned outcome.
+func pinReturn(form url.Values) url.Values {
+	code, _, key, ok := addedOutcome(form)
+	if !ok || !addPinned[code] {
+		return nil
+	}
+	repo, number, _ := parseWorkRef(form.Get("ref"))
+	return addQuery(code, repo+"#"+strconv.Itoa(number), key)
+}
+
+// isAddedItem reports whether it, the row stored at the path an Add Work outcome
+// names, is the GitHub item the add read (key, its worklist.Identity), and not
+// another item GitHub has put at that path since. strict asks for positive proof
+// (KnownSameGitHubItem), which a row the add itself wrote always carries; otherwise
+// what the row does not record (stored before identities were) is taken to match, as
+// AddItem took it.
+func isAddedItem(it worklist.WorkItem, key string, strict bool) bool {
+	issueID, typ, created := worklist.ParseIdentity(key)
+	probe := worklist.WorkItem{Type: typ, GitHub: worklist.GitHubRef{IssueID: issueID}, Signals: worklist.Signals{OpenedAt: created}}
+	if strict {
+		return worklist.KnownSameGitHubItem(probe, it)
+	}
+	return worklist.SameGitHubItem(probe, it)
 }
 
 // addedPin applies the Add Work outcome in q to the radar's data, given res, the
 // radar as read, and inScope, which reports whether the page's filters select an
 // item. An item the add put on the radar is pinned above the ranked list for this
-// page (AddedPin), whatever the filters select, in place of the notice: moved there,
-// not copied, from the ranked list or the Waiting section, so it is shown once. One
-// the filters leave out is no bulk action's to take (AddedPinUnscoped). An item
-// already stored keeps the notice, which links its thread (AddWorkThread). An item
-// the radar no longer lists (a refresh retired it since) keeps the notice alone.
+// page (AddedPin), whatever the filters and the title search select, in place of the
+// notice: moved there, not copied, from the ranked list or the Waiting section, so it
+// is shown once. One the filters leave out is no bulk action's to take
+// (AddedPinUnscoped). An item already stored keeps the notice, which links its thread
+// (AddWorkThread). Either only while the row at the path is still the item added
+// (isAddedItem); otherwise, or when the radar no longer lists it (a refresh retired
+// it since), the notice stands alone.
 func addedPin(data *pageData, q url.Values, res worklist.Resolution, inScope func(worklist.WorkItem) bool) {
-	id, pin := addedItemID(q)
-	if id == "" {
+	code, id, key, ok := addedOutcome(q)
+	if !ok {
 		return
 	}
+	pin := addPinned[code]
 	for _, sec := range []struct {
 		items  []worklist.WorkItem
 		ranked bool
@@ -280,14 +334,19 @@ func addedPin(data *pageData, q url.Values, res worklist.Resolution, inScope fun
 			continue
 		}
 		it := sec.items[i]
+		if !isAddedItem(it, key, pin) {
+			return
+		}
 		if !pin || !it.OnRadar() || it.IsHidden() {
 			data.AddWorkThread = it.ID
 			return
 		}
 		data.AddWorkNotice = ""
 		data.AddedPin = &it
+		data.AddedPinQuery = pinReturn(q)
 		data.AddedPinUnscoped = !inScope(it)
 		data.AddedPinRanked = sec.ranked && !data.AddedPinUnscoped
+		data.AddedPinWaiting = !sec.ranked && !data.AddedPinUnscoped
 		others := func(w worklist.WorkItem) bool { return w.ID != id }
 		data.Items = filterItems(data.Items, others)
 		data.Waiting = filterItems(data.Waiting, others)
@@ -333,7 +392,7 @@ func (h *Handler) AddWork(w http.ResponseWriter, r *http.Request) {
 		if len(raw) > maxWorkRefBytes {
 			raw = ""
 		}
-		addRedirect(w, r, "invalid", raw)
+		addRedirect(w, r, "invalid", raw, "")
 		return
 	}
 	ref := repo + "#" + strconv.Itoa(number)
@@ -341,15 +400,16 @@ func (h *Handler) AddWork(w http.ResponseWriter, r *http.Request) {
 	is, err := h.finder.FindWork(ctx, user.ID, repo, number)
 	cancel()
 	if err != nil {
-		addRedirect(w, r, addFailure(err), ref)
+		addRedirect(w, r, addFailure(err), ref, "")
 		return
 	}
 	ref = is.Repo + "#" + strconv.Itoa(is.Number)
 	if is.State != "open" {
-		addRedirect(w, r, "closed", ref)
+		addRedirect(w, r, "closed", ref, "")
 		return
 	}
 	fresh := addedItem(is, user.Login)
+	key := worklist.Identity(fresh)
 	at := h.now().UTC()
 	var outcome worklist.AddOutcome
 	err = h.store.Update(r.Context(), user.ID, func(current []worklist.WorkItem) ([]worklist.WorkItem, error) {
@@ -358,7 +418,7 @@ func (h *Handler) AddWork(w http.ResponseWriter, r *http.Request) {
 		return out, nil
 	})
 	if err != nil {
-		addRedirect(w, r, "store", ref)
+		addRedirect(w, r, "store", ref, "")
 		return
 	}
 	code := map[worklist.AddOutcome]string{
@@ -375,14 +435,12 @@ func (h *Handler) AddWork(w http.ResponseWriter, r *http.Request) {
 			_ = h.pipeline.Refresh(r.Context(), user.ID)
 		}
 	}
-	addRedirect(w, r, code, ref)
+	addRedirect(w, r, code, ref, key)
 }
 
-// addRedirect returns to the radar with an Add Work outcome.
-func addRedirect(w http.ResponseWriter, r *http.Request, code, ref string) {
-	q := url.Values{"add": {code}}
-	if ref != "" {
-		q.Set("ref", ref)
-	}
-	http.Redirect(w, r, "/?"+q.Encode(), http.StatusSeeOther)
+// addRedirect returns to the radar with an Add Work outcome: its code, the item as
+// owner/repo#number (or as the user typed it), and, once GitHub answered, which
+// GitHub item it is (key, worklist.Identity; addedKey).
+func addRedirect(w http.ResponseWriter, r *http.Request, code, ref, key string) {
+	http.Redirect(w, r, "/?"+addQuery(code, ref, key).Encode(), http.StatusSeeOther)
 }
