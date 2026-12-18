@@ -225,8 +225,13 @@ ACME_SERVER_staging = https://acme-staging-v02.api.letsencrypt.org/directory
 ACME_SERVER = $(ACME_SERVER_$(ACME_ENV))
 # Pinned chart versions (bump deliberately). Traefik replaces ingress-nginx, which was
 # retired in March 2026.
-TRAEFIK_CHART_VERSION ?= 42.2.0
-CERT_MANAGER_CHART_VERSION ?= v1.21.3
+TRAEFIK_CHART_VERSION ?= 42.4.3
+# The Traefik image, ahead of the chart's default (42.4.3 ships v3.7.20) so the proxy
+# gets the latest v3.7 security fixes without the 43.x chart's Traefik 3.8 move. Empty
+# uses the chart's appVersion; when a chart bump catches up, empty it or bump it with
+# the chart.
+TRAEFIK_IMAGE_TAG ?= v3.7.23
+CERT_MANAGER_CHART_VERSION ?= v1.21.4
 HELM = helm $(if $(KUBECONFIG_GIVEN),--kubeconfig "$(abspath $(KUBECONFIG))") $(if $(KUBE_CONTEXT),--kube-context $(KUBE_CONTEXT))
 # How long deploy waits for the web tier. A first rollout on a cloud cluster also
 # provisions and attaches the data disk.
@@ -656,6 +661,7 @@ install-ingress: deploy-target
 			| map({key: (split("=")[0]), value: (split("=")[1:] | join("="))}) | from_entries)}}' | \
 		$(HELM) upgrade --install traefik traefik --repo https://traefik.github.io/charts \
 			--version $(TRAEFIK_CHART_VERSION) --namespace traefik \
+			$(if $(TRAEFIK_IMAGE_TAG),--set image.tag=$(TRAEFIK_IMAGE_TAG)) \
 			--values - --wait --timeout 5m
 	@echo "ingress installed. Its address (point the DNS name / TLS_HOST at it):"
 	@$(KUBECTL) -n traefik get service traefik -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}{"\n"}'
